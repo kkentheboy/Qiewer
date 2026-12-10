@@ -889,6 +889,47 @@ static bool TestAnnotationProjection() {
         const auto axes=m.CircleAxes(10,{1000,500});
         if (std::fabs(axes.first.y)<1e-6||std::fabs(axes.second.x)<1e-6) return false;
     }
+    // A rounded proxy is not the aspect-fit authority. Matching logical
+    // ratios fill the target even when the proxy is 3:2 instead of 2:1.
+    auto roundedProxy=MakeUniformFixture(3,2,120);
+    roundedProxy.sourceWidth=100;roundedProxy.sourceHeight=50;roundedProxy.displayProxy=true;
+    for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+        crop={};crop.resizeEnabled=true;crop.resizeWidthPx=40;crop.resizeHeightPx=20;crop.resizeFitMode=fit;
+        m=Build({3,2},{100,50},false,crop);
+        const auto rendered=RenderCropTransformPreview(roundedProxy,crop);
+        if (!rendered||!m.valid||rendered->width!=40||rendered->height!=20||
+            !m.Unproject(.01,.01)||!m.Unproject(.99,.99)||!verify(m,.2,.8)) return false;
+        for (std::size_t i=3;i<rendered->srgbPixels.size();i+=4)
+            if (rendered->srgbPixels[i]!=255u) return false;
+        // With genuinely different logical ratios, compare the geometry to
+        // every alpha pixel of the rendered transparent contain canvas.
+        crop.resizeWidthPx=40;crop.resizeHeightPx=40;
+        m=Build({3,2},{100,50},false,crop);
+        const auto square=RenderCropTransformPreview(roundedProxy,crop);
+        if (!square||!m.valid||!verify(m,.5,.5)) return false;
+        if (fit==CanvasResizeFitMode::Contain) {
+            for (unsigned y=0;y<40;++y) for (unsigned x=0;x<40;++x) {
+                const bool visible=m.Unproject((x+.5)/40,(y+.5)/40).has_value();
+                if (visible!=(square->srgbPixels[(y*40+x)*4+3]!=0)) return false;
+            }
+        } else if (m.IsVisibleSource(0,.5)||m.IsVisibleSource(1,.5)) return false;
+    }
+    // A full-resolution historical output can differ from the disk dimensions.
+    // The next resize must not be silently capped to the 2560px proxy edge.
+    const auto original=MakeUniformFixture(100,50,120);
+    EditSessionState history{};
+    auto base=std::make_shared<EditSessionState>();
+    base->crop.resizeEnabled=true;base->crop.resizeWidthPx=40;base->crop.resizeHeightPx=20;
+    history.renderBaseState=base;
+    history.crop.resizeEnabled=true;history.crop.resizeWidthPx=2600;history.crop.resizeHeightPx=2;
+    history.crop.resizeFitMode=CanvasResizeFitMode::Contain;
+    Extent frame{100,50},logical{100,50};bool proxy=false;
+    if (!ReplayGroupInput(*history.renderBaseState,frame,logical,proxy)||
+        frame.w!=40||frame.h!=20||!IsFullResolution(frame,logical,proxy)) return false;
+    m=Build(frame,logical,IsFullResolution(frame,logical,proxy),history.crop);
+    const auto historyRender=RenderEditSession(original,history);
+    if (!historyRender||!m.valid||m.output.w!=2600||m.output.h!=2||
+        historyRender->width!=m.output.w||historyRender->height!=m.output.h||!verify(m,.5,.5)) return false;
     // Compare actual renderer dimensions for the full and proxy branches.
     for (bool full:{false,true}) {
         auto source=MakeUniformFixture(120,80,120);

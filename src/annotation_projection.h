@@ -96,9 +96,34 @@ inline Extent Fit(Extent input,Extent target) noexcept {
     return {std::clamp(RoundSize(input.w*s),1u,target.w),std::clamp(RoundSize(input.h*s),1u,target.h)};
 }
 inline bool NeedsFit(Extent input,Extent target) noexcept {
+    if (!input.w||!input.h||!target.w||!target.h) return false;
     const double a=static_cast<double>(input.w)/input.h,b=static_cast<double>(target.w)/target.h;
     if (std::fabs(a-b)/(std::max)(a,b)<=1e-4) return false;
     const auto e=Fit(input,target);return e.w<target.w||e.h<target.h;
+}
+
+// Shared by the renderer and the source-coordinate projection. Decide in
+// logical pixels, then round the actual frame geometry exactly once per axis.
+inline Extent ContainSize(Extent logical,Extent requested,Extent target) noexcept {
+    const auto fitted=Fit(logical,requested);
+    return {std::clamp(RoundSize(static_cast<double>(fitted.w)*target.w/requested.w),1u,target.w),
+        std::clamp(RoundSize(static_cast<double>(fitted.h)*target.h/requested.h),1u,target.h)};
+}
+inline CropBox CoverBox(Extent logical,Extent requested,Extent frame) noexcept {
+    Extent covered=frame;
+    const double ratio=static_cast<double>(requested.w)/requested.h;
+    if (static_cast<double>(logical.w)/logical.h>ratio) {
+        const auto w=std::clamp(RoundSize(logical.h*ratio),1u,logical.w);
+        covered.w=std::clamp(RoundSize(static_cast<double>(w)*frame.w/logical.w),1u,frame.w);
+    } else {
+        const auto h=std::clamp(RoundSize(logical.w/ratio),1u,logical.h);
+        covered.h=std::clamp(RoundSize(static_cast<double>(h)*frame.h/logical.h),1u,frame.h);
+    }
+    const auto x=(frame.w-covered.w)/2u,y=(frame.h-covered.h)/2u;
+    return {x,y,x+covered.w,y+covered.h};
+}
+inline bool IsFullResolution(Extent frame,Extent logical,bool proxy) noexcept {
+    return !proxy&&frame.w==logical.w&&frame.h==logical.h;
 }
 
 template<class Crop>
@@ -144,18 +169,17 @@ Mapping Build(Extent input,Extent logical,bool full,const Crop& crop) noexcept {
             if (edge>maxEdge) target=ScaleSize(target,static_cast<double>(maxEdge)/edge);
         }
         const auto cur=m.output;
-        if (NeedsFit(cur,requested)&&crop.resizeFitMode==decltype(crop.resizeFitMode)::Contain) {
-            const auto fitted=Fit(cur,target);
+        const bool needsFit=NeedsFit(m.logical,requested);
+        if (needsFit&&crop.resizeFitMode==decltype(crop.resizeFitMode)::Contain) {
+            const auto fitted=ContainSize(m.logical,requested,target);
             const double x=(target.w-fitted.w)/2u,y=(target.h-fitted.h)/2u;
             m.Stage({static_cast<double>(fitted.w)/cur.w,0,0,static_cast<double>(fitted.h)/cur.h,x,y},target);
             // Previous constraint excludes the letterbox, independent of the colour.
         } else {
             Extent covered=cur;std::uint32_t x=0,y=0;
-            if (NeedsFit(cur,requested)) {
-                const double ratio=static_cast<double>(requested.w)/requested.h;
-                if (static_cast<double>(cur.w)/cur.h>ratio) {
-                    covered.w=std::clamp(RoundSize(cur.h*ratio),1u,cur.w);x=(cur.w-covered.w)/2u;
-                } else {covered.h=std::clamp(RoundSize(cur.w/ratio),1u,cur.h);y=(cur.h-covered.h)/2u;}
+            if (needsFit) {
+                const auto box=CoverBox(m.logical,requested,cur);
+                x=box.l;y=box.t;covered={box.r-box.l,box.b-box.t};
             }
             const double sx=static_cast<double>(target.w)/covered.w,sy=static_cast<double>(target.h)/covered.h;
             m.Stage({sx,0,0,sy,-sx*x,-sy*y},target);
@@ -187,5 +211,17 @@ Mapping Build(Extent input,Extent logical,bool full,const Crop& crop) noexcept {
             static_cast<double>(l),static_cast<double>(t)},out);
     }
     return m;
+}
+// Replay only preceding render groups; their output becomes the current
+// annotation coordinate origin. Original disk provenance is not a size test.
+template<class State>
+bool ReplayGroupInput(const State& base,Extent& input,Extent& logical,bool& proxy,unsigned depth=0) noexcept {
+    if (depth>64u) return false;
+    if (base.renderBaseState && !ReplayGroupInput(*base.renderBaseState,input,logical,proxy,depth+1u)) return false;
+    const auto mapped=Build(input,logical,IsFullResolution(input,logical,proxy),base.crop);
+    if (!mapped.valid) return false;
+    input=mapped.output;logical=mapped.logical;
+    if (!base.crop.IsIdentity()) proxy=input.w<logical.w||input.h<logical.h;
+    return true;
 }
 } // namespace fasticc::annotation_projection

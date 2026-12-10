@@ -125,24 +125,10 @@
                 (original->sourceWidth ? original->sourceWidth : original->width),
             original->outputHeight ? original->outputHeight :
                 (original->sourceHeight ? original->sourceHeight : original->height)};
-        const Extent originalPixels{original->sourceWidth,original->sourceHeight};
         bool proxy=original->displayProxy;
-        const auto full=[&] {
-            return !proxy && (!originalPixels.w || input.w==originalPixels.w) &&
-                (!originalPixels.h || input.h==originalPixels.h);
-        };
-        const auto replay=[&](auto&& self,const fasticc::EditSessionState& base,unsigned depth)->bool {
-            if (depth>64u) return false;
-            if (base.renderBaseState && !self(self,*base.renderBaseState,depth+1u)) return false;
-            const auto mapped=Build(input,logical,full(),base.crop);
-            if (!mapped.valid) return false;
-            input=mapped.output;logical=mapped.logical;
-            proxy=input.w<logical.w || input.h<logical.h;
-            return true;
-        };
-        if (state.renderBaseState && !replay(replay,*state.renderBaseState,0u)) return {};
+        if (state.renderBaseState && !ReplayGroupInput(*state.renderBaseState,input,logical,proxy)) return {};
         if (sourcePixels) *sourcePixels=logical;
-        auto result=Build(input,logical,full(),state.crop);
+        auto result=Build(input,logical,IsFullResolution(input,logical,proxy),state.crop);
         if (result.output.w!=currentImage_->width || result.output.h!=currentImage_->height) result.valid=false;
         // Do not hit-test a new transform against a retained previous bitmap.
         if (annotationProjectionContext_==editWorkspaceRuntime_.ContextEpoch()) {

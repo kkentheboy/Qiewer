@@ -358,9 +358,11 @@ the source lacks physical resolution metadata), applied cumulatively in order
 `Rotate90/Crop/Flip -> Resize (Contain fit-inside with background or Cover centered long-edge crop) -> Expand`.
 `CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
 `ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
-The resize renderer evaluates fit against the logical pre-resize dimensions,
-not a rounded proxy's pixel ratio, and projects the contain or cover geometry
-onto the actual preview frame. Resize and expansion reject logical output
+The resize renderer and annotation coordinate projection share the same
+logical aspect-fit decision and rounded contain/cover frame geometry, not
+a rounded proxy's pixel ratio. Annotation hit testing replays preceding
+render groups and derives full-resolution eligibility from the group's
+logical output dimensions and proxy status. Resize and expansion reject logical output
 sizes beyond `CanScaleImageToDimensions` before proxy reduction; expansion
 uses widened addition and does not saturate a rejected logical dimension.
 The composed resize/expand chain is checked before allocating a rendered

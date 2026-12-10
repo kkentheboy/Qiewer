@@ -1,4 +1,5 @@
 #include "edit_session.h"
+#include "annotation_projection.h"
 #include "thread_pool.h"
 
 #include <algorithm>
@@ -1336,19 +1337,9 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
         logicalW, logicalH, crop.resizeWidthPx, crop.resizeHeightPx);
 
     if (!ratioMatches && crop.resizeFitMode == CanvasResizeFitMode::Contain) {
-        const double scale = std::min(
-            static_cast<double>(crop.resizeWidthPx) / logicalW,
-            static_cast<double>(crop.resizeHeightPx) / logicalH);
-        const std::uint32_t logicalFitW = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(logicalW) * scale), 1ll, static_cast<long long>(crop.resizeWidthPx)));
-        const std::uint32_t logicalFitH = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(logicalH) * scale), 1ll, static_cast<long long>(crop.resizeHeightPx)));
-        const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(logicalFitW) * targetW / crop.resizeWidthPx),
-            1ll, static_cast<long long>(targetW)));
-        const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(logicalFitH) * targetH / crop.resizeHeightPx),
-            1ll, static_cast<long long>(targetH)));
+        const auto fittedSize = annotation_projection::ContainSize(
+            {logicalW,logicalH}, {crop.resizeWidthPx,crop.resizeHeightPx}, {targetW,targetH});
+        const std::uint32_t fitW = fittedSize.w, fitH = fittedSize.h;
 
         ImageScaleOptions fitScaleOpts{};
         fitScaleOpts.produceDisplayPixels = false;
@@ -1421,24 +1412,9 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     }
 
     if (!ratioMatches && curW > 0u && curH > 0u) {
-        const double srcRatio = static_cast<double>(logicalW) / logicalH;
-        const double dstRatio = static_cast<double>(crop.resizeWidthPx) / static_cast<double>(crop.resizeHeightPx);
-        std::uint32_t cropX = 0u, cropY = 0u, cropW = curW, cropH = curH;
-        if (srcRatio > dstRatio) {
-            const auto logicalCropW = std::clamp<long long>(
-                std::llround(static_cast<double>(logicalH) * dstRatio), 1ll, static_cast<long long>(logicalW));
-            cropW = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(logicalCropW) * curW / logicalW),
-                1ll, static_cast<long long>(curW)));
-            cropX = (curW - cropW) / 2u;
-        } else {
-            const auto logicalCropH = std::clamp<long long>(
-                std::llround(static_cast<double>(logicalW) / dstRatio), 1ll, static_cast<long long>(logicalH));
-            cropH = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(logicalCropH) * curH / logicalH),
-                1ll, static_cast<long long>(curH)));
-            cropY = (curH - cropH) / 2u;
-        }
+        const auto box = annotation_projection::CoverBox(
+            {logicalW,logicalH}, {crop.resizeWidthPx,crop.resizeHeightPx}, {curW,curH});
+        const std::uint32_t cropX=box.l,cropY=box.t,cropW=box.r-box.l,cropH=box.b-box.t;
         if (cropW < curW || cropH < curH) {
             auto cropped = std::make_shared<DecodedImage>();
             cropped->width = cropW;
@@ -1616,8 +1592,8 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
     // Source dimensions retain provenance after an earlier full-resolution
     // transform. Compare against this frame's logical output, not its origin.
-    const bool isFullResolution = source.width == sourceLogicalW &&
-        source.height == sourceLogicalH && !source.displayProxy;
+    const bool isFullResolution = annotation_projection::IsFullResolution(
+        {source.width,source.height}, {sourceLogicalW,sourceLogicalH}, source.displayProxy);
 
     if (applyCrop && crop.HasResize()) {
         output = ApplyCanvasResizeTransform(
@@ -1836,22 +1812,7 @@ bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceHeight,
     std::uint32_t targetWidth,
     std::uint32_t targetHeight) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u || targetWidth == 0u || targetHeight == 0u) {
-        return false;
-    }
-    const double srcRatio = static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight);
-    const double dstRatio = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
-    if (std::fabs(srcRatio - dstRatio) / std::max(srcRatio, dstRatio) <= 1.0e-4) {
-        return false;
-    }
-    const double scale = std::min(
-        static_cast<double>(targetWidth) / static_cast<double>(sourceWidth),
-        static_cast<double>(targetHeight) / static_cast<double>(sourceHeight));
-    const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
-        std::llround(static_cast<double>(sourceWidth) * scale), 1ll, static_cast<long long>(targetWidth)));
-    const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
-        std::llround(static_cast<double>(sourceHeight) * scale), 1ll, static_cast<long long>(targetHeight)));
-    return fitW < targetWidth || fitH < targetHeight;
+    return annotation_projection::NeedsFit({sourceWidth,sourceHeight},{targetWidth,targetHeight});
 }
 
 void AnnotationState::Reset() noexcept {
