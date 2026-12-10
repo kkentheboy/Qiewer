@@ -1750,6 +1750,35 @@ RecipeDimensions ResolveCropOutputDimensions(
     return ResolveCanvasOutputFromBase(ResolveCropBaseDimensions(sourceWidth, sourceHeight, crop), crop);
 }
 
+RecipeDimensions ResolveRenderGroupInputDimensions(
+    RecipeDimensions original, const EditSessionState& state) noexcept {
+    if (!original.width || !original.height) return {};
+    std::array<const EditSessionState*, 65> groups{};
+    std::size_t count = 0;
+    for (auto group = state.renderBaseState.get(); group; group = group->renderBaseState.get()) {
+        if (count == groups.size()) return {};
+        groups[count++] = group;
+    }
+    while (count) {
+        original = ResolveCropOutputDimensions(original.width, original.height, groups[--count]->crop);
+        if (!original.width || !original.height) return {};
+    }
+    return original;
+}
+
+bool DocumentSession::CommitCanvasTransformDraft(RecipeDimensions original,
+    const CropTransformState& candidate, std::uint64_t expectedStateVersion,
+    const std::wstring& label) {
+    if (!Active() || StateVersion() != expectedStateVersion ||
+        CropStateEqual(state_.crop, candidate)) return false;
+    const auto input = ResolveRenderGroupInputDimensions(original, state_);
+    if (!input.width || !input.height || candidate.outputDpi > 2400u) return false;
+    const auto output = ResolveCropOutputDimensions(input.width, input.height, candidate);
+    if (!output.width || !output.height) return false;
+    MutableState().crop = candidate;
+    return Checkpoint(label);
+}
+
 std::optional<CropTransformState> ProjectCanvasResizeDraft(
     RecipeDimensions source, const CropTransformState& committed,
     std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,

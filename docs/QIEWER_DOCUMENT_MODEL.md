@@ -385,8 +385,13 @@ the current effective input density. Only the resize workflow exposes unit and o
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
 `扩展画布`). All three Full Editor variants share a read-only image-parameter card
 with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
-projection from the original logical dimensions and the existing crop overlay or
-transform controls through `ResolveCropOutputDimensions`. Resize and expansion
+projection from the logical input of the live render group and the existing
+crop overlay or transform controls through `ResolveCropOutputDimensions`.
+The original row continues to report disk-source dimensions.
+`ResolveRenderGroupInputDimensions` replays immutable preceding groups without
+rendering pixels. `DocumentSession::CommitCanvasTransformDraft` rejects stale,
+identical or resource-invalid proposals before touching the writable state,
+but the existing ViewerApp input path has not yet been migrated to this API. Resize and expansion
 projection use value-only `ProjectCanvasResizeDraft` and
 `ProjectCanvasExpandDraft`: they preserve the other committed transform stages,
 reject an invalid composed output, and never write the Session. The expansion
@@ -417,9 +422,10 @@ converted via effective DPI, and opaque sources default padding backgrounds to w
 while alpha-capable sources default to transparent. `FixedSize` defaults to ratio-locked,
 hides the fit-mode and fill-background controls whenever target dimensions naturally fill
 the source aspect ratio (even when unlocked), and reveals fit-mode/background controls only
-when `CanvasResizeNeedsFitChoice` is true. Both `FixedSize` and `ExpandMargins` apply
-immediately (including debounced text input without clobbering the focused edit field)
-without a separate Apply button. The ExpandMargins inspector places the four
+when `CanvasResizeNeedsFitChoice` is true. The bottom confirmation button is
+visible, but the current `FixedSize` and `ExpandMargins` handlers also apply
+immediately (including debounced text input); this is the known incomplete
+transaction described above, not the intended confirmation-only contract. The ExpandMargins inspector places the four
 margin input fields on a three-row cross with equal field sizes and an empty
 center, retains the final canvas width/height and background controls below,
 and uses the existing draft/session input routes. Crop hover cursors update only while

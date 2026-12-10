@@ -242,6 +242,11 @@ struct EditSessionState {
     AnnotationState annotation{};
 };
 
+// Resolve the logical input of the live render group, excluding its own crop.
+// Earlier immutable groups are replayed in chronological order.
+RecipeDimensions ResolveRenderGroupInputDimensions(
+    RecipeDimensions original, const EditSessionState& state) noexcept;
+
 // Unique writable action/history authority for the active document. PR07 evolves
 // the existing EditSession in place rather than creating a second session state.
 class DocumentSession {
@@ -414,6 +419,11 @@ public:
     const EditSessionState& State() const noexcept { return state_; }
 
     bool Checkpoint(const std::wstring& label = {});
+    // Only this owner may publish a validated canvas draft. Stale, invalid
+    // and semantically identical proposals do not mutate the state/version.
+    bool CommitCanvasTransformDraft(RecipeDimensions original,
+        const CropTransformState& candidate, std::uint64_t expectedStateVersion,
+        const std::wstring& label);
     bool CanUndo() const noexcept;
     bool CanRedo() const noexcept;
     bool Undo();

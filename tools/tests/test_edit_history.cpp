@@ -860,6 +860,39 @@ static bool TestAnnotationRasterSweep() {
         !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
 }
 
+static bool TestCanvasTransformCommitBoundary() {
+    EditSession session;
+    session.Begin(100,50);
+    const auto& read=static_cast<const EditSession&>(session);
+    auto base=std::make_shared<EditSessionState>();
+    base->crop.resizeEnabled=true;base->crop.resizeWidthPx=40;base->crop.resizeHeightPx=20;
+    session.State().renderBaseState=base;
+    if (!session.Checkpoint(L"historical output")) return false;
+    const auto input=ResolveRenderGroupInputDimensions({100,50},read.State());
+    if (input.width!=40||input.height!=20) return false;
+    const auto version=session.StateVersion(),node=session.CurrentHistoryNodeId();
+    const auto count=session.History().size();
+    auto draft=read.State().crop;
+    draft.resizeEnabled=true;draft.resizeWidthPx=20000;draft.resizeHeightPx=20000;
+    if (session.CommitCanvasTransformDraft({100,50},draft,version,L"invalid") ||
+        session.StateVersion()!=version||session.CurrentHistoryNodeId()!=node||
+        session.History().size()!=count||read.State().crop.HasResize()) return false;
+    draft.resizeWidthPx=100;draft.resizeHeightPx=50;
+    draft.expandEnabled=true;draft.expandLeftPx=20000;draft.expandTopPx=20000;
+    if (session.CommitCanvasTransformDraft({100,50},draft,version,L"invalid combined") ||
+        session.StateVersion()!=version||session.History().size()!=count) return false;
+    draft.expandEnabled=false;draft.expandLeftPx=0;draft.expandTopPx=0;
+    if (session.CommitCanvasTransformDraft({100,50},draft,version-1,L"stale") ||
+        session.StateVersion()!=version||session.History().size()!=count) return false;
+    if (!session.CommitCanvasTransformDraft({100,50},draft,version,L"confirmed") ||
+        session.History().size()!=count+1||read.State().crop.resizeWidthPx!=100) return false;
+    const auto confirmedVersion=session.StateVersion();
+    if (session.CommitCanvasTransformDraft({100,50},draft,confirmedVersion,L"duplicate") ||
+        session.StateVersion()!=confirmedVersion||session.History().size()!=count+1) return false;
+    return session.Undo()&&!read.State().crop.HasResize()&&session.Redo()&&
+        read.State().crop.resizeWidthPx==100;
+}
+
 static bool TestLegacyRedactBrushRaster() {
     const auto source=MakeUniformFixture(360,180,96);
     // Compare the actual legacy recipe renderer against the old integer
@@ -1001,6 +1034,7 @@ int main(){
     if (!TestAnnotationProjection()) { std::cerr << "annotation projection FAILED\n"; return 1; }
     if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
     if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
+    if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }

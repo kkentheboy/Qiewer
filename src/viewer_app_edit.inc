@@ -585,6 +585,19 @@
         return fasticc::BuildEditorShellLayout(input);
     }
 
+    fasticc::RecipeDimensions EditorTransformOriginalLogicalDimensions() const noexcept {
+        const auto& source=editWorkspaceRuntime_.OriginalPreview();
+        if (!source) return {};
+        return {source->outputWidth ? source->outputWidth : (source->sourceWidth ? source->sourceWidth : source->width),
+            source->outputHeight ? source->outputHeight : (source->sourceHeight ? source->sourceHeight : source->height)};
+    }
+
+    fasticc::RecipeDimensions EditorTransformGroupSourceDimensions() const noexcept {
+        if (!editWorkspaceRuntime_.Session().Active()) return {};
+        return fasticc::ResolveRenderGroupInputDimensions(
+            EditorTransformOriginalLogicalDimensions(), CurrentEditSessionState());
+    }
+
     fasticc::EditorInspectorLayout CurrentEditorInspectorLayout(const fasticc::EditorShellLayout& shell) const {
         fasticc::EditorInspectorLayoutInput input{};
         input.shell = shell;
@@ -612,11 +625,13 @@
                 // Project the already-owned controls/overlay into a value copy.
                 // No Session write, checkpoint, or alternate preview owner.
                 bool validProjection = true;
-                const fasticc::RecipeDimensions sourceDimensions{dimensions.first, dimensions.second};
+                const auto sourceDimensions = EditorTransformGroupSourceDimensions();
                 if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-                    const auto base = EditTransformBaseDimensions();
-                    const auto w = editorTransformResizeWidthPx_ ? editorTransformResizeWidthPx_ : base.first;
-                    const auto h = editorTransformResizeHeightPx_ ? editorTransformResizeHeightPx_ : base.second;
+                    const auto base = fasticc::ResolveCropBaseDimensions(sourceDimensions.width, sourceDimensions.height, projected);
+                    const auto w = editorTransformResizeWidthPx_ ? editorTransformResizeWidthPx_ : base.width;
+                    const auto h = editorTransformResizeHeightPx_ ? editorTransformResizeHeightPx_ : base.height;
+                    input.cropTransformResizeNeedsFitChoice = fasticc::CanvasResizeNeedsFitChoice(
+                        base.width, base.height, w, h);
                     const auto draft = fasticc::ProjectCanvasResizeDraft(sourceDimensions, projected, w, h,
                         editorTransformResizeFitMode_, editorTransformResizeBgEnabled_, editorTransformResizeBgRgb_,
                         input.transformOutputDpi == input.transformOriginalDpi ? 0u : input.transformOutputDpi);
@@ -646,7 +661,7 @@
                 }
                 if (validProjection) {
                     input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
-                        dimensions.first, dimensions.second, projected);
+                        sourceDimensions.width, sourceDimensions.height, projected);
                 }
             }
         }
