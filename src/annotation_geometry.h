@@ -16,6 +16,18 @@ struct Bounds {
 };
 enum Handle : unsigned { None = 0, Left = 1, Right = 2, Top = 4, Bottom = 8 };
 
+inline bool ValidResizeDirection(unsigned handle) noexcept {
+    constexpr unsigned horizontal = Left | Right, vertical = Top | Bottom;
+    return handle != None && !(handle & ~(horizontal | vertical)) &&
+        (handle & horizontal) != horizontal && (handle & vertical) != vertical;
+}
+
+inline bool FiniteOrderedBounds(Bounds b) noexcept {
+    return std::isfinite(b.left) && std::isfinite(b.top) &&
+        std::isfinite(b.right) && std::isfinite(b.bottom) &&
+        b.left <= b.right && b.top <= b.bottom;
+}
+
 template<class Point>
 Bounds PointBounds(const std::vector<Point>& points) noexcept {
     if (points.empty()) return {0, 0, 0, 0};
@@ -182,16 +194,20 @@ inline int ParseEraserDiameter(const wchar_t* text, std::size_t length, int fall
 // A zero-length brush is a disk: change its radius about a fixed centre.
 inline float ResizeDotRadius(float u,float v,float w,float h,float shortEdge,float start,
                              unsigned handle,float du,float dv) noexcept {
-    if (!(w>0.0f && h>0.0f && shortEdge>0.0f) || handle==None || (du==0.0f && dv==0.0f)) return start;
+    if (!ValidResizeDirection(handle) || !std::isfinite(u) || !std::isfinite(v) ||
+        u<0.0f || u>1.0f || v<0.0f || v>1.0f ||
+        !std::isfinite(w) || !std::isfinite(h) || !std::isfinite(shortEdge) ||
+        !(w>0.0f && h>0.0f && shortEdge>0.0f) ||
+        !std::isfinite(du) || !std::isfinite(dv) || (du==0.0f && dv==0.0f)) return start;
     const float normalized=std::isfinite(start)?std::clamp(start,0.0f,0.25f):0.025f;
     const float old=std::max(0.5f,normalized*shortEdge);
-    float delta=0.0f; unsigned axes=0u;
-    if (handle&Left) {delta-=du*w; ++axes;} else if (handle&Right) {delta+=du*w; ++axes;}
-    if (handle&Top) {delta-=dv*h; ++axes;} else if (handle&Bottom) {delta+=dv*h; ++axes;}
+    double delta=0.0; unsigned axes=0u;
+    if (handle&Left) {delta-=static_cast<double>(du)*w; ++axes;} else if (handle&Right) {delta+=static_cast<double>(du)*w; ++axes;}
+    if (handle&Top) {delta-=static_cast<double>(dv)*h; ++axes;} else if (handle&Bottom) {delta+=static_cast<double>(dv)*h; ++axes;}
     if (!axes) return start;
     const float available=std::max(0.5f,std::min({u*w,(1.0f-u)*w,v*h,(1.0f-v)*h,0.25f*shortEdge}));
     const float upper=std::max(old,available); // already clipped disk may shrink, not expand
-    const float next=std::clamp(old+delta/static_cast<float>(axes),0.5f,upper);
+    const float next=static_cast<float>(std::clamp(old+delta/static_cast<double>(axes),0.5,static_cast<double>(upper)));
     return next==old?start:std::min(0.25f,next/shortEdge);
 }
 
@@ -201,20 +217,35 @@ struct ScreenResizeHandle { unsigned direction; float x, y; };
 // original-coordinate identity. Never overlap or cross the usable canvas.
 inline std::vector<ScreenResizeHandle> SeparateResizeHandles(
     std::vector<ScreenResizeHandle> handles, Bounds visible, float gap) {
-    if (handles.size()<2u || !(gap>0.0f)) return {};
-    float cx=0.0f,cy=0.0f,minDistance=gap;
+    if (handles.size()<2u || !std::isfinite(gap) || !(gap>0.0f) ||
+        !FiniteOrderedBounds(visible)) return {};
+    double cx=0.0,cy=0.0,minDistance=gap;
+    unsigned seen=0u;
     for (std::size_t i=0;i<handles.size();++i) {
-        cx+=handles[i].x; cy+=handles[i].y;
+        const auto& h=handles[i];
+        if (!ValidResizeDirection(h.direction) || !std::isfinite(h.x) || !std::isfinite(h.y) ||
+            h.x<visible.left || h.x>visible.right || h.y<visible.top || h.y>visible.bottom ||
+            (seen & (1u << h.direction))) return {};
+        seen |= 1u << h.direction;
+        cx+=h.x; cy+=h.y;
         for (std::size_t j=0;j<i;++j)
-            minDistance=std::min(minDistance,std::hypot(handles[i].x-handles[j].x,handles[i].y-handles[j].y));
+            minDistance=std::min(minDistance,std::hypot(static_cast<double>(h.x)-handles[j].x,
+                static_cast<double>(h.y)-handles[j].y));
     }
-    if (!(minDistance>0.0f)) return {};
-    cx/=static_cast<float>(handles.size());cy/=static_cast<float>(handles.size());
-    const float scale=gap/minDistance;
+    if (!(minDistance>0.0)) return {};
+    if (minDistance>=gap) return handles;
+    cx/=static_cast<double>(handles.size());cy/=static_cast<double>(handles.size());
+    const double scale=gap/minDistance;
     for (auto& h:handles) {
-        h.x=cx+(h.x-cx)*scale;h.y=cy+(h.y-cy)*scale;
-        if (h.x<visible.left || h.x>visible.right || h.y<visible.top || h.y>visible.bottom) return {};
+        const double x=cx+(h.x-cx)*scale,y=cy+(h.y-cy)*scale;
+        if (x<visible.left || x>visible.right || y<visible.top || y>visible.bottom) return {};
+        h.x=static_cast<float>(x);h.y=static_cast<float>(y);
     }
+    // Screen coordinates are floats; rounding must not collapse two targets.
+    for (std::size_t i=0;i<handles.size();++i)
+        for (std::size_t j=0;j<i;++j)
+            if (std::hypot(static_cast<double>(handles[i].x)-handles[j].x,
+                static_cast<double>(handles[i].y)-handles[j].y) < gap*(1.0-1e-5)) return {};
     return handles;
 }
 
@@ -223,18 +254,22 @@ inline std::vector<ScreenResizeHandle> SeparateResizeHandles(
 inline std::vector<ScreenResizeHandle> LayoutResizeHandles(
     Bounds box, Bounds visible, float gap, bool horizontal = true, bool vertical = true) {
     if (!(gap > 0.0f) || !std::isfinite(gap) || (!horizontal && !vertical) ||
-        visible.Width() < 2.0f * gap || visible.Height() < 2.0f * gap ||
+        !FiniteOrderedBounds(box) || !FiniteOrderedBounds(visible) ||
+        visible.Width() <= 0.0f || visible.Height() <= 0.0f ||
+        (horizontal && static_cast<double>(visible.right)-visible.left < 2.0*gap) ||
+        (vertical && static_cast<double>(visible.bottom)-visible.top < 2.0*gap) ||
         box.left < visible.left || box.right > visible.right ||
         box.top < visible.top || box.bottom > visible.bottom) return {};
-    const auto fit = [gap](float lo, float hi, float min, float max) {
-        const float span = std::min(max - min, std::max(hi - lo, 2.0f * gap));
-        const float start = std::clamp((lo + hi - span) * 0.5f, min, max - span);
-        return Bounds{start, 0.0f, start + span, 0.0f};
+    const auto fit = [gap](double lo, double hi, double min, double max) {
+        const double span = std::min(max - min, std::max(hi - lo, 2.0 * gap));
+        const double start = std::clamp((lo + hi - span) * 0.5, min, max - span);
+        return Bounds{static_cast<float>(start), 0.0f, static_cast<float>(start + span), 0.0f};
     };
     const auto x = fit(box.left, box.right, visible.left, visible.right);
     const auto y = fit(box.top, box.bottom, visible.top, visible.bottom);
     const float l = x.left, r = x.right, t = y.left, b = y.right;
-    const float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f;
+    const float cx = static_cast<float>((static_cast<double>(l) + r) * 0.5),
+        cy = static_cast<float>((static_cast<double>(t) + b) * 0.5);
     if (!horizontal) return {{Top,cx,t},{Bottom,cx,b}};
     if (!vertical) return {{Left,l,cy},{Right,r,cy}};
     return {{Left|Top,l,t},{Top,cx,t},{Right|Top,r,t},{Right,r,cy},
@@ -243,11 +278,13 @@ inline std::vector<ScreenResizeHandle> LayoutResizeHandles(
 
 inline unsigned HitResizeHandle(const std::vector<ScreenResizeHandle>& handles,
                                 float x, float y, float radius) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(radius) || radius < 0.0f) return None;
     unsigned result = None;
-    float best = radius * radius;
+    double best = static_cast<double>(radius) * radius;
     for (const auto& handle : handles) {
-        const float dx = x - handle.x, dy = y - handle.y;
-        const float distance = dx * dx + dy * dy;
+        if (!ValidResizeDirection(handle.direction) || !std::isfinite(handle.x) || !std::isfinite(handle.y)) continue;
+        const double dx = static_cast<double>(x) - handle.x, dy = static_cast<double>(y) - handle.y;
+        const double distance = dx * dx + dy * dy;
         if (distance <= best && (result == None || distance < best)) {
             result = handle.direction; best = distance;
         }
@@ -259,6 +296,11 @@ inline unsigned HitResizeHandle(const std::vector<ScreenResizeHandle>& handles,
 // but must not jump at mouse-down or become more clipped through resizing.
 inline Bounds ResizeBoundsWithPadding(Bounds b, unsigned handle, float du, float dv,
                                      float padU, float padV, float minU, float minV) noexcept {
+    if (!ValidResizeDirection(handle) || !FiniteOrderedBounds(b) ||
+        b.left<0.0f || b.top<0.0f || b.right>1.0f || b.bottom>1.0f ||
+        !std::isfinite(du) || !std::isfinite(dv) ||
+        !std::isfinite(padU) || !std::isfinite(padV) ||
+        !std::isfinite(minU) || !std::isfinite(minV)) return b;
     const float minW = std::min(b.Width(), std::max(0.0f, minU));
     const float minH = std::min(b.Height(), std::max(0.0f, minV));
     const float left = std::min(b.left, std::clamp(padU, 0.0f, 1.0f));

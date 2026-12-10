@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 int main() {
     {
@@ -118,10 +119,30 @@ int main() {
         assert(LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14, true, false).size() == 2);
         assert(LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14, false, false).empty());
         assert(HitResizeHandle(screenHandles, 0, 0, 6) == None);
+        const float nanValue=std::numeric_limits<float>::quiet_NaN();
+        const float infinity=std::numeric_limits<float>::infinity();
+        assert(!ValidResizeDirection(Left|Right) && !ValidResizeDirection(Top|Bottom));
+        assert(!ValidResizeDirection(16u) && ValidResizeDirection(Left|Top));
+        assert(LayoutResizeHandles({nanValue,0,1,1},{0,0,100,100},14).empty());
+        assert(LayoutResizeHandles({2,0,1,1},{0,0,100,100},14).empty());
+        assert(LayoutResizeHandles({49,1,51,2},{0,0,100,3},14,true,false).size()==2u);
+        assert(LayoutResizeHandles({1,49,2,51},{0,0,3,100},14,false,true).size()==2u);
+        assert(LayoutResizeHandles({1,1,2,2},{0,0,3,100},14,true,false).empty());
+        assert(HitResizeHandle(screenHandles,screenHandles[0].x,screenHandles[0].y,-6)==None);
+        assert(HitResizeHandle(screenHandles,nanValue,0,6)==None);
+        assert(HitResizeHandle(screenHandles,0,0,infinity)==None);
+        assert(HitResizeHandle({{Left|Right,0,0},{Top,1,0}},0,0,2)==Top);
         const Bounds resizeStart{0.2f,0.2f,0.8f,0.8f};
         const auto padded = ResizeBoundsWithPadding(resizeStart, Right|Bottom, 1, 1, 0.05f, 0.1f, 0.01f, 0.01f);
         assert(annotationNearlyEqual(padded.right,0.95f) && annotationNearlyEqual(padded.bottom,0.9f));
         assert(padded.left == resizeStart.left && padded.top == resizeStart.top);
+        for (const auto invalid : {
+            ResizeBoundsWithPadding(resizeStart,Left|Right,1,0,0,0,.01f,.01f),
+            ResizeBoundsWithPadding(resizeStart,Left,nanValue,0,0,0,.01f,.01f),
+            ResizeBoundsWithPadding(resizeStart,Top,0,1,infinity,0,.01f,.01f)}) {
+            assert(invalid.left==resizeStart.left && invalid.right==resizeStart.right &&
+                invalid.top==resizeStart.top && invalid.bottom==resizeStart.bottom);
+        }
         const auto tiny = ResizeBoundsWithPadding(resizeStart, Left|Top, 1, 1, 0, 0, 0.01f, 0.02f);
         assert(tiny.Width() > 0 && tiny.Height() > 0);
         const Bounds clippedResize{0.01f,0.01f,0.8f,0.8f};
@@ -143,6 +164,13 @@ int main() {
         assert(oriented.size()==2 && oriented[0].direction==Left && oriented[1].direction==Right);
         assert(std::hypot(oriented[0].x-oriented[1].x,oriented[0].y-oriented[1].y)>13.99f);
         assert(SeparateResizeHandles({{Left,1,1},{Right,2,2}},{0,0,100,100},14).empty());
+        assert(SeparateResizeHandles({{Left,49,49},{Right,nanValue,51}},{0,0,100,100},14).empty());
+        assert(SeparateResizeHandles({{Left,49,49},{Left,51,51}},{0,0,100,100},14).empty());
+        assert(SeparateResizeHandles({{Left,49,49},{Right,51,51}},{0,0,100,100},infinity).empty());
+        assert(SeparateResizeHandles({{Left,49,49},{Right,49,49}},{0,0,100,100},14).empty());
+        assert(SeparateResizeHandles({{Left,49,49},{Right,51,51}},{0,0,100,100},14).size()==2u);
+        assert(ResizeDotRadius(.5f,.5f,100,100,100,.05f,Left|Right,1,0)==.05f);
+        assert(ResizeDotRadius(.5f,.5f,100,100,100,.05f,Right,nanValue,0)==.05f);
         // A one-pixel brush rounds to a discrete centre, not a continuous capsule.
         const std::vector<P> rasterDot{{0.49f,0.49f}};
         assert(RasterBrushSweepHit(std::vector<P>{{0.5f,0.5f}}, rasterDot, 11, 11, 0, 0.0f));

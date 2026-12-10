@@ -359,9 +359,14 @@ the source lacks physical resolution metadata), applied cumulatively in order
 `CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
 `ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
 Legacy EditRecipe Redact brush replay retains the historical integer stamp
-radius (rounded, minimum two pixels) and sampling interval. The Annotation
-adapter explicitly requests fractional-radius stamps, preserving single-pixel
-brush dots and the shared Annotation eraser geometry.
+radius (rounded, minimum two pixels), single-precision row-span rounding and
+sampling interval, including clipped strokes. The Annotation adapter explicitly
+requests fractional-radius stamps with double-precision row spans, preserving
+single-pixel brush dots and the shared Annotation eraser geometry.
+Annotation resize-handle geometry rejects non-finite coordinates, invalid or
+opposing directions and invalid hit radii; separated handles preserve their
+direction and reject a layout if float screen-coordinate rounding collapses
+the required separation. One-axis layouts only require space on the active axis.
 The resize renderer and annotation coordinate projection share the same
 logical aspect-fit decision and rounded contain/cover frame geometry, not
 a rounded proxy's pixel ratio. Annotation hit testing replays preceding

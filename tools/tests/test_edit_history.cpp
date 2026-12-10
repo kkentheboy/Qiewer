@@ -1006,15 +1006,19 @@ static bool TestLegacyRedactBrushRaster() {
     const auto source=MakeUniformFixture(360,180,96);
     // Compare the actual legacy recipe renderer against the old integer
     // disk and sampling oracle, not the new visitor's own spans.
-    for (float normalized:{.025f,.0001f}) {
-        for (bool stroke:{false,true}) {
+    const std::vector<std::vector<RedactPoint>> strokes{
+        {{.2f,.2f}},{{.2f,.2f},{.8f,.63f}},
+        {{0.f,0.f}},{{1.f,1.f}},{{-0.1f,.5f},{.4f,.5f},{1.1f,1.f}},
+        {{.5f,.5f},{.5f,.5f},{.51f,.49f}}
+    };
+    for (float normalized:{.025f,.0001f,.25f}) {
+        for (const auto& stroke:strokes) {
             EditOperation op{};
             op.kind=EditOperationKind::Redact;
             op.redactTool=RedactToolKind::Brush;
             op.redactEffect=RedactEffectKind::SolidBlack;
             op.redactBrushRadius=normalized;
-            op.redactPoints={{.2f,.2f}};
-            if (stroke) op.redactPoints.push_back({.8f,.63f});
+            op.redactPoints=stroke;
             EditRecipe recipe;recipe.Append(op);
             auto rendered=ApplyEditRecipe(source,recipe);
             if (!rendered||rendered->srgbPixels.size()!=source.srgbPixels.size()) return false;
@@ -1023,18 +1027,28 @@ static bool TestLegacyRedactBrushRaster() {
             const int radius=(std::max)(2,static_cast<int>(std::lround(radiusF)));
             const auto stamp=[&](float x,float y) {
                 const int cx=static_cast<int>(std::lround(x)),cy=static_cast<int>(std::lround(y));
-                for (int dy=-radius;dy<=radius;++dy) for (int dx=-radius;dx<=radius;++dx)
-                    if (dx*dx+dy*dy<=radius*radius) mask[static_cast<std::size_t>(cy+dy)*source.width+cx+dx]=true;
+                for (int dy=-radius;dy<=radius;++dy) {
+                    const int span=static_cast<int>(std::floor(std::sqrt(static_cast<float>(radius*radius-dy*dy))));
+                    for (int dx=-span;dx<=span;++dx) {
+                        const int px=cx+dx,py=cy+dy;
+                        if (px>=0 && py>=0 && px<static_cast<int>(source.width) && py<static_cast<int>(source.height))
+                            mask[static_cast<std::size_t>(py)*source.width+static_cast<std::size_t>(px)]=true;
+                    }
+                }
             };
-            const float ax=.2f*359.f,ay=.2f*179.f;
+            const auto toX=[](float u){return 359.f*std::clamp(u,0.f,1.f);};
+            const auto toY=[](float v){return 179.f*std::clamp(v,0.f,1.f);};
+            float ax=toX(stroke.front().u),ay=toY(stroke.front().v);
             stamp(ax,ay);
-            if (stroke) {
-                const float dx=.8f*359.f-ax,dy=.63f*179.f-ay;
+            for (std::size_t j=1;j<stroke.size();++j) {
+                const float x=toX(stroke[j].u),y=toY(stroke[j].v);
+                const float dx=x-ax,dy=y-ay;
                 const int steps=(std::max)(1,static_cast<int>(std::ceil(std::sqrt(dx*dx+dy*dy)/(std::max)(1.f,radiusF*.45f))));
                 for (int i=1;i<=steps;++i) {
                     const float t=static_cast<float>(i)/steps;
                     stamp(ax+dx*t,ay+dy*t);
                 }
+                ax=x;ay=y;
             }
             for (std::size_t i=0;i<mask.size();++i) {
                 const auto offset=i*4;
@@ -1042,6 +1056,26 @@ static bool TestLegacyRedactBrushRaster() {
                     rendered->srgbPixels[offset+3]!=255u) return false;
             }
         }
+    }
+    // At radius 4097, the original float sqrt rounds sqrt(r*r-1)
+    // to 4097. The fractional Annotation path must keep its double result.
+    // Exercise the real row visitor without allocating a 268M-pixel fixture.
+    constexpr std::uint32_t edge=16388u;
+    constexpr int centre=8194, radius=4097, row=centre+1;
+    const std::vector<RedactPoint> point{{.5f,.5f}};
+    using namespace annotation_raster;
+    for (bool legacy:{false,true}) {
+        const int span=legacy?radius:radius-1;
+        const auto check=[&](Clip clip) {
+            bool matched=false;
+            Brush(point,edge,edge,.25f,clip,[&](int y,int l,int rr) {
+                if (y!=row) return false;
+                matched=l==centre-span && rr==centre+span;
+                return true;
+            },legacy);
+            return matched;
+        };
+        if (!check(ImageClip(edge,edge)) || !check({0,row,static_cast<int>(edge)-1,row})) return false;
     }
     return true;
 }

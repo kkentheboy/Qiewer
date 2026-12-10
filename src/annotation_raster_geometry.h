@@ -104,11 +104,18 @@ bool Brush(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
     const int r=static_cast<int>(std::floor(rf));
     const double rr=static_cast<double>(rf)*rf;
     const bool full=clip.left==whole.left&&clip.top==whole.top&&clip.right==whole.right&&clip.bottom==whole.bottom;
+    // Legacy recipes used sqrt(float(integer radius squared - dy squared)).
+    // Its rounding at large integer radii is observable in historical pixels.
+    // Keep the Annotation fractional-radius calculation in double precision.
+    const auto halfWidth=[&](int dy) {
+        const double remaining=(std::max)(0.0,rr-static_cast<double>(dy)*dy);
+        return legacy ? static_cast<int>(std::floor(std::sqrt(static_cast<float>(remaining)))) :
+            static_cast<int>(std::floor(std::sqrt(remaining)));
+    };
     std::vector<int> half;
     if (full) {
         half.resize(static_cast<std::size_t>(r)+1u);
-        for (int dy=0;dy<=r;++dy) half[static_cast<std::size_t>(dy)]=static_cast<int>(
-            std::floor(std::sqrt((std::max)(0.0,rr-static_cast<double>(dy)*dy))));
+        for (int dy=0;dy<=r;++dy) half[static_cast<std::size_t>(dy)]=halfWidth(dy);
     }
     int lastX=-1,lastY=-1;
     const auto stamp=[&](float x,float y) {
@@ -119,8 +126,7 @@ bool Brush(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
         const int top=(std::max)(clip.top,cy-r),bottom=(std::min)(clip.bottom,cy+r);
         for (int yy=top;yy<=bottom;++yy) {
             const int dy=std::abs(yy-cy);
-            const int dx=full?half[static_cast<std::size_t>(dy)]:static_cast<int>(
-                std::floor(std::sqrt((std::max)(0.0,rr-static_cast<double>(dy)*dy))));
+            const int dx=full?half[static_cast<std::size_t>(dy)]:halfWidth(dy);
             const int l=(std::max)(clip.left,cx-dx),right=(std::min)(clip.right,cx+dx);
             if (l<=right&&visit(yy,l,right)) return true;
         }
