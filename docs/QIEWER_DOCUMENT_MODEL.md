@@ -358,6 +358,10 @@ the source lacks physical resolution metadata), applied cumulatively in order
 `Rotate90/Crop/Flip -> Resize (Contain fit-inside with background or Cover centered long-edge crop) -> Expand`.
 `CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
 `ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
+Legacy EditRecipe Redact brush replay retains the historical integer stamp
+radius (rounded, minimum two pixels) and sampling interval. The Annotation
+adapter explicitly requests fractional-radius stamps, preserving single-pixel
+brush dots and the shared Annotation eraser geometry.
 The resize renderer and annotation coordinate projection share the same
 logical aspect-fit decision and rounded contain/cover frame geometry, not
 a rounded proxy's pixel ratio. Annotation hit testing replays preceding

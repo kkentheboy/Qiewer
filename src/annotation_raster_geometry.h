@@ -37,6 +37,13 @@ inline float BrushRadius(float normalized, std::uint32_t w, std::uint32_t h) noe
         static_cast<float>((std::min)(w,h)));
 }
 
+// Existing EditRecipe Redact operations use the original quantized stamp
+// radius and sampling interval. Annotation objects intentionally support a
+// fractional radius and a single-pixel dot; do not change either contract.
+inline float LegacyBrushRadiusUnrounded(float normalized,std::uint32_t w,std::uint32_t h) noexcept {
+    return (std::isfinite(normalized)?std::clamp(normalized,0.002f,0.25f):0.025f) *
+        static_cast<float>((std::min)(w,h));
+}
 template<class Point,class Visit>
 bool Rectangle(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,Clip clip,Visit&& visit) {
     clip=Intersect(clip,ImageClip(w,h));
@@ -88,11 +95,12 @@ bool Lasso(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,Clip
 
 template<class Point,class Visit>
 bool Brush(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
-    float normalized,Clip clip,Visit&& visit) {
+    float normalized,Clip clip,Visit&& visit,bool legacy=false) {
     const auto whole=ImageClip(w,h);
     clip=Intersect(clip,whole);
     if (clip.Empty()||points.empty()||!Finite(points)) return false;
-    const float rf=BrushRadius(normalized,w,h);
+    const float unrounded=legacy?LegacyBrushRadiusUnrounded(normalized,w,h):BrushRadius(normalized,w,h);
+    const float rf=legacy?static_cast<float>((std::max)(2l,std::lround(unrounded))):unrounded;
     const int r=static_cast<int>(std::floor(rf));
     const double rr=static_cast<double>(rf)*rf;
     const bool full=clip.left==whole.left&&clip.top==whole.top&&clip.right==whole.right&&clip.bottom==whole.bottom;
@@ -123,7 +131,7 @@ bool Brush(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
     for (std::size_t i=1;i<points.size();++i) {
         const auto q=ToPixel(points[i],w,h);
         const float dx=q.x-prev.x,dy=q.y-prev.y;
-        const int steps=(std::max)(1,static_cast<int>(std::ceil(std::sqrt(dx*dx+dy*dy)/(std::max)(0.5f,rf*0.45f))));
+        const int steps=(std::max)(1,static_cast<int>(std::ceil(std::sqrt(dx*dx+dy*dy)/(std::max)(legacy?1.0f:0.5f,unrounded*0.45f))));
         int first=1,last=steps;
         if (!full) {
             // Restrict the original sampling indices (do not re-sample clipped
@@ -155,10 +163,10 @@ bool Brush(const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
 enum class Shape { Rectangle,Lasso,Brush };
 template<class Point,class Visit>
 bool VisitRows(Shape shape,const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
-    float radius,Clip clip,Visit&& visit) {
+    float radius,Clip clip,Visit&& visit,bool legacyBrush=false) {
     if (shape==Shape::Rectangle&&points.size()>=2u) return Rectangle(points,w,h,clip,visit);
     if (shape==Shape::Lasso&&points.size()>=3u) return Lasso(points,w,h,clip,visit);
-    return Brush(points,w,h,radius,clip,visit);
+    return Brush(points,w,h,radius,clip,visit,legacyBrush);
 }
 inline double DistanceSquared(double x,double y,XY a,XY b) noexcept {
     const double dx=static_cast<double>(b.x)-a.x,dy=static_cast<double>(b.y)-a.y;

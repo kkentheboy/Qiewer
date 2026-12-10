@@ -860,6 +860,50 @@ static bool TestAnnotationRasterSweep() {
         !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
 }
 
+static bool TestLegacyRedactBrushRaster() {
+    const auto source=MakeUniformFixture(360,180,96);
+    // Compare the actual legacy recipe renderer against the old integer
+    // disk and sampling oracle, not the new visitor's own spans.
+    for (float normalized:{.025f,.0001f}) {
+        for (bool stroke:{false,true}) {
+            EditOperation op{};
+            op.kind=EditOperationKind::Redact;
+            op.redactTool=RedactToolKind::Brush;
+            op.redactEffect=RedactEffectKind::SolidBlack;
+            op.redactBrushRadius=normalized;
+            op.redactPoints={{.2f,.2f}};
+            if (stroke) op.redactPoints.push_back({.8f,.63f});
+            EditRecipe recipe;recipe.Append(op);
+            auto rendered=ApplyEditRecipe(source,recipe);
+            if (!rendered||rendered->srgbPixels.size()!=source.srgbPixels.size()) return false;
+            std::vector<bool> mask(static_cast<std::size_t>(source.width)*source.height);
+            const float radiusF=std::clamp(normalized,.002f,.25f)*180.f;
+            const int radius=(std::max)(2,static_cast<int>(std::lround(radiusF)));
+            const auto stamp=[&](float x,float y) {
+                const int cx=static_cast<int>(std::lround(x)),cy=static_cast<int>(std::lround(y));
+                for (int dy=-radius;dy<=radius;++dy) for (int dx=-radius;dx<=radius;++dx)
+                    if (dx*dx+dy*dy<=radius*radius) mask[static_cast<std::size_t>(cy+dy)*source.width+cx+dx]=true;
+            };
+            const float ax=.2f*359.f,ay=.2f*179.f;
+            stamp(ax,ay);
+            if (stroke) {
+                const float dx=.8f*359.f-ax,dy=.63f*179.f-ay;
+                const int steps=(std::max)(1,static_cast<int>(std::ceil(std::sqrt(dx*dx+dy*dy)/(std::max)(1.f,radiusF*.45f))));
+                for (int i=1;i<=steps;++i) {
+                    const float t=static_cast<float>(i)/steps;
+                    stamp(ax+dx*t,ay+dy*t);
+                }
+            }
+            for (std::size_t i=0;i<mask.size();++i) {
+                const auto offset=i*4;
+                if (rendered->srgbPixels[offset]!=(mask[i]?0u:96u) ||
+                    rendered->srgbPixels[offset+3]!=255u) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool TestAnnotationProjection() {
     using namespace annotation_projection;
     const auto verify=[](const Mapping& m,double u,double v) {
@@ -912,7 +956,12 @@ static bool TestAnnotationProjection() {
                 const bool visible=m.Unproject((x+.5)/40,(y+.5)/40).has_value();
                 if (visible!=(square->srgbPixels[(y*40+x)*4+3]!=0)) return false;
             }
-        } else if (m.IsVisibleSource(0,.5)||m.IsVisibleSource(1,.5)) return false;
+        } else {
+            // Logical cover maps to two of the three proxy columns. Odd
+            // remainder is removed from the trailing edge, as in rendering.
+            if (!m.IsVisibleSource(0,.5)||m.IsVisibleSource(1,.5)) return false;
+            if (std::fabs(m.Project(0,.5).x-.25)>1e-5) return false;
+        }
     }
     // A full-resolution historical output can differ from the disk dimensions.
     // The next resize must not be silently capped to the 2560px proxy edge.
@@ -951,6 +1000,7 @@ static bool TestAnnotationProjection() {
 int main(){
     if (!TestAnnotationProjection()) { std::cerr << "annotation projection FAILED\n"; return 1; }
     if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
+    if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }

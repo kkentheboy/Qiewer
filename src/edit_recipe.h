@@ -150,12 +150,17 @@ RecipeDimensions ResolveEditRecipeDimensions(
     std::uint32_t sourceHeight,
     const EditRecipe& recipe) noexcept;
 
+// The default preserves legacy Redact recipe pixels. The internal Annotation
+// adapter explicitly selects fractional, single-pixel brush rasterization.
+enum class RedactBrushRasterMode { LegacyRecipe, Annotation };
+
 std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const DecodedImage& source,
     const EditRecipe& recipe,
     const std::function<bool()>& shouldCancel = {},
     std::wstring* errorMessage = nullptr,
     RestoreExecutionService* restoreService = nullptr,
-    AutoOptimizeComponentsResult* executionResult = nullptr);
+    AutoOptimizeComponentsResult* executionResult = nullptr,
+    RedactBrushRasterMode brushRasterMode = RedactBrushRasterMode::LegacyRecipe);
 
 }  // namespace fasticc

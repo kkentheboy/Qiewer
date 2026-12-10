@@ -1236,7 +1236,8 @@ std::shared_ptr<DecodedImage> ApplyAnnotations(
         recipe.Append(std::move(op));
     }
     if (recipe.Empty()) return CloneImage(source);
-    return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage,
+        nullptr, nullptr, RedactBrushRasterMode::Annotation);
 }
 
 EditRecipe BuildCropBaseRecipe(const CropTransformState& crop, bool applyCrop) {

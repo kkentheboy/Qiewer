@@ -392,7 +392,8 @@ struct RedactMaskData {
     bool any = false;
 };
 
-RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& operation) {
+RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& operation,
+    RedactBrushRasterMode brushRasterMode) {
     RedactMaskData result;
     if (source.width == 0u || source.height == 0u || operation.redactPoints.empty()) return result;
     const std::size_t pixelCount = static_cast<std::size_t>(source.width) * source.height;
@@ -417,7 +418,7 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
             result.right = (std::max)(result.right, static_cast<std::uint32_t>(right+1));
             result.bottom = (std::max)(result.bottom, static_cast<std::uint32_t>(y+1));
             return false;
-        });
+        }, brushRasterMode == RedactBrushRasterMode::LegacyRecipe);
     if (!result.any) {
         result.mask.clear();
         result.left = result.top = result.right = result.bottom = 0u;
@@ -428,11 +429,12 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
 std::shared_ptr<DecodedImage> ApplyRedact(
     const DecodedImage& source,
     const EditOperation& operation,
-    const std::function<bool()>& shouldCancel) {
+    const std::function<bool()>& shouldCancel,
+    RedactBrushRasterMode brushRasterMode) {
     const auto& pixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
     std::size_t expected = 0u;
     if (!CheckedPixelBufferSize(source.width, source.height, expected) || pixels.size() < expected) return nullptr;
-    RedactMaskData mask = BuildRedactMask(source, operation);
+    RedactMaskData mask = BuildRedactMask(source, operation, brushRasterMode);
     if (!mask.any) return CloneSingleAuthoritativePlane(source);
     auto output = CloneSingleAuthoritativePlane(source);
     if (!output) return nullptr;
@@ -663,7 +665,8 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
     RestoreExecutionService* restoreService,
-    AutoOptimizeComponentsResult* executionResult) {
+    AutoOptimizeComponentsResult* executionResult,
+    RedactBrushRasterMode brushRasterMode) {
     if (errorMessage) errorMessage->clear();
     if (executionResult) *executionResult = {};
     if (recipe.operations.empty()) return std::make_shared<DecodedImage>(source);
@@ -756,7 +759,7 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
                 break;
             }
             case EditOperationKind::Redact:
-                next = ApplyRedact(*current, operation, shouldCancel);
+                next = ApplyRedact(*current, operation, shouldCancel, brushRasterMode);
                 break;
             case EditOperationKind::ChromaKey: {
                 ChromaKeyOptions options;
