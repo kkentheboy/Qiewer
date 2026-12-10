@@ -61,6 +61,19 @@ public:
         return Point{input.w>1u?std::clamp((p.x-.5)/(input.w-1u),0.0,1.0):0,
             input.h>1u?std::clamp((p.y-.5)/(input.h-1u),0.0,1.0):0};
     }
+    // Pointer deltas for a hit/captured resize handle, not image hit testing.
+    // A separated handle can be over padding; retain the true affine delta.
+    std::optional<Point> UnprojectResizePointer(double u,double v) const noexcept {
+        if (!valid||!input.w||!input.h||!output.w||!output.h||!std::isfinite(u)||!std::isfinite(v)) return {};
+        const double det=map.a*map.d-map.b*map.c;
+        if (!std::isfinite(det)||det==0.0) return {};
+        const auto p=map.Inverse({u*output.w,v*output.h});
+        if (!std::isfinite(p.x)||!std::isfinite(p.y)) return {};
+        const Point result{input.w>1u?(p.x-.5)/(input.w-1u):0,
+            input.h>1u?(p.y-.5)/(input.h-1u):0};
+        if (!std::isfinite(result.x)||!std::isfinite(result.y)) return {};
+        return result;
+    }
     bool IsVisibleSource(double u,double v) const noexcept {
         return valid&&Visible({.5+u*(input.w-1u),.5+v*(input.h-1u)});
     }

@@ -1815,13 +1815,15 @@ std::optional<DocumentSession::CanvasTransformDraft> DocumentSession::BeginCanva
     return draft;
 }
 
+bool DocumentSession::IsCanvasTransformDraftCurrent(const CanvasTransformDraft& draft) const noexcept {
+    return Active() && canvasDraftEpoch_ && draft.owner_ == this &&
+        draft.epoch_.lock() == canvasDraftEpoch_ && StateVersion() == draft.version_ &&
+        !undo_.empty() && HistoryEquivalent(undo_.back().state, state_);
+}
+
 bool DocumentSession::CommitCanvasTransformDraft(const CanvasTransformDraft& draft,
     const std::wstring& label) {
-    if (!Active() || !canvasDraftEpoch_ || draft.owner_ != this ||
-        draft.epoch_.lock() != canvasDraftEpoch_ || StateVersion() != draft.version_ ||
-        CropStateEqual(state_.crop, draft.crop)) return false;
-    // Reject a legacy mutable-reference write that was not checkpointed.
-    if (undo_.empty() || !HistoryEquivalent(undo_.back().state, state_) ||
+    if (!IsCanvasTransformDraftCurrent(draft) || CropStateEqual(state_.crop, draft.crop) ||
         !ValidCanvasDraft(draft.input_, draft.crop)) return false;
     auto proposed = state_;
     proposed.crop = draft.crop;
@@ -1879,6 +1881,16 @@ std::optional<CropTransformState> ProjectCanvasExpandDraft(
     draft.expandBackgroundRgb = backgroundRgb;
     if (!ValidCanvasDraft(source, draft)) return std::nullopt;
     return draft;
+}
+
+bool TryRoundCanvasInput(double value, std::uint32_t minimum, std::uint32_t maximum,
+    std::uint32_t& pixels) noexcept {
+    if (minimum > maximum || !std::isfinite(value) ||
+        value < static_cast<double>(minimum) || value > static_cast<double>(maximum)) return false;
+    // std::round returns a double; the bounded uint32 conversion is safe even
+    // on Windows, where long is only 32 bits.
+    pixels = static_cast<std::uint32_t>(std::round(value));
+    return true;
 }
 
 bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,

@@ -394,7 +394,10 @@ projection from the logical input of the live render group and the existing
 crop overlay or transform controls through `ResolveCropOutputDimensions`.
 The original row continues to report disk-source dimensions.
 `ResolveRenderGroupInputDimensions` replays immutable preceding groups without
-rendering pixels. `DocumentSession::CommitCanvasTransformDraft` rejects stale,
+rendering pixels. The ViewerApp resize and expansion input base dimension helpers
+use `EditorTransformGroupSourceDimensions` as well, so their calculations account
+for preceding render groups instead of reusing the original disk-source dimensions.
+`DocumentSession::CommitCanvasTransformDraft` rejects stale,
 identical or resource-invalid proposals before touching the writable state.
 It also rejects confirmation while another uncheckpointed mutation is live,
 validates finite ordered normalized crop bounds, resize parameters, DPI and
@@ -406,8 +409,8 @@ Reset and snapshot restoration invalidate the ephemeral identity without
 changing serialized history/version semantics. A draft from another Session
 or a prior incarnation cannot commit even when numeric versions match. The shared logical base dimension resolver
 rejects non-finite crop geometry and over-budget legacy scale before preview
-or export allocation. The existing ViewerApp input path has not yet been
-migrated to the draft commit API. Resize and expansion
+or export allocation. The ViewerApp resize/expand confirmation path now uses
+that draft commit API. Resize and expansion
 projection and crop selection use value-only `ProjectCanvasResizeDraft`,
 `ProjectCanvasExpandDraft` and `ProjectCanvasCropDraft` in the Inspector:
 they preserve the other committed transform stages, share the commit
@@ -418,20 +421,50 @@ provides checked, deterministic leading/trailing margin splitting for odd totals
 height back to four margins using a stable center allocation (left/top receive
 the floor half; right/bottom receive the remainder). It validates the complete
 target pixel budget and leaves the previous margins untouched on rejection.
-The centered-margin helper is available for the pending ViewerApp input migration;
-the current live input handlers retain their existing behavior.
+The ViewerApp resize and expansion text, nudge and numeric-scrub paths now
+validate finite bounded input before integer conversion and project the composed
+output through the shared proposal functions before changing the UI values.
+Final width/height input uses `ResolveCenteredCanvasMargins` on the changed axis,
+preserving asymmetric margins on the other axis. Resize presets, orientation
+exchange, and ratio-lock changes use the same resource-checked resize proposal.
+Preview and apply validate a shared projected crop before use; expansion inherits
+the committed density. The resize/expand transaction is described below.
+Crop flips now stage in the existing canvas draft; the ordinary browse flip command retains its separate immediate semantics.
 
-**Known incomplete transform transaction:** the current ViewerApp live-preview path
-still writes the projected crop/resize/expand values into `DocumentSession::State()`.
-`ArmTransformInstantApply` schedules a 250 ms timer; the timer calls
-`ApplyEditorCanvasTransform`, which checkpoints the mutation. Cancelling that timer
-only kills it and clears its pending label; it does not itself restore the pre-preview
-Session state. Native transform-control scrub cancellation separately restores its
-captured starting crop through `EndTransformEditScrub`, but this does not provide one
-uniform draft/confirm/rollback transaction for every input path. The Inspector now
-exposes an explicit confirmation action, but the single-confirm history contract,
-Escape rollback, and save/close handling remain incomplete until the ViewerApp input
-and lifecycle paths are migrated to one owned draft and one checkpoint on confirmation. The Inspector layout owns
+**Canvas resize/expand transaction:** ViewerApp holds a discardable value issued
+by `BeginCanvasTransformDraft`; control changes, debounce, presets and scrub
+updates project into it, never the live Session. The async preview worker takes
+an immutable Session copy with the proposed crop substituted. Draft results
+use the existing source/context/request/generation checks, bypass the settled
+CPU/GPU caches and cannot publish Restore runtime metadata. Cancel, tool/tab
+switch and history navigation retire the request and discard the draft; reset
+restores the last confirmed parameters. Confirm (button or Enter) validates
+owner/epoch/version via `CommitCanvasTransformDraft`, creates one history node
+only for a changed proposal, and renders the settled state. Save rejects a
+pending draft; explicit workspace exit discards it before handling already
+confirmed changes. Crop confirmation also uses the same validated commit API;
+crop flips use the same owner-qualified draft and uncacheable orientation preview.
+The crop overlay is mirrored with the proposed orientation, preserved in normalized
+coordinates across preview replacement, and mapped back to pre-flip space only
+at confirmation. The crop reset restores settled parameters without a checkpoint;
+confirmation commits crop and flips together. Escape, history navigation, and
+tool exit discard the unconfirmed draft. Native GUI verification remains pending.
+**Quick resize:** the Normal-scope configurable S shortcut enters the existing
+QuickOverlay and selects FixedSize. Its Inspector uses the same controls and
+draft/confirm transaction without Full Editor rail, history or mode tabs. Entry
+requires a clean baseline; unchanged confirmation exits without saving, and a
+changed confirmation queues the existing one-shot safe save/exit transaction.
+Save failure retains the marker and confirmed parameters for retry; Escape
+discards only this one-shot workflow and returns to browsing. SaveBusy blocks
+mutation and repeated confirmation. Native GUI verification remains pending. Resize/expand use the accepted
+frame's logical output dimensions for viewport geometry, convert view units
+without moving the existing center, freeze Fit before a draft adjustment, and
+retain the view scale as newer frames arrive. Explicit zoom/Fit remains a view
+operation. A hit or captured annotation resize handle uses an unconstrained affine inverse
+for pointer deltas, so handles separated into padding remain draggable. Eraser
+and ordinary hit testing retain the strict visible-source mapping; resize bounds
+remain constrained by the existing geometry helpers.
+The Inspector layout owns
 only row geometry and immutable strings; the generic Inspector painter renders the
 modified value with a bold text run. Legacy current/output hint slots are absent
 from the layout, so they cannot duplicate the parameter card. Unit selection (`px` / `cm` / `mm`) is presentation-only UI state

@@ -66,6 +66,7 @@ enum class ShortcutAction : std::uint8_t {
     PdfSearch,
     ModelRollHold,
     ModelResetRoll,
+    QuickResize,
 };
 
 enum class ShortcutContext : std::uint8_t {
@@ -266,6 +267,7 @@ struct AppSettings {
     std::uint16_t shortcutThumbnail = MakeShortcutBinding('F');
     std::uint16_t shortcutFileDetails = MakeShortcutBinding('H');
     std::uint16_t shortcutQuickCrop = MakeShortcutBinding('C');
+    std::uint16_t shortcutQuickResize = MakeShortcutBinding('S');
     std::uint16_t shortcutSwitchRawJpeg = MakeShortcutBinding('J');
     std::uint16_t shortcutPaste = MakeShortcutBinding('V', kShortcutModifierCtrl);
     std::uint16_t shortcutDelete = MakeShortcutBinding(VK_DELETE);
@@ -325,7 +327,7 @@ struct ShortcutDefinition {
     ShortcutGroup group = ShortcutGroup::FileAndEdit;
     ShortcutScopeMask scopeMask = kShortcutScopeNormal;
 };
-inline constexpr std::array<ShortcutDefinition, 37> kShortcutDefinitions = {{
+inline constexpr std::array<ShortcutDefinition, 38> kShortcutDefinitions = {{
     {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
     {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit},
     {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeCompare},
@@ -363,6 +365,7 @@ inline constexpr std::array<ShortcutDefinition, 37> kShortcutDefinitions = {{
     {ShortcutAction::PdfSearch, &AppSettings::shortcutPdfSearch, L"PdfSearch", L"PDF 文本搜索", true, false, ShortcutGroup::ModeSpecific, kShortcutScopePdf},
     {ShortcutAction::ModelRollHold, &AppSettings::shortcutModelRollHold, L"ModelRollHold", L"3D 旋转镜头（按住）", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
     {ShortcutAction::ModelResetRoll, &AppSettings::shortcutModelResetRoll, L"ModelResetRoll", L"3D 重置旋转角", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
+    {ShortcutAction::QuickResize, &AppSettings::shortcutQuickResize, L"QuickResize", L"快速缩放变换", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
 }};
 
 inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept {

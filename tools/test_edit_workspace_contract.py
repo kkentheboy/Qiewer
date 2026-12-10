@@ -55,11 +55,13 @@ for token in ('L"曝光 0.0"', 'L"对比 0"', 'L"高光 0"', 'L"阴影 0"', 'L"�
 # hard-coded top/width equations.
 assert 'BuildEditorShellLayout' in VIEWER_APP_IMPL
 assert 'CurrentEditorShellLayout().rail' in VIEWER_APP_IMPL
-assert 'FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport)' in VIEWER_APP_IMPL
+assert 'EditorInspectorSurfaceVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport)' in VIEWER_APP_IMPL
 assert 'const WorkspaceSurface surface = ActiveWorkspaceSurface();' in MAIN
 assert 'surface == WorkspaceSurface::AdvancedPreview' in MAIN
-assert ('spec.mode = FullEditorVisible() ? fasticc::ToolbarLayoutMode::Edit : '
+assert ('spec.mode = EditorInspectorSurfaceVisible() ? fasticc::ToolbarLayoutMode::Edit : '
         'fasticc::ToolbarLayoutMode::QuickOverlay;' in MAIN)
+assert 'return FullEditorVisible() || QuickResizeInspectorVisible();' in VIEWER_APP_IMPL
+assert 'return QueueQuickEditSaveAndExit(QuickEditAction::Resize);' in MAIN
 assert 'surface == WorkspaceSurface::Edit ||' not in body('bool ToolbarCursorAutoHideEligible() const noexcept', 'bool ToolbarInteractionOwnsFocusOrCapture() const')
 
 # Ready native editors own the footer. Keep the host exit only during PSD prepare
@@ -349,3 +351,13 @@ assert (ROOT / 'src/edit_session.h').is_file()
 assert 'TestEditSessionStateEngine();' in CORE
 
 print('PASS: non-destructive EditSession workspace contract')
+
+# Crop Inspector orientation must remain temporary until the shared commit.
+flip_draft = body('bool SetEditorCropDraftFlips(', 'void ToggleEditorCropFlip(')
+assert 'BeginCanvasTransformDraft()' in flip_draft
+assert 'editorCanvasTransformDraft_->crop.flipHorizontal' in flip_draft
+assert 'CancelRestoreRequest()' in flip_draft
+assert 'Checkpoint(' not in flip_draft and '.State().crop' not in flip_draft
+assert 'CommitCanvasTransformDraft(*draft' in editor_crop
+assert 'EditorCropOrientation()' in editor_crop
+assert 'ResetEditorCropDraft();' in VIEWER_APP_IMPL

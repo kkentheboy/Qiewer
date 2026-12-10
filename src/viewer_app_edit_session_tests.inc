@@ -2594,12 +2594,12 @@
             L"Quick crop without a selection starts at the original image ratio");
         setFreeCrop(1.4f);
         ToggleCropAspectLock();
-        HandleKey(VK_ESCAPE);
+        HandleCropEscape();
         check(editWorkspaceRuntime_.Active() &&
             editorPresentation_ == EditorPresentation::QuickOverlay &&
             editActiveTool_ == fasticc::EditTool::CropTransform &&
             !cropHasSelection_,
-            L"Quick crop Esc clears the active crop selection before exiting");
+            L"Crop overlay local cancellation clears selection without changing its ratio");
         cropMouse(WM_LBUTTONDOWN, 0.08f, 0.12f);
         cropMouse(WM_MOUSEMOVE, 0.28f, 0.44f);
         cropMouse(WM_LBUTTONUP, 0.28f, 0.44f);
@@ -2618,8 +2618,8 @@
             HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
             L"Enter without a crop selection leaves Quick C untouched");
-        CancelEditorCrop();
-        check(!QuickCropModeHintVisible(), L"cancelling quick crop retires the top mode hint");
+        HandleKey(VK_ESCAPE);
+        check(!QuickCropModeHintVisible(), L"Quick C Escape exits and retires the top mode hint");
         check(!editWorkspaceRuntime_.Active() &&
             editorPresentation_ == EditorPresentation::Browse &&
             !editWorkspaceRuntime_.Session().Active() &&
@@ -2627,6 +2627,44 @@
             editorExitButton_ == fullExitBeforeQuick &&
             customCropConfirmButton_ == quickCropBeforeQuick,
             L"clean Quick C cancel returns to browse without creating Full HWNDs");
+
+        // S owns the same Session but exposes only its resize Inspector.
+        SetFocus(hwnd_);
+        ExecuteShortcutAction(fasticc::ShortcutAction::QuickResize, 'S');
+        check(QuickResizeInspectorVisible() && editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize &&
+            editorToolAutoButton_ == fullToolBeforeQuick && !IsWindowVisible(transformTabCropButton_) &&
+            !IsWindowVisible(transformTabFixedSizeButton_) && !IsWindowVisible(transformTabExpandButton_),
+            L"Quick S opens only resize without allocating the Full tool rail or displaying mode tabs");
+        check(!editWorkspaceRuntime_.Session().HasUnsavedChanges() && !HasEditorTransientAction(),
+            L"Quick S starts with an unchanged clean baseline");
+        HandleKey(VK_RETURN);
+        check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy(),
+            L"Quick S unchanged confirmation returns to browse without queueing a save");
+        EnterQuickResize();
+        check(QuickResizeInspectorVisible(), L"Quick S can be reentered after unchanged confirmation");
+        if (QuickResizeInspectorVisible()) {
+            const auto historyBefore = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+            const auto revisionBefore = editWorkspaceRuntime_.Session().Revision();
+            const auto widthBefore = editorTransformResizeWidthPx_;
+            const auto heightBefore = editorTransformResizeHeightPx_;
+            check(SetValidatedTransformResize(widthBefore > 2u ? widthBefore - 1u : widthBefore + 1u,
+                    heightBefore, EffectiveEditDpi()), L"Quick S accepts a valid target size");
+            PreviewEditorCanvasTransform(L"测试快速缩放变换");
+            check(editorCanvasTransformDraft_.has_value() &&
+                editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBefore &&
+                editWorkspaceRuntime_.Session().Revision() == revisionBefore,
+                L"Quick S preview is isolated from the confirmed Session");
+            editWorkspaceRuntime_.MarkSaveQueued();
+            HandleKey(VK_RETURN);
+            HandleKey(VK_ESCAPE);
+            check(QuickResizeInspectorVisible() && editWorkspaceRuntime_.SaveBusy() &&
+                editWorkspaceRuntime_.Session().Revision() == revisionBefore,
+                L"Quick S SaveBusy blocks duplicate confirmation and cancellation");
+            editWorkspaceRuntime_.MarkSaveFailed();
+            HandleKey(VK_ESCAPE);
+            check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().Active(),
+                L"Quick S Escape discards only its uncommitted draft and exits");
+        }
 
         // An explicit Full entry promotes the same live Session.  SaveBusy is
         // an owner-level barrier: it must reject promotion without resetting
@@ -5696,12 +5734,16 @@
         SelectEditTool(fasticc::EditTool::CropTransform);
         SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
         SetFocus(hwnd_);
+        const auto expandDragStartVersion = editWorkspaceRuntime_.Session().StateVersion();
+        const auto expandDragStartCrop = CurrentEditSessionState().crop;
         const int expandDragPx = std::max(8, Ui(16));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10 + expandDragPx, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10 + expandDragPx, 10));
-        check(editorTransformExpandTopPx_ > 0u,
-            L"transform expand top EDIT horizontal drag updates margin and commits once");
+        check(editorTransformExpandTopPx_ > 0u && editorCanvasTransformDraft_ &&
+            fasticc::CropStateEqual(expandDragStartCrop, CurrentEditSessionState().crop) &&
+            editWorkspaceRuntime_.Session().StateVersion() == expandDragStartVersion,
+            L"transform expand top EDIT horizontal drag updates only the draft");
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
@@ -5965,6 +6007,14 @@
                 const float imgH = static_cast<float>(currentImage_->height);
                 const D2D1_RECT_F initialSelection = D2D1::RectF(
                     imgW * 0.10f, imgH * 0.20f, imgW * 0.80f, imgH * 0.70f);
+                const auto cropHistoryIndex = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const auto cropStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+                const auto committedBaseline = CurrentEditSessionState().crop;
+                const auto cropUncommitted = [&] {
+                    return editWorkspaceRuntime_.Session().CurrentHistoryIndex() == cropHistoryIndex &&
+                        editWorkspaceRuntime_.Session().StateVersion() == cropStateVersion &&
+                        fasticc::CropStateEqual(CurrentEditSessionState().crop, committedBaseline);
+                };
                 cropHasSelection_ = true;
                 cropRectImage_ = initialSelection;
                 cropRotationDegrees_ = 12.0f;
@@ -5972,16 +6022,20 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipHorizontal, BN_CLICKED),
                     reinterpret_cast<LPARAM>(editorCropFlipHorizontalButton_));
                 const auto nearF = [](float a, float b) { return std::fabs(a - b) <= 0.05f; };
-                const bool mirroredHImmediate = CurrentEditSessionState().crop.flipHorizontal &&
-                    !CurrentEditSessionState().crop.flipVertical &&
+                const bool mirroredHImmediate = cropUncommitted() && EditorCropOrientation().flipHorizontal &&
+                    !EditorCropOrientation().flipVertical &&
                     nearF(cropRectImage_.left, imgW * 0.20f) &&
                     nearF(cropRectImage_.right, imgW * 0.90f) &&
                     nearF(cropRectImage_.top, imgH * 0.20f) &&
                     nearF(cropRectImage_.bottom, imgH * 0.70f) &&
                     nearF(cropRotationDegrees_, -12.0f);
                 waitRestoreIdleForEditTest(10000u);
+                auto stagedState = CurrentEditSessionState();
+                stagedState.crop = EditorCropOrientation();
+                fasticc::EditSessionRenderOptions cropPreviewOptions{};
+                cropPreviewOptions.applyCropTransform = false;
                 const auto expectedFlipHPreview = editWorkspaceRuntime_.OriginalPreview()
-                    ? fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), editWorkspaceRuntime_.Session().State())
+                    ? fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), stagedState, cropPreviewOptions)
                     : std::shared_ptr<DecodedImage>{};
                 const bool flipHPreviewSynced = mirroredHImmediate && currentImage_ && expectedFlipHPreview &&
                     currentImage_->width == expectedFlipHPreview->width &&
@@ -5995,8 +6049,8 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipVertical, BN_CLICKED),
                     reinterpret_cast<LPARAM>(editorCropFlipVerticalButton_));
                 waitRestoreIdleForEditTest(10000u);
-                check(CurrentEditSessionState().crop.flipHorizontal &&
-                    CurrentEditSessionState().crop.flipVertical &&
+                check(cropUncommitted() && EditorCropOrientation().flipHorizontal &&
+                    EditorCropOrientation().flipVertical &&
                     nearF(cropRectImage_.top, imgH * 0.30f) &&
                     nearF(cropRectImage_.bottom, imgH * 0.80f) &&
                     nearF(cropRotationDegrees_, 12.0f),
@@ -6019,14 +6073,14 @@
                         }
                         SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(hx, hy));
                         waitRestoreIdleForEditTest(10000u);
-                        cropModuleHeaderResetOk = !CurrentEditSessionState().crop.flipHorizontal &&
-                            !CurrentEditSessionState().crop.flipVertical &&
+                        cropModuleHeaderResetOk = !EditorCropOrientation().flipHorizontal &&
+                            !EditorCropOrientation().flipVertical &&
                             nearF(cropRectImage_.left, 0.0f) &&
                             nearF(cropRectImage_.top, 0.0f) &&
                             nearF(cropRectImage_.right, imgW) &&
                             nearF(cropRectImage_.bottom, imgH) &&
                             nearF(cropRotationDegrees_, 0.0f) &&
-                            currentHistoryLabel() == L"重置裁剪";
+                            cropUncommitted() && !editorCanvasTransformDraft_;
                     }
                 }
                 check(cropModuleHeaderResetOk,
@@ -6043,7 +6097,9 @@
                 const bool confirmedCrop = ConfirmEditorCrop();
                 waitRestoreIdleForEditTest(10000u);
                 const auto& committedCrop = CurrentEditSessionState().crop;
-                check(confirmedCrop && committedCrop.enabled && committedCrop.flipHorizontal &&
+                check(confirmedCrop && editWorkspaceRuntime_.Session().CurrentHistoryIndex() == cropHistoryIndex + 1u &&
+                    editWorkspaceRuntime_.Session().StateVersion() == cropStateVersion + 1u &&
+                    !editorCanvasTransformDraft_ && committedCrop.enabled && committedCrop.flipHorizontal &&
                     !committedCrop.flipVertical &&
                     std::fabs(committedCrop.left - 0.10) < 0.005 &&
                     std::fabs(committedCrop.top - 0.20) < 0.005 &&
@@ -6052,7 +6108,7 @@
                     std::fabs(committedCrop.rotationDegrees - 12.0) < 0.05,
                     L"quality item4: ConfirmEditorCrop maps flipped selection back to Session space 1:1");
 
-                // Undo ConfirmEditorCrop + flip so Item 5 runs on the clean full image in CropTransform.
+                // Undo the single crop + flip checkpoint so Item 5 runs on the clean image.
                 while (editWorkspaceRuntime_.Session().CanUndo() &&
                        !CurrentEditSessionState().crop.IsIdentity()) {
                     UndoEditSessionState();
@@ -6151,7 +6207,7 @@
                     CropRotationFitsImage(18.0f, fittedRotated),
                     L"quality item5: crop frame stays upright during rotation and fits strictly inside rotated canvas");
 
-                // FixedSize progressive disclosure, instant apply, and canvas cursor stability.
+                // FixedSize progressive disclosure, isolated preview, and explicit confirmation.
                 cropHasSelection_ = false;
                 cropRotationDegrees_ = 0.0f;
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
@@ -6159,9 +6215,14 @@
                 const bool initialFixedExactOk = editorTransformResizeLocked_ &&
                     !CurrentTransformResizeNeedsFitChoice() &&
                     transformFitContainButton_ && !IsWindowVisible(transformFitContainButton_) &&
-                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_));
+                    transformApplyButton_ && IsWindowVisible(transformApplyButton_);
                 check(initialFixedExactOk,
-                    L"FixedSize defaults to ratio-locked and hides fit/bg/apply controls when ratio matches");
+                    L"FixedSize defaults to ratio-locked, hides fit/bg and retains confirmation");
+                const auto initialTransformCrop = CurrentEditSessionState().crop;
+                const auto initialTransformVersion = editWorkspaceRuntime_.Session().StateVersion();
+                const auto initialTransformHistory = editWorkspaceRuntime_.Session().History().size();
+                const auto initialTransformIndex = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const float fixedViewScale = CurrentScale();
 
                 const HCURSOR arrowCursor = LoadCursorW(nullptr, IDC_ARROW);
                 const auto viewportRect = ActiveImageViewportRect();
@@ -6207,12 +6268,21 @@
                 waitRestoreIdleForEditTest(10000u);
                 wchar_t focusedDraftBuf[32]{};
                 GetWindowTextW(transformResizeHeightEdit_, focusedDraftBuf, static_cast<int>(std::size(focusedDraftBuf)));
-                check(CurrentEditSessionState().crop.HasResize() &&
-                    CurrentEditSessionState().crop.resizeWidthPx == mismatchW &&
-                    CurrentEditSessionState().crop.resizeHeightPx == mismatchH &&
+                check(editorCanvasTransformDraft_ && editorCanvasTransformDraft_->crop.HasResize() &&
+                    editorCanvasTransformDraft_->crop.resizeWidthPx == mismatchW &&
+                    editorCanvasTransformDraft_->crop.resizeHeightPx == mismatchH &&
+                    fasticc::CropStateEqual(initialTransformCrop, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformHistory &&
                     GetFocus() == transformResizeHeightEdit_ &&
                     std::wstring(focusedDraftBuf) == mismatchDraft,
-                    L"FixedSize instant apply commits via debounce timer without clobbering focused edit text");
+                    L"FixedSize debounce previews an independent draft without clobbering focused edit text or history");
+                const auto mismatchView = DestinationRect();
+                const auto mismatchPixels = ViewportImageSize();
+                check(!fitMode_ && std::fabs(CurrentScale() - fixedViewScale) < 0.0001f &&
+                    std::fabs(mismatchView.right - mismatchView.left - mismatchPixels.cx * fixedViewScale) < 0.1f &&
+                    mismatchPixels.cx == static_cast<float>(mismatchW) && mismatchPixels.cy == static_cast<float>(mismatchH),
+                    L"FixedSize accepted preview uses logical output pixels at the original view scale");
 
                 const UINT exactHalfW = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanW * 0.5f)));
                 const UINT exactHalfH = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanH * 0.5f)));
@@ -6238,18 +6308,68 @@
                     L"FixedSize hides fit/background controls even while unlocked when manually typed dimensions match source ratio");
                 SendMessageW(hwnd_, WM_TIMER, kEditorTransformInstantApplyTimerId, 0);
                 waitRestoreIdleForEditTest(10000u);
-                check(CurrentEditSessionState().crop.HasResize() &&
+                check(editorCanvasTransformDraft_ &&
+                    editorCanvasTransformDraft_->crop.resizeWidthPx == exactHalfW &&
+                    editorCanvasTransformDraft_->crop.resizeHeightPx == exactHalfH &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformHistory,
+                    L"FixedSize repeated input leaves the same committed history");
+                SetFocus(hwnd_);
+                check(ConfirmEditorCanvasTransform() && !editorCanvasTransformDraft_ &&
+                    CurrentEditSessionState().crop.HasResize() &&
                     CurrentEditSessionState().crop.resizeWidthPx == exactHalfW &&
-                    CurrentEditSessionState().crop.resizeHeightPx == exactHalfH,
-                    L"FixedSize instant apply commits manually typed exact-ratio dimensions");
+                    CurrentEditSessionState().crop.resizeHeightPx == exactHalfH &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion + 1u &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex() == initialTransformIndex + 1u &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformIndex + 2u &&
+                    !editWorkspaceRuntime_.Session().CanRedo(),
+                    L"FixedSize confirmation commits exactly one history node and retires the redo branch");
+                const auto confirmedVersion = editWorkspaceRuntime_.Session().StateVersion();
+                check(ConfirmEditorCanvasTransform() && editWorkspaceRuntime_.Session().StateVersion() == confirmedVersion,
+                    L"FixedSize repeated unchanged confirmation does not create history");
+                waitRestoreIdleForEditTest(10000u);
 
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
                 waitRestoreIdleForEditTest(10000u);
+                // Exercise the production value-input helpers without committing
+                // changes, then restore the original UI projection.
+                const auto validBefore = CurrentEditSessionState().crop;
+                const auto versionBefore = editWorkspaceRuntime_.Session().StateVersion();
+                const auto [expandW, expandH] = EditExpandBaseDimensions();
+                const bool asymmetricSet = SetValidatedTransformExpandMargins({3u, 4u, 5u, 6u});
+                const bool unchangedWidth = SetValidatedTransformExpandEdge(true, expandW + 8u);
+                const auto unchangedMargins = CurrentTransformExpandMargins();
+                const bool changedWidth = SetValidatedTransformExpandEdge(true, expandW + 161u);
+                const auto changedMargins = CurrentTransformExpandMargins();
+                const bool rejectedSize = !SetValidatedTransformExpandEdge(true, 65536u);
+                const bool rejectedPadding = !SetValidatedTransformPadding(0, 0xffffffffu);
+                const auto afterRejected = CurrentTransformExpandMargins();
+                check(expandW > 0u && expandH > 0u && asymmetricSet && unchangedWidth &&
+                    unchangedMargins.left == 3u && unchangedMargins.right == 5u && changedWidth &&
+                    changedMargins.left == 80u && changedMargins.right == 81u &&
+                    changedMargins.top == 4u && changedMargins.bottom == 6u &&
+                    rejectedSize && rejectedPadding && afterRejected.left == changedMargins.left &&
+                    afterRejected.right == changedMargins.right && afterRejected.top == changedMargins.top &&
+                    afterRejected.bottom == changedMargins.bottom &&
+                    fasticc::CropStateEqual(validBefore, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == versionBefore,
+                    L"Expand input preserves unchanged asymmetric margins and rejects oversize proposals before Session writes");
+                SyncTransformDraftFromSession(true);
                 SetCursor(arrowCursor);
                 HandleMouseMove(bgX, bgY, 0);
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor &&
-                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_)),
-                    L"ExpandMargins canvas hover preserves IDC_ARROW and hides Apply button");
+                    transformApplyButton_ && IsWindowVisible(transformApplyButton_),
+                    L"ExpandMargins canvas hover preserves IDC_ARROW and retains confirmation");
+                const auto beforeCancelCrop = CurrentEditSessionState().crop;
+                const auto beforeCancelVersion = editWorkspaceRuntime_.Session().StateVersion();
+                check(SetValidatedTransformExpandMargins({7u, 9u, 11u, 13u}), L"Expand draft input accepted");
+                PreviewEditorCanvasTransformLive();
+                check(editorCanvasTransformDraft_.has_value(), L"Expand draft created for live preview");
+                ResetEditorCanvasTransformState();
+                check(!editorCanvasTransformDraft_ &&
+                    fasticc::CropStateEqual(beforeCancelCrop, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == beforeCancelVersion,
+                    L"Expand reset discards the draft without changing earlier confirmed edits");
 
                 SetFocus(hwnd_);
                 ResetEditorCanvasTransformState();

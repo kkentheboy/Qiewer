@@ -974,7 +974,7 @@ static bool TestCanvasDraftLifetime() {
     if (session.BeginCanvasTransformDraft()) return false;
     session.Begin(100,50);
     auto old=session.BeginCanvasTransformDraft();
-    if (!old) return false;
+    if (!old || !session.IsCanvasTransformDraftCurrent(*old)) return false;
     old->crop.resizeEnabled=true;
     old->crop.resizeWidthPx=80;old->crop.resizeHeightPx=40;
     const auto snapshot=session.CaptureSnapshot();
@@ -983,23 +983,133 @@ static bool TestCanvasDraftLifetime() {
             owner.History().size()==1u && owner.State().crop.IsIdentity();
     };
     EditSession other;other.Begin(100,50);
-    if (other.CommitCanvasTransformDraft(*old,L"other document")||!unchanged(other)) return false;
+    if (other.IsCanvasTransformDraftCurrent(*old) || other.CommitCanvasTransformDraft(*old,L"other document")||!unchanged(other)) return false;
     session.Reset();
     if (session.CommitCanvasTransformDraft(*old,L"inactive")||session.BeginCanvasTransformDraft()) return false;
     session.Begin(100,50);
-    if (session.CommitCanvasTransformDraft(*old,L"new document")||!unchanged(session)) return false;
+    if (session.IsCanvasTransformDraftCurrent(*old) || session.CommitCanvasTransformDraft(*old,L"new document")||!unchanged(session)) return false;
     auto restored=session.BeginCanvasTransformDraft();
     if (!restored) return false;
     restored->crop=old->crop;
     if (!session.RestoreSnapshot(snapshot)||
+        session.IsCanvasTransformDraftCurrent(*restored) ||
         session.CommitCanvasTransformDraft(*restored,L"old snapshot draft")||!unchanged(session)) return false;
     auto fresh=session.BeginCanvasTransformDraft();
     if (!fresh) return false;
     fresh->crop=old->crop;
-    if (!session.CommitCanvasTransformDraft(*fresh,L"fresh")||session.History().size()!=2u||
+    if (!session.IsCanvasTransformDraftCurrent(*fresh) ||
+        !session.CommitCanvasTransformDraft(*fresh,L"fresh")||session.History().size()!=2u||
+        session.IsCanvasTransformDraftCurrent(*fresh) ||
         !session.Undo()||session.CommitCanvasTransformDraft(*fresh,L"undo stale")||
         !session.CanRedo()||!session.Redo()) return false;
     return static_cast<const EditSession&>(session).State().crop.resizeWidthPx==80u;
+}
+
+// Render an immutable draft, then publish through the same owner used by the
+// ViewerApp. Compare real output pixels and prove that preview/discard does
+// not alter the committed history, version or dirty state.
+static bool TestCanvasDraftRenderIsolation() {
+    const auto source = MakeUniformFixture(100u, 50u, 96u);
+    EditSession session;
+    session.Begin(100u, 50u);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    const auto resize = ProjectCanvasResizeDraft(draft->InputDimensions(), draft->crop,
+        80u, 40u, CanvasResizeFitMode::Contain, false, 0u, 300u);
+    if (!resize) return false;
+    const auto expand = ProjectCanvasExpandDraft(draft->InputDimensions(), *resize,
+        5u, 3u, 7u, 9u, false, 0u);
+    if (!expand) return false;
+    draft->crop = *expand;
+    auto previewState = read.State();
+    previewState.crop = draft->crop;
+    const auto preview = RenderEditSession(source, previewState);
+    if (!preview || preview->width != 92u || preview->height != 52u ||
+        preview->outputWidth != 92u || preview->outputHeight != 52u ||
+        session.StateVersion() != version || session.History().size() != 1u ||
+        session.HasUnsavedChanges() || !read.State().crop.IsIdentity()) return false;
+    auto discarded = draft;
+    discarded.reset();
+    if (session.StateVersion() != version || session.HasUnsavedChanges()) return false;
+    if (!session.CommitCanvasTransformDraft(*draft, L"confirm") ||
+        session.StateVersion() != version + 1u || session.History().size() != 2u ||
+        !session.HasUnsavedChanges()) return false;
+    const auto committed = RenderEditSession(source, read.State());
+    if (!committed || committed->srgbPixels != preview->srgbPixels ||
+        committed->outputWidth != preview->outputWidth || committed->outputHeight != preview->outputHeight ||
+        read.State().crop.outputDpi != 300u) return false;
+    if (!session.Undo() || !read.State().crop.IsIdentity() || session.HasUnsavedChanges() ||
+        !session.Redo() || !CropStateEqual(read.State().crop, draft->crop)) return false;
+    return true;
+}
+
+// Repeated orientation previews use a discardable snapshot. Check actual pixels
+// and prove that cancel/confirm preserves the settled state and history boundary.
+static bool TestCropOrientationDraftIsolation() {
+    auto source = MakeUniformFixture(24u, 16u, 0u);
+    for (std::uint32_t y = 0; y < source.height; ++y) {
+        for (std::uint32_t x = 0; x < source.width; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+            source.srgbPixels[offset] = static_cast<std::uint8_t>(x * 7u);
+            source.srgbPixels[offset + 1u] = static_cast<std::uint8_t>(y * 11u);
+        }
+    }
+    EditSession session;
+    session.Begin(source.width, source.height);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    EditSessionRenderOptions options{};
+    options.applyCropTransform = false;
+    options.produceDisplayPixels = false;
+    for (unsigned i = 0; i < 64u; ++i) {
+        const bool h = (i & 1u) != 0u, v = (i & 2u) != 0u;
+        draft->crop.flipHorizontal = h;
+        draft->crop.flipVertical = v;
+        auto snapshot = read.State();
+        snapshot.crop = draft->crop;
+        const auto preview = RenderEditSession(source, snapshot, options);
+        if (!preview || preview->width != source.width || preview->height != source.height ||
+            session.StateVersion() != version || session.History().size() != 1u ||
+            session.HasUnsavedChanges() || !read.State().crop.IsIdentity()) return false;
+        for (std::uint32_t y = 0; y < source.height; ++y) {
+            for (std::uint32_t x = 0; x < source.width; ++x) {
+                const auto sx = h ? source.width - 1u - x : x;
+                const auto sy = v ? source.height - 1u - y : y;
+                const auto dst = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+                const auto src = (static_cast<std::size_t>(sy) * source.width + sx) * 4u;
+                for (unsigned channel = 0; channel < 4u; ++channel)
+                    if (preview->srgbPixels[dst + channel] != source.srgbPixels[src + channel]) return false;
+            }
+        }
+    }
+    draft.reset();
+    if (session.HasUnsavedChanges() || session.StateVersion() != version) return false;
+    draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    draft->crop.flipHorizontal = true;
+    auto proposal = ProjectCanvasCropDraft(draft->InputDimensions(), draft->crop,
+        .25f, .25f, .75f, .75f, 0.0f, 1.0);
+    if (!proposal) return false;
+    draft->crop = *proposal;
+    auto snapshot = read.State();
+    snapshot.crop = *proposal;
+    const auto expected = RenderEditSession(source, snapshot);
+    if (!expected || !session.CommitCanvasTransformDraft(*draft, L"crop and flip") ||
+        session.StateVersion() != version + 1u || session.History().size() != 2u ||
+        session.CommitCanvasTransformDraft(*draft, L"duplicate")) return false;
+    const auto actual = RenderEditSession(source, read.State());
+    if (!actual || actual->srgbPixels != expected->srgbPixels || actual->width != 12u || actual->height != 8u) return false;
+    auto reset = session.BeginCanvasTransformDraft();
+    if (!reset) return false;
+    reset->crop.flipHorizontal = false;
+    reset.reset();
+    if (!read.State().crop.flipHorizontal || session.History().size() != 2u) return false;
+    return session.Undo() && read.State().crop.IsIdentity() && !session.HasUnsavedChanges() &&
+        session.Redo() && CropStateEqual(read.State().crop, *proposal);
 }
 
 static bool TestLegacyRedactBrushRaster() {
@@ -1094,10 +1204,16 @@ static bool TestAnnotationProjection() {
     crop.expandEnabled=true;crop.expandLeftPx=1000;
     m=Build({1000,500},{1000,500},true,crop);
     if (!verify(m,.5,.5)||std::fabs(m.Project(.5,.5).x-.75)>1e-5||m.Unproject(.25,.5)) return false;
+    const auto h0=m.UnprojectResizePointer(.25,.5),h1=m.UnprojectResizePointer(.35,.5);
+    if (!h0||!h1||h0->x>=0||std::fabs(h1->x-h0->x-200.0/999.0)>1e-8) return false;
+    if (m.UnprojectResizePointer(std::numeric_limits<double>::infinity(),.5)) return false;
     crop={};crop.resizeEnabled=true;crop.resizeWidthPx=1000;crop.resizeHeightPx=1000;
     crop.resizeFitMode=CanvasResizeFitMode::Contain;
     m=Build({1000,500},{1000,500},true,crop);
     if (!verify(m,.2,.8)||m.Unproject(.5,.1)||m.Unproject(.5,.9)) return false;
+    const auto topHandle=m.UnprojectResizePointer(.5,.1);
+    const auto bottomHandle=m.UnprojectResizePointer(.5,.9);
+    if (!topHandle||!bottomHandle||topHandle->y>=0||bottomHandle->y<=1) return false;
     crop.resizeFitMode=CanvasResizeFitMode::Cover;
     m=Build({1000,500},{1000,500},true,crop);
     if (!verify(m,.5,.5)||m.IsVisibleSource(.05,.5)) return false;
@@ -1205,6 +1321,8 @@ int main(){
     if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
     if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
     if (!TestCanvasDraftLifetime()) { std::cerr << "canvas draft lifetime FAILED\n"; return 1; }
+    if (!TestCanvasDraftRenderIsolation()) { std::cerr << "canvas draft render isolation FAILED\n"; return 1; }
+    if (!TestCropOrientationDraftIsolation()) { std::cerr << "crop orientation draft isolation FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }

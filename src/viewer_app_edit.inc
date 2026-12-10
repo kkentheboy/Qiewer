@@ -490,6 +490,17 @@
         return editWorkspaceRuntime_.Active() && editorPresentation_ == EditorPresentation::FullEditor;
     }
 
+    // The quick resize surface is an existing editor presentation, not a
+    // second workspace/session. Only its Inspector is exposed.
+    bool QuickResizeInspectorVisible() const noexcept {
+        return editWorkspaceRuntime_.Active() && editorPresentation_ == EditorPresentation::QuickOverlay &&
+            quickEditAction_ == QuickEditAction::Resize && editActiveTool_ == fasticc::EditTool::CropTransform;
+    }
+
+    bool EditorInspectorSurfaceVisible() const noexcept {
+        return FullEditorVisible() || QuickResizeInspectorVisible();
+    }
+
     void EnsureEditorExitControl() {
         if (!editorExitButton_) editorExitButton_ = CreateOwnerButton(L"退出", kEditorExit, 54);
     }
@@ -499,7 +510,7 @@
     }
 
     bool PromoteQuickEditor() {
-        if (!editWorkspaceRuntime_.Active() || editWorkspaceRuntime_.SaveBusy() ||
+        if (!editWorkspaceRuntime_.Active() || QuickResizeInspectorVisible() || editWorkspaceRuntime_.SaveBusy() ||
             editCommitCoordinator_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
         // Presentation only: the same source, Session/history and revision survive.
         const auto enterRect = CurrentNormalRectVisual(DestinationRect());
@@ -572,14 +583,14 @@
         input.client = {static_cast<float>(client.left), static_cast<float>(client.top),
             static_cast<float>(client.right), static_cast<float>(client.bottom)};
         input.uiScale = UiF(1.0f);
-        input.railWidthDip = qiewer::editorshell::kRailWidth;
+        input.railWidthDip = QuickResizeInspectorVisible() ? 0.0f : qiewer::editorshell::kRailWidth;
         input.inspectorWidthDip = qiewer::editorshell::kInspectorWidth;
         input.minimumInspectorWidthDip = qiewer::editorshell::kRightPanelMinimumWidth;
-        input.bottomHeightDip = qiewer::editorshell::kBottomPanelHeight;
+        input.bottomHeightDip = QuickResizeInspectorVisible() ? 0.0f : qiewer::editorshell::kBottomPanelHeight;
         // Full Editor reserves the right side even before a tool is selected.
         // Toggling parameter content never changes the central opening.
         input.inspectorVisible = true;
-        input.historyVisible = true;
+        input.historyVisible = !QuickResizeInspectorVisible();
         input.historyCollapsed = !editorHistoryVisible_;
         input.historyHeightDip = editorHistoryHeightDip_;
         return fasticc::BuildEditorShellLayout(input);
@@ -610,6 +621,7 @@
         input.annotationMoveMode = editorAnnotationMoveMode_;
         input.annotationEraserActive = editorAnnotationEraserMode_ && HasErasableEditorAnnotations();
         input.cropTransformMode = editorTransformSubMode_;
+        input.cropTransformSingleMode = QuickResizeInspectorVisible();
         input.cropTransformResizeNeedsFitChoice = CurrentTransformResizeNeedsFitChoice();
         input.cropTransformResizeContain =
             editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain;
@@ -621,7 +633,7 @@
                 input.transformOriginalDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u
                     ? editSourceDpi_ : 72u;
                 input.transformOutputDpi = EffectiveEditDpi();
-                auto projected = CurrentEditSessionState().crop;
+                auto projected = EditorCropOrientation();
                 // Project the already-owned controls/overlay into a value copy.
                 // No Session write, checkpoint, or alternate preview owner.
                 bool validProjection = true;
@@ -744,7 +756,7 @@
         explicit ScopedEditorLayoutRedraw(ViewerApp* owner = nullptr, bool full = false, bool useCover = false) noexcept
             : app(owner), fullRedraw(full) {
             if (app && !app->editorLayoutRedrawBarrierActive_ && !app->inPaint_ &&
-                app->FullEditorVisible() && app->hwnd_ && IsWindow(app->hwnd_) &&
+                app->EditorInspectorSurfaceVisible() && app->hwnd_ && IsWindow(app->hwnd_) &&
                 IsWindowVisible(app->hwnd_)) {
                 const auto shell = app->CurrentEditorShellLayout();
                 initialDirty = RECT{
@@ -765,7 +777,7 @@
                 return;
             }
             app->editorLayoutRedrawBarrierActive_ = false;
-            if (!app->FullEditorVisible() || !app->hwnd_ || !IsWindow(app->hwnd_) ||
+            if (!app->EditorInspectorSurfaceVisible() || !app->hwnd_ || !IsWindow(app->hwnd_) ||
                 !IsWindowVisible(app->hwnd_) || app->inPaint_) {
                 if (handoffCover && IsWindow(handoffCover)) DestroyWindow(handoffCover);
                 return;
@@ -800,7 +812,7 @@
     };
 
     void ScrollEditorInspector(float delta) {
-        if (!FullEditorVisible()) return;
+        if (!EditorInspectorSurfaceVisible()) return;
         const float maximum = CurrentEditorInspectorLayout(CurrentEditorShellLayout()).maximumScrollOffsetPx;
         const float next = std::clamp(editorInspectorScrollOffset_ + delta, 0.0f, maximum);
         if (std::fabs(next - editorInspectorScrollOffset_) < 0.01f) return;
@@ -811,7 +823,7 @@
     }
 
     bool HandleEditorInspectorWheel(int x, int y, short delta) {
-        if (!FullEditorVisible() || !IsPointInsideRect(EditorOptionPanelRect(), static_cast<float>(x), static_cast<float>(y))) return false;
+        if (!EditorInspectorSurfaceVisible() || !IsPointInsideRect(EditorOptionPanelRect(), static_cast<float>(x), static_cast<float>(y))) return false;
         ScrollEditorInspector(delta > 0 ? -UiF(80.0f) : UiF(80.0f));
         return true;
     }
@@ -851,7 +863,7 @@
 
 // PR01_MOVED: EditorOptionPanelRect
     D2D1_RECT_F EditorOptionPanelRect() const {
-        return FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport) : D2D1::RectF();
+        return EditorInspectorSurfaceVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport) : D2D1::RectF();
     }
 
 // PR01_MOVED: EditorHistoryPanelRect
@@ -937,7 +949,7 @@
     }
 
     fasticc::EditorCardId HitTestEditorCardHeader(float x, float y) const {
-        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
+        if (!EditorInspectorSurfaceVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
             return fasticc::EditorCardId::None;
         const auto shell = CurrentEditorShellLayout();
         if (!IsPointInsideRect(EditorRect(shell.inspectorViewport), x, y))
@@ -947,7 +959,7 @@
     }
 
     bool HitTestResettableEditorCardHeader(float x, float y) const {
-        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
+        if (!EditorInspectorSurfaceVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
             return false;
         const auto shell = CurrentEditorShellLayout();
         if (!IsPointInsideRect(EditorRect(shell.inspectorViewport), x, y))
@@ -1086,10 +1098,16 @@
 
     bool ResetEditorCardParameters(fasticc::EditorCardId card) {
         if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
+        using fasticc::EditorCardId;
+        if (card == EditorCardId::CanvasTransformModule) {
+            ResetEditorCanvasTransformState();
+            editorCardResetFeedback_ = card;
+            if (hwnd_ && IsWindow(hwnd_)) SetTimer(hwnd_, kEditorCardResetFeedbackTimerId, 1500u, nullptr);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        }
         auto& session = editWorkspaceRuntime_.Session();
         auto& state = session.State();
-
-        using fasticc::EditorCardId;
         switch (card) {
             case EditorCardId::BasicLighting:
                 state.color.exposureEv = 0.0f;
@@ -1131,32 +1149,8 @@
                 state.autoOptimize.intentValid = true;
                 session.Checkpoint(L"重置优化参数");
                 break;
-            case EditorCardId::CropModule: {
-                cropAspectSelection_ = CropAspectPreset::Free;
-                SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
-                if (currentImage_) {
-                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-                    cropHasSelection_ = true;
-                    cropRotationDegrees_ = 0.0f;
-                    UpdateCropDimensionsDisplay();
-                    InvalidateImageViewport();
-                }
-                if (state.crop.flipHorizontal || state.crop.flipVertical) {
-                    const bool hadFlipH = state.crop.flipHorizontal;
-                    const bool hadFlipV = state.crop.flipVertical;
-                    state.crop.flipHorizontal = false;
-                    state.crop.flipVertical = false;
-                    if (hadFlipH) MirrorPendingCropSelection(true);
-                    if (hadFlipV) MirrorPendingCropSelection(false);
-                    if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-                        preservePendingCropOverlayOnce_ = true;
-                    }
-                    session.Checkpoint(L"重置裁剪");
-                }
-                break;
-            }
-            case EditorCardId::CanvasTransformModule:
-                ResetEditorCanvasTransformState(true);
+            case EditorCardId::CropModule:
+                ResetEditorCropDraft();
                 break;
             case EditorCardId::CropAspect:
                 cropAspectSelection_ = CropAspectPreset::Free;
@@ -1177,18 +1171,8 @@
                 }
                 break;
             case EditorCardId::CropFlip:
-                if (state.crop.flipHorizontal || state.crop.flipVertical) {
-                    const bool hadFlipH = state.crop.flipHorizontal;
-                    const bool hadFlipV = state.crop.flipVertical;
-                    state.crop.flipHorizontal = false;
-                    state.crop.flipVertical = false;
-                    if (hadFlipH) MirrorPendingCropSelection(true);
-                    if (hadFlipV) MirrorPendingCropSelection(false);
-                    if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-                        preservePendingCropOverlayOnce_ = true;
-                    }
-                    session.Checkpoint(L"重置画面翻转");
-                }
+                SetEditorCropDraftFlips(CurrentEditSessionState().crop.flipHorizontal,
+                    CurrentEditSessionState().crop.flipVertical);
                 break;
             case EditorCardId::MaskSampling:
             case EditorCardId::MaskRefinement:
@@ -1204,7 +1188,10 @@
         }
 
         dirty_ = session.HasUnsavedChanges();
-        RefreshEditSessionPreview();
+        if (card == EditorCardId::CropAspect || card == EditorCardId::CropDimensions)
+            preservePendingCropOverlayOnce_ = true;
+        if (card != EditorCardId::CropModule && card != EditorCardId::CropFlip)
+            RefreshEditSessionPreview();
         UpdateEditorControlTexts();
         editorCardResetFeedback_ = card;
         if (hwnd_ && IsWindow(hwnd_)) {
@@ -1569,7 +1556,7 @@
     bool HandleEditorPaneScroll(HWND control, UINT code) {
         const bool inspector = control && control == editorInspectorScrollBar_;
         if (!inspector && (!control || control != editorHistoryScrollBar_)) return false;
-        if (!FullEditorVisible()) return true;
+        if (!EditorInspectorSurfaceVisible() || (!inspector && !FullEditorVisible())) return true;
         const auto layout = CurrentEditorShellLayout();
         const auto inspectorLayout = inspector ? CurrentEditorInspectorLayout(layout) : fasticc::EditorInspectorLayout{};
         const auto historyPanel = EditorRect(layout.history);

@@ -3770,6 +3770,18 @@ void TestCanvasTransformAndAlphaLoss() {
         CHECK(!ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
             20000u, 20000u, 0u, 0u, false, 0xffffffu));
     }
+    std::uint32_t checkedInput = 17u;
+    CHECK(TryRoundCanvasInput(80.5, 0u, 32768u, checkedInput) && checkedInput == 81u);
+    CHECK(TryRoundCanvasInput(0.0, 0u, 32768u, checkedInput) && checkedInput == 0u);
+    CHECK(TryRoundCanvasInput(65536.0, 1u, 65536u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(65536.1, 1u, 65536u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(-0.1, 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(1.9, 2u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(1e300, 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(std::numeric_limits<double>::infinity(), 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(std::numeric_limits<double>::quiet_NaN(), 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(4.0, 5u, 3u, checkedInput) && checkedInput == 65536u);
+    CHECK(TryRoundCanvasInput(4294967295.0, 0u, 0xffffffffu, checkedInput) && checkedInput == 0xffffffffu);
     std::uint32_t leading = 99u, trailing = 98u;
     CHECK(ResolveCenteredCanvasMargins(1050u, 1211u, leading, trailing) &&
         leading == 80u && trailing == 81u);

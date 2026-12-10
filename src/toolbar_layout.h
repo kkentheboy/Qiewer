@@ -229,6 +229,7 @@ struct EditorInspectorLayoutInput {
     bool annotationMoveMode = false;
     bool annotationEraserActive = false;
     CropTransformSubMode cropTransformMode = CropTransformSubMode::Crop;
+    bool cropTransformSingleMode = false;
     bool cropTransformResizeNeedsFitChoice = false;
     bool cropTransformResizeContain = true;
     // Immutable projection supplied by the ViewerApp, never a document owner.

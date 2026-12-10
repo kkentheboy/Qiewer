@@ -645,6 +645,17 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                 CHECK(!layout.cards.empty());
                 CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformModeTabs) != nullptr);
                 CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformImageParameters) != nullptr);
+                if (mode == Mode::FixedSize) {
+                    input.cropTransformSingleMode = true;
+                    const auto quick = fasticc::BuildEditorInspectorLayout(input);
+                    CHECK(FindInspectorCard(quick, fasticc::EditorCardId::TransformModeTabs) == nullptr);
+                    CHECK(FindInspectorAction(quick, Action::TransformTabCrop) == nullptr);
+                    CHECK(FindInspectorAction(quick, Action::TransformTabFixedSize) == nullptr);
+                    CHECK(FindInspectorAction(quick, Action::TransformApply) != nullptr);
+                    CHECK(FindInspectorCard(quick, fasticc::EditorCardId::TransformImageParameters) != nullptr);
+                    CHECK(quick.contentHeightDip < layout.contentHeightDip);
+                    input.cropTransformSingleMode = false;
+                }
                 const auto* transformApply = FindInspectorAction(layout, Action::TransformApply);
                 CHECK((transformApply != nullptr) == (mode != Mode::Crop));
                 CHECK(FindInspectorAction(layout, Action::TransformReset) == nullptr);

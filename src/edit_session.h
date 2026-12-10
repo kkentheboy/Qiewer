@@ -185,6 +185,11 @@ struct CanvasExpandMargins {
     std::uint32_t bottom = 0u;
 };
 
+// Validate a floating-point UI value before converting it to an integer.
+// Rejected inputs leave the previous output unchanged.
+bool TryRoundCanvasInput(double value, std::uint32_t minimum, std::uint32_t maximum,
+    std::uint32_t& pixels) noexcept;
+
 // Convert a proposed final canvas size to centered margins. Odd extra pixels
 // are assigned to right/bottom. On failure, the output structure is unchanged.
 bool ResolveCenteredCanvasExpandMargins(
@@ -444,6 +449,7 @@ public:
     // Captures the settled crop, logical group input, version and live Session
     // identity. Discarding the value is cancellation, not a Session mutation.
     std::optional<CanvasTransformDraft> BeginCanvasTransformDraft() const;
+    bool IsCanvasTransformDraftCurrent(const CanvasTransformDraft& draft) const noexcept;
     // Only this owner may publish its validated draft. A stale, invalid or
     // identical proposal does not mutate state, history or version.
     bool CommitCanvasTransformDraft(const CanvasTransformDraft& draft,

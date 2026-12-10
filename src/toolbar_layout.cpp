@@ -479,12 +479,12 @@ float InspectorCardHeightDip(const InspectorCardDefinition& card,
 }
 
 float InspectorContentHeightDip(const std::vector<InspectorCardDefinition>& cards,
-                                std::size_t cardCount,
+                                std::size_t cardStart, std::size_t cardCount,
                                 const std::vector<InspectorRowDefinition>& trailing,
                                 const EditorInspectorLayoutInput& input,
                                 float innerWidthDip) noexcept {
     float height = kInspectorContentTopInsetDip;
-    for (std::size_t i = 0u; i < cardCount; ++i)
+    for (std::size_t i = cardStart; i < cardCount; ++i)
         height += InspectorCardHeightDip(cards[i], input, innerWidthDip) + kInspectorCardGapDip;
     const float rowHeight = NonNegative(input.rowHeightDip);
     for (std::size_t i = 0; i < trailing.size(); ++i) {
@@ -680,12 +680,14 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
         ((!input.annotationBrushActive && !eraser) || input.annotationMoveMode)
         ? cards.size() - 1u : cards.size();
+    const std::size_t cardStart = input.tool == EditTool::CropTransform && input.cropTransformSingleMode &&
+        !cards.empty() && cards.front().id == EditorCardId::TransformModeTabs ? 1u : 0u;
     const auto& trailingRows = InspectorTrailingRows(input.tool);
-    layout.contentHeightDip = InspectorContentHeightDip(cards, cardCount, trailingRows, input, innerWidthDip);
+    layout.contentHeightDip = InspectorContentHeightDip(cards, cardStart, cardCount, trailingRows, input, innerWidthDip);
 
     std::size_t parameterCount = 0u;
     std::size_t actionCount = 0u;
-    for (std::size_t cardIndex = 0u; cardIndex < cardCount; ++cardIndex) {
+    for (std::size_t cardIndex = cardStart; cardIndex < cardCount; ++cardIndex) {
         const auto& card = cards[cardIndex];
         for (const auto& row : card.rows) {
             if (row.parameter == EditorParameterKind::None) actionCount += row.actionCount;
@@ -741,7 +743,7 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const float columnGap = Scale(kInspectorRowGapDip, uiScale);
 
     float cardTop = layout.content.top + contentTopInset;
-    for (std::size_t cardIndex = 0u; cardIndex < cardCount; ++cardIndex) {
+    for (std::size_t cardIndex = cardStart; cardIndex < cardCount; ++cardIndex) {
         const auto& card = cards[cardIndex];
         const float cardHeightDip = InspectorCardHeightDip(card, input, innerWidthDip);
         const float cardHeight = Scale(cardHeightDip, uiScale);

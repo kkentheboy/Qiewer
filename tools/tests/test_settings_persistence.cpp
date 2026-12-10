@@ -185,6 +185,16 @@ int main() {
         rotationRoundTrip.shortcutRotateLeft == 0u);
     CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('J')) == ShortcutAction::SwitchRawJpeg);
     CHECK(!ShortcutActionAllowed(ShortcutAction::SwitchRawJpeg, ShortcutContext::Compare));
+    CHECK(defaultShortcuts.shortcutQuickResize == MakeShortcutBinding('S'));
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('S')) == ShortcutAction::QuickResize);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('S', kShortcutModifierCtrl)) == ShortcutAction::Save);
+    CHECK(!ShortcutActionAllowed(ShortcutAction::QuickResize, ShortcutContext::Compare));
+    AppSettings resizeShortcut = defaultShortcuts;
+    resizeShortcut.shortcutQuickResize = MakeShortcutBinding('U', kShortcutModifierCtrl | kShortcutModifierShift);
+    CHECK(ValidateShortcutSet(resizeShortcut).valid);
+    CHECK(DecodeSettingsIni(EncodeSettingsIni(resizeShortcut)).shortcutQuickResize == resizeShortcut.shortcutQuickResize);
+    resizeShortcut.shortcutQuickResize = defaultShortcuts.shortcutQuickCrop;
+    CHECK(!ValidateShortcutSet(resizeShortcut).valid);
 
     // Disjoint-scope shortcuts (Normal Reload='R' vs Model3D ModelRollHold='R') coexist cleanly.
     CHECK(defaultShortcuts.shortcutReload == MakeShortcutBinding('R') &&

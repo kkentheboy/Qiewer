@@ -1110,6 +1110,7 @@ struct RestorePreviewAsyncResult {
     ULONGLONG iccMs = 0u;
     UINT interactiveEdge = 0u;
     bool regionPreview = false;
+    bool canvasDraftPreview = false;
     fasticc::PreviewRegion sourceRegion{};
     D2D1_RECT_F viewDestination{};
     UINT chromaInputEdge = 0u;
@@ -1842,7 +1843,8 @@ enum class WorkspaceMode {
 
 enum class QuickEditAction {
     None,
-    Crop
+    Crop,
+    Resize
 };
 
 enum class WorkspaceSurface {
@@ -11875,13 +11877,14 @@ private:
                     return 0;
                 }
                 if (wParam == kEditorTransformInstantApplyTimerId) {
+                    if (!editorTransformInstantApplyArmed_) return 0;
                     KillTimer(hwnd_, kEditorTransformInstantApplyTimerId);
                     editorTransformInstantApplyArmed_ = false;
                     const wchar_t* label = editorTransformPendingApplyLabel_;
                     editorTransformPendingApplyLabel_ = nullptr;
                     if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
                         editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop) {
-                        ApplyEditorCanvasTransform(label, true);
+                        PreviewEditorCanvasTransform(label, true);
                     }
                     return 0;
                 }
@@ -12707,7 +12710,7 @@ private:
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 if (RunningImagePanelContainsPoint(x, y)) return 0;
-                if (FullEditorVisible() && editorInspectorVisible_) {
+                if (EditorInspectorSurfaceVisible() && editorInspectorVisible_) {
                     const auto hit = HitTestEditorCardHeader(static_cast<float>(x), static_cast<float>(y));
                     if (hit != fasticc::EditorCardId::None) {
                         ResetEditorCardParameters(hit);
@@ -13182,10 +13185,10 @@ private:
                 if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_, false)) return 0;
                 if (!PrepareActiveWorkspaceForWindowClose()) return 0;
                 // Direct crop already owns a save ticket. Do not enqueue a second save on close.
-                if (quickEditAction_ == QuickEditAction::Crop && editWorkspaceRuntime_.SaveBusy() &&
+                if (quickEditAction_ != QuickEditAction::None && editWorkspaceRuntime_.SaveBusy() &&
                     editCommitCoordinator_.Active() && recipeSave_.HasPending()) {
                     if (!recipeSave_.HasDrainPostAction())
-                        ArmCloseAfterPendingRecipeSaves(L"正在保存裁剪结果…");
+                        ArmCloseAfterPendingRecipeSaves(L"正在保存编辑结果…");
                     return 0;
                 }
                 const bool hadPendingSavesBeforeConfirm = recipeSave_.PendingCount() > 0u;
@@ -13471,12 +13474,19 @@ private:
                     app->CancelTransformInstantApply();
                     app->FlushTransformEditControl(static_cast<UINT>(GetDlgCtrlID(control)), true);
                     SetFocus(app->hwnd_);
+                    if (app->IsEditorCanvasTransformDraftMode()) app->ConfirmEditorCanvasTransform();
                 }
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
                 if (app) {
                     app->CancelTransformInstantApply();
+                    if (app->QuickResizeInspectorVisible()) {
+                        SetFocus(app->hwnd_);
+                        app->CancelQuickResize();
+                        return 0;
+                    }
+                    if (app->IsEditorCanvasTransformDraftMode()) app->ResetEditorCanvasTransformState();
                     app->UpdateCropDimensionsDisplay();
                     app->UpdateEditorTransformControlTexts();
                     SetFocus(app->hwnd_);
@@ -13512,8 +13522,8 @@ private:
         cropAspectLockButton_ = CreateOwnerButton(L"", kButtonCropAspectLock, 28);
         cropPixelHeightEdit_ = CreateTransformEditControl(kEditCropHeight, 54);
         transformTabCropButton_ = CreateOwnerButton(L"裁剪", kButtonTransformTabCrop, 72);
-        transformTabFixedSizeButton_ = CreateOwnerButton(L"指定尺寸", kButtonTransformTabFixedSize, 82);
-        transformTabExpandButton_ = CreateOwnerButton(L"扩展边距", kButtonTransformTabExpand, 82);
+        transformTabFixedSizeButton_ = CreateOwnerButton(L"缩放变换", kButtonTransformTabFixedSize, 82);
+        transformTabExpandButton_ = CreateOwnerButton(L"扩展画布", kButtonTransformTabExpand, 82);
         transformUnitButton_ = CreateOwnerButton(L"像素 (px)", kButtonTransformUnit, 110);
         transformDpiEdit_ = CreateTransformEditControl(kEditTransformDpi, 58);
         transformPresetButton_ = CreateOwnerButton(L"预设: 自定义", kButtonTransformPreset, 120);
@@ -13533,7 +13543,7 @@ private:
         transformExpandBgWhiteButton_ = CreateOwnerButton(L"白色", kButtonTransformExpandBgWhite, 68);
         transformExpandBgColorButton_ = CreateOwnerButton(L"颜色", kButtonTransformExpandBgColor, 68);
         transformResetButton_ = CreateOwnerButton(L"重置尺寸", kButtonTransformReset, 78);
-        transformApplyButton_ = CreateOwnerButton(L"应用", kButtonTransformApply, 78);
+        transformApplyButton_ = CreateOwnerButton(L"确认", kButtonTransformApply, 78);
         ApplyToolbarFonts();
         AddToolbarTooltip(customCropConfirmButton_, L"确认当前裁剪范围（Enter）");
         AddToolbarTooltip(customCropCancelButton_, L"取消裁剪并返回浏览（Esc）");
@@ -13829,7 +13839,10 @@ private:
 
 
     void EnsureEditorWorkspaceControls() {
-        if (!FullEditorVisible()) return;
+        if (!FullEditorVisible()) {
+            if (QuickResizeInspectorVisible()) EnsureEditorPaneScrollBars();
+            return;
+        }
         if (editorToolAutoButton_) return;
         editorToolAutoButton_ = CreateOwnerButton(L"自动优化", kEditorToolAutoOptimize, 82);
         editorToolColorButton_ = CreateOwnerButton(L"颜色调整", kEditorToolColor, 82);
@@ -14091,7 +14104,7 @@ private:
         }
         RECT client{};
         GetClientRect(hwnd_, &client);
-        if (FullEditorVisible()) return EditorRect(CurrentEditorShellLayout().bottom);
+        if (EditorInspectorSurfaceVisible()) return EditorRect(CurrentEditorShellLayout().bottom);
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         const auto mode = toolbarSpec.mode;
         const bool chromaMode = mode == fasticc::ToolbarLayoutMode::Chroma;
@@ -21254,7 +21267,7 @@ void RefreshUiFeedbackTicker() {
 
             // Undo and Redo buttons placed in the top-right of the inspector header
             const auto inspectorHeader = shellLayout.inspector;
-            if (editorInspectorVisible_ && inspectorHeader.right > inspectorHeader.left && presentationReady) {
+            if (FullEditorVisible() && editorInspectorVisible_ && inspectorHeader.right > inspectorHeader.left && presentationReady) {
                 const int headerBtnSize = Ui(28);
                 const int headerBtnY = static_cast<int>(std::lround(inspectorHeader.top + UiF(6.0f)));
                 const int redoX = static_cast<int>(std::lround(inspectorHeader.right - UiF(10.0f))) - headerBtnSize;
@@ -21311,7 +21324,7 @@ void RefreshUiFeedbackTicker() {
             const auto& historyPanel = shellLayout.history;
             const float historyTop = historyPanel.top + UiF(4.0f);
             const float historyBottom = historyPanel.bottom - UiF(4.0f);
-            const bool historyScrollbarVisible = presentationReady && editorInspectorVisible_ &&
+            const bool historyScrollbarVisible = FullEditorVisible() && presentationReady && editorInspectorVisible_ &&
                 historyMaximum > 0.0f && historyBottom - historyTop >= UiF(24.0f);
             if (historyScrollbarVisible) {
                 place(editorHistoryScrollBar_, static_cast<int>(std::lround(historyPanel.right - UiF(16.0f))),
@@ -22052,7 +22065,7 @@ void RefreshUiFeedbackTicker() {
         } else if (ocrOverlay_.UsesSplitWorkspace()) {
             spec.mode = fasticc::ToolbarLayoutMode::Ocr;
         } else if (editWorkspaceRuntime_.Active() && editorPresentation_ != EditorPresentation::Browse) {
-            spec.mode = FullEditorVisible() ? fasticc::ToolbarLayoutMode::Edit : fasticc::ToolbarLayoutMode::QuickOverlay;
+            spec.mode = EditorInspectorSurfaceVisible() ? fasticc::ToolbarLayoutMode::Edit : fasticc::ToolbarLayoutMode::QuickOverlay;
         } else if (pdfRuntime_.DocumentActive()) {
             spec.mode = pdfRuntime_.PageSelectionActive()
                 ? fasticc::ToolbarLayoutMode::PdfPageSelection
@@ -22129,7 +22142,7 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorColorInvert, interactive);
                     add(kEditorColorReset, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-                    const auto& cropState = CurrentEditSessionState().crop;
+                    const auto& cropState = EditorCropOrientation();
                     const bool bgEnabled = ActiveTransformBgEnabled();
                     const std::uint32_t bgRgb = ActiveTransformBgRgb();
                     add(kButtonTransformTabCrop, interactive,
@@ -22658,7 +22671,8 @@ void RefreshUiFeedbackTicker() {
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_,
                 cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_,
                 cropAspectTwoThreeButton_, cropAspectNineSixteenButton_}) {
-            SetControlEnabledIfChanged(control, cropControlsActive);
+            SetControlEnabledIfChanged(control, cropControlsActive &&
+                (!editWorkspaceRuntime_.Active() || operationGate.CanMutateImage().allowed));
         }
         if (cropAspectButton_) {
             SetControlTextIfChanged(cropAspectButton_, CropAspectSelectionName());
@@ -24310,14 +24324,12 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case kEditorCropFlipHorizontal:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editorTransformPreviewActive_ = false;
-                    FlipCurrent(true);
+                    ToggleEditorCropFlip(true);
                 }
                 return true;
             case kEditorCropFlipVertical:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editorTransformPreviewActive_ = false;
-                    FlipCurrent(false);
+                    ToggleEditorCropFlip(false);
                 }
                 return true;
             case kEditorCropReset:
@@ -24528,7 +24540,7 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED) OpenTransformExpandBgColorPicker();
                 return true;
             case kButtonTransformReset:
-                if (notification == BN_CLICKED) ResetEditorCanvasTransformState(false);
+                if (notification == BN_CLICKED) ResetEditorCanvasTransformState();
                 return true;
             case kButtonTransformApply:
                 if (notification == BN_CLICKED) {
@@ -24536,9 +24548,7 @@ void RefreshUiFeedbackTicker() {
                     if (focused && IsWindow(focused) && GetParent(focused) == hwnd_) {
                         FlushTransformEditControl(static_cast<UINT>(GetDlgCtrlID(focused)), true);
                     }
-                    ApplyEditorCanvasTransform(
-                        editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins
-                            ? L"扩展边距" : L"应用指定尺寸");
+                    ConfirmEditorCanvasTransform();
                 }
                 return true;
             case kButtonChromaExit:
@@ -26894,8 +26904,8 @@ void RefreshUiFeedbackTicker() {
             (id == kEditorToolMask && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Mask) ||
             (id == kEditorToolAnnotation && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) ||
             (id == kEditorColorInvert && editWorkspaceRuntime_.Active() && CurrentEditSessionState().color.invert) ||
-            (id == kEditorCropFlipHorizontal && editWorkspaceRuntime_.Active() && CurrentEditSessionState().crop.flipHorizontal) ||
-            (id == kEditorCropFlipVertical && editWorkspaceRuntime_.Active() && CurrentEditSessionState().crop.flipVertical) ||
+            (id == kEditorCropFlipHorizontal && editWorkspaceRuntime_.Active() && EditorCropOrientation().flipHorizontal) ||
+            (id == kEditorCropFlipVertical && editWorkspaceRuntime_.Active() && EditorCropOrientation().flipVertical) ||
             (id == kButtonTransformTabCrop && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::Crop) ||
             (id == kButtonTransformTabFixedSize && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) ||
             (id == kButtonTransformTabExpand && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) ||
@@ -26941,7 +26951,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub ||
             id == kButtonRedactBrushSize);
 
-        const bool isInspectorChoice = FullEditorVisible() && (
+        const bool isInspectorChoice = EditorInspectorSurfaceVisible() && (
             id == kButtonChromaGlobal || id == kButtonChromaLocal ||
             id == kButtonChromaAdd || id == kButtonChromaSubtract ||
             id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
@@ -26954,7 +26964,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonTransformResizeLock ||
             id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor);
 
-        const bool isInspectorAction = FullEditorVisible() && (
+        const bool isInspectorAction = EditorInspectorSurfaceVisible() && (
             id == kEditorColorInvert || id == kEditorColorReset ||
             id == kEditorCropReset || id == kEditorMaskReset ||
             id == kEditorAnnotationDeleteLast || id == kEditorAutoReset ||
@@ -26966,7 +26976,7 @@ void RefreshUiFeedbackTicker() {
         const bool isInspectorHeaderAction = FullEditorVisible() && (id == kEditorUndo || id == kEditorRedo);
 
         const bool inInspectorCard = (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) || isInspectorScrub || isInspectorChoice ||
-            (FullEditorVisible() && (id == kButtonCropAspectMenu || id == kButtonRedactFill || id == kButtonChromaSwatch ||
+            (EditorInspectorSurfaceVisible() && (id == kButtonCropAspectMenu || id == kButtonRedactFill || id == kButtonChromaSwatch ||
                 id == kButtonTransformUnit || id == kButtonTransformPreset || id == kButtonTransformSwapOrientation ||
                 id == kButtonTransformReset || id == kButtonTransformApply));
 
@@ -27667,7 +27677,7 @@ void RefreshUiFeedbackTicker() {
         const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
         const RECT bounds{0, 0, clientW, clientH};
         std::vector<RECT> cutouts;
-        const bool gdiEditorChrome = FullEditorVisible() && editWorkspacePresentationReady_ &&
+        const bool gdiEditorChrome = EditorInspectorSurfaceVisible() && editWorkspacePresentationReady_ &&
             !toolbarSuppressedForLiveWindowResize_;
         RECT dockRects[3]{};
         int dockCount = 0;
@@ -39150,7 +39160,7 @@ void RefreshUiFeedbackTicker() {
         } thumbnailPaintScope{thumbnailBitmapUploadPaintActive_};
         // Promote the native update region too, before BeginPaint validates it;
         // extending only the D2D clip cannot repair displaced child footprints.
-        if (!usingFlipModelPipeline_ && FullEditorVisible()) InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!usingFlipModelPipeline_ && EditorInspectorSurfaceVisible()) InvalidateRect(hwnd_, nullptr, FALSE);
         PAINTSTRUCT paint{};
         BeginPaint(hwnd_, &paint);
         if (editorLayoutRedrawBarrierActive_) {
@@ -39165,7 +39175,7 @@ void RefreshUiFeedbackTicker() {
         // Full Editor mixes native moving fields/trackbars/scrollbars with the
         // retained D2D parent. Flip-Model SwapChain discards backbuffers on present,
         // so compose the complete client in Flip-Model mode too.
-        if (fullPresentationPaint || FullEditorVisible() || usingFlipModelPipeline_) {
+        if (fullPresentationPaint || EditorInspectorSurfaceVisible() || usingFlipModelPipeline_) {
             GetClientRect(hwnd_, &effectivePaint);
         }
         const bool lightweightLiveResizePaint = windowMoveSizeActive_ && liveWindowResizeActive_;
@@ -39181,7 +39191,7 @@ void RefreshUiFeedbackTicker() {
             editorChromeGdiPaintedThisFrame_ = false;
             if (usingFlipModelPipeline_) {
                 SyncD2dCanvasRegion();
-                const bool gdiEditorChrome = FullEditorVisible() && editWorkspacePresentationReady_ &&
+                const bool gdiEditorChrome = EditorInspectorSurfaceVisible() && editWorkspacePresentationReady_ &&
                     !toolbarSuppressedForLiveWindowResize_ && !lightweightLiveResizePaint;
                 if (gdiEditorChrome) {
                     const RECT chromeDirty = (fullPresentationPaint || IsRectEmpty(&paint.rcPaint))
@@ -39814,7 +39824,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool PaintEditorWorkspaceChromeToGdi(HDC targetDc, const RECT& dirtyRect) {
-        if (!targetDc || !hwnd_ || !FullEditorVisible() || !editWorkspacePresentationReady_ ||
+        if (!targetDc || !hwnd_ || !EditorInspectorSurfaceVisible() || !editWorkspacePresentationReady_ ||
             toolbarSuppressedForLiveWindowResize_) {
             return false;
         }
@@ -39892,7 +39902,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawEditorWorkspaceChrome() {
-        if (!renderTarget_ || !FullEditorVisible() || !editWorkspacePresentationReady_ ||
+        if (!renderTarget_ || !EditorInspectorSurfaceVisible() || !editWorkspacePresentationReady_ ||
             toolbarSuppressedForLiveWindowResize_) return;
         if (usingFlipModelPipeline_ && editorChromeGdiPaintedThisFrame_) return;
         DrawEditorWorkspaceChromeImpl(*renderTarget_,
@@ -39927,7 +39937,7 @@ void RefreshUiFeedbackTicker() {
             switch (editActiveTool_) {
                 case fasticc::EditTool::AutoOptimize: title = L"自动优化"; break;
                 case fasticc::EditTool::ColorAdjustment: title = L"颜色调整"; break;
-                case fasticc::EditTool::CropTransform: title = L"裁剪与变换"; break;
+                case fasticc::EditTool::CropTransform: title = QuickResizeInspectorVisible() ? L"快速缩放变换" : L"裁剪与变换"; break;
                 case fasticc::EditTool::Mask: title = L"抠像"; break;
                 case fasticc::EditTool::Annotation: title = L"批注打码"; break;
                 default: break;
@@ -39956,7 +39966,7 @@ void RefreshUiFeedbackTicker() {
                 target.FillRoundedRectangle(pillR, accentPill);
             }
             if (textBrush) {
-                const float titleRight = (editorInspectorVisible_ ? (inspector.right - UiF(74.0f)) : (inspector.right - UiF(14.0f)));
+                const float titleRight = (FullEditorVisible() && editorInspectorVisible_ ? (inspector.right - UiF(74.0f)) : (inspector.right - UiF(14.0f)));
                 IDWriteTextFormat* titleFormat = editorInspectorTitleFormat_ ? editorInspectorTitleFormat_ : timelineTextFormat_;
                 IDWriteTextFormat* hintFormat = editorInspectorHintFormat_ ? editorInspectorHintFormat_ : timelineTextFormat_;
                 target.DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat,
@@ -40110,6 +40120,7 @@ void RefreshUiFeedbackTicker() {
             timelineTextFormat_->SetParagraphAlignment(paragraph);
             SafeRelease(textBrush);
         }
+        if (QuickResizeInspectorVisible()) return;
         const D2D1_RECT_F panel = EditorHistoryPanelRect();
         const auto header = EditorRect(shell.historyHeader);
         const auto divider = EditorRect(shell.historyDivider);
@@ -40333,7 +40344,7 @@ void RefreshUiFeedbackTicker() {
             PsdQuickEditActive() || AiElementEditActive() || ocrOverlay_.UsesSplitWorkspace()) {
             return;
         }
-        if (FullEditorVisible() && editWorkspacePresentationReady_) return;
+        if (EditorInspectorSurfaceVisible() && editWorkspacePresentationReady_) return;
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         if (toolbarSpec.hidden && !toolbarAutoHideAnimating_ &&
             toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
@@ -40845,6 +40856,7 @@ void RefreshUiFeedbackTicker() {
                     addAction(edit, fasticc::ShortcutAction::Save, ctx, L"保存");
                 }
                 addAction(edit, fasticc::ShortcutAction::QuickCrop, ctx, L"快速裁剪");
+                addAction(edit, fasticc::ShortcutAction::QuickResize, ctx, L"快速缩放变换");
                 addAction(edit, fasticc::ShortcutAction::RotateLeft, ctx, L"左转 90°");
                 addAction(edit, fasticc::ShortcutAction::RotateRight, ctx, L"右转 90°");
                 addAction(edit, fasticc::ShortcutAction::Invert, ctx, L"反相");
@@ -42709,7 +42721,9 @@ void RefreshUiFeedbackTicker() {
             !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) && !GetCapture()) {
             std::wstring help;
             if (editorPresentation_ == EditorPresentation::QuickOverlay) {
-                help = L"轻量编辑\n拖动创建裁剪选框，使用选框边角调整。Enter 确认当前工具，Esc 取消工具或按保存/放弃/取消流程退出。\n已有编辑与撤销历史由同一编辑会话保留；可切换完整编辑继续操作。";
+                if (QuickResizeInspectorVisible()) {
+                    help = L"快速缩放变换\n调整宽高或选择预设，Enter 确认并保存，Esc 取消并返回浏览。";
+                } else help = L"轻量编辑\n拖动创建裁剪选框，使用选框边角调整。Enter 确认当前工具，Esc 取消工具或按保存/放弃/取消流程退出。\n已有编辑与撤销历史由同一编辑会话保留；可切换完整编辑继续操作。";
             } else if (ocrOverlay_.UsesSplitWorkspace()) {
                 help = L"文字识别\n在识别结果区域选择、搜索或复制文本。搜索框与文本输入优先处理自己的按键。\n使用关闭按钮返回图片；正在识别时取消由现有识别任务处理。";
             } else if (advancedPreviewHost_.AdvancedActive()) {
@@ -42875,6 +42889,7 @@ void RefreshUiFeedbackTicker() {
                     (GetKeyState(VK_CONTROL) & 0x8000) != 0));
                 break;
             case Action::QuickCrop: EnterQuickCrop(); break;
+            case Action::QuickResize: EnterQuickResize(); break;
             case Action::RotateLeft:
             case Action::RotateRight:
                 if (!navigationKeyAutoRepeat_ &&
@@ -43115,9 +43130,10 @@ void RefreshUiFeedbackTicker() {
         ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
         ctx.editHasActiveTool = (editActiveTool_ != fasticc::EditTool::None);
         ctx.editQuickCropActive = (editActiveTool_ == fasticc::EditTool::CropTransform &&
-                                   quickEditAction_ == QuickEditAction::Crop);
+                                   quickEditAction_ != QuickEditAction::None);
         ctx.editCropHasPendingSelection = (editActiveTool_ == fasticc::EditTool::CropTransform &&
-                                           (cropDragMode_ != CropDragMode::None || cropHasSelection_));
+            (IsEditorCanvasTransformDraftMode() ? HasEditorTransientAction() :
+                (editorCanvasTransformDraft_.has_value() || cropDragMode_ != CropDragMode::None || cropHasSelection_)));
 
         ctx.thumbnailBrowserVisible = ThumbnailInputActive();
 
@@ -43145,7 +43161,9 @@ void RefreshUiFeedbackTicker() {
         ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
 
         ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
-        ctx.editCropActiveWithSelection = (editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_);
+        ctx.editCropActiveWithSelection = (editActiveTool_ == fasticc::EditTool::CropTransform &&
+            (cropHasSelection_ || editorCanvasTransformDraft_.has_value() ||
+                quickEditAction_ == QuickEditAction::Crop || IsEditorCanvasTransformDraftMode()));
 
         ctx.splitActive = IsSplitMode();
         ctx.collageActive = IsCollageMode();
@@ -43240,11 +43258,15 @@ void RefreshUiFeedbackTicker() {
                 RequestExitEditWorkspace(); return true;
             case fasticc::EscapeActionTarget::EditCropSelection:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
-                HandleCropEscape();
+                if (IsEditorCanvasTransformDraftMode()) ResetEditorCanvasTransformState();
+                else if (editorCanvasTransformDraft_ && cropDragMode_ == CropDragMode::None) ResetEditorCropDraft(false);
+                else HandleCropEscape();
                 return true;
             case fasticc::EscapeActionTarget::EditQuickCrop:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
-                CancelEditorCrop(); return true;
+                if (QuickResizeInspectorVisible()) CancelQuickResize();
+                else CancelEditorCrop();
+                return true;
             case fasticc::EscapeActionTarget::EditTool:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
                 {
@@ -43319,7 +43341,8 @@ void RefreshUiFeedbackTicker() {
             }
             case fasticc::EnterActionTarget::EditCropConfirm:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
-                ConfirmEditorCrop();
+                if (IsEditorCanvasTransformDraftMode()) ConfirmEditorCanvasTransform();
+                else ConfirmEditorCrop();
                 return true;
             case fasticc::EnterActionTarget::SplitConfirm:
                 ConfirmSplitExport();
@@ -43532,7 +43555,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) {
-            QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+            if (QuickResizeInspectorVisible()) ConfirmEditorCanvasTransform();
+            else QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
             return;
         }
         if (ShortcutMatchesWithControl(settings_.shortcutQuickCrop, key, control)) {
@@ -55259,6 +55283,13 @@ void RefreshUiFeedbackTicker() {
                 static_cast<float>(previewBrowseSourceSize_.cy)};
         }
         if (!currentImage_) return {};
+        if (editorCanvasLogicalView_) {
+            const UINT width = currentImage_->outputWidth ? currentImage_->outputWidth :
+                (currentImage_->sourceWidth ? currentImage_->sourceWidth : currentImage_->width);
+            const UINT height = currentImage_->outputHeight ? currentImage_->outputHeight :
+                (currentImage_->sourceHeight ? currentImage_->sourceHeight : currentImage_->height);
+            return {static_cast<float>(width), static_cast<float>(height)};
+        }
         return RasterViewDimensionsForImage(
             *currentImage_, displayedSourceIdentityPath_,
             IsOrdinaryJpegGeometryContext(displayedSourceIdentityPath_));
@@ -55286,23 +55317,23 @@ void RefreshUiFeedbackTicker() {
             pdfRuntime_.DocumentActive() && pdfRuntime_.SearchPanelActive() &&
                 !pdfRuntime_.PageSelectionActive()
                 ? PdfSearchPanelRect().bottom + UiF(8.0f) : 0.0f});
-        if (editWorkspaceRuntime_.Active() && !FullEditorVisible()) {
+        if (editWorkspaceRuntime_.Active() && !EditorInspectorSurfaceVisible()) {
             geometry.overlaySafeViewport = geometry.canvas;
             geometry.imageViewport = geometry.canvas;
         }
-        if (FullEditorVisible()) {
+        if (EditorInspectorSurfaceVisible()) {
             const auto safe = CurrentEditorShellLayout().safeCanvas;
             geometry.fitViewport = {safe.left, safe.top, safe.right, safe.bottom};
             geometry.imageViewport = geometry.fitViewport;
             geometry.overlaySafeViewport = geometry.fitViewport;
-            if (currentImage_ && currentImage_->width && currentImage_->height) {
+            if (currentImage_ && image.cx > 0.0f && image.cy > 0.0f) {
                 geometry.fitScale = std::max(0.0001f, std::min(
-                    std::max(1.0f, safe.right - safe.left) / currentImage_->width,
-                    std::max(1.0f, safe.bottom - safe.top) / currentImage_->height));
+                    std::max(1.0f, safe.right - safe.left) / image.cx,
+                    std::max(1.0f, safe.bottom - safe.top) / image.cy));
                 if (fitMode_) {
                     geometry.scale = geometry.fitScale;
-                    const float w = currentImage_->width * geometry.scale;
-                    const float h = currentImage_->height * geometry.scale;
+                    const float w = image.cx * geometry.scale;
+                    const float h = image.cy * geometry.scale;
                     const float x = (safe.left + safe.right) * 0.5f;
                     const float y = (safe.top + safe.bottom) * 0.5f;
                     geometry.destination = {x - w * 0.5f, y - h * 0.5f, x + w * 0.5f, y + h * 0.5f};
@@ -56279,6 +56310,11 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!bitmap_) return;
+        if (editorCanvasLogicalView_) {
+            HideToolbarForViewportTransform();
+            StartViewTransformAnimation(1.0f, false, 0.0f, 0.0f, 135.0f);
+            return;
+        }
         // 100% is defined in original pixels. Zero requests an unbounded source
         // decode instead of promoting a bounded proxy to the permanent source.
         if (currentImage_ && (currentImage_->displayProxy || currentImage_->fromRawPreview) &&
@@ -56321,12 +56357,12 @@ void RefreshUiFeedbackTicker() {
 
         if (fitMode_) {
             float actualSizeScale = 1.0f;
-            if (!CurrentHdrBrowse2D() && currentImage_->displayProxy && imageSize.cx > 0) {
+            if (!editorCanvasLogicalView_ && !CurrentHdrBrowse2D() && currentImage_->displayProxy && imageSize.cx > 0) {
                 const UINT sourceWidth = ResolveDisplayedOutputDimensions().first;
                 actualSizeScale = std::max(1.0f, static_cast<float>(sourceWidth) /
                     static_cast<float>(imageSize.cx));
             }
-            if (!CurrentHdrBrowse2D() && (currentImage_->fromRawPreview || currentImage_->displayProxy)) {
+            if (!editorCanvasLogicalView_ && !CurrentHdrBrowse2D() && (currentImage_->fromRawPreview || currentImage_->displayProxy)) {
                 if (currentImage_->fromRawPreview) {
                     imageLoad_.SetRawActualSizeUpgrade(CurrentSourcePath(), imageLoad_.CurrentGeneration());
                 } else {
@@ -58882,6 +58918,7 @@ void RefreshUiFeedbackTicker() {
     static bool ParseTransformInputDouble(HWND edit, double& outValue) {
         if (!edit || !IsWindow(edit)) return false;
         wchar_t raw[64]{};
+        if (GetWindowTextLengthW(edit) >= static_cast<int>(std::size(raw))) return false;
         GetWindowTextW(edit, raw, static_cast<int>(std::size(raw)));
         const wchar_t* p = raw;
         while (*p == L' ' || *p == L'\t') ++p;
@@ -58900,23 +58937,19 @@ void RefreshUiFeedbackTicker() {
             if (!currentImage_) return {0u, 0u};
             return SourceDimensionsForImage(*currentImage_);
         }
-        const auto baseImg = editWorkspaceRuntime_.OriginalPreview()
-            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
-        if (!baseImg) return {0u, 0u};
-        const auto src = SourceDimensionsForImage(*baseImg);
-        const auto base = fasticc::ResolveCropBaseDimensions(src.first, src.second, CurrentEditSessionState().crop);
-        return {std::max<UINT>(1u, base.width), std::max<UINT>(1u, base.height)};
+        const auto src = EditorTransformGroupSourceDimensions();
+        if (src.width == 0u || src.height == 0u) return {0u, 0u};
+        const auto base = fasticc::ResolveCropBaseDimensions(src.width, src.height, CurrentEditSessionState().crop);
+        return {base.width, base.height};
     }
 
     std::pair<UINT, UINT> EditExpandBaseDimensions() const noexcept {
         if (!editWorkspaceRuntime_.Active()) return EditTransformBaseDimensions();
-        const auto baseImg = editWorkspaceRuntime_.OriginalPreview()
-            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
-        if (!baseImg) return {0u, 0u};
-        const auto src = SourceDimensionsForImage(*baseImg);
+        const auto src = EditorTransformGroupSourceDimensions();
+        if (src.width == 0u || src.height == 0u) return {0u, 0u};
         const auto postResize = fasticc::ResolveCropResizeDimensions(
-            src.first, src.second, CurrentEditSessionState().crop);
-        return {std::max<UINT>(1u, postResize.width), std::max<UINT>(1u, postResize.height)};
+            src.width, src.height, CurrentEditSessionState().crop);
+        return {postResize.width, postResize.height};
     }
 
     bool CurrentTransformResizeNeedsFitChoice() const noexcept {
@@ -58940,11 +58973,16 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ArmTransformInstantApply(const wchar_t* label) {
+        if (!StageEditorCanvasTransform()) return;
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        if (editorCanvasTransformDraft_) FreezeCanvasTransformFit();
         editorTransformPendingApplyLabel_ = label;
         if (hwnd_ && IsWindow(hwnd_)) {
             editorTransformInstantApplyArmed_ =
                 SetTimer(hwnd_, kEditorTransformInstantApplyTimerId, kEditorTransformInstantApplyMs, nullptr) != 0;
         }
+        if (!editorTransformInstantApplyArmed_) PreviewEditorCanvasTransform(label, true);
     }
 
     void SyncTransformLayoutIfNeeded() {
@@ -59047,48 +59085,146 @@ void RefreshUiFeedbackTicker() {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    void ApplyEditorCanvasTransform(const wchar_t* checkpointLabel, bool preserveFocusedEdit = false) {
-        CancelTransformInstantApply();
-        if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return;
-        auto& session = editWorkspaceRuntime_.Session();
-        auto& crop = session.State().crop;
-        const auto previous = crop;
-        const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
+    std::optional<fasticc::CropTransformState> ProjectEditorResizeInput(UINT width, UINT height,
+        UINT dpi) const noexcept {
+        if (!editWorkspaceRuntime_.Active() || width < 2u || height < 2u ||
+            width > 32768u || height > 32768u || dpi < 1u || dpi > 2400u) return std::nullopt;
+        const UINT sourceDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+        return fasticc::ProjectCanvasResizeDraft(EditorTransformGroupSourceDimensions(),
+            CurrentEditSessionState().crop, width, height, editorTransformResizeFitMode_,
+            editorTransformResizeBgEnabled_, editorTransformResizeBgRgb_, dpi == sourceDpi ? 0u : dpi);
+    }
 
-        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
-            crop.expandLeftPx = std::min<UINT>(editorTransformExpandLeftPx_, 32768u);
-            crop.expandTopPx = std::min<UINT>(editorTransformExpandTopPx_, 32768u);
-            crop.expandRightPx = std::min<UINT>(editorTransformExpandRightPx_, 32768u);
-            crop.expandBottomPx = std::min<UINT>(editorTransformExpandBottomPx_, 32768u);
-            crop.expandBackgroundEnabled = editorTransformExpandBgEnabled_;
-            crop.expandBackgroundRgb = editorTransformExpandBgRgb_;
-            crop.expandEnabled = crop.expandLeftPx > 0u || crop.expandTopPx > 0u ||
-                crop.expandRightPx > 0u || crop.expandBottomPx > 0u || crop.expandBackgroundEnabled;
-        } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-            const UINT targetW = std::clamp<UINT>(
-                editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : resizeBaseW, 2u, 32768u);
-            const UINT targetH = std::clamp<UINT>(
-                editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : resizeBaseH, 2u, 32768u);
-            const bool differsFromBase = targetW != resizeBaseW || targetH != resizeBaseH;
-            crop.resizeEnabled = differsFromBase;
-            crop.resizeWidthPx = differsFromBase ? targetW : 0u;
-            crop.resizeHeightPx = differsFromBase ? targetH : 0u;
-            crop.resizeFitMode = editorTransformResizeFitMode_;
-            crop.resizeBackgroundEnabled = editorTransformResizeBgEnabled_;
-            crop.resizeBackgroundRgb = editorTransformResizeBgRgb_;
+    fasticc::CanvasExpandMargins CurrentTransformExpandMargins() const noexcept {
+        return {editorTransformExpandLeftPx_, editorTransformExpandTopPx_,
+            editorTransformExpandRightPx_, editorTransformExpandBottomPx_};
+    }
+
+    std::optional<fasticc::CropTransformState> ProjectEditorExpandInput(
+        const fasticc::CanvasExpandMargins& margins) const noexcept {
+        if (!editWorkspaceRuntime_.Active() || margins.left > 32768u || margins.right > 32768u ||
+            margins.top > 32768u || margins.bottom > 32768u) return std::nullopt;
+        return fasticc::ProjectCanvasExpandDraft(EditorTransformGroupSourceDimensions(),
+            CurrentEditSessionState().crop, margins.left, margins.top, margins.right, margins.bottom,
+            editorTransformExpandBgEnabled_, editorTransformExpandBgRgb_);
+    }
+
+    bool SetValidatedTransformResize(UINT width, UINT height, UINT dpi) {
+        if (!ProjectEditorResizeInput(width, height, dpi)) return false;
+        editorTransformResizeWidthPx_ = width;
+        editorTransformResizeHeightPx_ = height;
+        editorTransformDpi_ = dpi;
+        return true;
+    }
+
+    bool SetValidatedTransformResizeEdge(bool widthInput, UINT pixels) {
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        if (!baseW || !baseH) return false;
+        UINT width = widthInput ? pixels : editorTransformResizeWidthPx_;
+        UINT height = widthInput ? editorTransformResizeHeightPx_ : pixels;
+        if (editorTransformResizeLocked_) {
+            const double paired = widthInput
+                ? static_cast<double>(pixels) * baseH / baseW
+                : static_cast<double>(pixels) * baseW / baseH;
+            if (!fasticc::TryRoundCanvasInput(paired, 2u, 32768u, widthInput ? height : width)) return false;
         }
+        return SetValidatedTransformResize(width, height, EffectiveEditDpi());
+    }
 
-        const unsigned int defaultDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
-        crop.outputDpi = (editorTransformDpi_ >= 1u && editorTransformDpi_ <= 2400u && editorTransformDpi_ != defaultDpi)
-            ? editorTransformDpi_ : 0u;
+    bool SetValidatedTransformExpandMargins(const fasticc::CanvasExpandMargins& margins) {
+        if (!ProjectEditorExpandInput(margins)) return false;
+        editorTransformExpandLeftPx_ = margins.left;
+        editorTransformExpandTopPx_ = margins.top;
+        editorTransformExpandRightPx_ = margins.right;
+        editorTransformExpandBottomPx_ = margins.bottom;
+        return true;
+    }
 
-        if (!fasticc::CropStateEqual(previous, crop)) {
-            session.Checkpoint(checkpointLabel ? checkpointLabel : L"调整尺寸与画布");
-            dirty_ = session.HasUnsavedChanges();
-        }
-        editorTransformPreviewActive_ =
+    bool SetValidatedTransformExpandEdge(bool widthInput, UINT pixels) {
+        const auto [baseW, baseH] = EditExpandBaseDimensions();
+        auto margins = CurrentTransformExpandMargins();
+        const std::uint64_t currentTotal = widthInput
+            ? static_cast<std::uint64_t>(baseW) + margins.left + margins.right
+            : static_cast<std::uint64_t>(baseH) + margins.top + margins.bottom;
+        // Merely focusing and leaving the final-size field must not recenter
+        // an existing asymmetric canvas.
+        if (currentTotal == pixels) return ProjectEditorExpandInput(margins).has_value();
+        // Recenter only the changed axis; preserve asymmetric margins on the other axis.
+        const bool resolved = widthInput
+            ? fasticc::ResolveCenteredCanvasMargins(baseW, pixels, margins.left, margins.right)
+            : fasticc::ResolveCenteredCanvasMargins(baseH, pixels, margins.top, margins.bottom);
+        return resolved && SetValidatedTransformExpandMargins(margins);
+    }
+
+    bool SetValidatedTransformPadding(int edge, UINT pixels) {
+        auto margins = CurrentTransformExpandMargins();
+        if (edge == 0) margins.top = pixels;
+        else if (edge == 1) margins.bottom = pixels;
+        else if (edge == 2) margins.left = pixels;
+        else if (edge == 3) margins.right = pixels;
+        else return false;
+        return SetValidatedTransformExpandMargins(margins);
+    }
+
+    void RejectTransformInput(bool finalize) {
+        if (!finalize) return;
+        ShowToast(L"尺寸或分辨率超出有效范围，已保留上次有效参数", fasticc::UiToastKind::WarningOrError);
+        UpdateEditorTransformControlTexts();
+    }
+
+    std::optional<fasticc::CropTransformState> ProjectCurrentEditorCanvasTransform() const noexcept {
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins)
+            return ProjectEditorExpandInput(CurrentTransformExpandMargins());
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize)
+            return ProjectEditorResizeInput(editorTransformResizeWidthPx_, editorTransformResizeHeightPx_, EffectiveEditDpi());
+        return std::nullopt;
+    }
+
+    bool IsEditorCanvasTransformDraftMode() const noexcept {
+        return editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
             editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop;
-        RefreshEditSessionPreview();
+    }
+
+    // Controls are the existing input projection. The Session issues the only
+    // committable draft; no live reference to its state is retained here.
+    bool StageEditorCanvasTransform() {
+        if (!IsEditorCanvasTransformDraftMode() || !CurrentOperationGate().CanMutateImage().allowed) return false;
+        const auto proposal = ProjectCurrentEditorCanvasTransform();
+        if (!proposal) {
+            RejectTransformInput(true);
+            return false;
+        }
+        if (editorCanvasTransformDraft_ && !editWorkspaceRuntime_.Session().IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_)) {
+            DiscardEditorCanvasTransformDraft();
+            RefreshEditSessionPreview();
+            ShowToast(L"调整已过期，请重新输入", fasticc::UiToastKind::WarningOrError);
+            return false;
+        }
+        if (fasticc::CropStateEqual(*proposal, CurrentEditSessionState().crop)) {
+            editorCanvasTransformDraft_.reset();
+            return true;
+        }
+        if (!editorCanvasTransformDraft_) {
+            editorCanvasTransformDraft_ = editWorkspaceRuntime_.Session().BeginCanvasTransformDraft();
+            if (!editorCanvasTransformDraft_) {
+                ShowToast(L"当前编辑状态无法开始尺寸调整", fasticc::UiToastKind::WarningOrError);
+                return false;
+            }
+        }
+        editorCanvasTransformDraft_->crop = *proposal;
+        return true;
+    }
+
+    void DiscardEditorCanvasTransformDraft() {
+        preservePendingCropOverlayOnce_ = false;
+        CancelTransformInstantApply();
+        editorCanvasTransformDraft_.reset();
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        if (IsEditorCanvasTransformDraftMode()) SyncTransformDraftFromSession(true);
+    }
+
+    void RefreshCanvasTransformControls(bool preserveFocusedEdit = false) {
         preserveFocusedTransformEditDuringSync_ = preserveFocusedEdit;
         UpdateEditorControlTexts();
         preserveFocusedTransformEditDuringSync_ = false;
@@ -59098,74 +59234,88 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void ResetEditorCanvasTransformState(bool calledFromCardReset = false) {
+    void PreviewEditorCanvasTransform(const wchar_t*, bool preserveFocusedEdit = false) {
         CancelTransformInstantApply();
-        if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return;
-        auto& session = editWorkspaceRuntime_.Session();
-        auto& crop = session.State().crop;
-        const auto [baseW, baseH] = EditTransformBaseDimensions();
-        bool hadTransform = false;
-        const wchar_t* label = L"重置尺寸与画布";
+        if (!StageEditorCanvasTransform()) return;
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        if (editorCanvasTransformDraft_) FreezeCanvasTransformFit();
+        editorTransformPreviewActive_ = true;
+        RefreshEditSessionPreview();
+        RefreshCanvasTransformControls(preserveFocusedEdit);
+    }
 
-        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-            hadTransform = crop.HasResize() || (!crop.HasExpand() && crop.outputDpi != 0u);
-            editorTransformResizeWidthPx_ = std::max<UINT>(2u, baseW);
-            editorTransformResizeHeightPx_ = std::max<UINT>(2u, baseH);
-            editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
-            editorTransformResizeBgEnabled_ = editorTransformDefaultOpaqueWhite_;
-            editorTransformResizeBgRgb_ = 0xFFFFFFu;
-            editorTransformPreset_ = TransformPresetKind::Custom;
-            crop.resizeEnabled = false;
-            crop.resizeWidthPx = 0u;
-            crop.resizeHeightPx = 0u;
-            crop.resizeFitMode = fasticc::CanvasResizeFitMode::Contain;
-            crop.resizeBackgroundEnabled = false;
-            if (!crop.HasExpand()) {
-                editorTransformDpi_ = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
-                crop.outputDpi = 0u;
-            }
-            label = L"重置指定尺寸";
-        } else {
-            hadTransform = crop.HasExpand() || (!crop.HasResize() && crop.outputDpi != 0u);
-            editorTransformExpandLeftPx_ = 0u;
-            editorTransformExpandTopPx_ = 0u;
-            editorTransformExpandRightPx_ = 0u;
-            editorTransformExpandBottomPx_ = 0u;
-            editorTransformExpandBgEnabled_ = editorTransformDefaultOpaqueWhite_;
-            editorTransformExpandBgRgb_ = 0xFFFFFFu;
-            crop.expandEnabled = false;
-            crop.expandLeftPx = 0u;
-            crop.expandTopPx = 0u;
-            crop.expandRightPx = 0u;
-            crop.expandBottomPx = 0u;
-            crop.expandBackgroundEnabled = false;
-            if (!crop.HasResize()) {
-                editorTransformDpi_ = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
-                crop.outputDpi = 0u;
-            }
-            label = L"重置扩展边距";
-        }
-        if (hadTransform) {
-            session.Checkpoint(label);
-        }
-        UpdateEditorTransformControlTexts();
-        if (!calledFromCardReset) {
-            dirty_ = session.HasUnsavedChanges();
+    bool ConfirmEditorCanvasTransform() {
+        CancelTransformInstantApply();
+        if (!StageEditorCanvasTransform()) return false;
+        auto& session = editWorkspaceRuntime_.Session();
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        if (editorCanvasTransformDraft_) FreezeCanvasTransformFit();
+        if (editorCanvasTransformDraft_ && !session.CommitCanvasTransformDraft(*editorCanvasTransformDraft_,
+                editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins ? L"扩展画布" : L"缩放变换")) {
+            DiscardEditorCanvasTransformDraft();
             RefreshEditSessionPreview();
-            UpdateEditorControlTexts();
-            SyncTransformLayoutIfNeeded();
-            UpdateToolbarState();
-            UpdateTitle();
-            InvalidateImageViewport();
+            RefreshCanvasTransformControls();
+            ShowToast(L"调整已过期或无效，请重新输入", fasticc::UiToastKind::WarningOrError);
+            return false;
         }
+        editorCanvasTransformDraft_.reset();
+        dirty_ = session.HasUnsavedChanges();
+        editorTransformPreviewActive_ = true;
+        SyncTransformDraftFromSession(true);
+        RefreshEditSessionPreview();
+        RefreshCanvasTransformControls();
+        if (QuickResizeInspectorVisible()) {
+            if (!session.HasUnsavedChanges()) {
+                BeginEditWorkspaceExitAnimation();
+                return true;
+            }
+            return QueueQuickEditSaveAndExit(QuickEditAction::Resize);
+        }
+        return true;
+    }
+
+    void ResetEditorCanvasTransformState() {
+        // Reset only the current unconfirmed adjustment, never earlier history.
+        if (!IsEditorCanvasTransformDraftMode() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        DiscardEditorCanvasTransformDraft();
+        RefreshEditSessionPreview();
+        RefreshCanvasTransformControls();
+    }
+
+    // Convert coordinate units without changing the visible frame. A Fit
+    // transition is frozen at its effective scale and existing screen center.
+    void RebaseCanvasTransformView(bool logical, bool freezeFit) {
+        if (logical == editorCanvasLogicalView_ && (!freezeFit || !fitMode_)) return;
+        const auto before = DestinationRect();
+        const bool wasFit = fitMode_;
+        editorCanvasLogicalView_ = logical;
+        if (wasFit && !freezeFit) return;
+        const auto size = ViewportImageSize();
+        if (size.cx <= 0.0f || size.cy <= 0.0f || before.right <= before.left) return;
+        StopSmoothZoomTicker();
+        zoomAnimating_ = zoomEaseInOut_ = false;
+        fitMode_ = false;
+        actualZoom_ = zoomTarget_ = (before.right - before.left) / size.cx;
+        const RECT viewport = ActiveImageViewportRect();
+        panX_ = (before.left + before.right - viewport.left - viewport.right) * 0.5f;
+        panY_ = (before.top + before.bottom - viewport.top - viewport.bottom) * 0.5f;
+    }
+
+    void FreezeCanvasTransformFit() {
+        RebaseCanvasTransformView(true, true);
     }
 
     void SetEditorCropTransformSubMode(fasticc::CropTransformSubMode subMode) {
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
-        if (editorTransformSubMode_ == subMode) return;
-        CancelTransformInstantApply();
+        if (editorTransformSubMode_ == subMode || QuickResizeInspectorVisible()) return;
+        DiscardEditorCanvasTransformDraft();
+        RebaseCanvasTransformView(subMode != fasticc::CropTransformSubMode::Crop,
+            subMode != fasticc::CropTransformSubMode::Crop);
         ScopedEditorLayoutRedraw redraw(this, false, true);
         editorTransformSubMode_ = subMode;
+        SyncTransformDraftFromSession(true);
         editorTransformPreset_ = TransformPresetKind::Custom;
         editorTransformPreviewActive_ = (subMode != fasticc::CropTransformSubMode::Crop);
         UpdateEditorTransformControlTexts();
@@ -59186,7 +59336,7 @@ void RefreshUiFeedbackTicker() {
         ScopedEditorLayoutRedraw redraw(this, false, true);
         editorTransformResizeFitMode_ = fitMode;
         LayoutToolbarButtons();
-        ApplyEditorCanvasTransform(fitMode == fasticc::CanvasResizeFitMode::Contain
+        PreviewEditorCanvasTransform(fitMode == fasticc::CanvasResizeFitMode::Contain
             ? L"切换完整保留模式" : L"切换裁切铺满模式");
     }
 
@@ -59308,25 +59458,29 @@ void RefreshUiFeedbackTicker() {
         }
         const auto [baseW, baseH] = EditTransformBaseDimensions();
         const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
+        if (!SetValidatedTransformResize(presetW, presetH, presetDpi)) {
+            RejectTransformInput(true);
+            return;
+        }
         const double presetRatio = static_cast<double>(presetW) / static_cast<double>(presetH);
         if (std::fabs(presetRatio - baseRatio) / std::max(presetRatio, baseRatio) > 1.0e-3) {
             editorTransformResizeLocked_ = false;
         }
         editorTransformSubMode_ = fasticc::CropTransformSubMode::FixedSize;
-        editorTransformResizeWidthPx_ = presetW;
-        editorTransformResizeHeightPx_ = presetH;
-        editorTransformDpi_ = presetDpi;
         editorTransformPreset_ = preset;
         UpdateEditorTransformControlTexts();
-        ApplyEditorCanvasTransform(L"应用指定尺寸预设");
+        PreviewEditorCanvasTransform(L"应用指定尺寸预设");
     }
 
     void SwapTransformOrientation() {
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
-        std::swap(editorTransformResizeWidthPx_, editorTransformResizeHeightPx_);
+        if (!SetValidatedTransformResize(editorTransformResizeHeightPx_, editorTransformResizeWidthPx_, EffectiveEditDpi())) {
+            RejectTransformInput(true);
+            return;
+        }
         editorTransformPreset_ = TransformPresetKind::Custom;
         UpdateEditorTransformControlTexts();
-        ApplyEditorCanvasTransform(L"交换目标宽高");
+        PreviewEditorCanvasTransform(L"交换目标宽高");
     }
 
     void ToggleTransformResizeLock() {
@@ -59334,12 +59488,14 @@ void RefreshUiFeedbackTicker() {
         if (editorTransformResizeLocked_) {
             const auto [baseW, baseH] = EditTransformBaseDimensions();
             if (baseW > 0u && baseH > 0u && editorTransformResizeWidthPx_ >= 2u) {
-                const double ratio = static_cast<double>(baseW) / static_cast<double>(baseH);
-                editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
-                    std::lround(static_cast<double>(editorTransformResizeWidthPx_) / ratio), 2L, 32768L));
+                if (!SetValidatedTransformResizeEdge(true, editorTransformResizeWidthPx_)) {
+                    editorTransformResizeLocked_ = false;
+                    RejectTransformInput(true);
+                    return;
+                }
                 editorTransformPreset_ = TransformPresetKind::Custom;
                 UpdateEditorTransformControlTexts();
-                ApplyEditorCanvasTransform(L"锁定目标比例");
+                PreviewEditorCanvasTransform(L"锁定目标比例");
                 ShowToast(L"目标比例已锁定");
                 return;
             }
@@ -59352,42 +59508,39 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ReadTransformDpiInput(bool finalize) {
-        if (editorTransformUpdatingInputs_) return;
+        if (editorTransformUpdatingInputs_ || editorTransformSubMode_ != fasticc::CropTransformSubMode::FixedSize) return;
         double parsed = 0.0;
-        if (!ParseTransformInputDouble(transformDpiEdit_, parsed) || parsed < 1.0) {
-            if (finalize) UpdateEditorTransformControlTexts();
+        UINT newDpi = 0u;
+        if (!ParseTransformInputDouble(transformDpiEdit_, parsed) ||
+            !fasticc::TryRoundCanvasInput(parsed, 1u, 2400u, newDpi)) {
+            RejectTransformInput(finalize);
             return;
         }
-        const unsigned int oldDpi = EffectiveEditDpi();
-        const unsigned int newDpi = static_cast<unsigned int>(std::clamp<long>(std::lround(parsed), 1L, 2400L));
-        if (!finalize) {
-            if (editorTransformUnit_ == TransformSizeUnit::Pixels && newDpi != oldDpi) {
-                editorTransformDpi_ = newDpi;
-                editorTransformPreset_ = TransformPresetKind::Custom;
-                UpdateCropDimensionsDisplay();
-                RefreshTransformOutputHintInPlace();
-                ArmTransformInstantApply(L"修改分辨率 DPI");
+        const UINT oldDpi = EffectiveEditDpi();
+        if (!finalize && editorTransformUnit_ != TransformSizeUnit::Pixels) return;
+        if (newDpi == oldDpi && !editorTransformInstantApplyArmed_) return;
+        UINT width = editorTransformResizeWidthPx_;
+        UINT height = editorTransformResizeHeightPx_;
+        if (editorTransformUnit_ != TransformSizeUnit::Pixels && newDpi != oldDpi) {
+            const double factor = static_cast<double>(newDpi) / oldDpi;
+            if (!fasticc::TryRoundCanvasInput(width * factor, 2u, 32768u, width) ||
+                !fasticc::TryRoundCanvasInput(height * factor, 2u, 32768u, height)) {
+                RejectTransformInput(finalize);
+                return;
             }
+        }
+        if (!SetValidatedTransformResize(width, height, newDpi)) {
+            RejectTransformInput(finalize);
             return;
         }
-        if (newDpi != oldDpi || editorTransformInstantApplyArmed_) {
-            if (editorTransformUnit_ != TransformSizeUnit::Pixels && newDpi != oldDpi) {
-                const double factor = static_cast<double>(newDpi) / static_cast<double>(oldDpi);
-                if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
-                    editorTransformExpandLeftPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandLeftPx_ * factor), 0L, 32768L));
-                    editorTransformExpandTopPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandTopPx_ * factor), 0L, 32768L));
-                    editorTransformExpandRightPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandRightPx_ * factor), 0L, 32768L));
-                    editorTransformExpandBottomPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandBottomPx_ * factor), 0L, 32768L));
-                } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformResizeWidthPx_ * factor), 2L, 32768L));
-                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformResizeHeightPx_ * factor), 2L, 32768L));
-                }
-            }
-            editorTransformDpi_ = newDpi;
-            editorTransformPreset_ = TransformPresetKind::Custom;
-            UpdateCropDimensionsDisplay();
+        editorTransformPreset_ = TransformPresetKind::Custom;
+        UpdateCropDimensionsDisplay();
+        if (finalize) {
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"修改分辨率 DPI");
+            PreviewEditorCanvasTransform(L"修改分辨率 DPI");
+        } else {
+            RefreshTransformOutputHintInPlace();
+            ArmTransformInstantApply(L"修改分辨率 DPI");
         }
     }
 
@@ -59395,27 +59548,12 @@ void RefreshUiFeedbackTicker() {
         if (editorTransformUpdatingInputs_) return;
         const HWND edit = widthInput ? transformResizeWidthEdit_ : transformResizeHeightEdit_;
         double parsed = 0.0;
-        if (!ParseTransformInputDouble(edit, parsed) || parsed <= 0.0) {
-            if (finalize) UpdateEditorTransformControlTexts();
+        UINT pixels = 0u;
+        if (!ParseTransformInputDouble(edit, parsed) ||
+            !fasticc::TryRoundCanvasInput(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi()),
+                2u, 32768u, pixels) || !SetValidatedTransformResizeEdge(widthInput, pixels)) {
+            RejectTransformInput(finalize);
             return;
-        }
-        const UINT px = static_cast<UINT>(std::clamp<long>(
-            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 2L, 32768L));
-        const auto [baseW, baseH] = EditTransformBaseDimensions();
-        const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
-
-        if (widthInput) {
-            editorTransformResizeWidthPx_ = px;
-            if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
-                    std::lround(static_cast<double>(px) / baseRatio), 2L, 32768L));
-            }
-        } else {
-            editorTransformResizeHeightPx_ = px;
-            if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
-                    std::lround(static_cast<double>(px) * baseRatio), 2L, 32768L));
-            }
         }
         editorTransformPreset_ = TransformPresetKind::Custom;
         editorTransformUpdatingInputs_ = true;
@@ -59425,7 +59563,7 @@ void RefreshUiFeedbackTicker() {
         editorTransformUpdatingInputs_ = false;
         if (finalize) {
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"调整指定尺寸");
+            PreviewEditorCanvasTransform(L"调整指定尺寸");
         } else {
             SyncTransformLayoutIfNeeded();
             RefreshTransformOutputHintInPlace();
@@ -59437,28 +59575,12 @@ void RefreshUiFeedbackTicker() {
         if (editorTransformUpdatingInputs_) return;
         const HWND edit = widthInput ? transformExpandWidthEdit_ : transformExpandHeightEdit_;
         double parsed = 0.0;
-        if (!ParseTransformInputDouble(edit, parsed) || parsed <= 0.0) {
-            if (finalize) UpdateEditorTransformControlTexts();
+        UINT pixels = 0u;
+        if (!ParseTransformInputDouble(edit, parsed) ||
+            !fasticc::TryRoundCanvasInput(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi()),
+                1u, 65536u, pixels) || !SetValidatedTransformExpandEdge(widthInput, pixels)) {
+            RejectTransformInput(finalize);
             return;
-        }
-        const UINT totalPx = static_cast<UINT>(std::clamp<long>(
-            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 1L, 65536L));
-        const auto [baseW, baseH] = EditExpandBaseDimensions();
-        const UINT baseEdge = widthInput ? baseW : baseH;
-        if (totalPx < baseEdge) {
-            if (finalize) {
-                ShowToast(L"扩展后的画布总尺寸不能小于当前画面", fasticc::UiToastKind::WarningOrError);
-                UpdateEditorTransformControlTexts();
-            }
-            return;
-        }
-        const UINT extra = totalPx - baseEdge;
-        if (widthInput) {
-            editorTransformExpandLeftPx_ = extra / 2u;
-            editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
-        } else {
-            editorTransformExpandTopPx_ = extra / 2u;
-            editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
         }
         editorTransformUpdatingInputs_ = true;
         const unsigned int dpi = EffectiveEditDpi();
@@ -59472,7 +59594,7 @@ void RefreshUiFeedbackTicker() {
         editorTransformUpdatingInputs_ = false;
         if (finalize) {
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"扩展边距");
+            PreviewEditorCanvasTransform(L"扩展边距");
         } else {
             RefreshTransformOutputHintInPlace();
             ArmTransformInstantApply(L"扩展边距");
@@ -59482,18 +59604,19 @@ void RefreshUiFeedbackTicker() {
     void ReadTransformExpandPaddingInput(int edge, bool finalize) {
         if (editorTransformUpdatingInputs_) return;
         HWND edit = nullptr;
-        UINT* target = nullptr;
-        if (edge == 0) { edit = transformExpandTopEdit_; target = &editorTransformExpandTopPx_; }
-        else if (edge == 1) { edit = transformExpandBottomEdit_; target = &editorTransformExpandBottomPx_; }
-        else if (edge == 2) { edit = transformExpandLeftEdit_; target = &editorTransformExpandLeftPx_; }
-        else { edit = transformExpandRightEdit_; target = &editorTransformExpandRightPx_; }
+        if (edge == 0) edit = transformExpandTopEdit_;
+        else if (edge == 1) edit = transformExpandBottomEdit_;
+        else if (edge == 2) edit = transformExpandLeftEdit_;
+        else if (edge == 3) edit = transformExpandRightEdit_;
+        else return;
         double parsed = 0.0;
-        if (!ParseTransformInputDouble(edit, parsed) || parsed < 0.0) {
-            if (finalize) UpdateEditorTransformControlTexts();
+        UINT pixels = 0u;
+        if (!ParseTransformInputDouble(edit, parsed) ||
+            !fasticc::TryRoundCanvasInput(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi()),
+                0u, 32768u, pixels) || !SetValidatedTransformPadding(edge, pixels)) {
+            RejectTransformInput(finalize);
             return;
         }
-        *target = static_cast<UINT>(std::clamp<long>(
-            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 0L, 32768L));
         editorTransformUpdatingInputs_ = true;
         const auto [baseW, baseH] = EditExpandBaseDimensions();
         const unsigned int dpi = EffectiveEditDpi();
@@ -59507,7 +59630,7 @@ void RefreshUiFeedbackTicker() {
         editorTransformUpdatingInputs_ = false;
         if (finalize) {
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"扩展边距");
+            PreviewEditorCanvasTransform(L"扩展边距");
         } else {
             RefreshTransformOutputHintInPlace();
             ArmTransformInstantApply(L"扩展边距");
@@ -59527,72 +59650,65 @@ void RefreshUiFeedbackTicker() {
             TransformUnitToPixels(unitStep * mult, editorTransformUnit_, dpi))) * sign;
 
         if (cid == kEditTransformDpi) {
-            const long nextDpi = std::clamp<long>(static_cast<long>(EffectiveEditDpi()) + sign * 10L * mult, 1L, 2400L);
-            if (static_cast<unsigned int>(nextDpi) != EffectiveEditDpi()) {
-                editorTransformDpi_ = static_cast<unsigned int>(nextDpi);
-                UpdateCropDimensionsDisplay();
-                UpdateEditorTransformControlTexts();
-                ApplyEditorCanvasTransform(L"修改分辨率 DPI");
+            if (editorTransformSubMode_ != fasticc::CropTransformSubMode::FixedSize) return true;
+            UINT nextDpi = 0u;
+            if (!fasticc::TryRoundCanvasInput(static_cast<double>(EffectiveEditDpi()) + sign * 10.0 * mult,
+                1u, 2400u, nextDpi) ||
+                !SetValidatedTransformResize(editorTransformResizeWidthPx_, editorTransformResizeHeightPx_, nextDpi)) {
+                RejectTransformInput(true);
+                return true;
             }
+            UpdateCropDimensionsDisplay();
+            UpdateEditorTransformControlTexts();
+            PreviewEditorCanvasTransform(L"修改分辨率 DPI");
             return true;
         }
         if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
             const bool widthInput = cid == kEditTransformResizeWidth;
-            const auto [baseW, baseH] = EditTransformBaseDimensions();
-            const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
-            if (widthInput) {
-                const UINT nextW = static_cast<UINT>(std::clamp<long>(
-                    static_cast<long>(editorTransformResizeWidthPx_) + stepPx, 2L, 32768L));
-                editorTransformResizeWidthPx_ = nextW;
-                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
-                        std::lround(static_cast<double>(nextW) / baseRatio), 2L, 32768L));
-                }
-            } else {
-                const UINT nextH = static_cast<UINT>(std::clamp<long>(
-                    static_cast<long>(editorTransformResizeHeightPx_) + stepPx, 2L, 32768L));
-                editorTransformResizeHeightPx_ = nextH;
-                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
-                        std::lround(static_cast<double>(nextH) * baseRatio), 2L, 32768L));
-                }
+            const UINT current = widthInput ? editorTransformResizeWidthPx_ : editorTransformResizeHeightPx_;
+            UINT pixels = 0u;
+            if (!fasticc::TryRoundCanvasInput(static_cast<double>(current) + stepPx, 2u, 32768u, pixels) ||
+                !SetValidatedTransformResizeEdge(widthInput, pixels)) {
+                RejectTransformInput(true);
+                return true;
             }
             editorTransformPreset_ = TransformPresetKind::Custom;
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"调整指定尺寸");
+            PreviewEditorCanvasTransform(L"调整指定尺寸");
             return true;
         }
         if (cid == kEditTransformExpandWidth || cid == kEditTransformExpandHeight) {
             const bool widthInput = cid == kEditTransformExpandWidth;
             const auto [baseW, baseH] = EditExpandBaseDimensions();
-            const UINT curTotal = widthInput
-                ? (baseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_)
-                : (baseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_);
-            const UINT baseEdge = widthInput ? baseW : baseH;
-            const UINT nextTotal = static_cast<UINT>(std::clamp<long>(
-                static_cast<long>(curTotal) + stepPx, static_cast<long>(baseEdge), 65536L));
-            const UINT extra = nextTotal - baseEdge;
-            if (widthInput) {
-                editorTransformExpandLeftPx_ = extra / 2u;
-                editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
-            } else {
-                editorTransformExpandTopPx_ = extra / 2u;
-                editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
+            const auto margins = CurrentTransformExpandMargins();
+            const double current = widthInput
+                ? static_cast<double>(baseW) + margins.left + margins.right
+                : static_cast<double>(baseH) + margins.top + margins.bottom;
+            UINT pixels = 0u;
+            if (!fasticc::TryRoundCanvasInput(current + stepPx, 1u, 65536u, pixels) ||
+                !SetValidatedTransformExpandEdge(widthInput, pixels)) {
+                RejectTransformInput(true);
+                return true;
             }
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"扩展边距");
+            PreviewEditorCanvasTransform(L"扩展边距");
             return true;
         }
-        UINT* edgeTarget = nullptr;
-        if (cid == kEditTransformExpandTop) edgeTarget = &editorTransformExpandTopPx_;
-        else if (cid == kEditTransformExpandBottom) edgeTarget = &editorTransformExpandBottomPx_;
-        else if (cid == kEditTransformExpandLeft) edgeTarget = &editorTransformExpandLeftPx_;
-        else if (cid == kEditTransformExpandRight) edgeTarget = &editorTransformExpandRightPx_;
-        if (edgeTarget) {
-            *edgeTarget = static_cast<UINT>(std::clamp<long>(
-                static_cast<long>(*edgeTarget) + stepPx, 0L, 32768L));
+        int edge = -1;
+        UINT current = 0u;
+        if (cid == kEditTransformExpandTop) { edge = 0; current = editorTransformExpandTopPx_; }
+        else if (cid == kEditTransformExpandBottom) { edge = 1; current = editorTransformExpandBottomPx_; }
+        else if (cid == kEditTransformExpandLeft) { edge = 2; current = editorTransformExpandLeftPx_; }
+        else if (cid == kEditTransformExpandRight) { edge = 3; current = editorTransformExpandRightPx_; }
+        if (edge >= 0) {
+            UINT pixels = 0u;
+            if (!fasticc::TryRoundCanvasInput(static_cast<double>(current) + stepPx, 0u, 32768u, pixels) ||
+                !SetValidatedTransformPadding(edge, pixels)) {
+                RejectTransformInput(true);
+                return true;
+            }
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"扩展边距");
+            PreviewEditorCanvasTransform(L"扩展边距");
             return true;
         }
         return false;
@@ -59733,39 +59849,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void PreviewEditorCanvasTransformLive() {
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
-        auto& crop = editWorkspaceRuntime_.Session().State().crop;
-        const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
-        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
-            crop.expandLeftPx = std::min<UINT>(editorTransformExpandLeftPx_, 32768u);
-            crop.expandTopPx = std::min<UINT>(editorTransformExpandTopPx_, 32768u);
-            crop.expandRightPx = std::min<UINT>(editorTransformExpandRightPx_, 32768u);
-            crop.expandBottomPx = std::min<UINT>(editorTransformExpandBottomPx_, 32768u);
-            crop.expandBackgroundEnabled = editorTransformExpandBgEnabled_;
-            crop.expandBackgroundRgb = editorTransformExpandBgRgb_;
-            crop.expandEnabled = crop.expandLeftPx > 0u || crop.expandTopPx > 0u ||
-                crop.expandRightPx > 0u || crop.expandBottomPx > 0u || crop.expandBackgroundEnabled;
-        } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-            const UINT targetW = std::clamp<UINT>(
-                editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : resizeBaseW, 2u, 32768u);
-            const UINT targetH = std::clamp<UINT>(
-                editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : resizeBaseH, 2u, 32768u);
-            const bool differsFromBase = targetW != resizeBaseW || targetH != resizeBaseH;
-            crop.resizeEnabled = differsFromBase;
-            crop.resizeWidthPx = differsFromBase ? targetW : 0u;
-            crop.resizeHeightPx = differsFromBase ? targetH : 0u;
-            crop.resizeFitMode = editorTransformResizeFitMode_;
-            crop.resizeBackgroundEnabled = editorTransformResizeBgEnabled_;
-            crop.resizeBackgroundRgb = editorTransformResizeBgRgb_;
-        }
-        const unsigned int defaultDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
-        crop.outputDpi = (editorTransformDpi_ >= 1u && editorTransformDpi_ <= 2400u && editorTransformDpi_ != defaultDpi)
-            ? editorTransformDpi_ : 0u;
-        editorTransformPreviewActive_ =
-            editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop;
-        RefreshEditSessionPreview();
-        RefreshTransformOutputHintInPlace();
-        InvalidateImageViewport();
+        PreviewEditorCanvasTransform(nullptr, true);
     }
 
     void BeginTransformEditScrub(UINT cid) {
@@ -59782,7 +59866,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!editWorkspaceRuntime_.Active()) return;
-        editorTransformScrubStartCrop_ = CurrentEditSessionState().crop;
         editorTransformScrubStartDpi_ = editorTransformDpi_;
         editorTransformScrubStartResizeW_ = editorTransformResizeWidthPx_;
         editorTransformScrubStartResizeH_ = editorTransformResizeHeightPx_;
@@ -59800,69 +59883,37 @@ void RefreshUiFeedbackTicker() {
             const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
                 editActiveTool_ == fasticc::EditTool::CropTransform;
             const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
-            const long maxPx = static_cast<long>(std::max<UINT>(2u, widthInput ? currentImage_->width : currentImage_->height));
-            const long targetPx = std::clamp<long>(
-                std::lround(TransformUnitToPixels(value, unit, EffectiveEditDpi())), 2L, maxPx);
-            ApplyCropDimensionInput(widthInput, targetPx, true);
+            const UINT maxPx = std::max<UINT>(2u, widthInput ? currentImage_->width : currentImage_->height);
+            UINT pixels = 0u;
+            if (!fasticc::TryRoundCanvasInput(TransformUnitToPixels(value, unit, EffectiveEditDpi()),
+                2u, maxPx, pixels)) return;
+            ApplyCropDimensionInput(widthInput, static_cast<long>(pixels), true);
             if (edit) RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
             return;
         }
-        const unsigned int dpi = EffectiveEditDpi();
+        const UINT dpi = EffectiveEditDpi();
+        UINT pixels = 0u;
         if (cid == kEditTransformDpi) {
-            editorTransformDpi_ = static_cast<unsigned int>(std::clamp<long>(std::lround(value), 1L, 2400L));
+            if (editorTransformSubMode_ != fasticc::CropTransformSubMode::FixedSize ||
+                !fasticc::TryRoundCanvasInput(value, 1u, 2400u, pixels) ||
+                !SetValidatedTransformResize(editorTransformResizeWidthPx_, editorTransformResizeHeightPx_, pixels)) return;
             editorTransformPreset_ = TransformPresetKind::Custom;
             UpdateCropDimensionsDisplay();
-            UpdateEditorTransformControlTexts();
-            PreviewEditorCanvasTransformLive();
         } else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
-            const bool widthInput = cid == kEditTransformResizeWidth;
-            const UINT px = static_cast<UINT>(std::clamp<long>(
-                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)), 2L, 32768L));
-            const auto [baseW, baseH] = EditTransformBaseDimensions();
-            const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
-            if (widthInput) {
-                editorTransformResizeWidthPx_ = px;
-                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
-                        std::lround(static_cast<double>(px) / baseRatio), 2L, 32768L));
-                }
-            } else {
-                editorTransformResizeHeightPx_ = px;
-                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
-                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
-                        std::lround(static_cast<double>(px) * baseRatio), 2L, 32768L));
-                }
-            }
+            if (!fasticc::TryRoundCanvasInput(TransformUnitToPixels(value, editorTransformUnit_, dpi),
+                2u, 32768u, pixels) || !SetValidatedTransformResizeEdge(cid == kEditTransformResizeWidth, pixels)) return;
             editorTransformPreset_ = TransformPresetKind::Custom;
-            UpdateEditorTransformControlTexts();
-            PreviewEditorCanvasTransformLive();
         } else if (cid == kEditTransformExpandWidth || cid == kEditTransformExpandHeight) {
-            const bool widthInput = cid == kEditTransformExpandWidth;
-            const auto [baseW, baseH] = EditExpandBaseDimensions();
-            const UINT baseEdge = widthInput ? baseW : baseH;
-            const UINT totalPx = static_cast<UINT>(std::clamp<long>(
-                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)),
-                static_cast<long>(baseEdge), 65536L));
-            const UINT extra = totalPx - baseEdge;
-            if (widthInput) {
-                editorTransformExpandLeftPx_ = extra / 2u;
-                editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
-            } else {
-                editorTransformExpandTopPx_ = extra / 2u;
-                editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
-            }
-            UpdateEditorTransformControlTexts();
-            PreviewEditorCanvasTransformLive();
+            if (!fasticc::TryRoundCanvasInput(TransformUnitToPixels(value, editorTransformUnit_, dpi),
+                1u, 65536u, pixels) || !SetValidatedTransformExpandEdge(cid == kEditTransformExpandWidth, pixels)) return;
         } else {
-            const UINT px = static_cast<UINT>(std::clamp<long>(
-                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)), 0L, 32768L));
-            if (cid == kEditTransformExpandTop) editorTransformExpandTopPx_ = px;
-            else if (cid == kEditTransformExpandBottom) editorTransformExpandBottomPx_ = px;
-            else if (cid == kEditTransformExpandLeft) editorTransformExpandLeftPx_ = px;
-            else if (cid == kEditTransformExpandRight) editorTransformExpandRightPx_ = px;
-            UpdateEditorTransformControlTexts();
-            PreviewEditorCanvasTransformLive();
+            const int edge = cid == kEditTransformExpandTop ? 0 : cid == kEditTransformExpandBottom ? 1 :
+                cid == kEditTransformExpandLeft ? 2 : cid == kEditTransformExpandRight ? 3 : -1;
+            if (!fasticc::TryRoundCanvasInput(TransformUnitToPixels(value, editorTransformUnit_, dpi),
+                0u, 32768u, pixels) || !SetValidatedTransformPadding(edge, pixels)) return;
         }
+        UpdateEditorTransformControlTexts();
+        PreviewEditorCanvasTransformLive();
         if (edit) RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
     }
 
@@ -59878,7 +59929,6 @@ void RefreshUiFeedbackTicker() {
         }
         if (!editWorkspaceRuntime_.Active() || !changed) return;
         if (!commit) {
-            editWorkspaceRuntime_.Session().State().crop = editorTransformScrubStartCrop_;
             editorTransformDpi_ = editorTransformScrubStartDpi_;
             editorTransformResizeWidthPx_ = editorTransformScrubStartResizeW_;
             editorTransformResizeHeightPx_ = editorTransformScrubStartResizeH_;
@@ -59889,17 +59939,14 @@ void RefreshUiFeedbackTicker() {
             editorTransformPreset_ = editorTransformScrubStartPreset_;
             UpdateCropDimensionsDisplay();
             UpdateEditorTransformControlTexts();
-            RefreshEditSessionPreview();
-            RefreshTransformOutputHintInPlace();
-            InvalidateImageViewport();
+            PreviewEditorCanvasTransform(nullptr, true);
             return;
         }
-        editWorkspaceRuntime_.Session().State().crop = editorTransformScrubStartCrop_;
         const wchar_t* label = L"调整尺寸与画布";
         if (cid == kEditTransformDpi) label = L"修改分辨率 DPI";
         else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) label = L"调整指定尺寸";
         else label = L"扩展边距";
-        ApplyEditorCanvasTransform(label);
+        PreviewEditorCanvasTransform(label);
     }
 
     void ResetTransformEditControl(UINT cid) {
@@ -59924,7 +59971,7 @@ void RefreshUiFeedbackTicker() {
             editorTransformPreset_ = TransformPresetKind::Custom;
             UpdateCropDimensionsDisplay();
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"重置分辨率 DPI");
+            PreviewEditorCanvasTransform(L"重置分辨率 DPI");
         } else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
             const auto [baseW, baseH] = EditTransformBaseDimensions();
             const bool widthInput = cid == kEditTransformResizeWidth;
@@ -59932,24 +59979,24 @@ void RefreshUiFeedbackTicker() {
             if (!widthInput || editorTransformResizeLocked_) editorTransformResizeHeightPx_ = std::max<UINT>(2u, baseH);
             editorTransformPreset_ = TransformPresetKind::Custom;
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"重置目标尺寸");
+            PreviewEditorCanvasTransform(L"重置目标尺寸");
         } else if (cid == kEditTransformExpandWidth) {
             editorTransformExpandLeftPx_ = 0u;
             editorTransformExpandRightPx_ = 0u;
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"重置扩展边距");
+            PreviewEditorCanvasTransform(L"重置扩展边距");
         } else if (cid == kEditTransformExpandHeight) {
             editorTransformExpandTopPx_ = 0u;
             editorTransformExpandBottomPx_ = 0u;
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"重置扩展边距");
+            PreviewEditorCanvasTransform(L"重置扩展边距");
         } else {
             if (cid == kEditTransformExpandTop) editorTransformExpandTopPx_ = 0u;
             else if (cid == kEditTransformExpandBottom) editorTransformExpandBottomPx_ = 0u;
             else if (cid == kEditTransformExpandLeft) editorTransformExpandLeftPx_ = 0u;
             else if (cid == kEditTransformExpandRight) editorTransformExpandRightPx_ = 0u;
             UpdateEditorTransformControlTexts();
-            ApplyEditorCanvasTransform(L"重置扩展边距");
+            PreviewEditorCanvasTransform(L"重置扩展边距");
         }
     }
 
@@ -59982,7 +60029,7 @@ void RefreshUiFeedbackTicker() {
             editorTransformExpandBgEnabled_ = enabled;
             if (enabled) editorTransformExpandBgRgb_ = rgb;
         }
-        ApplyEditorCanvasTransform(checkpointLabel);
+        PreviewEditorCanvasTransform(checkpointLabel);
     }
 
     void OpenTransformExpandBgColorPicker() {
@@ -60165,8 +60212,10 @@ void RefreshUiFeedbackTicker() {
             if (finalize) UpdateCropDimensionsDisplay();
             return;
         }
-        long targetDimension = std::lround(TransformUnitToPixels(parsed, unit, EffectiveEditDpi()));
-        if (targetDimension <= 0) {
+        UINT pixels = 0u;
+        const UINT inputMaximum = std::max<UINT>(2u, widthInput ? currentImage_->width : currentImage_->height);
+        if (!fasticc::TryRoundCanvasInput(TransformUnitToPixels(parsed, unit, EffectiveEditDpi()),
+            2u, inputMaximum, pixels)) {
             if (finalize) UpdateCropDimensionsDisplay();
             return;
         }
@@ -60177,7 +60226,7 @@ void RefreshUiFeedbackTicker() {
             RestoreEditorCropOverlayFromState();
         }
         const long maximum = static_cast<long>(widthInput ? currentImage_->width : currentImage_->height);
-        targetDimension = std::clamp<long>(targetDimension, 2, std::max(2L, maximum));
+        const long targetDimension = std::clamp<long>(static_cast<long>(pixels), 2, std::max(2L, maximum));
         ApplyCropDimensionInput(widthInput, targetDimension, finalize);
     }
 
@@ -60456,6 +60505,20 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    // Resize handles may be visually separated into padding or outside the
+    // source. Only a hit/captured resize uses the unconstrained inverse.
+    bool EditorResizePointerToOriginal(int x, int y, fasticc::RedactPoint& point) const {
+        const auto d = DestinationRect();
+        if (!(d.right > d.left && d.bottom > d.top)) return false;
+        const auto q = EditorAnnotationProjection().UnprojectResizePointer(
+            (static_cast<double>(x) - d.left) / (d.right - d.left),
+            (static_cast<double>(y) - d.top) / (d.bottom - d.top));
+        if (!q || std::fabs(q->x) > (std::numeric_limits<float>::max)() ||
+            std::fabs(q->y) > (std::numeric_limits<float>::max)()) return false;
+        point = {static_cast<float>(q->x), static_cast<float>(q->y)};
+        return true;
+    }
+
     const fasticc::AnnotationObject* EditorAnnotationById(std::uint64_t id) const {
         if (id == 0u) return nullptr;
         for (const auto& object : CurrentEditSessionState().annotation.objects) {
@@ -60575,9 +60638,10 @@ void RefreshUiFeedbackTicker() {
 
     bool BeginEditorAnnotationMove(int x, int y) {
         if (!editorAnnotationMoveMode_ || !CanEditAnnotationObjects()) return false;
-        editorAnnotationResizeHandle_ = EditorAnnotationResizeHit(x, y);
+        const auto handle = EditorAnnotationResizeHit(x, y);
         fasticc::RedactPoint point{};
-        if (!EditorScreenPointToOriginal(x, y, point)) return true;
+        if (!(handle ? EditorResizePointerToOriginal(x, y, point) : EditorScreenPointToOriginal(x, y, point))) return true;
+        editorAnnotationResizeHandle_ = handle;
         if (editorAnnotationResizeHandle_ == 0u)
             editorAnnotationSelectedId_ = HitTestEditorAnnotation(point);
         editorAnnotationMoveStartPoints_.clear();
@@ -60603,7 +60667,8 @@ void RefreshUiFeedbackTicker() {
         if (!editorAnnotationMoveActive_) return;
         if (!CanEditAnnotationObjects()) { CancelEditorAnnotationMove(); return; }
         fasticc::RedactPoint point{};
-        if (!EditorScreenPointToOriginal(x, y, point)) return;
+        if (!(editorAnnotationResizeHandle_ ? EditorResizePointerToOriginal(x, y, point) :
+            EditorScreenPointToOriginal(x, y, point))) return;
         const auto* object = EditorAnnotationById(editorAnnotationSelectedId_);
         if (!object || object->points.size() != editorAnnotationMoveStartPoints_.size()) return;
         const float du = point.u - editorAnnotationMoveStartPoint_.u;
@@ -61159,9 +61224,14 @@ void RefreshUiFeedbackTicker() {
         }
         if (cacheable && bitmap_) imageCache_.SetCurrentCachePath(LogicalCacheKey(gpuKey));
         if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-            if (preservePendingCropOverlayOnce_ && currentImage_ &&
-                prevPreviewW == currentImage_->width && prevPreviewH == currentImage_->height) {
+            if (preservePendingCropOverlayOnce_ && currentImage_ && prevPreviewW && prevPreviewH) {
                 preservePendingCropOverlayOnce_ = false;
+                if (cropHasSelection_ && (prevPreviewW != currentImage_->width || prevPreviewH != currentImage_->height)) {
+                    const float sx = static_cast<float>(currentImage_->width) / prevPreviewW;
+                    const float sy = static_cast<float>(currentImage_->height) / prevPreviewH;
+                    cropRectImage_ = D2D1::RectF(cropRectImage_.left * sx, cropRectImage_.top * sy,
+                        cropRectImage_.right * sx, cropRectImage_.bottom * sy);
+                }
                 UpdateCropDimensionsDisplay();
             } else {
                 preservePendingCropOverlayOnce_ = false;
@@ -61273,8 +61343,8 @@ void RefreshUiFeedbackTicker() {
         }
         const bool successfulExecution = !interactive && !result->execution.restoreDegraded &&
             result->execution.restoreStatus == fasticc::RestoreSdkRunStatus::Success;
-        const bool cacheable = successfulExecution && result->chromaInputEdge == 0u;
-        if (successfulExecution && result->execution.restoreArtifactEligible) {
+        const bool cacheable = successfulExecution && !result->canvasDraftPreview && result->chromaInputEdge == 0u;
+        if (successfulExecution && !result->canvasDraftPreview && result->execution.restoreArtifactEligible) {
             const auto ref = restoreArtifactCache_.Store(result->artifactKey,
                 result->execution.restoreLuminance, result->execution.restoreColor);
             if (ref.Valid()) editWorkspaceRuntime_.Session().AttachRestoreRuntimeMetadata(
@@ -61348,11 +61418,12 @@ void RefreshUiFeedbackTicker() {
     bool StartRestorePreview(const fasticc::EditSessionState& snapshot,
         fasticc::EditSessionRenderOptions options,
         const fasticc::RenderedPreviewCacheKey& previewKey, const std::wstring& gpuKey,
-        bool prepareMaskInput = false) {
+        bool prepareMaskInput = false, bool canvasDraftPreview = false) {
         auto result = std::make_unique<RestorePreviewAsyncResult>();
+        result->canvasDraftPreview = canvasDraftPreview;
         result->queuedAt = GetTickCount64();
         result->queuedQpc = fasticc::QueryPerformanceTicks();
-        result->interactionEpoch = editWorkspaceRuntime_.CurrentPreviewInteraction();
+        result->interactionEpoch = canvasDraftPreview ? 0u : editWorkspaceRuntime_.CurrentPreviewInteraction();
         result->prepareMaskInput = prepareMaskInput;
         if (IsChromaMode() && chromaSessionUsesDocument_ && !chromaWorkingImage_)
             result->chromaInputEdge = std::max<UINT>(1u, CurrentInteractiveProxyEdge());
@@ -61368,7 +61439,7 @@ void RefreshUiFeedbackTicker() {
         result->gpuKey = gpuKey;
         result->artifactKey = CurrentRestoreArtifactKey();
         const auto original = editWorkspaceRuntime_.OriginalPreview();
-        const auto interactionInput = PrepareEditorInteractionInput(snapshot);
+        const auto interactionInput = canvasDraftPreview ? nullptr : PrepareEditorInteractionInput(snapshot);
         if (interactionInput) {
             const RECT viewport = ImageViewportRect();
             result->viewportWidth = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
@@ -61570,7 +61641,11 @@ void RefreshUiFeedbackTicker() {
         DrainRestorePreviewCompletions();
         if (!editWorkspaceRuntime_.Session().Active() || !editWorkspaceRuntime_.OriginalPreview()) return false;
         const ULONGLONG refreshStartedAt = GetTickCount64();
-        const auto snapshot = static_cast<const fasticc::EditWorkspaceRuntime&>(editWorkspaceRuntime_).Session().State();
+        auto snapshot = CurrentEditSessionState();
+        const bool canvasDraftPreview = editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform && editorCanvasTransformDraft_.has_value() &&
+            editWorkspaceRuntime_.Session().IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_);
+        if (canvasDraftPreview) snapshot.crop = editorCanvasTransformDraft_->crop;
         fasticc::EditSessionRenderOptions options{};
         options.produceDisplayPixels = false;
         options.applyCropTransform = editActiveTool_ != fasticc::EditTool::CropTransform || editorTransformPreviewActive_;
@@ -61580,7 +61655,7 @@ void RefreshUiFeedbackTicker() {
         const bool prepareMaskInput = editWorkspaceRuntime_.Active() &&
             editActiveTool_ == fasticc::EditTool::Mask && !chromaWorkingImage_;
         const bool prepareQuickChroma = IsChromaMode() && chromaSessionUsesDocument_ && !chromaWorkingImage_;
-        if (auto preview = (prepareMaskInput || prepareQuickChroma) ? nullptr : editWorkspaceRuntime_.LookupRenderedPreview(previewKey)) {
+        if (auto preview = (canvasDraftPreview || prepareMaskInput || prepareQuickChroma) ? nullptr : editWorkspaceRuntime_.LookupRenderedPreview(previewKey)) {
             editWorkspaceRuntime_.CancelPreviewRequest();
             pendingRestorePreviewToken_ = {};
             const ULONGLONG presentStartedAt = GetTickCount64();
@@ -61601,7 +61676,7 @@ void RefreshUiFeedbackTicker() {
             if (const auto artifact = restoreArtifactCache_.Find(CurrentRestoreArtifactKey())) {
                 options.restoreLuminance = artifact->luminance;
                 options.restoreColor = artifact->color;
-                editWorkspaceRuntime_.Session().AttachRestoreRuntimeMetadata(
+                if (!canvasDraftPreview) editWorkspaceRuntime_.Session().AttachRestoreRuntimeMetadata(
                     artifact->ref, snapshot.autoOptimize.restoreDiagnostics);
             }
         }
@@ -61611,7 +61686,7 @@ void RefreshUiFeedbackTicker() {
                 return false;
             }
             // Keep the last complete presentation while the owner-qualified miss runs.
-            const bool started = StartRestorePreview(snapshot, options, previewKey, gpuKey, prepareMaskInput);
+            const bool started = StartRestorePreview(snapshot, options, previewKey, gpuKey, prepareMaskInput, canvasDraftPreview);
             if (fasticc::VerboseDiagnosticsEnabled()) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"AUTO_OPT_PROFILE",
@@ -61625,7 +61700,7 @@ void RefreshUiFeedbackTicker() {
         // Ordinary renders and Restore artifact compositions use the same
         // owner-qualified bounded lane as SDK misses. The UI only snapshots
         // state and presents an accepted complete result.
-        return StartRestorePreview(snapshot, options, previewKey, gpuKey, prepareMaskInput);
+        return StartRestorePreview(snapshot, options, previewKey, gpuKey, prepareMaskInput, canvasDraftPreview);
     }
 
     bool EnsureEditorAutoOptimizePlan() {
@@ -61713,6 +61788,73 @@ void RefreshUiFeedbackTicker() {
         UpdateCropDimensionsDisplay();
     }
 
+    // Only the crop tool stages orientation. Browse flip keeps its existing
+    // immediate Session command. The draft is a value, not a second owner.
+    const fasticc::CropTransformState& EditorCropOrientation() const noexcept {
+        if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
+            editorTransformSubMode_ == fasticc::CropTransformSubMode::Crop && editorCanvasTransformDraft_ &&
+            editWorkspaceRuntime_.Session().IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_)) {
+            return editorCanvasTransformDraft_->crop;
+        }
+        return CurrentEditSessionState().crop;
+    }
+
+    bool SetEditorCropDraftFlips(bool horizontal, bool vertical) {
+        if (!CropOverlayInteractive() || !editWorkspaceRuntime_.Active() ||
+            !CurrentOperationGate().CanMutateImage().allowed) return false;
+        auto& session = editWorkspaceRuntime_.Session();
+        if (editorCanvasTransformDraft_ && !session.IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_)) {
+            DiscardEditorCanvasTransformDraft();
+            RestoreEditorCropOverlayFromState();
+            RefreshEditSessionPreview();
+            ShowToast(L"裁剪调整已过期，请重新输入", fasticc::UiToastKind::WarningOrError);
+            return false;
+        }
+        const auto previous = EditorCropOrientation();
+        if (previous.flipHorizontal == horizontal && previous.flipVertical == vertical) return true;
+        if (!editorCanvasTransformDraft_) editorCanvasTransformDraft_ = session.BeginCanvasTransformDraft();
+        if (!editorCanvasTransformDraft_) return false;
+        editorCanvasTransformDraft_->crop.flipHorizontal = horizontal;
+        editorCanvasTransformDraft_->crop.flipVertical = vertical;
+        if (previous.flipHorizontal != horizontal) MirrorPendingCropSelection(true);
+        if (previous.flipVertical != vertical) MirrorPendingCropSelection(false);
+        if (fasticc::CropStateEqual(editorCanvasTransformDraft_->crop, CurrentEditSessionState().crop))
+            editorCanvasTransformDraft_.reset();
+        // Retire older orientation renders before presenting the new one.
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        preservePendingCropOverlayOnce_ = true;
+        RefreshEditSessionPreview();
+        UpdateEditorControlTexts();
+        UpdateToolbarState();
+        InvalidateImageViewport();
+        return true;
+    }
+
+    void ToggleEditorCropFlip(bool horizontal) {
+        const auto crop = EditorCropOrientation();
+        SetEditorCropDraftFlips(horizontal ? !crop.flipHorizontal : crop.flipHorizontal,
+            horizontal ? crop.flipVertical : !crop.flipVertical);
+    }
+
+    void ResetEditorCropDraft(bool showNeutralSelection = true) {
+        if (!CropOverlayInteractive() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        DiscardEditorCanvasTransformDraft();
+        cropAspectSelection_ = CropAspectPreset::Free;
+        RestoreEditorCropOverlayFromState();
+        // A neutral full-image selection does not change committed history.
+        if (showNeutralSelection && !cropHasSelection_ && currentImage_) {
+            cropRectImage_ = D2D1::RectF(0.0f, 0.0f,
+                static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+            cropHasSelection_ = true;
+        }
+        preservePendingCropOverlayOnce_ = true;
+        RefreshEditSessionPreview();
+        UpdateEditorControlTexts();
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
     void RestoreEditorCropOverlayFromState() {
         ClearCropDoubleClickRestore();
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return;
@@ -61747,7 +61889,8 @@ void RefreshUiFeedbackTicker() {
 
     bool ConfirmEditorCrop() {
         ClearCropDoubleClickRestore();
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return false;
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_ ||
+            !CurrentOperationGate().CanMutateImage().allowed) return false;
         if (editorTransformPreviewActive_) {
             editorTransformPreviewActive_ = false;
             RefreshEditSessionPreview();
@@ -61756,55 +61899,64 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             return false;
         }
-        if (!cropHasSelection_) return false;
-        const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
-        const auto& current = CurrentEditSessionState().crop;
-        fasticc::CropTransformState next = current;
-        next.enabled = true;
-        next.left = std::clamp(selected.left / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
-        next.top = std::clamp(selected.top / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
-        next.right = std::clamp(selected.right / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
-        next.bottom = std::clamp(selected.bottom / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
-        // Direct/Edit Crop no longer exposes Output Scale. Keep the committed
-        // crop recipe strictly 1x so hidden legacy controls cannot affect output.
-        next.scale = 1.0;
-        next.rotationDegrees = cropRotationDegrees_;
-        next.quarterTurns = current.quarterTurns;
-        next.flipHorizontal = current.flipHorizontal;
-        next.flipVertical = current.flipVertical;
-        // Map flipped-canvas selection back to pre-flip Session crop space so
-        // Crop -> Flip in ApplyCropTransform matches the Crop tool preview 1:1.
-        ApplyFlipToNormalizedCrop(next.left, next.top, next.right, next.bottom, next.rotationDegrees,
-            next.flipHorizontal, next.flipVertical);
-
-        fasticc::EditOperation sizingOperation;
-        sizingOperation.kind = fasticc::EditOperationKind::Crop;
-        sizingOperation.left = next.left;
-        sizingOperation.top = next.top;
-        sizingOperation.right = next.right;
-        sizingOperation.bottom = next.bottom;
-        sizingOperation.cropRotationDegrees = next.rotationDegrees;
-        const auto currentOutput = ResolveDisplayedOutputDimensions();
-        fasticc::EditRecipe sizingRecipe;
-        sizingRecipe.Append(sizingOperation);
-        const fasticc::RecipeDimensions cropDimensions = fasticc::ResolveEditRecipeDimensions(
-            currentOutput.first, currentOutput.second, sizingRecipe);
-        if (cropDimensions.width < 2u || cropDimensions.height < 2u) {
-            ShowCenteredMessageBox(hwnd_, L"裁剪区域太小。", L"Qiewer", MB_OK | MB_ICONWARNING);
+        auto& session = editWorkspaceRuntime_.Session();
+        if (editorCanvasTransformDraft_ && !session.IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_)) {
+            ResetEditorCropDraft();
+            ShowToast(L"裁剪调整已过期，请重新输入", fasticc::UiToastKind::WarningOrError);
             return false;
         }
+        if (!cropHasSelection_ && !editorCanvasTransformDraft_ && quickEditAction_ != QuickEditAction::Crop) return false;
+        const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
+        const auto& current = CurrentEditSessionState().crop;
+        fasticc::CropTransformState next = EditorCropOrientation();
+        if (cropHasSelection_) {
+            next.enabled = true;
+            next.left = std::clamp(selected.left / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
+            next.top = std::clamp(selected.top / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
+            next.right = std::clamp(selected.right / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
+            next.bottom = std::clamp(selected.bottom / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
+            // Direct/Edit Crop no longer exposes Output Scale. Keep the committed
+            // crop recipe strictly 1x so hidden legacy controls cannot affect output.
+            next.scale = 1.0;
+            next.rotationDegrees = cropRotationDegrees_;
+            next.quarterTurns = current.quarterTurns;
+            // Map flipped-canvas selection back to pre-flip Session crop space so
+            // Crop -> Flip in ApplyCropTransform matches the Crop tool preview 1:1.
+            ApplyFlipToNormalizedCrop(next.left, next.top, next.right, next.bottom, next.rotationDegrees,
+                next.flipHorizontal, next.flipVertical);
 
-        const auto close = [](double a, double b) { return std::fabs(a - b) <= 0.000001; };
-        const bool changed = current.enabled != next.enabled ||
-            !close(current.left, next.left) || !close(current.top, next.top) ||
-            !close(current.right, next.right) || !close(current.bottom, next.bottom) ||
-            !close(current.scale, next.scale) || !close(current.rotationDegrees, next.rotationDegrees) ||
-            current.flipHorizontal != next.flipHorizontal || current.flipVertical != next.flipVertical;
+            fasticc::EditOperation sizingOperation;
+            sizingOperation.kind = fasticc::EditOperationKind::Crop;
+            sizingOperation.left = next.left;
+            sizingOperation.top = next.top;
+            sizingOperation.right = next.right;
+            sizingOperation.bottom = next.bottom;
+            sizingOperation.cropRotationDegrees = next.rotationDegrees;
+            const auto currentOutput = ResolveDisplayedOutputDimensions();
+            fasticc::EditRecipe sizingRecipe;
+            sizingRecipe.Append(sizingOperation);
+            const fasticc::RecipeDimensions cropDimensions = fasticc::ResolveEditRecipeDimensions(
+                currentOutput.first, currentOutput.second, sizingRecipe);
+            if (cropDimensions.width < 2u || cropDimensions.height < 2u) {
+                ShowCenteredMessageBox(hwnd_, L"裁剪区域太小。", L"Qiewer", MB_OK | MB_ICONWARNING);
+                return false;
+            }
+        }
+
+        const bool changed = !fasticc::CropStateEqual(current, next);
         if (changed) {
-            editWorkspaceRuntime_.Session().State().crop = next;
-            editWorkspaceRuntime_.Session().Checkpoint(L"裁剪");
+            auto draft = editorCanvasTransformDraft_ ? editorCanvasTransformDraft_ : session.BeginCanvasTransformDraft();
+            if (!draft) return false;
+            draft->crop = next;
+            if (!session.CommitCanvasTransformDraft(*draft, L"裁剪") &&
+                !fasticc::CropStateEqual(next, CurrentEditSessionState().crop)) {
+                ShowToast(L"裁剪参数无效或已过期", fasticc::UiToastKind::WarningOrError);
+                return false;
+            }
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         }
+        DiscardEditorCanvasTransformDraft();
+        preservePendingCropOverlayOnce_ = false;
         const bool quickCrop = quickEditAction_ == QuickEditAction::Crop;
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
@@ -61822,8 +61974,12 @@ void RefreshUiFeedbackTicker() {
             if (!editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
                 quickEditAction_ = QuickEditAction::None;
                 BeginEditWorkspaceExitAnimation();
-            } else {
+            } else if (changed) {
                 QueueQuickEditSaveAndExit(QuickEditAction::Crop);
+            } else {
+                // An unchanged crop must not silently save a pre-existing dirty Session.
+                quickEditAction_ = QuickEditAction::None;
+                RequestExitEditWorkspace();
             }
         }
         return true;
@@ -61832,6 +61988,8 @@ void RefreshUiFeedbackTicker() {
     void CancelEditorCrop(bool requestExit = true, bool restoreDefaultTool = true) {
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
         const bool quickCrop = editorPresentation_ == EditorPresentation::QuickOverlay;
+        DiscardEditorCanvasTransformDraft();
+        RebaseCanvasTransformView(false, false);
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
         RestoreEditorCropOverlayFromState();
@@ -61925,15 +62083,18 @@ void RefreshUiFeedbackTicker() {
 
     bool HasEditorTransientAction() const {
         if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+            if (IsEditorCanvasTransformDraftMode()) {
+                const auto proposal = ProjectCurrentEditorCanvasTransform();
+                return editorCanvasTransformDraft_.has_value() ||
+                    (proposal && !fasticc::CropStateEqual(*proposal, CurrentEditSessionState().crop));
+            }
             if (editorTransformPreviewActive_) return false;
+            if (editorCanvasTransformDraft_) return true;
             if (!currentImage_) return false;
             const auto& crop = CurrentEditSessionState().crop;
             const auto close = [](double a, double b) { return std::fabs(a - b) <= 0.000001; };
-            const bool sessionHasSubCrop = crop.enabled &&
-                (!close(crop.left, 0.0) || !close(crop.top, 0.0) ||
-                 !close(crop.right, 1.0) || !close(crop.bottom, 1.0) ||
-                 !close(crop.rotationDegrees, 0.0));
-            if (sessionHasSubCrop != cropHasSelection_) return true;
+            // An empty overlay is no proposed selection, not a request to
+            // remove an earlier confirmed crop.
             if (!cropHasSelection_) return false;
             const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
             float l = selected.left / std::max(1.0f, static_cast<float>(currentImage_->width));
@@ -61993,7 +62154,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SelectEditTool(fasticc::EditTool tool) {
-        if (!editWorkspaceRuntime_.Active() || tool == editActiveTool_) return;
+        if (!editWorkspaceRuntime_.Active() || tool == editActiveTool_ ||
+            (QuickResizeInspectorVisible() && tool != fasticc::EditTool::CropTransform)) return;
         EndEditorParameterScrub();
         editWorkspaceRuntime_.CancelRestoreRequest();
         if (tool == fasticc::EditTool::AutoOptimize) {
@@ -62007,7 +62169,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const bool keepQuickAction =
-            quickEditAction_ == QuickEditAction::Crop && tool == fasticc::EditTool::CropTransform;
+            quickEditAction_ != QuickEditAction::None && tool == fasticc::EditTool::CropTransform;
         if (!keepQuickAction) quickEditAction_ = QuickEditAction::None;
         if (!keepQuickAction && !FullEditorVisible()) BeginToolbarContentTransition();
         const QuickEditAction quickAction = quickEditAction_;
@@ -62020,7 +62182,7 @@ void RefreshUiFeedbackTicker() {
             quickEditAction_ = quickAction;
             editActiveTool_ = tool;
             editorInspectorScrollOffset_ = 0.0f;
-            if (FullEditorVisible()) {
+            if (EditorInspectorSurfaceVisible()) {
                 RECT client{}; GetClientRect(hwnd_, &client);
                 editorInspectorVisible_ = tool != fasticc::EditTool::None;
             }
@@ -62031,13 +62193,20 @@ void RefreshUiFeedbackTicker() {
                 }
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             } else if (tool == fasticc::EditTool::CropTransform) {
-                if (FullEditorVisible()) EnsureCustomCropControls();
+                if (EditorInspectorSurfaceVisible()) EnsureCustomCropControls();
+                if (QuickResizeInspectorVisible()) EnsureEditorPaneScrollBars();
                 cropAspectSelection_ = CropAspectPreset::Free;
-                editorTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
-                editorTransformPreviewActive_ = false;
+                editorTransformSubMode_ = QuickResizeInspectorVisible()
+                    ? fasticc::CropTransformSubMode::FixedSize : fasticc::CropTransformSubMode::Crop;
+                editorTransformPreviewActive_ = QuickResizeInspectorVisible();
                 SyncTransformDraftFromSession(true);
-                RestoreEditorCropOverlayFromState();
-                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                if (QuickResizeInspectorVisible()) {
+                    RebaseCanvasTransformView(true, true);
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                } else {
+                    RestoreEditorCropOverlayFromState();
+                    SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                }
             } else if (tool == fasticc::EditTool::Mask) {
                 InitializeEditorMaskTool();
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -62228,7 +62397,7 @@ void RefreshUiFeedbackTicker() {
             !editWorkspaceRuntime_.Session().HasUnsavedChanges()) return false;
         if (!QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())) {
             editCommitCoordinator_.Reset();
-            quickEditAction_ = QuickEditAction::None;
+            if (action != QuickEditAction::Resize) quickEditAction_ = QuickEditAction::None;
             return false;
         }
         return true;
@@ -62252,6 +62421,11 @@ void RefreshUiFeedbackTicker() {
         if (!CurrentOperationGate().CanEnterEdit().allowed) return;
         pendingEditWorkspaceRequestPath_.clear();
         const QuickEditAction requested = quickEditAction_;
+        if (requested == QuickEditAction::Resize && !QuickResizeCleanBaseline()) {
+            quickEditAction_ = QuickEditAction::None;
+            ShowToast(L"请先处理已有编辑，再进入快速缩放变换");
+            return;
+        }
         if (!EnterEditWorkspace(requested != QuickEditAction::None)) {
             // The pending load completed but another workspace precondition can
             // still reject entry. Do not leave a one-shot C marker armed for
@@ -62259,7 +62433,7 @@ void RefreshUiFeedbackTicker() {
             quickEditAction_ = QuickEditAction::None;
             return;
         }
-        if (requested == QuickEditAction::Crop) {
+        if (requested == QuickEditAction::Crop || requested == QuickEditAction::Resize) {
             SelectEditTool(fasticc::EditTool::CropTransform);
         }
     }
@@ -62277,6 +62451,39 @@ void RefreshUiFeedbackTicker() {
         } else if (pendingEditWorkspaceRequestPath_.empty()) {
             quickEditAction_ = QuickEditAction::None;
         }
+    }
+
+    bool QuickResizeCleanBaseline() const {
+        return !dirty_ && editWorkspaceRuntime_.Recipe().Empty() &&
+            (!editWorkspaceRuntime_.Session().Active() || !editWorkspaceRuntime_.Session().HasUnsavedChanges());
+    }
+
+    void EnterQuickResize() {
+        if (CaptureControlledInputAction(L"Resize")) return;
+        if (editWorkspaceRuntime_.Active() || workspaceMode_ != WorkspaceMode::Normal ||
+            IsCompareVisualMode() || SequenceActive() || CurrentBrowseContentIsModel()) return;
+        const std::wstring source = CurrentSourcePath();
+        if (source.empty() || IsPsdExtension(source) || IsAiExtension(source)) return;
+        // A one-shot resize may discard its own edits on Escape, never a
+        // previously dirty Session or legacy recipe.
+        if (!QuickResizeCleanBaseline()) {
+            ShowToast(L"请先处理已有编辑，再进入快速缩放变换");
+            return;
+        }
+        quickEditAction_ = QuickEditAction::Resize;
+        if (EnterEditWorkspace(true)) {
+            SelectEditTool(fasticc::EditTool::CropTransform);
+        } else if (pendingEditWorkspaceRequestPath_.empty()) {
+            quickEditAction_ = QuickEditAction::None;
+        }
+    }
+
+    void CancelQuickResize() {
+        if (!QuickResizeInspectorVisible() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        // Entry required a clean baseline. A failed one-shot save leaves only
+        // this tool's edits; exiting restores the captured browse frame.
+        DiscardEditorCanvasTransformDraft();
+        BeginEditWorkspaceExitAnimation();
     }
 
     bool CurrentAutoOptimizeEligible(std::wstring* reason = nullptr) const {
@@ -62445,6 +62652,8 @@ void RefreshUiFeedbackTicker() {
         editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
         editorTransformResizeLocked_ = true;
         editorTransformPreviewActive_ = false;
+        editorCanvasLogicalView_ = false;
+        editorCanvasTransformDraft_.reset();
         editorPresentation_ = quickOverlay ? EditorPresentation::QuickOverlay : EditorPresentation::FullEditor;
         editorInspectorVisible_ = !quickOverlay;
         editorHistoryVisible_ = true;
@@ -62597,7 +62806,7 @@ void RefreshUiFeedbackTicker() {
         currentImageMatchesSource_ = false;
         ReleaseCurrentImagePresentation();
         bitmap_ = preparedBitmap;
-        if (!fitMode_) {
+        if (!fitMode_ && !editorCanvasLogicalView_) {
             // Switching the transparent 2048 working proxy must not change the
             // user's apparent zoom. Scale the zoom exactly as normal detail->proxy
             // demotion does elsewhere in the viewer.
@@ -62634,6 +62843,8 @@ void RefreshUiFeedbackTicker() {
         editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
         editorTransformLastLayoutNeedsFitChoice_ = false;
         editorTransformPreviewActive_ = false;
+        editorCanvasLogicalView_ = false;
+        editorCanvasTransformDraft_.reset();
         editWorkspacePresentationReady_ = false;
         quickEditAction_ = QuickEditAction::None;
         editorPresentation_ = EditorPresentation::Browse;
@@ -62757,6 +62968,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!editWorkspaceRuntime_.Active() || editWorkspaceRuntime_.SaveBusy() || editWorkspaceExitVisualActive_) return;
+        if (editActiveTool_ == fasticc::EditTool::CropTransform && HasEditorTransientAction()) {
+            if (IsEditorCanvasTransformDraftMode()) ResetEditorCanvasTransformState();
+            else ResetEditorCropDraft();
+        }
         if (!editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
             BeginEditWorkspaceExitAnimation();
             return;
@@ -62808,6 +63023,11 @@ void RefreshUiFeedbackTicker() {
     bool PrepareEditorHistoryNavigation() {
         if (!editWorkspaceRuntime_.Session().Active()) return false;
         EndEditorParameterScrub();
+        if (editActiveTool_ == fasticc::EditTool::CropTransform && HasEditorTransientAction()) {
+            if (IsEditorCanvasTransformDraftMode()) ResetEditorCanvasTransformState();
+            else ResetEditorCropDraft();
+            return false;
+        }
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
             CancelEditorAnnotationMove();
             EndRedactBrushSizeScrub();
@@ -62913,9 +63133,12 @@ void RefreshUiFeedbackTicker() {
     void CancelCropMode(bool invalidate = true) {
         ClearCropDoubleClickRestore();
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) {
+            const bool hadDraft = editorCanvasTransformDraft_.has_value();
+            DiscardEditorCanvasTransformDraft();
             cropDragMode_ = CropDragMode::None;
             if (GetCapture() == hwnd_) ReleaseCapture();
             RestoreEditorCropOverlayFromState();
+            if (hadDraft) RefreshEditSessionPreview();
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             if (invalidate) InvalidateImageViewport();
             return;
@@ -65087,6 +65310,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void FlipCurrent(bool horizontal) {
+        if (editWorkspaceRuntime_.Active() && CropOverlayInteractive()) {
+            ToggleEditorCropFlip(horizontal);
+            return;
+        }
         if (!CurrentOperationGate().CanMutateImage().allowed ||
             (!files_.empty() && currentIndex_ >= files_.size())) return;
 
@@ -65978,6 +66205,9 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ResetEditSession() {
+        CancelTransformInstantApply();
+        editorCanvasTransformDraft_.reset();
+        editorCanvasLogicalView_ = false;
         EndEditorParameterScrub();
         DisarmInvertToggle();
         DisarmFlipToggle();
@@ -69942,7 +70172,8 @@ void RefreshUiFeedbackTicker() {
             if (matchesActiveSession()) {
                 editWorkspaceRuntime_.MarkSaveFailed();
                 editCommitCoordinator_.Reset();
-                if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
+                if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot &&
+                    quickEditAction_ != QuickEditAction::Resize) {
                     quickEditAction_ = QuickEditAction::None;
                 }
                 if (!committedFileMatches) {
@@ -69985,7 +70216,8 @@ void RefreshUiFeedbackTicker() {
             if (sameSession) {
                 if (!result->warning.empty()) saveStatusWarning_ = result->warning;
                 editWorkspaceRuntime_.MarkSaveFailed();
-                if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
+                if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot &&
+                    quickEditAction_ != QuickEditAction::Resize) {
                     quickEditAction_ = QuickEditAction::None;
                 }
                 saveStatusWarning_ = L"编辑工作区保存失败，原文件未被替换";
@@ -83378,6 +83610,8 @@ private:
     fasticc::CanvasResizeFitMode editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
     bool editorTransformResizeLocked_ = true;
     bool editorTransformPreviewActive_ = false;
+    std::optional<fasticc::DocumentSession::CanvasTransformDraft> editorCanvasTransformDraft_;
+    bool editorCanvasLogicalView_ = false;
     bool editorTransformUpdatingInputs_ = false;
     bool editorTransformDefaultOpaqueWhite_ = true;
     bool editorTransformLastLayoutNeedsFitChoice_ = false;
@@ -83706,7 +83940,6 @@ private:
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
     D2D1_RECT_F cropScrubStartRect_{};
     bool cropScrubStartHasSelection_ = false;
-    fasticc::CropTransformState editorTransformScrubStartCrop_{};
     unsigned int editorTransformScrubStartDpi_ = 72u;
     UINT editorTransformScrubStartResizeW_ = 0u;
     UINT editorTransformScrubStartResizeH_ = 0u;
