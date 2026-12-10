@@ -3786,6 +3786,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
                 const std::wstring d = (root / L"D.png").wstring();
@@ -3824,6 +3836,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
                 compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, currentImage_, 0u, false);
@@ -3839,6 +3863,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 const std::wstring d = (root / L"D.png").wstring();
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
@@ -3983,10 +4019,260 @@
                 StopEdgeComparePreviewAnimation();
             }
 
+            // Verify Compare mode 2->3 and 3->4 left/right edge expansion (20% of outer pane width),
+            // top/bottom replace behavior, empty-pane protection, order preservation, and image-bounded replace rect.
+            {
+                normal();
+                compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
+                compareCandidateStripOpen_ = false;
+                compareCandidateStripCollapsed_ = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                ClearCompareRoleContent(CompareRole::Compare2);
+                ClearCompareRoleContent(CompareRole::Compare3);
+                const RECT canvas = ImageCanvasRect();
+                const float canvasW = static_cast<float>(std::max<LONG>(1, canvas.right - canvas.left));
+                const LONG midX = (canvas.left + canvas.right) / 2;
+                const LONG midY = (canvas.top + canvas.bottom) / 2;
+
+                // 2-pane (TwoVertical): 20% of outer pane width (canvasW * 0.5 * 0.20 = 10% canvasW).
+                const float band2 = CompareEdgeExpandBandWidth(CompareLayout::TwoVertical, canvas);
+                const float expectedBand2 = std::min((canvasW * 0.5f) * 0.45f,
+                    std::max((canvasW * 0.5f) * 0.20f, UiF(32.0f)));
+                check(std::fabs(band2 - expectedBand2) < 0.5f,
+                    L"TwoVertical edge-expand band equals 20% of outer pane width");
+
+                const auto left2 = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                const auto right2 = ResolveCompareDropTarget(
+                    POINT{canvas.right - static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                const auto innerLeft2 = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(band2 + 12.0f), midY}, true);
+                const auto topMid2 = ResolveCompareDropTarget(POINT{midX, canvas.top + 8}, true);
+                const auto bottomMid2 = ResolveCompareDropTarget(POINT{midX, canvas.bottom - 8}, true);
+                check(left2.kind == CompareDropTargetKind::ExpandEdge &&
+                    left2.edgeZone == EdgeCompareDropZone::Left &&
+                    left2.targetLayout == CompareLayout::ThreeColumns &&
+                    left2.insertSlot == 0,
+                    L"TwoVertical left outer edge expands to ThreeColumns at slot 0");
+                check(right2.kind == CompareDropTargetKind::ExpandEdge &&
+                    right2.edgeZone == EdgeCompareDropZone::Right &&
+                    right2.targetLayout == CompareLayout::ThreeColumns &&
+                    right2.insertSlot == 2,
+                    L"TwoVertical right outer edge expands to ThreeColumns at slot 2");
+                check(innerLeft2.kind == CompareDropTargetKind::ReplacePane && innerLeft2.replacePane == 0,
+                    L"TwoVertical interior beyond 20% outer-pane band resolves to ReplacePane 0");
+                check(topMid2.kind == CompareDropTargetKind::ReplacePane &&
+                    bottomMid2.kind == CompareDropTargetKind::ReplacePane,
+                    L"TwoVertical top and bottom edges resolve to ReplacePane rather than ExpandEdge");
+
+                // 2-pane (TwoHorizontal): only left/right outer edges expand to ThreeColumns; top/bottom replace.
+                SetCompareLayout(CompareLayout::TwoHorizontal);
+                const auto left2H = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                const auto right2H = ResolveCompareDropTarget(
+                    POINT{canvas.right - static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                const auto topMid2H = ResolveCompareDropTarget(POINT{midX, canvas.top + 8}, true);
+                const auto bottomMid2H = ResolveCompareDropTarget(POINT{midX, canvas.bottom - 8}, true);
+                check(left2H.kind == CompareDropTargetKind::ExpandEdge &&
+                    left2H.targetLayout == CompareLayout::ThreeColumns && left2H.insertSlot == 0 &&
+                    right2H.kind == CompareDropTargetKind::ExpandEdge &&
+                    right2H.targetLayout == CompareLayout::ThreeColumns && right2H.insertSlot == 2 &&
+                    topMid2H.kind == CompareDropTargetKind::ReplacePane && topMid2H.replacePane == 0 &&
+                    bottomMid2H.kind == CompareDropTargetKind::ReplacePane && bottomMid2H.replacePane == 1,
+                    L"TwoHorizontal expands on left/right edges only and replaces on top/bottom");
+
+                // Empty visible pane in TwoVertical blocks edge expansion.
+                SetCompareLayout(CompareLayout::TwoVertical);
+                ClearCompareRoleContent(CompareRole::Compare1);
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare1)].visible = false;
+                const auto blockedLeft = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                const auto blockedRight = ResolveCompareDropTarget(
+                    POINT{canvas.right - static_cast<LONG>(std::max(1.0f, band2 - 4.0f)), midY}, true);
+                check(blockedLeft.kind == CompareDropTargetKind::ReplacePane && blockedLeft.replacePane == 0 &&
+                    blockedRight.kind == CompareDropTargetKind::ReplacePane && blockedRight.replacePane == 1,
+                    L"empty visible Compare pane blocks edge expansion and keeps pane replacement");
+
+                // Custom order [Compare1, Original]: CommitCompareEdgeExpandDrop 2->3 preserves existing pane order.
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare1), b, currentImage_, 0u, false);
+                compareSession_.ConfigureLayout(CompareLayout::TwoVertical,
+                    {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                    {CompareRole::Compare1, CompareRole::Original, CompareRole::Compare2, CompareRole::Compare3});
+                check(CommitCompareEdgeExpandDrop(c, right2) &&
+                    compareSession_.Layout() == CompareLayout::ThreeColumns &&
+                    ComparePaneCount() == 3 &&
+                    CompareRoleAtPane(0) == CompareRole::Compare1 &&
+                    CompareRoleAtPane(1) == CompareRole::Original &&
+                    CompareRoleAtPane(2) == CompareRole::Compare2 &&
+                    compareSession_.ActivePane() == 2,
+                    L"2->3 right edge expand preserves existing [Compare1, Original] order and inserts Compare2 at slot 2");
+                check(pumpUntil([&] {
+                        return compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare2)] != nullptr;
+                    }),
+                    L"2->3 right edge expand loads dropped image into Compare2");
+
+                // Compare2 stays loaded but hidden. The next drop must use the unused Compare3 role.
+                const auto hiddenCompare2 = compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare2)];
+                compareSession_.ConfigureLayout(CompareLayout::TwoVertical,
+                    {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                    {CompareRole::Compare1, CompareRole::Original, CompareRole::Compare2, CompareRole::Compare3});
+                check(CommitCompareEdgeExpandDrop(a, left2) &&
+                    compareSession_.Layout() == CompareLayout::ThreeColumns &&
+                    ComparePaneCount() == 3 &&
+                    CompareRoleAtPane(0) == CompareRole::Compare3 &&
+                    CompareRoleAtPane(1) == CompareRole::Compare1 &&
+                    CompareRoleAtPane(2) == CompareRole::Original &&
+                    compareSession_.ActivePane() == 0 &&
+                    compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare2)] == hiddenCompare2,
+                    L"2->3 left edge preserves loaded hidden Compare2 and inserts unused Compare3");
+                check(pumpUntil([&] {
+                        return compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare3)] != nullptr;
+                    }),
+                    L"2->3 left edge expand loads dropped image into Compare3");
+                compareSession_.ConfigureLayout(CompareLayout::TwoVertical,
+                    {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                    {CompareRole::Compare1, CompareRole::Original, CompareRole::Compare2, CompareRole::Compare3});
+                const auto fullEdge = ResolveCompareDropTarget(POINT{canvas.left + 4, midY}, true);
+                check(fullEdge.kind == CompareDropTargetKind::ReplacePane &&
+                    !CommitCompareEdgeExpandDrop(a, left2) &&
+                    compareSession_.Layout() == CompareLayout::TwoVertical &&
+                    compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare2)] == hiddenCompare2,
+                    L"an edge drop cannot expand by replacing a loaded hidden role");
+                ClearCompareRoleContent(CompareRole::Compare3);
+
+                // 3-pane (ThreeColumns): 20% of outer pane width (canvasW / 3 * 0.20), left/right only -> FourGrid.
+                compareSession_.ConfigureLayout(CompareLayout::ThreeColumns,
+                    {CompareRole::Compare2, CompareRole::Compare1, CompareRole::Compare3},
+                    {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare2)].visible = false;
+                const float band3 = CompareEdgeExpandBandWidth(CompareLayout::ThreeColumns, canvas);
+                const float expectedBand3 = std::min((canvasW / 3.0f) * 0.45f,
+                    std::max((canvasW / 3.0f) * 0.20f, UiF(28.0f)));
+                check(std::fabs(band3 - expectedBand3) < 0.5f && band3 < band2,
+                    L"ThreeColumns edge-expand band narrows to 20% of outer third-column width");
+
+                const auto left3 = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(std::max(1.0f, band3 - 3.0f)), midY}, true);
+                const auto right3 = ResolveCompareDropTarget(
+                    POINT{canvas.right - static_cast<LONG>(std::max(1.0f, band3 - 3.0f)), midY}, true);
+                const auto inner3 = ResolveCompareDropTarget(
+                    POINT{canvas.left + static_cast<LONG>(band3 + 12.0f), midY}, true);
+                const auto topMid3 = ResolveCompareDropTarget(POINT{midX, canvas.top + 8}, true);
+                const auto bottomMid3 = ResolveCompareDropTarget(POINT{midX, canvas.bottom - 8}, true);
+                check(left3.kind == CompareDropTargetKind::ExpandEdge &&
+                    left3.edgeZone == EdgeCompareDropZone::Left &&
+                    left3.targetLayout == CompareLayout::FourGrid &&
+                    left3.insertSlot == 0,
+                    L"ThreeColumns left outer edge expands to FourGrid at slot 0");
+                check(right3.kind == CompareDropTargetKind::ExpandEdge &&
+                    right3.edgeZone == EdgeCompareDropZone::Right &&
+                    right3.targetLayout == CompareLayout::FourGrid &&
+                    right3.insertSlot == 3,
+                    L"ThreeColumns right outer edge expands to FourGrid at slot 3");
+                check(inner3.kind == CompareDropTargetKind::ReplacePane && inner3.replacePane == 0 &&
+                    topMid3.kind == CompareDropTargetKind::ReplacePane && topMid3.replacePane == 1 &&
+                    bottomMid3.kind == CompareDropTargetKind::ReplacePane && bottomMid3.replacePane == 1,
+                    L"ThreeColumns interior and top/bottom edges resolve to ReplacePane");
+
+                // 3->4 left and right commits.
+                check(CommitCompareEdgeExpandDrop(a, left3) &&
+                    compareSession_.Layout() == CompareLayout::FourGrid &&
+                    ComparePaneCount() == 4 &&
+                    CompareRoleAtPane(0) == CompareRole::Compare3 &&
+                    CompareRoleAtPane(1) == CompareRole::Original &&
+                    CompareRoleAtPane(2) == CompareRole::Compare1 &&
+                    CompareRoleAtPane(3) == CompareRole::Compare2 &&
+                    compareSession_.ActivePane() == 0,
+                    L"3->4 left edge expand inserts Compare3 at FourGrid top-left while preserving order");
+                check(pumpUntil([&] {
+                        return compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare3)] != nullptr;
+                    }),
+                    L"3->4 left edge expand loads dropped image into Compare3");
+
+                ClearCompareRoleContent(CompareRole::Compare3);
+                compareSession_.ConfigureLayout(CompareLayout::ThreeColumns,
+                    {CompareRole::Compare2, CompareRole::Compare1, CompareRole::Compare3},
+                    {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+                check(CommitCompareEdgeExpandDrop(a, right3) &&
+                    compareSession_.Layout() == CompareLayout::FourGrid &&
+                    ComparePaneCount() == 4 &&
+                    CompareRoleAtPane(0) == CompareRole::Original &&
+                    CompareRoleAtPane(1) == CompareRole::Compare1 &&
+                    CompareRoleAtPane(2) == CompareRole::Compare2 &&
+                    CompareRoleAtPane(3) == CompareRole::Compare3 &&
+                    compareSession_.ActivePane() == 3,
+                    L"3->4 right edge expand inserts Compare3 at FourGrid bottom-right");
+                check(pumpUntil([&] {
+                        return compareSession_.PaneImage()[CompareRoleIndex(CompareRole::Compare3)] != nullptr;
+                    }),
+                    L"3->4 right edge expand loads dropped image into Compare3");
+
+                // 4-pane (FourGrid): edge expansion disabled; outer edges resolve to ReplacePane.
+                const float band4 = CompareEdgeExpandBandWidth(CompareLayout::FourGrid, canvas);
+                const auto left4 = ResolveCompareDropTarget(POINT{canvas.left + 4, canvas.top + 8}, true);
+                const auto right4 = ResolveCompareDropTarget(POINT{canvas.right - 4, canvas.bottom - 8}, true);
+                check(band4 == 0.0f &&
+                    left4.kind == CompareDropTargetKind::ReplacePane && left4.replacePane == 0 &&
+                    right4.kind == CompareDropTargetKind::ReplacePane && right4.replacePane == 3,
+                    L"FourGrid disables edge expansion and resolves outer edges to ReplacePane");
+
+                // Verify ComparePaneReplaceOverlayRect stays bounded to the rendered pane image rect, and drag leave clears preview.
+                const std::size_t pane0Storage = CompareStorageIndexForPane(0);
+                ID2D1Bitmap* previousPane0Bmp = compareSession_.PaneBitmap()[pane0Storage];
+                compareSession_.PaneBitmap()[pane0Storage] = bitmap_;
+                const D2D1_RECT_F pane0Rect = ComparePaneRects()[0];
+                const D2D1_RECT_F pane0Image = ComparePaneDestination(
+                    *compareSession_.PaneImage()[pane0Storage], pane0Rect, 0);
+                const D2D1_RECT_F pane0Overlay = ComparePaneReplaceOverlayRect(0);
+                check(pane0Overlay.right > pane0Overlay.left && pane0Overlay.bottom > pane0Overlay.top &&
+                    pane0Overlay.left >= std::max(pane0Image.left, pane0Rect.left) - 0.5f &&
+                    pane0Overlay.top >= std::max(pane0Image.top, pane0Rect.top) - 0.5f &&
+                    pane0Overlay.right <= std::min(pane0Image.right, pane0Rect.right) + 0.5f &&
+                    pane0Overlay.bottom <= std::min(pane0Image.bottom, pane0Rect.bottom) + 0.5f,
+                    L"Compare replace overlay rect stays strictly bounded to loaded pane image rect");
+                compareSession_.PaneBitmap()[pane0Storage] = previousPane0Bmp;
+
+                SetCompareDropPreviewTarget(left4);
+                check(compareDropPreviewTarget_.kind == CompareDropTargetKind::ReplacePane &&
+                    compareDropPreviewTarget_.replacePane == 0,
+                    L"SetCompareDropPreviewTarget tracks active ReplacePane preview");
+                HandleOleDragLeave();
+                check(compareDropPreviewTarget_.kind == CompareDropTargetKind::None &&
+                    !compareDropPreviewAnimating_,
+                    L"HandleOleDragLeave resets Compare drop preview state");
+                StopEdgeComparePreviewAnimation();
+                ClearComparePanes();
+            }
+
             // Verify Compare thumbnail view flags images currently displayed in other Compare panes.
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = true;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].closing = false;
@@ -4010,6 +4296,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 LayoutToolbarButtons();
                 wchar_t syncText[64]{};
                 wchar_t followText[64]{};
@@ -4043,6 +4341,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
                 compareCandidateStripOpen_ = false;
@@ -4086,6 +4396,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 ResetCompareTransforms();
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
@@ -4111,6 +4433,18 @@
             {
                 normal();
                 compare();
+                const auto pumpUntil = [&](const auto& ready) {
+                    const ULONGLONG startedAt = GetTickCount64();
+                    while (!ready() && GetTickCount64() - startedAt < 5000u) {
+                        MSG msg{};
+                        while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        Sleep(5u);
+                    }
+                    return ready();
+                };
                 ResetCompareTransforms();
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;

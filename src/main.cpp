@@ -348,6 +348,11 @@ constexpr UINT kUiFeedbackPulsePeriodMs = 1000;
 constexpr UINT kCompareDropFeedbackDurationMs = 180;
 constexpr UINT kEdgeComparePreviewDurationMs = 110;
 constexpr UINT kEdgeCompareCommitFadeDurationMs = 140;
+constexpr D2D1_COLOR_F kDropReplacePureOrangeColor{1.0f, 0.48f, 0.05f, 1.0f};
+constexpr float kDropReplaceMaskFillOpacity = 0.50f;
+constexpr float kDropReplaceBorderStrokeOpacity = 0.94f;
+constexpr float kEdgeExpandSlotFillOpacity = 0.14f;
+constexpr float kEdgeExpandSeamStrokeOpacity = 0.92f;
 constexpr UINT kNavigationCounterHoldMs = 520;
 constexpr UINT kPdfScrollIndicatorMoveMs = 180;
 constexpr UINT kRotationVisualDurationMs = 120;
@@ -1478,6 +1483,32 @@ enum class EdgeCompareDropZone : std::uint8_t {
     Right,
     Top,
     Bottom
+};
+
+enum class CompareDropTargetKind : std::uint8_t {
+    None = 0,
+    CandidateStrip,
+    ReplacePane,
+    ExpandEdge
+};
+
+struct CompareDropTarget {
+    CompareDropTargetKind kind = CompareDropTargetKind::None;
+    int replacePane = -1;
+    EdgeCompareDropZone edgeZone = EdgeCompareDropZone::None;
+    CompareLayout targetLayout = CompareLayout::TwoVertical;
+    int insertSlot = -1;
+
+    bool operator==(const CompareDropTarget& other) const noexcept {
+        return kind == other.kind &&
+            replacePane == other.replacePane &&
+            edgeZone == other.edgeZone &&
+            targetLayout == other.targetLayout &&
+            insertSlot == other.insertSlot;
+    }
+    bool operator!=(const CompareDropTarget& other) const noexcept {
+        return !(*this == other);
+    }
 };
 
 
@@ -16093,7 +16124,8 @@ private:
 
     bool EdgeCompareExternalFeedbackCanAnimate() const noexcept {
         return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
-            (edgeCompareDragTracking_ || edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_);
+            (edgeCompareDragTracking_ || edgeComparePreviewAnimating_ ||
+             compareDropPreviewAnimating_ || edgeCompareCommitFadeActive_);
     }
 
     bool HasCenteredProcessingStatus() const {
@@ -16176,7 +16208,7 @@ private:
             toastAnimating || guidanceAnimating || imageInfoAnimating || thumbnailBrowserWorkPending || thumbnailGpuPromotionRetryNeeded_ ||
             imageCache_.PrefetchUiServiceRetryNeeded() || toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_ ||
             temporaryGroupAnimationActive_ || temporaryGroupGapAnimationActive_ ||
-            edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_ ||
+            edgeComparePreviewAnimating_ || compareDropPreviewAnimating_ || edgeCompareCommitFadeActive_ ||
             NavigationFeedbackNeedsTicks() ||
             pdfSelectionTransitionActive_ ||
             PdfScrollIndicatorNeedsTicks() ||
@@ -16194,7 +16226,7 @@ private:
         return PendingModelOrbitReady() || advancedPreviewHost_.ModelOrbitFramePending() ||
             thumbnailGpuPromotionRetryNeeded_ || imageCache_.PrefetchUiServiceRetryNeeded() || toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_ ||
             temporaryGroupAnimationActive_ || temporaryGroupGapAnimationActive_ ||
-            edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_ ||
+            edgeComparePreviewAnimating_ || compareDropPreviewAnimating_ || edgeCompareCommitFadeActive_ ||
             compareDropFeedbackPane_ >= 0 || NavigationFeedbackNeedsTicks() ||
             pdfSelectionTransitionActive_ ||
             PdfScrollIndicatorAnimating() ||
@@ -16693,6 +16725,13 @@ void RefreshUiFeedbackTicker() {
                 edgeComparePreviewLastZone_ = EdgeCompareDropZone::None;
             }
         }
+        if (compareDropPreviewAnimating_) {
+            compareDropPreviewAnimating_ = false;
+            compareDropPreviewPaneFrom_ = compareDropPreviewPaneTo_;
+            if (compareDropPreviewTarget_.kind != CompareDropTargetKind::ExpandEdge) {
+                compareDropPreviewLastExpand_ = {};
+            }
+        }
         edgeCompareCommitFadeActive_ = false;
         edgeCompareCommitFadeStartedAt_ = 0u;
 
@@ -17149,6 +17188,7 @@ void RefreshUiFeedbackTicker() {
         if (rightLoopSelectionVeilFading_) AdvanceRightLoopSelectionVeil();
         if (temporaryGroupAnimationActive_) AdvanceTemporaryGroupAnimation();
         if (edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_) AdvanceEdgeCompareAnimations();
+        if (compareDropPreviewAnimating_) AdvanceCompareDropPreviewAnimation();
         if (pdfSelectionTransitionActive_) AdvancePdfSelectionTransition();
         if (compareDropFeedbackPane_ >= 0 &&
             (feedbackNow - compareDropFeedbackStartedAt_ >= kCompareDropFeedbackDurationMs ||
@@ -21812,8 +21852,10 @@ void RefreshUiFeedbackTicker() {
             SetControlTextIfChanged(compareCandidateStripButton_, L"");
             const int layoutWidth = buttonSize;
             const int exitWidth = Ui(50);
-            const int syncWidth = std::max(Ui(68), MeasureControlButtonTextWidth(L"同步缩放") + Ui(16));
-            const int followWidth = std::max(Ui(46), MeasureControlButtonTextWidth(L"跟随") + Ui(16));
+            const int syncWidth = std::max({Ui(78),
+                MeasureControlButtonTextWidth(L"同步缩放") + Ui(16),
+                MeasureControlButtonTextWidth(L"跟随") + Ui(16)});
+            const int followWidth = syncWidth;
             const int stripWidth = buttonSize;
             const int rowWidth = exitWidth + layoutWidth * 6 + syncWidth + followWidth + stripWidth + gap * 9;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
@@ -25761,6 +25803,159 @@ void RefreshUiFeedbackTicker() {
         return zone;
     }
 
+    bool CompareAllVisiblePanesOccupied() const noexcept {
+        if (workspaceMode_ != WorkspaceMode::Compare) return false;
+        const int paneCount = ComparePaneCount();
+        if (paneCount <= 0) return false;
+        for (int pane = 0; pane < paneCount; ++pane) {
+            if (ComparePaneShowsThumbnailBrowser(pane)) return false;
+            const std::size_t idx = CompareStorageIndexForPane(pane);
+            const bool occupied = compareSession_.PaneImage()[idx] != nullptr ||
+                compareSession_.PendingSourceByRole()[idx].has_value() ||
+                !compareSession_.PendingPathByPane()[idx].empty();
+            if (!occupied) return false;
+        }
+        return true;
+    }
+
+    int AvailableCompareExpansionSlot() const noexcept {
+        const auto& order = compareSession_.RoleOrder();
+        for (int slot = ComparePaneCount(); slot < static_cast<int>(order.size()); ++slot) {
+            const CompareRole role = order[static_cast<std::size_t>(slot)];
+            const auto index = CompareRoleIndex(role);
+            const auto& browser = compareThumbnailBrowserStates_[index];
+            if ((role == CompareRole::Original && dirty_) || compareSession_.PaneImage()[index] ||
+                !compareSession_.PanePath()[index].empty() || compareSession_.PendingSourceByRole()[index] ||
+                !compareSession_.PendingPathByPane()[index].empty() || browser.visible || browser.closing) {
+                continue;
+            }
+            return slot;
+        }
+        return -1;
+    }
+
+    float CompareEdgeExpandBandWidth(CompareLayout layout, const RECT& canvas) const noexcept {
+        const float canvasWidth = static_cast<float>(std::max<LONG>(1, canvas.right - canvas.left));
+        switch (layout) {
+            case CompareLayout::SingleFlip: {
+                const float outerW = canvasWidth;
+                return std::min(outerW * 0.45f, std::max(outerW * 0.20f, UiF(72.0f)));
+            }
+            case CompareLayout::TwoVertical:
+            case CompareLayout::TwoHorizontal: {
+                const float outerW = canvasWidth * 0.5f;
+                return std::min(outerW * 0.45f, std::max(outerW * 0.20f, UiF(32.0f)));
+            }
+            case CompareLayout::ThreeColumns: {
+                const float outerW = canvasWidth / 3.0f;
+                return std::min(outerW * 0.45f, std::max(outerW * 0.20f, UiF(28.0f)));
+            }
+            case CompareLayout::FourGrid:
+                return 0.0f;
+        }
+        return 0.0f;
+    }
+
+    CompareDropTarget ResolveCompareDropTarget(POINT clientPoint, bool allowEdgeExpand) const {
+        if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) {
+            return {};
+        }
+        if (CompareCandidateStripContainsPoint(clientPoint.x, clientPoint.y)) {
+            CompareDropTarget target;
+            target.kind = CompareDropTargetKind::CandidateStrip;
+            return target;
+        }
+        if (ToolbarPanelContainsPoint(clientPoint.x, clientPoint.y)) {
+            return {};
+        }
+
+        const CompareLayout layout = compareSession_.Layout();
+        if (allowEdgeExpand && !compareCurtainActive_ && layout != CompareLayout::FourGrid &&
+            CompareAllVisiblePanesOccupied() && AvailableCompareExpansionSlot() >= 0) {
+            const RECT canvas = ImageCanvasRect();
+            if (PtInRect(&canvas, clientPoint)) {
+                const float bandX = CompareEdgeExpandBandWidth(layout, canvas);
+                const float left = static_cast<float>(clientPoint.x - canvas.left);
+                const float right = static_cast<float>(canvas.right - clientPoint.x);
+                if (layout == CompareLayout::SingleFlip) {
+                    const float height = static_cast<float>(std::max<LONG>(1, canvas.bottom - canvas.top));
+                    const float bandY = std::clamp(height * 0.105f, UiF(62.0f), UiF(122.0f));
+                    const float top = static_cast<float>(clientPoint.y - canvas.top);
+                    const float bottom = static_cast<float>(canvas.bottom - clientPoint.y);
+                    EdgeCompareDropZone zone = EdgeCompareDropZone::None;
+                    float best = 2.0f;
+                    auto consider = [&](bool eligible, float normalized, EdgeCompareDropZone candidate) {
+                        if (eligible && normalized < best) {
+                            best = normalized;
+                            zone = candidate;
+                        }
+                    };
+                    consider(bandX > 0.0f && left <= bandX, left / std::max(1.0f, bandX), EdgeCompareDropZone::Left);
+                    consider(bandX > 0.0f && right <= bandX, right / std::max(1.0f, bandX), EdgeCompareDropZone::Right);
+                    consider(bandY > 0.0f && top <= bandY, top / std::max(1.0f, bandY), EdgeCompareDropZone::Top);
+                    consider(bandY > 0.0f && bottom <= bandY, bottom / std::max(1.0f, bandY), EdgeCompareDropZone::Bottom);
+                    if (zone != EdgeCompareDropZone::None) {
+                        CompareDropTarget target;
+                        target.kind = CompareDropTargetKind::ExpandEdge;
+                        target.edgeZone = zone;
+                        target.targetLayout = (zone == EdgeCompareDropZone::Left || zone == EdgeCompareDropZone::Right)
+                            ? CompareLayout::TwoVertical
+                            : CompareLayout::TwoHorizontal;
+                        target.insertSlot = (zone == EdgeCompareDropZone::Left || zone == EdgeCompareDropZone::Top) ? 0 : 1;
+                        return target;
+                    }
+                } else if (layout == CompareLayout::TwoVertical || layout == CompareLayout::TwoHorizontal) {
+                    if (bandX > 0.0f) {
+                        if (left <= bandX && left <= right) {
+                            CompareDropTarget target;
+                            target.kind = CompareDropTargetKind::ExpandEdge;
+                            target.edgeZone = EdgeCompareDropZone::Left;
+                            target.targetLayout = CompareLayout::ThreeColumns;
+                            target.insertSlot = 0;
+                            return target;
+                        }
+                        if (right <= bandX) {
+                            CompareDropTarget target;
+                            target.kind = CompareDropTargetKind::ExpandEdge;
+                            target.edgeZone = EdgeCompareDropZone::Right;
+                            target.targetLayout = CompareLayout::ThreeColumns;
+                            target.insertSlot = 2;
+                            return target;
+                        }
+                    }
+                } else if (layout == CompareLayout::ThreeColumns) {
+                    if (bandX > 0.0f) {
+                        if (left <= bandX && left <= right) {
+                            CompareDropTarget target;
+                            target.kind = CompareDropTargetKind::ExpandEdge;
+                            target.edgeZone = EdgeCompareDropZone::Left;
+                            target.targetLayout = CompareLayout::FourGrid;
+                            target.insertSlot = 0;
+                            return target;
+                        }
+                        if (right <= bandX) {
+                            CompareDropTarget target;
+                            target.kind = CompareDropTargetKind::ExpandEdge;
+                            target.edgeZone = EdgeCompareDropZone::Right;
+                            target.targetLayout = CompareLayout::FourGrid;
+                            target.insertSlot = 3;
+                            return target;
+                        }
+                    }
+                }
+            }
+        }
+
+        const int pane = ComparePaneAtPoint(clientPoint.x, clientPoint.y);
+        if (pane >= 0) {
+            CompareDropTarget target;
+            target.kind = CompareDropTargetKind::ReplacePane;
+            target.replacePane = pane;
+            return target;
+        }
+        return {};
+    }
+
     D2D1_RECT_F EdgeCompareSideRect(EdgeCompareDropZone zone, bool incomingSide) const {
         const RECT viewport = ImageViewportRect();
         const float l = static_cast<float>(viewport.left);
@@ -25854,6 +26049,15 @@ void RefreshUiFeedbackTicker() {
         RefreshUiFeedbackTicker();
     }
 
+    void ResetCompareDropPreviewState() {
+        compareDropPreviewTarget_ = {};
+        compareDropPreviewLastExpand_ = {};
+        compareDropPreviewAnimating_ = false;
+        compareDropPreviewStartedAt_ = 0u;
+        compareDropPreviewPaneFrom_ = {};
+        compareDropPreviewPaneTo_ = {};
+    }
+
     void StopEdgeComparePreviewAnimation() {
         edgeComparePreviewAnimating_ = false;
         edgeComparePreviewLastZone_ = EdgeCompareDropZone::None;
@@ -25863,7 +26067,325 @@ void RefreshUiFeedbackTicker() {
         edgeComparePreviewFrom_ = D2D1::RectF();
         edgeComparePreviewTo_ = D2D1::RectF();
         edgeReplaceDropPreviewActive_ = false;
+        ResetCompareDropPreviewState();
         RefreshUiFeedbackTicker();
+    }
+
+    float CompareDropPreviewProgress() const {
+        if (!compareDropPreviewAnimating_) return 1.0f;
+        const ULONGLONG elapsed = UiMotionNowMs() - compareDropPreviewStartedAt_;
+        const float t = std::clamp(
+            static_cast<float>(elapsed) / static_cast<float>(kEdgeComparePreviewDurationMs),
+            0.0f, 1.0f);
+        const float inv = 1.0f - t;
+        return 1.0f - inv * inv * inv;
+    }
+
+    D2D1_RECT_F CurrentCompareDropPreviewPaneRect(int pane) const {
+        const auto baseRects = ComparePaneRects();
+        if (pane < 0 || pane >= ComparePaneCount()) return D2D1::RectF();
+        const std::size_t idx = static_cast<std::size_t>(pane);
+        if (compareDropPreviewAnimating_) {
+            return LerpRect(compareDropPreviewPaneFrom_[idx], compareDropPreviewPaneTo_[idx],
+                CompareDropPreviewProgress());
+        }
+        if (compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge &&
+            compareDropPreviewTarget_.insertSlot >= 0) {
+            const auto nextRects = ComparePaneRectsForLayout(compareDropPreviewTarget_.targetLayout);
+            const int shifted = pane >= compareDropPreviewTarget_.insertSlot ? pane + 1 : pane;
+            if (shifted >= 0 && shifted < 4) return nextRects[static_cast<std::size_t>(shifted)];
+        }
+        return baseRects[idx];
+    }
+
+    D2D1_RECT_F ComparePaneReplaceOverlayRect(int pane) const {
+        if (workspaceMode_ != WorkspaceMode::Compare || pane < 0 || pane >= ComparePaneCount()) {
+            return D2D1::RectF();
+        }
+        const D2D1_RECT_F side = CurrentCompareDropPreviewPaneRect(pane);
+        if (side.right <= side.left || side.bottom <= side.top) return D2D1::RectF();
+        if (!ComparePaneShowsThumbnailBrowser(pane)) {
+            const std::size_t index = CompareStorageIndexForPane(pane);
+            const auto& image = compareSession_.PaneImage()[index];
+            if (image && image->width > 0u && image->height > 0u && compareSession_.PaneBitmap()[index]) {
+                const D2D1_RECT_F dest = ComparePaneDestination(*image, side, pane);
+                const D2D1_RECT_F clipped = D2D1::RectF(
+                    std::max(dest.left, side.left),
+                    std::max(dest.top, side.top),
+                    std::min(dest.right, side.right),
+                    std::min(dest.bottom, side.bottom));
+                if (clipped.right > clipped.left && clipped.bottom > clipped.top) {
+                    return clipped;
+                }
+            }
+        }
+        const float inset = UiF(6.0f);
+        if (side.right - side.left > inset * 2.0f && side.bottom - side.top > inset * 2.0f) {
+            return D2D1::RectF(side.left + inset, side.top + inset, side.right - inset, side.bottom - inset);
+        }
+        return side;
+    }
+
+    void SetCompareDropPreviewTarget(const CompareDropTarget& nextTarget) {
+        CompareDropTarget target = nextTarget;
+        if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) {
+            target = {};
+        }
+        if (target == compareDropPreviewTarget_ && !compareDropPreviewAnimating_) return;
+
+        const bool wasExpand = compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge;
+        const bool isExpand = target.kind == CompareDropTargetKind::ExpandEdge;
+        const bool expandChanged =
+            (wasExpand != isExpand) ||
+            (isExpand && (compareDropPreviewTarget_.edgeZone != target.edgeZone ||
+                compareDropPreviewTarget_.targetLayout != target.targetLayout ||
+                compareDropPreviewTarget_.insertSlot != target.insertSlot));
+
+        if (isExpand) {
+            compareDropPreviewLastExpand_ = target;
+        } else if (wasExpand) {
+            compareDropPreviewLastExpand_ = compareDropPreviewTarget_;
+        }
+
+        if (!expandChanged) {
+            compareDropPreviewTarget_ = target;
+            InvalidateVisibleComparePanes();
+            if (CompareCandidateStripVisible()) InvalidateCompareCandidateStripVisuals();
+            return;
+        }
+
+        std::array<D2D1_RECT_F, 4> currentRects{};
+        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+            currentRects[static_cast<std::size_t>(pane)] = CurrentCompareDropPreviewPaneRect(pane);
+        }
+        std::array<D2D1_RECT_F, 4> destRects = ComparePaneRects();
+        if (isExpand && target.insertSlot >= 0) {
+            const auto layoutRects = ComparePaneRectsForLayout(target.targetLayout);
+            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                const int shifted = pane >= target.insertSlot ? pane + 1 : pane;
+                if (shifted >= 0 && shifted < 4) {
+                    destRects[static_cast<std::size_t>(pane)] = layoutRects[static_cast<std::size_t>(shifted)];
+                }
+            }
+        }
+
+        compareDropPreviewTarget_ = target;
+        compareDropPreviewPaneFrom_ = currentRects;
+        compareDropPreviewPaneTo_ = destRects;
+        if (!settings_.uiAnimations) {
+            compareDropPreviewAnimating_ = false;
+            compareDropPreviewStartedAt_ = 0u;
+            compareDropPreviewPaneFrom_ = compareDropPreviewPaneTo_;
+            if (!isExpand) compareDropPreviewLastExpand_ = {};
+            RefreshUiFeedbackTicker();
+            InvalidateVisibleComparePanes();
+            if (CompareCandidateStripVisible()) InvalidateCompareCandidateStripVisuals();
+            return;
+        }
+        compareDropPreviewStartedAt_ = UiMotionNowMs();
+        compareDropPreviewAnimating_ = true;
+        StartEdgeCompareTicker();
+        InvalidateVisibleComparePanes();
+        if (CompareCandidateStripVisible()) InvalidateCompareCandidateStripVisuals();
+    }
+
+    void AdvanceCompareDropPreviewAnimation() {
+        if (!compareDropPreviewAnimating_) return;
+        InvalidateVisibleComparePanes();
+        if (UiMotionNowMs() - compareDropPreviewStartedAt_ >= kEdgeComparePreviewDurationMs) {
+            compareDropPreviewAnimating_ = false;
+            compareDropPreviewPaneFrom_ = compareDropPreviewPaneTo_;
+            if (compareDropPreviewTarget_.kind != CompareDropTargetKind::ExpandEdge) {
+                compareDropPreviewLastExpand_ = {};
+            }
+        }
+    }
+
+    void DrawCompareDropPreview(ID2D1RenderTarget* paintTarget) {
+        if (!paintTarget || workspaceMode_ != WorkspaceMode::Compare) return;
+        const CompareDropTarget visualExpand =
+            compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge
+                ? compareDropPreviewTarget_
+                : compareDropPreviewLastExpand_;
+        if (visualExpand.kind == CompareDropTargetKind::ExpandEdge &&
+            visualExpand.insertSlot >= 0 && visualExpand.insertSlot < 4 &&
+            (compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge ||
+             compareDropPreviewAnimating_)) {
+            const auto nextRects = ComparePaneRectsForLayout(visualExpand.targetLayout);
+            const D2D1_RECT_F target = nextRects[static_cast<std::size_t>(visualExpand.insertSlot)];
+            const float progress = CompareDropPreviewProgress();
+            const float reveal = compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge
+                ? progress : (1.0f - progress);
+            if (reveal > 0.001f) {
+                D2D1_RECT_F collapsed = target;
+                const float edge = UiF(2.0f);
+                switch (visualExpand.edgeZone) {
+                    case EdgeCompareDropZone::Left:
+                        collapsed.right = std::min(target.right, target.left + edge);
+                        break;
+                    case EdgeCompareDropZone::Right:
+                        collapsed.left = std::max(target.left, target.right - edge);
+                        break;
+                    case EdgeCompareDropZone::Top:
+                        collapsed.bottom = std::min(target.bottom, target.top + edge);
+                        break;
+                    case EdgeCompareDropZone::Bottom:
+                        collapsed.top = std::max(target.top, target.bottom - edge);
+                        break;
+                    default:
+                        break;
+                }
+                const D2D1_RECT_F preview = LerpRect(collapsed, target, EaseOutCubic(reveal));
+                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget, kDropReplacePureOrangeColor);
+                if (accent) {
+                    accent->SetOpacity(std::clamp(kEdgeExpandSlotFillOpacity * reveal, 0.0f, 1.0f));
+                    paintTarget->FillRectangle(preview, accent);
+
+                    accent->SetOpacity(std::clamp(kEdgeExpandSeamStrokeOpacity * reveal, 0.0f, 1.0f));
+                    const float stroke = UiF(2.0f);
+                    if (visualExpand.targetLayout == CompareLayout::FourGrid) {
+                        if (visualExpand.insertSlot == 0) {
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.right - stroke, preview.top, preview.right, preview.bottom), accent);
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.bottom - stroke, preview.right, preview.bottom), accent);
+                        } else {
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.top, preview.left + stroke, preview.bottom), accent);
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.top, preview.right, preview.top + stroke), accent);
+                        }
+                    } else {
+                        switch (visualExpand.edgeZone) {
+                            case EdgeCompareDropZone::Left:
+                                paintTarget->FillRectangle(
+                                    D2D1::RectF(preview.right - stroke, preview.top, preview.right, preview.bottom), accent);
+                                break;
+                            case EdgeCompareDropZone::Right:
+                                paintTarget->FillRectangle(
+                                    D2D1::RectF(preview.left, preview.top, preview.left + stroke, preview.bottom), accent);
+                                break;
+                            case EdgeCompareDropZone::Top:
+                                paintTarget->FillRectangle(
+                                    D2D1::RectF(preview.left, preview.bottom - stroke, preview.right, preview.bottom), accent);
+                                break;
+                            case EdgeCompareDropZone::Bottom:
+                                paintTarget->FillRectangle(
+                                    D2D1::RectF(preview.left, preview.top, preview.right, preview.top + stroke), accent);
+                                break;
+                            default:
+                                break;
+                        }
+                    }
+                    accent->SetOpacity(1.0f);
+
+                    if (compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge &&
+                        reveal > 0.58f && timelineTextFormat_) {
+                        std::wstring hint = L"松开新增对比";
+                        if (visualExpand.targetLayout == CompareLayout::TwoVertical ||
+                            visualExpand.targetLayout == CompareLayout::TwoHorizontal) {
+                            switch (visualExpand.edgeZone) {
+                                case EdgeCompareDropZone::Left: hint = L"松开左侧对比"; break;
+                                case EdgeCompareDropZone::Right: hint = L"松开右侧对比"; break;
+                                case EdgeCompareDropZone::Top: hint = L"松开上方对比"; break;
+                                case EdgeCompareDropZone::Bottom: hint = L"松开下方对比"; break;
+                                default: break;
+                            }
+                        } else if (visualExpand.targetLayout == CompareLayout::ThreeColumns) {
+                            hint = visualExpand.edgeZone == EdgeCompareDropZone::Left
+                                ? L"松开左侧新增对比" : L"松开右侧新增对比";
+                        } else if (visualExpand.targetLayout == CompareLayout::FourGrid) {
+                            hint = visualExpand.edgeZone == EdgeCompareDropZone::Left
+                                ? L"松开左侧新增 4 图" : L"松开右侧新增 4 图";
+                        }
+                        const float cx = (target.left + target.right) * 0.5f;
+                        const float cy = (target.top + target.bottom) * 0.5f;
+                        const float halfW = std::min(UiF(78.0f),
+                            std::max(UiF(48.0f), (target.right - target.left) * 0.5f - UiF(8.0f)));
+                        const D2D1_RECT_F box = D2D1::RectF(
+                            cx - halfW, cy - UiF(17.0f), cx + halfW, cy + UiF(17.0f));
+                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
+                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f * reveal);
+                        if (bg) paintTarget->FillRoundedRectangle(
+                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
+                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        accent->SetOpacity(std::clamp(0.96f * reveal, 0.0f, 1.0f));
+                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
+                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        accent->SetOpacity(1.0f);
+                        SafeRelease(bg);
+                    }
+                    accent->SetOpacity(1.0f);
+                    SafeRelease(accent);
+                }
+            }
+        }
+
+        if (compareDropPreviewTarget_.kind == CompareDropTargetKind::ReplacePane &&
+            compareDropPreviewTarget_.replacePane >= 0 &&
+            compareDropPreviewTarget_.replacePane < ComparePaneCount()) {
+            const int pane = compareDropPreviewTarget_.replacePane;
+            const D2D1_RECT_F paneRect = CurrentCompareDropPreviewPaneRect(pane);
+            const D2D1_RECT_F imageRect = ComparePaneReplaceOverlayRect(pane);
+            if (imageRect.right > imageRect.left && imageRect.bottom > imageRect.top) {
+                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget, kDropReplacePureOrangeColor);
+                if (accent) {
+                    accent->SetOpacity(kDropReplaceMaskFillOpacity);
+                    paintTarget->FillRectangle(imageRect, accent);
+
+                    const float stroke = UiF(2.0f);
+                    if (imageRect.right - imageRect.left >= stroke * 2.0f &&
+                        imageRect.bottom - imageRect.top >= stroke * 2.0f) {
+                        const float half = stroke * 0.5f;
+                        accent->SetOpacity(kDropReplaceBorderStrokeOpacity);
+                        paintTarget->DrawRectangle(
+                            D2D1::RectF(
+                                imageRect.left + half,
+                                imageRect.top + half,
+                                imageRect.right - half,
+                                imageRect.bottom - half),
+                            accent, stroke);
+                    }
+                    accent->SetOpacity(1.0f);
+
+                    if (timelineTextFormat_) {
+                        const std::size_t idx = CompareStorageIndexForPane(pane);
+                        const bool hasLoadedImage = !ComparePaneShowsThumbnailBrowser(pane) &&
+                            compareSession_.PaneImage()[idx] != nullptr &&
+                            compareSession_.PaneBitmap()[idx] != nullptr;
+                        const std::wstring badge = ComparePaneRoleBadge(CompareRoleAtPane(pane));
+                        const std::wstring hint = (hasLoadedImage ? L"松开替换窗格 " : L"松开填入窗格 ") + badge;
+                        const D2D1_RECT_F anchor = D2D1::RectF(
+                            std::max(imageRect.left, paneRect.left),
+                            std::max(imageRect.top, paneRect.top),
+                            std::min(imageRect.right, paneRect.right),
+                            std::min(imageRect.bottom, paneRect.bottom));
+                        const D2D1_RECT_F pillRegion = (anchor.right > anchor.left && anchor.bottom > anchor.top)
+                            ? anchor : imageRect;
+                        const float cx = (pillRegion.left + pillRegion.right) * 0.5f;
+                        const float cy = (pillRegion.top + pillRegion.bottom) * 0.5f;
+                        const float halfW = std::min(UiF(82.0f),
+                            std::max(UiF(48.0f), (paneRect.right - paneRect.left) * 0.5f - UiF(8.0f)));
+                        const D2D1_RECT_F box = D2D1::RectF(
+                            cx - halfW, cy - UiF(17.0f), cx + halfW, cy + UiF(17.0f));
+                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
+                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f);
+                        if (bg) paintTarget->FillRoundedRectangle(
+                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
+                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        accent->SetOpacity(0.96f);
+                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
+                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        accent->SetOpacity(1.0f);
+                        SafeRelease(bg);
+                    }
+                    accent->SetOpacity(1.0f);
+                    SafeRelease(accent);
+                }
+            }
+        }
     }
 
     void SetEdgeReplaceDropPreview(bool active) {
@@ -26053,18 +26575,17 @@ void RefreshUiFeedbackTicker() {
                 ? EaseOutCubic(EdgeComparePreviewProgress()) : 1.0f;
             if (imageRect.right > imageRect.left && imageRect.bottom > imageRect.top &&
                 replaceReveal > 0.001f) {
-                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget,
-                    D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
+                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget, kDropReplacePureOrangeColor);
                 if (accent) {
-                    // Semi-transparent orange strictly on the center image rect, never on the background.
-                    accent->SetOpacity(std::clamp(0.18f * replaceReveal, 0.0f, 1.0f));
+                    // Semi-transparent pure orange strictly on the center image rect, never on the background.
+                    accent->SetOpacity(std::clamp(kDropReplaceMaskFillOpacity * replaceReveal, 0.0f, 1.0f));
                     paintTarget->FillRectangle(imageRect, accent);
 
                     const float stroke = UiF(2.0f);
                     if (imageRect.right - imageRect.left >= stroke * 2.0f &&
                         imageRect.bottom - imageRect.top >= stroke * 2.0f) {
                         const float half = stroke * 0.5f;
-                        accent->SetOpacity(std::clamp(0.90f * replaceReveal, 0.0f, 1.0f));
+                        accent->SetOpacity(std::clamp(kDropReplaceBorderStrokeOpacity * replaceReveal, 0.0f, 1.0f));
                         paintTarget->DrawRectangle(
                             D2D1::RectF(
                                 imageRect.left + half,
@@ -26089,12 +26610,12 @@ void RefreshUiFeedbackTicker() {
                         const D2D1_RECT_F box = D2D1::RectF(
                             cx - UiF(84.0f), cy - UiF(17.0f), cx + UiF(84.0f), cy + UiF(17.0f));
                         ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.72f * replaceReveal);
+                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f * replaceReveal);
                         if (bg) paintTarget->FillRoundedRectangle(
                             D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
                         timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                         timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        accent->SetOpacity(std::clamp(0.92f * replaceReveal, 0.0f, 1.0f));
+                        accent->SetOpacity(std::clamp(0.96f * replaceReveal, 0.0f, 1.0f));
                         const std::wstring hint = L"松开替换当前图片";
                         paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
                             timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -26522,6 +27043,107 @@ void RefreshUiFeedbackTicker() {
         EnterCompareWorkspace(request);
     }
 
+    bool CommitCompareEdgeExpandDrop(const std::wstring& selected, const CompareDropTarget& target) {
+        if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_ ||
+            selected.empty() || target.kind != CompareDropTargetKind::ExpandEdge) {
+            return false;
+        }
+        if (!IsCompareRasterPath(selected)) {
+            if (IsPreviewCoreTexturePath(selected)) {
+                ShowToast(kPreviewCoreTextureCompareReason);
+            }
+            return false;
+        }
+        if (BrowseContentKindForPath(selected) != BrowseContentKind::Image2D) {
+            ShowToast(L"对比仅支持 2D 图片");
+            return false;
+        }
+        const int oldCount = ComparePaneCount();
+        if (oldCount < 1 || oldCount > 3 || target.insertSlot < 0 || target.insertSlot > oldCount) {
+            return false;
+        }
+        const int availableSlot = AvailableCompareExpansionSlot();
+        if (availableSlot < 0) return false;
+        const std::array<CompareRole, 4> oldOrder = compareSession_.RoleOrder();
+        const CompareRole incomingRole = oldOrder[static_cast<std::size_t>(availableSlot)];
+        std::array<CompareRole, 4> nextOrder = oldOrder;
+        std::rotate(nextOrder.begin() + oldCount, nextOrder.begin() + availableSlot,
+            nextOrder.begin() + availableSlot + 1);
+        for (int slot = 0, src = 0; slot <= oldCount; ++slot) {
+            if (slot == target.insertSlot) {
+                nextOrder[static_cast<std::size_t>(slot)] = incomingRole;
+            } else {
+                nextOrder[static_cast<std::size_t>(slot)] = oldOrder[static_cast<std::size_t>(src++)];
+            }
+        }
+
+        StopEdgeComparePreviewAnimation();
+        edgeCompareDragTracking_ = false;
+        edgeComparePreviewZone_ = EdgeCompareDropZone::None;
+        edgeReplaceDropPreviewActive_ = false;
+
+        CancelCompareSmoothZoom(false);
+        CancelCompareDetailUpgradesForInteraction();
+        DemoteCompareDetailToInteractiveProxiesForGesture();
+        PauseSpeculativePrefetchForViewportInteraction();
+        ArmViewportInteractionSettle(140u);
+
+        const std::size_t incomingIndex = CompareRoleIndex(incomingRole);
+        if (compareNativeUpload_ && compareNativeUpload_->roleIndex == incomingIndex) {
+            CancelCompareNativeUpload();
+            compareSession_.ClearReadyNativeImage(incomingIndex);
+        }
+        CancelCompareDetailUpgradeIo(incomingIndex);
+        ReleaseComparePanePresentation(incomingIndex);
+        SafeRelease(compareSession_.InteractiveProxyBitmap()[incomingIndex]);
+        compareSession_.ClearInteractiveProxyImage(incomingIndex);
+        compareSession_.ClearPaneBusinessState(incomingIndex);
+        compareSession_.ResetPaneView(incomingIndex);
+        compareThumbnailBrowserStates_[incomingIndex].visible = false;
+        compareThumbnailBrowserStates_[incomingIndex].closing = false;
+
+        compareCurtainActive_ = false;
+        compareCurtainDragging_ = false;
+        compareSession_.ApplyLayout(target.targetLayout, nextOrder);
+        TouchCompareRoleMru(incomingRole);
+        compareSession_.SetActivePane(target.insertSlot);
+        if (compareSession_.SyncOperations()) {
+            const auto visible = CompareVisibleStorageIndices();
+            const std::size_t preferredPeer = visible.second > 0u && visible.first[0] != incomingIndex
+                ? visible.first[0]
+                : (visible.second > 1u ? visible.first[1] : incomingIndex);
+            compareSession_.SyncPaneViewFromPeer(
+                incomingIndex, visible.first, visible.second, preferredPeer);
+        }
+
+        const std::wstring fullSelected = FullPath(selected);
+        if (!RequestReplaceCompareRole(incomingRole, FileImageLoadSource(fullSelected), CompareLoadReason::Drop)) {
+            RefreshCompareLayoutButtonVisuals();
+            UpdateToolbarState();
+            LayoutToolbarButtons();
+            UpdateTitle();
+            InvalidateVisibleComparePanes();
+            return false;
+        }
+        BeginEdgeCompareIncomingFade(incomingRole);
+
+        RefreshCompareLayoutButtonVisuals();
+        UpdateToolbarState();
+        LayoutToolbarButtons();
+        UpdateTitle();
+        if (ViewportThumbnailBrowserActive()) EnsureThumbnailSearchEdit();
+        LayoutThumbnailSearchEdit();
+        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+            MaybeUpgradeComparePane(pane);
+        }
+        RefreshCompareInspectionStateAfterMutation();
+        InvalidateVisibleComparePanes();
+        if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
+            InvalidateCompareCandidateStripVisuals();
+        }
+        return true;
+    }
+
     void HandleDroppedImagePath(
         const std::wstring& selected, POINT point, bool hasClientPoint, UINT count) {
         if (selected.empty()) return;
@@ -26543,13 +27165,18 @@ void RefreshUiFeedbackTicker() {
                 ShowToast(L"对比仅支持 2D 图片");
                 return;
             }
-            const int dropPane = hasClientPoint ? ComparePaneAtPoint(point.x, point.y) : -1;
-            if (dropPane < 0 && hasClientPoint && CompareCandidateStripContainsPoint(point.x, point.y)) {
+            const bool allowEdgeExpand = !suppressCompareEdgeExpandOnDrop_ && count <= 1u;
+            const CompareDropTarget target = hasClientPoint
+                ? ResolveCompareDropTarget(point, allowEdgeExpand)
+                : CompareDropTarget{};
+            if (target.kind == CompareDropTargetKind::CandidateStrip) {
                 AddPathToCompareCandidateStrip(selected);
-            } else if (dropPane < 0) {
-                ShowToast(L"请把图片拖到要替换的对比窗格上");
+            } else if (target.kind == CompareDropTargetKind::ExpandEdge) {
+                CommitCompareEdgeExpandDrop(selected, target);
+            } else if (target.kind == CompareDropTargetKind::ReplacePane && target.replacePane >= 0) {
+                StartCompareLoad(selected, target.replacePane, CompareLoadReason::Drop);
             } else {
-                StartCompareLoad(selected, dropPane, CompareLoadReason::Drop);
+                ShowToast(L"请把图片拖到要替换的对比窗格上");
             }
             return;
         }
@@ -26714,7 +27341,10 @@ void RefreshUiFeedbackTicker() {
         }
         // Preserve the established standalone and Compare admission boundaries.
         // Extra inputs are reported explicitly; no other pane/window is replaced.
+        const bool previousSuppressEdgeExpand = suppressCompareEdgeExpandOnDrop_;
+        suppressCompareEdgeExpandOnDrop_ = count > 1u;
         HandleDroppedImagePath(paths.front(), point, hasPoint, 1u);
+        suppressCompareEdgeExpandOnDrop_ = previousSuppressEdgeExpand;
         ShowToast(L"本次仅向落点提交首个文件；其余 " + std::to_wstring(count - 1u) +
             L" 项未打开。对比请逐栏拖入；独立文档/3D 请逐项打开。", fasticc::UiToastKind::WarningOrError);
     }
@@ -26757,10 +27387,16 @@ void RefreshUiFeedbackTicker() {
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
-            const int pane = ComparePaneAtPoint(clientPoint.x, clientPoint.y);
-            const bool onCandidateStrip = CompareCandidateStripContainsPoint(clientPoint.x, clientPoint.y);
-            if ((pane >= 0 || onCandidateStrip) &&
-                IsCompareRasterPath(edgeOleDropPath_) && !autoCompareTransferActive_) {
+            const bool validCompareFile = IsCompareRasterPath(edgeOleDropPath_) && !autoCompareTransferActive_;
+            const CompareDropTarget target = validCompareFile
+                ? ResolveCompareDropTarget(clientPoint, edgeOleDropFileCount_ <= 1u)
+                : CompareDropTarget{};
+            SetCompareDropPreviewTarget(target);
+            if (compareDropPreviewAnimating_) {
+                AdvanceCompareDropPreviewAnimation();
+                RefreshUiFeedbackTicker();
+            }
+            if (target.kind != CompareDropTargetKind::None) {
                 *effect = DROPEFFECT_COPY;
             }
             return S_OK;
@@ -26809,6 +27445,7 @@ void RefreshUiFeedbackTicker() {
         edgeOleDropPath_.clear();
         edgeOleDropFileCount_ = 0u;
         SetEdgeReplaceDropPreview(false);
+        SetCompareDropPreviewTarget({});
         if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
             SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
         }
@@ -26831,12 +27468,12 @@ void RefreshUiFeedbackTicker() {
             accepted = IsCompareRasterPath(selected) && !collageExporting_;
         } else if (accepted && !openInNewWindow) {
             if (workspaceMode_ == WorkspaceMode::Compare) {
-                const int targetPane = ComparePaneAtPoint(clientPoint.x, clientPoint.y);
-                const bool onCandidateStrip = CompareCandidateStripContainsPoint(clientPoint.x, clientPoint.y);
+                const CompareDropTarget target = ResolveCompareDropTarget(clientPoint, count <= 1u);
+                const bool validDropSpot = target.kind != CompareDropTargetKind::None;
                 compareTextureRejected = IsPreviewCoreTexturePath(selected) &&
-                    (targetPane >= 0 || onCandidateStrip) && !autoCompareTransferActive_;
+                    validDropSpot && !autoCompareTransferActive_;
                 accepted = IsCompareRasterPath(selected) &&
-                    (targetPane >= 0 || onCandidateStrip) &&
+                    validDropSpot &&
                     !autoCompareTransferActive_;
             } else if (workspaceMode_ == WorkspaceMode::Normal) {
                 if (count > 1u) {
@@ -29775,7 +30412,7 @@ void RefreshUiFeedbackTicker() {
         return result;
     }
 
-    std::array<D2D1_RECT_F, 4> ComparePaneRects() const {
+    std::array<D2D1_RECT_F, 4> ComparePaneRectsForLayout(CompareLayout layout) const {
         std::array<D2D1_RECT_F, 4> rects{};
         // Compare panes are a continuous canvas. The bottom toolbar floats above
         // them; reserving the Fit-safe strip here created the visible horizontal
@@ -29784,20 +30421,20 @@ void RefreshUiFeedbackTicker() {
         const float l = static_cast<float>(v.left), t = static_cast<float>(v.top);
         const float r = static_cast<float>(v.right), b = static_cast<float>(v.bottom);
         const float mx = (l + r) * 0.5f, my = (t + b) * 0.5f;
-        if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::SingleFlip) {
+        if (layout == CompareLayout::SingleFlip) {
             rects[0] = D2D1::RectF(l, t, r, b);
-        } else if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::ThreeColumns) {
+        } else if (layout == CompareLayout::ThreeColumns) {
             const float oneThird = l + (r - l) / 3.0f;
             const float twoThirds = l + (r - l) * 2.0f / 3.0f;
             rects[0] = D2D1::RectF(l, t, oneThird, b);
             rects[1] = D2D1::RectF(oneThird, t, twoThirds, b);
             rects[2] = D2D1::RectF(twoThirds, t, r, b);
-        } else if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::FourGrid) {
+        } else if (layout == CompareLayout::FourGrid) {
             rects[0] = D2D1::RectF(l, t, mx, my);
             rects[1] = D2D1::RectF(mx, t, r, my);
             rects[2] = D2D1::RectF(l, my, mx, b);
             rects[3] = D2D1::RectF(mx, my, r, b);
-        } else if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::TwoHorizontal) {
+        } else if (layout == CompareLayout::TwoHorizontal) {
             rects[0] = D2D1::RectF(l, t, r, my);
             rects[1] = D2D1::RectF(l, my, r, b);
         } else {
@@ -29805,6 +30442,13 @@ void RefreshUiFeedbackTicker() {
             rects[1] = D2D1::RectF(mx, t, r, b);
         }
         return rects;
+    }
+
+    std::array<D2D1_RECT_F, 4> ComparePaneRects() const {
+        const CompareLayout effectiveLayout = workspaceMode_ == WorkspaceMode::CompressionCompare
+            ? CompareLayout::TwoVertical
+            : compareSession_.Layout();
+        return ComparePaneRectsForLayout(effectiveLayout);
     }
 
     std::optional<CompareRole> CompareCurtainPeerRole() const {
@@ -39376,7 +40020,20 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
                 if (!compareCandidateStripDropCellIndex_ && !CompareCandidateStripContainsPoint(x, y)) {
-                    compareCandidateStripDropPane_ = RawComparePaneAtPoint(x, y);
+                    const auto candidates = compareSession_.VisibleCandidates();
+                    if (*compareCandidateStripPressedIndex_ < candidates.size()) {
+                        const std::wstring& srcPath = candidates[*compareCandidateStripPressedIndex_];
+                        const bool alreadyVisible = CompareCandidateStripVisiblePaneForPath(srcPath) >= 0;
+                        CompareDropTarget target = ResolveCompareDropTarget(POINT{x, y}, !alreadyVisible);
+                        if (target.kind == CompareDropTargetKind::CandidateStrip) target = {};
+                        SetCompareDropPreviewTarget(target);
+                        compareCandidateStripDropPane_ = target.kind == CompareDropTargetKind::ReplacePane
+                            ? target.replacePane : -1;
+                    } else {
+                        SetCompareDropPreviewTarget({});
+                    }
+                } else {
+                    SetCompareDropPreviewTarget({});
                 }
             }
             InvalidateImageViewport();
@@ -39414,9 +40071,19 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         }
-        const int dropPane = (wasDragging && !dropCellIndex)
-            ? (CompareCandidateStripContainsPoint(x, y) ? -1 : RawComparePaneAtPoint(x, y))
-            : -1;
+        CompareDropTarget dropTarget;
+        bool alreadyVisible = false;
+        std::wstring dragSrcPath;
+        if (wasDragging && pressedIndex && !dropCellIndex && !CompareCandidateStripContainsPoint(x, y)) {
+            const auto candidates = compareSession_.VisibleCandidates();
+            if (*pressedIndex < candidates.size()) {
+                dragSrcPath = candidates[*pressedIndex];
+                alreadyVisible = CompareCandidateStripVisiblePaneForPath(dragSrcPath) >= 0;
+                dropTarget = ResolveCompareDropTarget(POINT{x, y}, !alreadyVisible);
+                if (dropTarget.kind == CompareDropTargetKind::CandidateStrip) dropTarget = {};
+            }
+        }
+        SetCompareDropPreviewTarget({});
         compareCandidateStripPressedControl_ = 0;
         compareCandidateStripPressedIndex_.reset();
         compareCandidateStripDragging_ = false;
@@ -39468,22 +40135,24 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
             }
-        } else if (wasDragging && pressedIndex && dropPane >= 0 && dropPane < ComparePaneCount()) {
-            const auto candidates = compareSession_.VisibleCandidates();
-            if (*pressedIndex < candidates.size()) {
-                const std::wstring srcPath = candidates[*pressedIndex];
-                const int srcPane = CompareCandidateStripVisiblePaneForPath(srcPath);
-                const std::size_t dstStorage = CompareStorageIndexForPane(dropPane);
-                const std::wstring dstPath = compareSession_.PaneSourceKind()[dstStorage] == ImageLoadSourceKind::File
-                    ? compareSession_.PanePath()[dstStorage] : std::wstring{};
-                if (srcPane >= 0 && srcPane != dropPane) {
-                    if (SwapComparePanesContent(srcPane, dropPane) && !dstPath.empty()) {
-                        compareSession_.SwapCandidates(srcPath, dstPath);
-                    }
-                } else if (srcPane != dropPane) {
-                    if (!dstPath.empty()) compareSession_.SwapCandidates(srcPath, dstPath);
-                    StartCompareLoad(srcPath, dropPane, CompareLoadReason::Drop);
+        } else if (wasDragging && pressedIndex && !dragSrcPath.empty() &&
+                   dropTarget.kind == CompareDropTargetKind::ExpandEdge && !alreadyVisible) {
+            CommitCompareEdgeExpandDrop(dragSrcPath, dropTarget);
+        } else if (wasDragging && pressedIndex && !dragSrcPath.empty() &&
+                   dropTarget.kind == CompareDropTargetKind::ReplacePane &&
+                   dropTarget.replacePane >= 0 && dropTarget.replacePane < ComparePaneCount()) {
+            const int dropPane = dropTarget.replacePane;
+            const int srcPane = CompareCandidateStripVisiblePaneForPath(dragSrcPath);
+            const std::size_t dstStorage = CompareStorageIndexForPane(dropPane);
+            const std::wstring dstPath = compareSession_.PaneSourceKind()[dstStorage] == ImageLoadSourceKind::File
+                ? compareSession_.PanePath()[dstStorage] : std::wstring{};
+            if (srcPane >= 0 && srcPane != dropPane) {
+                if (SwapComparePanesContent(srcPane, dropPane) && !dstPath.empty()) {
+                    compareSession_.SwapCandidates(dragSrcPath, dstPath);
                 }
+            } else if (srcPane != dropPane) {
+                if (!dstPath.empty()) compareSession_.SwapCandidates(dragSrcPath, dstPath);
+                StartCompareLoad(dragSrcPath, dropPane, CompareLoadReason::Drop);
             }
         }
         InvalidateImageViewport();
@@ -39593,20 +40262,27 @@ void RefreshUiFeedbackTicker() {
         return ThumbnailBitmapForPath(path);
     }
 
+    void DrawCompareCandidateStripDropHighlight(const CompareCandidateStripLayout& layout) {
+        if (!renderTarget_ || workspaceMode_ != WorkspaceMode::Compare ||
+            compareDropPreviewTarget_.kind != CompareDropTargetKind::CandidateStrip) {
+            return;
+        }
+        const D2D1_RECT_F area = layout.collapsed ? layout.expandPill : layout.panel;
+        if (area.right <= area.left || area.bottom <= area.top) return;
+        const float radius = UiF(layout.collapsed ? 8.0f : 12.0f);
+        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(D2D1::ColorF(
+            kDropReplacePureOrangeColor.r, kDropReplacePureOrangeColor.g, kDropReplacePureOrangeColor.b, 0.20f));
+        ID2D1SolidColorBrush* stroke = GetCachedSolidColorBrush(D2D1::ColorF(
+            kDropReplacePureOrangeColor.r, kDropReplacePureOrangeColor.g, kDropReplacePureOrangeColor.b, 0.94f));
+        if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(area, radius, radius), fill);
+        if (stroke) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(area, radius, radius), stroke, UiF(2.0f));
+        SafeRelease(stroke);
+        SafeRelease(fill);
+    }
+
     void DrawCompareCandidateStrip() {
         if (!CompareCandidateStripVisible() || !renderTarget_) return;
         const CompareCandidateStripLayout layout = BuildCompareCandidateStripLayout();
-        if (compareCandidateStripDragging_ && compareCandidateStripDropPane_ >= 0 &&
-            compareCandidateStripDropPane_ < ComparePaneCount()) {
-            const auto rects = ComparePaneRects();
-            ID2D1SolidColorBrush* drop = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.20f));
-            ID2D1SolidColorBrush* dropOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.92f));
-            if (drop) renderTarget_->FillRectangle(rects[static_cast<std::size_t>(compareCandidateStripDropPane_)], drop);
-            if (dropOutline) renderTarget_->DrawRectangle(
-                rects[static_cast<std::size_t>(compareCandidateStripDropPane_)], dropOutline, UiF(2.5f));
-            SafeRelease(drop);
-            SafeRelease(dropOutline);
-        }
 
         if (layout.collapsed) {
             if (layout.expandPill.right <= layout.expandPill.left) return;
@@ -39631,6 +40307,7 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(text);
             SafeRelease(outline);
             SafeRelease(fill);
+            DrawCompareCandidateStripDropHighlight(layout);
             return;
         }
         if (layout.panel.right <= layout.panel.left) return;
@@ -39737,6 +40414,7 @@ void RefreshUiFeedbackTicker() {
         };
         drawControlButton(layout.collapseButton, compareCandidateStripCollapseHovered_, true);
         drawControlButton(layout.clearButton, compareCandidateStripClearHovered_, false);
+        DrawCompareCandidateStripDropHighlight(layout);
 
         if (compareCandidateStripDragging_ && compareCandidateStripPressedIndex_ &&
             *compareCandidateStripPressedIndex_ < candidates.size()) {
@@ -39768,6 +40446,9 @@ void RefreshUiFeedbackTicker() {
         if (workspaceMode_ == WorkspaceMode::Compare && compareCurtainActive_ &&
             DrawCompareCurtainView(comparePaintRect_)) return;
         const auto rects = ComparePaneRects();
+        const bool useDropPreviewRects = workspaceMode_ == WorkspaceMode::Compare &&
+            (compareDropPreviewTarget_.kind == CompareDropTargetKind::ExpandEdge ||
+             compareDropPreviewAnimating_);
         ID2D1SolidColorBrush* hintBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.35f, 0.35f, 0.35f));
         ID2D1SolidColorBrush* divider = GetCachedSolidColorBrush(D2D1::ColorF(0.20f, 0.20f, 0.20f, 0.34f));
         for (int pane = 0; pane < ComparePaneCount(); ++pane) {
@@ -39780,7 +40461,9 @@ void RefreshUiFeedbackTicker() {
             auto*& differenceBitmap = compareDifferenceBitmap_[index];
             const CompareRole visualRole = workspaceMode_ == WorkspaceMode::Compare
                 ? CompareRoleAtPane(pane) : (pane == 0 ? CompareRole::Original : CompareRole::Compare1);
-            const D2D1_RECT_F finalSide = rects[static_cast<std::size_t>(pane)];
+            const D2D1_RECT_F finalSide = useDropPreviewRects
+                ? CurrentCompareDropPreviewPaneRect(pane)
+                : rects[static_cast<std::size_t>(pane)];
             D2D1_RECT_F side = IsCompareVisualMode()
                 ? CurrentCompareVisualSide(finalSide, visualRole) : finalSide;
             const bool waitForOriginalEnter = workspaceMode_ == WorkspaceMode::CompressionCompare &&
@@ -39924,7 +40607,9 @@ void RefreshUiFeedbackTicker() {
         }
         if (divider && ComparePaneCount() > 1) {
             for (int a = 0; a < ComparePaneCount(); ++a) {
-                D2D1_RECT_F ra = rects[static_cast<std::size_t>(a)];
+                D2D1_RECT_F ra = useDropPreviewRects
+                    ? CurrentCompareDropPreviewPaneRect(a)
+                    : rects[static_cast<std::size_t>(a)];
                 if (IsCompareVisualMode()) {
                     ra = CurrentCompareVisualSide(ra, CompareRoleAtPane(a));
                     if (workspaceMode_ == WorkspaceMode::CompressionCompare && a == 1 && !compareEnterVisualActive_) {
@@ -39950,6 +40635,7 @@ void RefreshUiFeedbackTicker() {
             }
             SafeRelease(accent);
         }
+        DrawCompareDropPreview(renderTarget_);
         DrawCompressionSummary();
         SafeRelease(divider);
         SafeRelease(hintBrush);
@@ -59774,6 +60460,7 @@ void RefreshUiFeedbackTicker() {
                 ResetTemporaryGroupPointerState(false);
                 break;
             case fasticc::PointerInteractionOwner::CompareCandidateStrip:
+                SetCompareDropPreviewTarget({});
                 compareCandidateStripPressedControl_ = 0;
                 compareCandidateStripPressedIndex_.reset();
                 compareCandidateStripDragging_ = false;
@@ -74118,6 +74805,7 @@ void RefreshUiFeedbackTicker() {
         edgeCompareInitialDropPending_ = false;
         edgeCompareCommitFadeActive_ = false;
         edgeCompareCommitFadeStartedAt_ = 0u;
+        ResetCompareDropPreviewState();
         CancelCompareLoadIo();
         compareSession_.ClearAllPendingLoadsAndInvalidate();
         compareSession_.ClearSessionCache();
@@ -74752,6 +75440,7 @@ void RefreshUiFeedbackTicker() {
         CancelAutoCompareTransfer();
         compareSession_.SetInitialPopulatePending(false);
         edgeCompareInitialDropPending_ = false;
+        ResetCompareDropPreviewState();
         compareSession_.ClearAllPendingLoadsAndInvalidate();
         SetWorkspaceMode(WorkspaceMode::Normal);
         ClearComparePanes();
@@ -75288,6 +75977,7 @@ void RefreshUiFeedbackTicker() {
         CancelAutoCompareTransfer();
         compareSession_.SetInitialPopulatePending(false);
         edgeCompareInitialDropPending_ = false;
+        ResetCompareDropPreviewState();
         const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
         const fasticc::ComparePaneSnapshot originalSnapshot = compareSession_.SnapshotPane(originalIndex);
         const std::shared_ptr<DecodedImage> originalImage = originalSnapshot.image;
@@ -75549,6 +76239,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetCompareLayout(CompareLayout layout) {
         if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) return;
+        ResetCompareDropPreviewState();
         CancelCompareSmoothZoom(false);
         // A layout change is a viewport interaction. Never carry an explicit Full
         // decode across the geometry change or let a late result upload a huge
@@ -85697,6 +86388,7 @@ private:
     std::wstring edgeOleDropPath_;
     UINT edgeOleDropFileCount_ = 0u;
     bool edgeCompareDragTracking_ = false;
+    bool suppressCompareEdgeExpandOnDrop_ = false;
     bool edgeCompareGestureTracking_ = false;
     std::atomic<std::uint64_t> rightCompareCandidateGeneration_ = 0u;
     std::atomic<std::uint64_t> rightCompareCandidateTerminal_{0u};
@@ -85716,6 +86408,12 @@ private:
     bool edgeCompareCommitFadeActive_ = false;
     ULONGLONG edgeCompareCommitFadeStartedAt_ = 0u;
     CompareRole edgeCompareCommitFadeRole_ = CompareRole::Compare1;
+    CompareDropTarget compareDropPreviewTarget_{};
+    CompareDropTarget compareDropPreviewLastExpand_{};
+    bool compareDropPreviewAnimating_ = false;
+    ULONGLONG compareDropPreviewStartedAt_ = 0u;
+    std::array<D2D1_RECT_F, 4> compareDropPreviewPaneFrom_{};
+    std::array<D2D1_RECT_F, 4> compareDropPreviewPaneTo_{};
 
 
     std::function<void(const std::wstring&)> controlledPreparedFileHook_;

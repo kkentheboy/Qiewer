@@ -213,6 +213,9 @@ void TestThumbnailSharedMechanics() {
         SimpleRect searchRecursiveToggle{50, 0, 60, 10};
         SimpleRect searchClearButton{60, 0, 70, 10};
         SimpleRect searchField{70, 0, 100, 10};
+        SimpleRect quickTimeButton{300, 0, 310, 10};
+        SimpleRect quickSizeButton{310, 0, 320, 10};
+        SimpleRect quickResButton{320, 0, 330, 10};
         SimpleRect addressBar{100, 0, 200, 10};
         SimpleRect compareButton{200, 0, 210, 10};
         SimpleRect collageButton{};
@@ -234,11 +237,29 @@ void TestThumbnailSharedMechanics() {
     const auto hitDummy = [&](const SimpleRect& r) {
         return inside(r, 65.0f, 5.0f); // point at searchClearButton
     };
+    const auto hitAt = [&](float x, float y) {
+        return [&, x, y](const SimpleRect& r) { return inside(r, x, y); };
+    };
     // Without draft query, searchClearButton does not hit, falls back to topBar
     CHECK(fasticc::HandleThumbnailChromeClick(dummy, 65.0f, 5.0f, hitState, hitDummy) == fasticc::ThumbnailChromeHitAction::TopBarConsumed);
     // With draft query, it hits SearchClear
     hitState.hasDraftQuery = true;
     CHECK(fasticc::HandleThumbnailChromeClick(dummy, 65.0f, 5.0f, hitState, hitDummy) == fasticc::ThumbnailChromeHitAction::SearchClear);
+
+    // Quick filter buttons are distinct hit targets between search and filter controls.
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 305.0f, 5.0f, hitState, hitAt(305.0f, 5.0f)) == fasticc::ThumbnailChromeHitAction::QuickTimeButton);
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 315.0f, 5.0f, hitState, hitAt(315.0f, 5.0f)) == fasticc::ThumbnailChromeHitAction::QuickSizeButton);
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 325.0f, 5.0f, hitState, hitAt(325.0f, 5.0f)) == fasticc::ThumbnailChromeHitAction::QuickResButton);
+
+    // Search controls retain priority over quick filters, which retain priority over the general filter button.
+    DummyChrome searchOverlap = dummy;
+    searchOverlap.searchField = searchOverlap.quickTimeButton;
+    CHECK(fasticc::HandleThumbnailChromeClick(
+        searchOverlap, 305.0f, 5.0f, hitState, hitAt(305.0f, 5.0f)) == fasticc::ThumbnailChromeHitAction::SearchField);
+    DummyChrome filterOverlap = dummy;
+    filterOverlap.quickResButton = filterOverlap.filterButton;
+    CHECK(fasticc::HandleThumbnailChromeClick(
+        filterOverlap, 215.0f, 5.0f, hitState, hitAt(215.0f, 5.0f)) == fasticc::ThumbnailChromeHitAction::QuickResButton);
 
     // FilterReset requires hasActiveFilters
     const auto hitFilterReset = [&](const SimpleRect& r) { return inside(r, 225.0f, 5.0f); };
@@ -257,6 +278,9 @@ void TestThumbnailSharedMechanics() {
         return inside(r, 250.0f, 50.0f); // inside popupPanel
     };
     CHECK(fasticc::HandleThumbnailChromeClick(dummy, 250.0f, 50.0f, hitState, hitPopup) == fasticc::ThumbnailChromeHitAction::FilterPanel);
+    hitState.filterExpanded = false;
+    hitState.quickFilterExpanded = true;
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 250.0f, 50.0f, hitState, hitPopup) == fasticc::ThumbnailChromeHitAction::QuickFilterPanel);
 }
 
 int main() {

@@ -555,9 +555,12 @@ image (if any) with the deduplicated dropped 2D images (counting the current
 image once if it is also in the dropped selection) and enter `CompareSessionRuntime`
 via `EnterExplicitMultiFileCompare` (mapping count to layout and populating the
 session candidate pool/strip when >4 items, or queuing startup multi-file
-compare on a blank window). Drops on Compare panes or the candidate strip retain
-their existing pane/role and candidate admission rules without replacing other
-panes or spawning many windows. `FolderBrowseRuntime` retains its explicit
+compare on a blank window). In Compare, ViewerApp resolves the drag preview
+and drop from the same canvas and strip hit tests. A single eligible image can
+expand a fully occupied layout at an outer edge when another pane can be added.
+Pane drops replace the target, and strip drops use candidate admission.
+The existing CompareSessionRuntime owns pane roles, layout and candidates.
+`FolderBrowseRuntime` retains its explicit
 ordered input primitive (`InstallExplicitInputSource`) as an internal browse
 projection when explicitly invoked by resolver/file-operation callers, without
 creating a second load generation or expanding into the containing directory.
