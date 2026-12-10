@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -866,10 +867,17 @@ static bool TestCanvasTransformCommitBoundary() {
     const auto& read=static_cast<const EditSession&>(session);
     auto base=std::make_shared<EditSessionState>();
     base->crop.resizeEnabled=true;base->crop.resizeWidthPx=40;base->crop.resizeHeightPx=20;
+    auto oldest=std::make_shared<EditSessionState>();
+    oldest->crop.resizeEnabled=true;oldest->crop.resizeWidthPx=60;oldest->crop.resizeHeightPx=30;
+    base->renderBaseState=oldest;
+    base->crop.resizeEnabled=false;
+    base->crop.resizeWidthPx=0;base->crop.resizeHeightPx=0;
+    base->crop.enabled=true;base->crop.right=.5f;
+    base->crop.expandEnabled=true;base->crop.expandLeftPx=10;
     session.State().renderBaseState=base;
     if (!session.Checkpoint(L"historical output")) return false;
     const auto input=ResolveRenderGroupInputDimensions({100,50},read.State());
-    if (input.width!=40||input.height!=20) return false;
+    if (input.width!=40||input.height!=30) return false;
     const auto version=session.StateVersion(),node=session.CurrentHistoryNodeId();
     const auto count=session.History().size();
     auto draft=read.State().crop;
@@ -882,15 +890,56 @@ static bool TestCanvasTransformCommitBoundary() {
     if (session.CommitCanvasTransformDraft({100,50},draft,version,L"invalid combined") ||
         session.StateVersion()!=version||session.History().size()!=count) return false;
     draft.expandEnabled=false;draft.expandLeftPx=0;draft.expandTopPx=0;
+    const auto reject=[&](const CropTransformState& invalid) {
+        return !session.CommitCanvasTransformDraft({100,50},invalid,version,L"invalid") &&
+            session.StateVersion()==version && session.CurrentHistoryNodeId()==node &&
+            session.History().size()==count && CropStateEqual(read.State().crop,CropTransformState{});
+    };
+    auto invalid=draft;
+    invalid.outputDpi=2401u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeWidthPx=0u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeFitMode=static_cast<CanvasResizeFitMode>(255);
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.expandEnabled=true;
+    invalid.expandLeftPx=(std::numeric_limits<std::uint32_t>::max)();
+    invalid.expandRightPx=1u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeWidthPx=65501u;invalid.resizeHeightPx=1u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;
+    invalid.left=std::numeric_limits<float>::quiet_NaN();
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;invalid.left=.75f;invalid.right=.25f;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;invalid.scale=10000.0;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.scale=std::numeric_limits<double>::infinity();
+    if (!reject(invalid)) return false;
+    const auto proposal=ProjectCanvasResizeDraft(input,read.State().crop,100,50,
+        CanvasResizeFitMode::Cover,false,0xffffffu,2400u);
+    if (!proposal || session.StateVersion()!=version || session.History().size()!=count) return false;
+    // Discarding the value proposal must not change the Session.
     if (session.CommitCanvasTransformDraft({100,50},draft,version-1,L"stale") ||
         session.StateVersion()!=version||session.History().size()!=count) return false;
     if (!session.CommitCanvasTransformDraft({100,50},draft,version,L"confirmed") ||
-        session.History().size()!=count+1||read.State().crop.resizeWidthPx!=100) return false;
+        session.StateVersion()!=version+1u || session.History().size()!=count+1||
+        read.State().crop.resizeWidthPx!=100) return false;
     const auto confirmedVersion=session.StateVersion();
     if (session.CommitCanvasTransformDraft({100,50},draft,confirmedVersion,L"duplicate") ||
         session.StateVersion()!=confirmedVersion||session.History().size()!=count+1) return false;
-    return session.Undo()&&!read.State().crop.HasResize()&&session.Redo()&&
-        read.State().crop.resizeWidthPx==100;
+    if (!session.Undo()||read.State().crop.HasResize()||!session.Redo()||
+        read.State().crop.resizeWidthPx!=100) return false;
+    // Reproduce a live, uncheckpointed edit whose reversal equals the last
+    // history node. A false return must not write the candidate or advance version.
+    session.MutableState().crop.resizeWidthPx=120;
+    const auto pendingVersion=session.StateVersion();
+    const auto pendingNode=session.CurrentHistoryNodeId();
+    if (session.CommitCanvasTransformDraft({100,50},draft,pendingVersion,L"pending") ||
+        session.StateVersion()!=pendingVersion||session.CurrentHistoryNodeId()!=pendingNode||
+        session.History().size()!=count+1||read.State().crop.resizeWidthPx!=120) return false;
+    return true;
 }
 
 static bool TestLegacyRedactBrushRaster() {

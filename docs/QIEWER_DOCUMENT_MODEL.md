@@ -390,8 +390,14 @@ crop overlay or transform controls through `ResolveCropOutputDimensions`.
 The original row continues to report disk-source dimensions.
 `ResolveRenderGroupInputDimensions` replays immutable preceding groups without
 rendering pixels. `DocumentSession::CommitCanvasTransformDraft` rejects stale,
-identical or resource-invalid proposals before touching the writable state,
-but the existing ViewerApp input path has not yet been migrated to this API. Resize and expansion
+identical or resource-invalid proposals before touching the writable state.
+It also rejects confirmation while another uncheckpointed mutation is live,
+validates finite ordered normalized crop bounds, resize parameters, DPI and
+intermediate legacy scale allocation, and advances the state version only
+through the successful checkpoint. The shared logical base dimension resolver
+rejects non-finite crop geometry and over-budget legacy scale before preview
+or export allocation. The existing ViewerApp input path has not yet been
+migrated to the draft commit API. Resize and expansion
 projection use value-only `ProjectCanvasResizeDraft` and
 `ProjectCanvasExpandDraft`: they preserve the other committed transform stages,
 reject an invalid composed output, and never write the Session. The expansion

@@ -1575,10 +1575,16 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
         ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width);
     const std::uint32_t sourceLogicalH = source.outputHeight
         ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height);
-    const auto baseDims = ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    const auto baseDims = applyCrop
+        ? ResolveCropBaseDimensions(sourceLogicalW, sourceLogicalH, crop)
+        : ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    if (applyCrop && (!baseDims.width || !baseDims.height)) {
+        if (errorMessage) *errorMessage = L"裁剪或缩放尺寸无效或超过安全限制。";
+        return {};
+    }
     // Reject the whole resize/expand chain before allocating an intermediate
     // resized frame. The same logical result also drives the Inspector.
-    if (applyCrop && (crop.HasResize() || crop.HasExpand()) && baseDims.width && baseDims.height) {
+    if (applyCrop && (crop.HasResize() || crop.HasExpand())) {
         const auto finalDims = ResolveCanvasOutputFromBase(baseDims, crop);
         if (finalDims.width == 0u || finalDims.height == 0u) {
             if (errorMessage) *errorMessage = L"缩放或扩展后的画布尺寸超过安全限制。";
@@ -1729,8 +1735,17 @@ RecipeDimensions ResolveCropBaseDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u) return {};
-    return ResolveEditRecipeDimensions(sourceWidth, sourceHeight, BuildCropBaseRecipe(crop, true));
+    if (sourceWidth == 0u || sourceHeight == 0u ||
+        !std::isfinite(crop.scale) || crop.scale <= 0.0 ||
+        (crop.enabled && (!std::isfinite(crop.left) || !std::isfinite(crop.top) ||
+            !std::isfinite(crop.right) || !std::isfinite(crop.bottom) ||
+            !std::isfinite(crop.rotationDegrees)))) return {};
+    const auto dimensions = ResolveEditRecipeDimensions(
+        sourceWidth, sourceHeight, BuildCropBaseRecipe(crop, true));
+    // The legacy scale stage allocates before any later resize/expand.
+    if (crop.scale > 1.000001 &&
+        !CanScaleImageToDimensions(dimensions.width, dimensions.height)) return {};
+    return dimensions;
 }
 
 RecipeDimensions ResolveCropResizeDimensions(
@@ -1771,11 +1786,30 @@ bool DocumentSession::CommitCanvasTransformDraft(RecipeDimensions original,
     const std::wstring& label) {
     if (!Active() || StateVersion() != expectedStateVersion ||
         CropStateEqual(state_.crop, candidate)) return false;
+    // A canvas confirmation must not checkpoint another in-flight mutation,
+    // or return false after replacing state with the existing history node.
+    if (undo_.empty() || !HistoryEquivalent(undo_.back().state, state_)) return false;
+    if (candidate.outputDpi > 2400u ||
+        !std::isfinite(candidate.scale) || candidate.scale < 1.0 ||
+        (candidate.enabled && (!std::isfinite(candidate.left) ||
+            !std::isfinite(candidate.top) || !std::isfinite(candidate.right) ||
+            !std::isfinite(candidate.bottom) || !std::isfinite(candidate.rotationDegrees) ||
+            candidate.left < 0.0f || candidate.top < 0.0f ||
+            candidate.right > 1.0f || candidate.bottom > 1.0f ||
+            candidate.left >= candidate.right || candidate.top >= candidate.bottom)) ||
+        (candidate.resizeEnabled && (!candidate.HasResize() ||
+            (candidate.resizeFitMode != CanvasResizeFitMode::Contain &&
+             candidate.resizeFitMode != CanvasResizeFitMode::Cover)))) return false;
     const auto input = ResolveRenderGroupInputDimensions(original, state_);
-    if (!input.width || !input.height || candidate.outputDpi > 2400u) return false;
+    if (!input.width || !input.height) return false;
     const auto output = ResolveCropOutputDimensions(input.width, input.height, candidate);
-    if (!output.width || !output.height) return false;
-    MutableState().crop = candidate;
+    if (!CanScaleImageToDimensions(output.width, output.height)) return false;
+    // Check the exact proposed state before publishing it. Checkpoint owns the
+    // single version increment and the history/redo transition.
+    auto proposed = state_;
+    proposed.crop = candidate;
+    if (HistoryEquivalent(undo_.back().state, proposed)) return false;
+    state_.crop = candidate;
     return Checkpoint(label);
 }
 
