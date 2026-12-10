@@ -250,7 +250,23 @@ EraseIntervals ErasedRows(const EraseFrame& frame,const std::vector<EraseStroke<
             const auto p=pixel(hole.points[i]);
             const double dx=p.x-prev.x,dy=p.y-prev.y;
             const int n=(std::max)(1,static_cast<int>(std::ceil(std::hypot(dx,dy)*2.0)));
-            for (int j=1;j<=n;++j) {
+            // Skip stamps outside this query's clipped rectangle. Repeated
+            // small cursor hits must not replay every pixel of a long cutout.
+            double lo=0.0,hi=1.0;
+            const auto axis=[&](double a,double d,double low,double high,double pad) {
+                if (d==0) return a>=low-pad&&a<=high+pad;
+                double t0=(low-pad-a)/d,t1=(high+pad-a)/d;
+                if (t0>t1) std::swap(t0,t1);
+                lo=(std::max)(lo,t0);hi=(std::min)(hi,t1);
+                return lo<=hi;
+            };
+            if (!axis(prev.x,dx,clip.left,clip.right,rx+2.0)||
+                !axis(prev.y,dy,clip.top,clip.bottom,ry+2.0)) {
+                prev=p;continue;
+            }
+            const int first=(std::max)(1,static_cast<int>(std::ceil(lo*n))-2);
+            const int last=(std::min)(n,static_cast<int>(std::floor(hi*n))+2);
+            for (int j=first;j<=last;++j) {
                 const double a=static_cast<double>(j)/n;
                 stamp(prev.x+dx*a,prev.y+dy*a);
             }

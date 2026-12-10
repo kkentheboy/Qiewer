@@ -363,6 +363,12 @@ radius (rounded, minimum two pixels), single-precision row-span rounding and
 sampling interval, including clipped strokes. The Annotation adapter explicitly
 requests fractional-radius stamps with double-precision row spans, preserving
 single-pixel brush dots and the shared Annotation eraser geometry.
+The Annotation eraser subtracts covered pixel spans from each touched object,
+not entire objects. Erasure paths and two radii live in the object's normalized
+bounding frame in AnnotationState; movement and resize carry the cutouts with the
+object, and the same visible-row geometry is used for preview, export and eraser
+hit testing. Empty/no-op sweeps do not create history. A fully erased object is
+removed, and a completed gesture produces one Session checkpoint.
 Annotation resize-handle geometry rejects non-finite coordinates, invalid or
 opposing directions and invalid hit radii; separated handles preserve their
 direction and reject a layout if float screen-coordinate rounding collapses

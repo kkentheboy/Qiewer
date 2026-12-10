@@ -3217,6 +3217,32 @@
 
         check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
             L"Annotation overlap hit testing selects the newest topmost object");
+        // Pixel coverage, not just object identity: retain both ends of a cut
+        // brush stroke, reject a repeated erasure, and carry its hole on move.
+        {
+            using namespace fasticc::annotation_raster;
+            using P=fasticc::RedactPoint;
+            constexpr UINT w=101u,h=101u;
+            const float radius=0.02f;
+            std::vector<P> stroke{{0.2f,0.5f},{0.8f,0.5f}};
+            std::vector<P> cut{{0.5f,0.4f},{0.5f,0.6f}};
+            std::vector<EraseStroke<P>> holes;
+            check(EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,cut,4.0f),
+                L"Annotation eraser intersects the brush's actual covered pixels");
+            holes.push_back(LocalEraseStroke(ErasureFrame(Shape::Brush,stroke,w,h,radius),cut,4.0f,w,h));
+            std::vector<bool> coverage(w*h,false);
+            VisitVisibleRows(Shape::Brush,stroke,w,h,radius,holes,ImageClip(w,h),[&](int y,int l,int r){
+                for (int x=l;x<=r;++x) coverage[static_cast<std::size_t>(y)*w+x]=true;
+                return false;
+            });
+            check(coverage[50u*w+20u] && coverage[50u*w+80u] && !coverage[50u*w+50u] &&
+                !EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,cut,4.0f),
+                L"Annotation eraser retains both ends, cuts the middle, and repeated erase is a no-op");
+            for (auto& p:stroke) p.v+=0.1f;
+            const std::vector<P> movedCut{{0.5f,0.5f},{0.5f,0.7f}};
+            check(!EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,movedCut,4.0f),
+                L"Annotation erasure follows object movement");
+        }
         const auto eraserBefore = CurrentEditSessionState();
         const auto eraserBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         const auto readVersion = editWorkspaceRuntime_.Session().StateVersion();
