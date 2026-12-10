@@ -1303,6 +1303,7 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     const DecodedImage& source,
     const CropTransformState& crop,
     bool isFullResolution,
+    bool boundedCanvasDraftPreview,
     std::uint32_t& logicalW,
     std::uint32_t& logicalH,
     const std::function<bool()>& shouldCancel,
@@ -1319,8 +1320,8 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     std::uint32_t targetW = crop.resizeWidthPx;
     std::uint32_t targetH = crop.resizeHeightPx;
     if (!isFullResolution) {
-        const std::uint32_t maxProxyEdge = std::max<std::uint32_t>(
-            2560u, std::max(source.width, source.height));
+        const std::uint32_t maxProxyEdge = boundedCanvasDraftPreview ? 2560u :
+            std::max<std::uint32_t>(2560u, std::max(source.width, source.height));
         const std::uint32_t maxTargetEdge = std::max(targetW, targetH);
         if (maxTargetEdge > maxProxyEdge) {
             const double k = static_cast<double>(maxProxyEdge) / static_cast<double>(maxTargetEdge);
@@ -1568,7 +1569,8 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     const CropTransformState& crop,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
-    bool applyCrop = true) {
+    bool applyCrop = true,
+    bool boundedCanvasDraftPreview = false) {
     if (crop.IsIdentity()) return CloneImage(source);
     const EditRecipe recipe = BuildCropBaseRecipe(crop, applyCrop);
     const std::uint32_t sourceLogicalW = source.outputWidth
@@ -1599,12 +1601,13 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
     // Source dimensions retain provenance after an earlier full-resolution
     // transform. Compare against this frame's logical output, not its origin.
-    const bool isFullResolution = annotation_projection::IsFullResolution(
+    const bool isFullResolution = !boundedCanvasDraftPreview && annotation_projection::IsFullResolution(
         {source.width,source.height}, {sourceLogicalW,sourceLogicalH}, source.displayProxy);
 
     if (applyCrop && crop.HasResize()) {
         output = ApplyCanvasResizeTransform(
-            *output, crop, isFullResolution, logicalW, logicalH, shouldCancel, errorMessage);
+            *output, crop, isFullResolution, boundedCanvasDraftPreview,
+            logicalW, logicalH, shouldCancel, errorMessage);
         if (!output) return {};
     }
     if (applyCrop && crop.HasExpand()) {
@@ -2365,7 +2368,7 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     // The crop tool hides only the pending crop/fine-angle projection. An
     // accepted whole-image orientation remains visible without leaving the tool.
     current = ApplyCropTransform(*current, state.crop, shouldCancel, errorMessage,
-        options.applyCropTransform);
+        options.applyCropTransform, options.boundedCanvasDraftPreview);
     if (!current) return {};
 
     current->editPreview = true;

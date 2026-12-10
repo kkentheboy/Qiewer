@@ -2611,13 +2611,10 @@
             L"Quick crop ratio gestures change only the pending overlay without history or commit");
         cropHasSelection_ = false;
         HandleKey(VK_RETURN);
-        check(editWorkspaceRuntime_.Active() &&
-            editorPresentation_ == EditorPresentation::QuickOverlay &&
-            editActiveTool_ == fasticc::EditTool::CropTransform &&
-            editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
-            HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
-            L"Enter without a crop selection leaves Quick C untouched");
+        check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy(),
+            L"Quick C unchanged confirmation exits without a save");
+        EnterQuickCrop();
+        check(QuickCropModeHintVisible(), L"Quick C can be reentered after unchanged confirmation");
         HandleKey(VK_ESCAPE);
         check(!QuickCropModeHintVisible(), L"Quick C Escape exits and retires the top mode hint");
         check(!editWorkspaceRuntime_.Active() &&
@@ -2649,7 +2646,7 @@
             const auto heightBefore = editorTransformResizeHeightPx_;
             check(SetValidatedTransformResize(widthBefore > 2u ? widthBefore - 1u : widthBefore + 1u,
                     heightBefore, EffectiveEditDpi()), L"Quick S accepts a valid target size");
-            PreviewEditorCanvasTransform(L"测试快速缩放变换");
+            PreviewEditorCanvasTransform();
             check(editorCanvasTransformDraft_.has_value() &&
                 editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBefore &&
                 editWorkspaceRuntime_.Session().Revision() == revisionBefore,
@@ -2865,11 +2862,10 @@
             cropUpdatingDimensionsInput_ = wasUpdating;
         };
         const auto cropFitsDimensionSource = [&]() {
-            const float width = cropRectImage_.right - cropRectImage_.left;
-            const float height = cropRectImage_.bottom - cropRectImage_.top;
+            const auto dimensions = CropSelectionLogicalDimensions();
             return cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.top >= 0.0f &&
                 cropRectImage_.right <= currentImage_->width && cropRectImage_.bottom <= currentImage_->height &&
-                std::fabs(width - height) < 0.001f;
+                dimensions.width == dimensions.height;
         };
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2882,7 +2878,7 @@
         setDimensionText(cropPixelWidthEdit_, L"800");
         ReadCropWidthInput(false);
         check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
+            CropSelectionLogicalDimensions().width == 500u,
             L"locked crop width fits both dimensions at image bounds");
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2893,7 +2889,7 @@
         setDimensionText(cropPixelHeightEdit_, L"800");
         ReadCropHeightInput(false);
         check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.bottom - cropRectImage_.top) - 500.0f) < 0.001f,
+            CropSelectionLogicalDimensions().height == 500u,
             L"locked crop height fits both dimensions at image bounds");
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2907,17 +2903,18 @@
             L"crop lock captures the current selection ratio");
         setDimensionText(cropPixelWidthEdit_, L"700");
         ReadCropWidthInput(false);
-        check(std::fabs(((cropRectImage_.right - cropRectImage_.left) /
-                (cropRectImage_.bottom - cropRectImage_.top)) - 1.5f) < 0.0001f,
-            L"locked current crop ratio survives dimension input");
+        check(CropSelectionLogicalDimensions().width == 700u &&
+            CropSelectionLogicalDimensions().height == 467u,
+            L"locked current crop ratio survives dimension input to the nearest logical pixel");
 
         cropAspectSelection_ = CropAspectPreset::Square;
         cropRectImage_ = D2D1::RectF(100.0f, 50.0f, 700.0f, 450.0f);
+        const auto invalidBefore = cropRectImage_;
         setDimensionText(cropPixelWidthEdit_, L"999999999999999999999999999999");
         ReadCropWidthInput(false);
-        check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
-            L"oversized crop input remains bounded and ratio-preserving");
+        check(cropRectImage_.left == invalidBefore.left && cropRectImage_.top == invalidBefore.top &&
+            cropRectImage_.right == invalidBefore.right && cropRectImage_.bottom == invalidBefore.bottom,
+            L"oversized crop input is rejected without changing the last selection");
 
         currentImage_ = std::make_shared<DecodedImage>();
         currentImage_->width = 1u;
@@ -2926,11 +2923,24 @@
         cropAspectSelection_ = CropAspectPreset::Square;
         setDimensionText(cropPixelWidthEdit_, L"999999");
         ReadCropWidthInput(false);
-        check(cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.right <= 1.0f &&
-            cropRectImage_.top >= 0.0f && cropRectImage_.bottom <= 500.0f &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) -
-                (cropRectImage_.bottom - cropRectImage_.top)) < 0.001f,
-            L"one-pixel image edge keeps bounds without invalid clamp");
+        check(cropHasSelection_ && cropRectImage_.left == 0.0f && cropRectImage_.right == 1.0f &&
+            cropRectImage_.top == 0.0f && cropRectImage_.bottom == 500.0f,
+            L"one-pixel image edge rejects impossible crop input without invalid clamp");
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 1000u; currentImage_->height = 667u;
+        currentImage_->outputWidth = 6000u; currentImage_->outputHeight = 4000u;
+        cropRectImage_ = D2D1::RectF(0.0f, 0.0f, 1000.0f, 667.0f);
+        cropAspectSelection_ = CropAspectPreset::Free;
+        setDimensionText(cropPixelWidthEdit_, L"3001");
+        ReadCropWidthInput(true);
+        setDimensionText(cropPixelHeightEdit_, L"2003");
+        ReadCropHeightInput(true);
+        const auto proxyCrop = CropSelectionLogicalDimensions();
+        check(proxyCrop.width == 3001u && proxyCrop.height == 2003u &&
+            TransformEditCurrentValue(kEditCropWidth) == 3001.0 &&
+            TransformEditCurrentValue(kEditCropHeight) == 2003.0,
+            L"proxy crop input and scrub values use exact logical output pixels");
 
         currentImage_ = dimensionSourceImage;
         cropRectImage_ = dimensionSourceRect;
@@ -6212,12 +6222,43 @@
                 cropRotationDegrees_ = 0.0f;
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
                 waitRestoreIdleForEditTest(10000u);
+                // Hidden unit selectors must not carry centimetres into pixel-only modes.
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Expand canvas uses pixels after leaving centimetre resize mode");
+                SetTransformSizeUnit(TransformSizeUnit::Millimeters);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Hidden unit command cannot change canvas expansion units");
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::Crop);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Crop uses pixels after leaving centimetre resize mode");
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                waitRestoreIdleForEditTest(10000u);
                 const bool initialFixedExactOk = editorTransformResizeLocked_ &&
                     !CurrentTransformResizeNeedsFitChoice() &&
                     transformFitContainButton_ && !IsWindowVisible(transformFitContainButton_) &&
                     transformApplyButton_ && IsWindowVisible(transformApplyButton_);
                 check(initialFixedExactOk,
                     L"FixedSize defaults to ratio-locked, hides fit/bg and retains confirmation");
+                const auto dpiTestW = editorTransformResizeWidthPx_;
+                const auto dpiTestH = editorTransformResizeHeightPx_;
+                const auto dpiTestOriginal = EffectiveEditDpi();
+                check(SetValidatedTransformResize(301u, 201u, 100u), L"DPI test baseline accepted");
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                check(SetValidatedTransformDpi(150u, 301u, 201u, 100u) &&
+                    editorTransformResizeWidthPx_ == 452u && editorTransformResizeHeightPx_ == 302u &&
+                    SetValidatedTransformDpi(100u, 301u, 201u, 100u) &&
+                    editorTransformResizeWidthPx_ == 301u && editorTransformResizeHeightPx_ == 201u,
+                    L"Physical-unit DPI scrub uses a stable gesture baseline without accumulated rounding");
+                SetTransformSizeUnit(TransformSizeUnit::Pixels);
+                check(SetValidatedTransformDpi(200u) && editorTransformResizeWidthPx_ == 301u &&
+                    editorTransformResizeHeightPx_ == 201u,
+                    L"Pixel-unit DPI changes metadata without changing pixel dimensions");
+                check(SetValidatedTransformResize(dpiTestW, dpiTestH, dpiTestOriginal), L"Restore original resize controls");
+                UpdateEditorTransformControlTexts();
                 const auto initialTransformCrop = CurrentEditSessionState().crop;
                 const auto initialTransformVersion = editWorkspaceRuntime_.Session().StateVersion();
                 const auto initialTransformHistory = editWorkspaceRuntime_.Session().History().size();
@@ -6233,6 +6274,16 @@
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor,
                     L"FixedSize canvas hover never flickers cursor back to IDC_CROSS");
 
+                if (fasticc::CanvasResizeNeedsFitChoice(static_cast<UINT>(cleanW), static_cast<UINT>(cleanH),
+                        static_cast<UINT>(cleanH), static_cast<UINT>(cleanW))) {
+                    SwapTransformOrientation();
+                    check(!editorTransformResizeLocked_ && CurrentTransformResizeNeedsFitChoice(),
+                        L"Nonmatching swapped dimensions automatically release original-aspect lock");
+                    ResetEditorCanvasTransformState();
+                    ToggleTransformResizeLock();
+                    ResetEditorCanvasTransformState();
+                    waitRestoreIdleForEditTest(10000u);
+                }
                 ToggleTransformResizeLock();
                 const UINT mismatchW = 1080u;
                 const UINT mismatchH = (static_cast<UINT>(cleanW) == static_cast<UINT>(cleanH)) ? 720u : 1080u;
@@ -6249,6 +6300,18 @@
                     return std::find_if(mismatchInspector.actions.begin(), mismatchInspector.actions.end(),
                         [actionId](const auto& item) { return item.id == actionId; });
                 };
+                const auto mismatchOutputAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformImageOutput);
+                const auto mismatchProposal = ProjectCurrentEditorCanvasTransform();
+                const auto mismatchSource = EditorTransformGroupSourceDimensions();
+                const auto mismatchOutput = mismatchProposal ? fasticc::ResolveCropOutputDimensions(
+                    mismatchSource.width, mismatchSource.height, *mismatchProposal) : fasticc::RecipeDimensions{};
+                const UINT mismatchDpi = mismatchProposal && mismatchProposal->outputDpi
+                    ? mismatchProposal->outputDpi : (editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u);
+                const std::wstring mismatchExpected = std::to_wstring(mismatchOutput.width) + L" × " +
+                    std::to_wstring(mismatchOutput.height) + L" px · " + std::to_wstring(mismatchDpi) + L" DPI";
+                check(mismatchProposal && mismatchOutputAct != mismatchInspector.actions.end() &&
+                    mismatchOutputAct->readOnlyValue == mismatchExpected && mismatchOutputAct->emphasizeValue,
+                    L"Image parameter output row agrees with validated live resize proposal before debounce");
                 const auto fitContainAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitContain);
                 const auto fitCoverAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitCover);
                 const auto bgWhiteAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformExpandBgWhite);

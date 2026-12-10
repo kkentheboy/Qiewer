@@ -547,6 +547,10 @@ struct EditSessionRenderOptions {
     // pipeline; it never owns or mutates cache storage.
     std::shared_ptr<const DecodedImage> restoreLuminance;
     std::shared_ptr<const DecodedImage> restoreColor;
+
+    // Only transient, uncached canvas drafts may use a bounded output frame.
+    // Logical dimensions and full-resolution replay remain unchanged.
+    bool boundedCanvasDraftPreview = false;
 };
 
 struct EditSessionRenderResult {

@@ -305,10 +305,11 @@ legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
 assert 'CancelCropMode(true);' in legacy_crop
 assert 'ConfirmEditorCrop();' not in legacy_crop
 editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')
-assert 'next.scale = 1.0;' in editor_crop
+crop_proposal = body('fasticc::CropTransformState EditorCropOverlayProposal()', 'fasticc::RecipeDimensions CropSelectionLogicalDimensions()')
+assert 'next.scale = 1.0;' in crop_proposal and 'EditorCropOverlayProposal()' in editor_crop
 assert 'ReadCropScaleFactor' not in editor_crop
 assert 'ConfirmLargeCropScalePrompt' not in editor_crop
-assert 'ResolveEditRecipeDimensions' in editor_crop
+assert 'ProjectCanvasCropDraft' in editor_crop and 'EditorTransformGroupSourceDimensions()' in editor_crop
 
 # Immediate Ctrl+I is a semantic toggle owned by the active DocumentSession. It
 # must retain the source guard and dirty/history behavior without reintroducing
@@ -359,5 +360,5 @@ assert 'editorCanvasTransformDraft_->crop.flipHorizontal' in flip_draft
 assert 'CancelRestoreRequest()' in flip_draft
 assert 'Checkpoint(' not in flip_draft and '.State().crop' not in flip_draft
 assert 'CommitCanvasTransformDraft(*draft' in editor_crop
-assert 'EditorCropOrientation()' in editor_crop
+assert 'EditorCropOrientation()' in crop_proposal and 'EditorCropOverlayProposal()' in editor_crop
 assert 'ResetEditorCropDraft();' in VIEWER_APP_IMPL

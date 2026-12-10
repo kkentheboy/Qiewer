@@ -426,9 +426,27 @@ validate finite bounded input before integer conversion and project the composed
 output through the shared proposal functions before changing the UI values.
 Final width/height input uses `ResolveCenteredCanvasMargins` on the changed axis,
 preserving asymmetric margins on the other axis. Resize presets, orientation
-exchange, and ratio-lock changes use the same resource-checked resize proposal.
-Preview and apply validate a shared projected crop before use; expansion inherits
-the committed density. The resize/expand transaction is described below.
+exchange, ratio-lock changes and numeric resets use the same resource-checked resize proposal.
+Crop and expansion always present pixel inputs; leaving resize clears the hidden
+physical unit. An orientation exchange or restored nonmatching resize cannot
+retain a conflicting original-aspect lock. Focused numeric inputs dispatch
+confirmation and cancellation through the existing tool routes after native
+focus-loss notifications have settled, so Escape cannot recreate a discarded
+proposal through an input blur.
+The resize/expand Inspector uses `ProjectCurrentEditorCanvasTransform` and takes
+DPI directly from that validated proposal. Crop Inspector and confirmation use
+`EditorCropOverlayProposal` to normalize the same overlay including flips; crop
+numeric inputs map the accepted frame's logical output pixels to its proxy
+coordinates. Integer edge choices are inset within the corresponding pixel
+interval so float normalization does not introduce an extra output pixel.
+Physical-unit DPI text, nudge, reset and drag use one checked resize path;
+drag uses its captured start dimensions and DPI instead of rescaling rounded
+intermediate results. Pixel-unit DPI leaves dimensions unchanged. The old
+hidden reset HWND, duplicate output-hint painter and preview history labels
+are removed; reserved Inspector action IDs remain for absence assertions.
+Scrubbing uses the existing debounced preview lane and submits the final
+proposal on release. Preview and apply validate a shared projected crop before
+use; expansion inherits the committed density. The resize/expand transaction is described below.
 Crop flips now stage in the existing canvas draft; the ordinary browse flip command retains its separate immediate semantics.
 
 **Canvas resize/expand transaction:** ViewerApp holds a discardable value issued
@@ -436,7 +454,11 @@ by `BeginCanvasTransformDraft`; control changes, debounce, presets and scrub
 updates project into it, never the live Session. The async preview worker takes
 an immutable Session copy with the proposed crop substituted. Draft results
 use the existing source/context/request/generation checks, bypass the settled
-CPU/GPU caches and cannot publish Restore runtime metadata. Cancel, tool/tab
+CPU/GPU caches and cannot publish Restore runtime metadata. Draft-only resize
+frames are capped at 2560 pixels on the longer edge; expansion uses the
+existing bounded-proxy allocation path even for a full-resolution input.
+The logical dimensions, settled render and export replay stay unchanged.
+Cancel, tool/tab
 switch and history navigation retire the request and discard the draft; reset
 restores the last confirmed parameters. Confirm (button or Enter) validates
 owner/epoch/version via `CommitCanvasTransformDraft`, creates one history node

@@ -632,48 +632,24 @@
                 input.transformOriginalDimensions = {dimensions.first, dimensions.second};
                 input.transformOriginalDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u
                     ? editSourceDpi_ : 72u;
-                input.transformOutputDpi = EffectiveEditDpi();
                 auto projected = EditorCropOrientation();
-                // Project the already-owned controls/overlay into a value copy.
-                // No Session write, checkpoint, or alternate preview owner.
                 bool validProjection = true;
                 const auto sourceDimensions = EditorTransformGroupSourceDimensions();
-                if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
-                    const auto base = fasticc::ResolveCropBaseDimensions(sourceDimensions.width, sourceDimensions.height, projected);
-                    const auto w = editorTransformResizeWidthPx_ ? editorTransformResizeWidthPx_ : base.width;
-                    const auto h = editorTransformResizeHeightPx_ ? editorTransformResizeHeightPx_ : base.height;
-                    input.cropTransformResizeNeedsFitChoice = fasticc::CanvasResizeNeedsFitChoice(
-                        base.width, base.height, w, h);
-                    const auto draft = fasticc::ProjectCanvasResizeDraft(sourceDimensions, projected, w, h,
-                        editorTransformResizeFitMode_, editorTransformResizeBgEnabled_, editorTransformResizeBgRgb_,
-                        input.transformOutputDpi == input.transformOriginalDpi ? 0u : input.transformOutputDpi);
-                    validProjection = draft.has_value();
-                    if (draft) projected = *draft;
-                } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
-                    const auto draft = fasticc::ProjectCanvasExpandDraft(sourceDimensions, projected,
-                        editorTransformExpandLeftPx_, editorTransformExpandTopPx_,
-                        editorTransformExpandRightPx_, editorTransformExpandBottomPx_,
-                        editorTransformExpandBgEnabled_, editorTransformExpandBgRgb_);
+                if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize ||
+                    editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+                    const auto draft = ProjectCurrentEditorCanvasTransform();
                     validProjection = draft.has_value();
                     if (draft) projected = *draft;
                 } else if (CropOverlayInteractive() && cropHasSelection_ && currentImage_ &&
                     currentImage_->width && currentImage_->height) {
-                    const auto selected = NormalizeRect(cropRectImage_);
-                    const float width = static_cast<float>(currentImage_->width);
-                    const float height = static_cast<float>(currentImage_->height);
-                    float left = std::clamp(selected.left / width, 0.0f, 1.0f);
-                    float top = std::clamp(selected.top / height, 0.0f, 1.0f);
-                    float right = std::clamp(selected.right / width, 0.0f, 1.0f);
-                    float bottom = std::clamp(selected.bottom / height, 0.0f, 1.0f);
-                    float rotation = cropRotationDegrees_;
-                    ApplyFlipToNormalizedCrop(left, top, right, bottom, rotation,
-                        projected.flipHorizontal, projected.flipVertical);
-                    const auto draft = fasticc::ProjectCanvasCropDraft(sourceDimensions,
-                        projected, left, top, right, bottom, rotation, 1.0);
+                    const auto crop = EditorCropOverlayProposal();
+                    const auto draft = fasticc::ProjectCanvasCropDraft(sourceDimensions, crop,
+                        crop.left, crop.top, crop.right, crop.bottom, crop.rotationDegrees, 1.0);
                     validProjection = draft.has_value();
                     if (draft) projected = *draft;
                 }
                 if (validProjection) {
+                    input.transformOutputDpi = projected.outputDpi ? projected.outputDpi : input.transformOriginalDpi;
                     input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
                         sourceDimensions.width, sourceDimensions.height, projected);
                 }
@@ -1076,7 +1052,7 @@
             case EditorInspectorActionId::TransformExpandBgWhite: return transformExpandBgWhiteButton_;
             case EditorInspectorActionId::TransformExpandBgColor: return transformExpandBgColorButton_;
             case EditorInspectorActionId::TransformOutputHint: return nullptr;
-            case EditorInspectorActionId::TransformReset: return transformResetButton_;
+            case EditorInspectorActionId::TransformReset: return nullptr;
             case EditorInspectorActionId::TransformApply:
                 SetControlTextIfChanged(transformApplyButton_, L"确认");
                 UpdateAnnotationToolTooltip(transformApplyButton_, L"确认当前缩放变换或扩展画布（Enter）");

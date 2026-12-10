@@ -147,7 +147,10 @@ require('RenderRecipeSavePayload(' in save_worker and
         'fullSource->displayProxy' in save_payload,
         'final EditSession save must independently reopen the immutable full-resolution source')
 confirm_crop = block(MAIN, 'bool ConfirmEditorCrop()', 'void CancelEditorCrop()')
-require('next.scale = 1.0;' in confirm_crop and 'ReadCropScaleFactor' not in confirm_crop,
+crop_proposal = block(MAIN, 'fasticc::CropTransformState EditorCropOverlayProposal()',
+                      'fasticc::RecipeDimensions CropSelectionLogicalDimensions()')
+require('next.scale = 1.0;' in crop_proposal and 'EditorCropOverlayProposal()' in confirm_crop and
+        'ProjectCanvasCropDraft' in confirm_crop and 'ReadCropScaleFactor' not in confirm_crop,
         'Direct/Edit Crop must be fixed 1x after Output Scale was removed from the UI')
 
 # Crop top-row first frame: explicit actions, dropdown affordance, panel-coloured native edits, stable z-order.

@@ -1045,6 +1045,41 @@ static bool TestCanvasDraftRenderIsolation() {
     return true;
 }
 
+// A full-sized source still needs a bounded draft output when the user
+// requests a large resize or canvas. Confirmed/export replay stays exact.
+static bool TestBoundedCanvasDraftPreview() {
+    const auto source = MakeUniformFixture(32u, 16u, 96u);
+    EditSession session;
+    session.Begin(32u, 16u);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto state = read.State();
+    auto resize = ProjectCanvasResizeDraft({32u,16u}, state.crop,
+        6000u, 3000u, CanvasResizeFitMode::Contain, false, 0u, 96u);
+    if (!resize) return false;
+    state.crop = *resize;
+    EditSessionRenderOptions options;
+    options.boundedCanvasDraftPreview = true;
+    auto image = RenderEditSession(source, state, options);
+    if (!image || image->width != 2560u || image->height != 1280u ||
+        image->outputWidth != 6000u || image->outputHeight != 3000u || !image->displayProxy) return false;
+    auto expand = ProjectCanvasExpandDraft({32u,16u}, read.State().crop,
+        2984u, 1492u, 2984u, 1492u, false, 0u);
+    if (!expand) return false;
+    state.crop = *expand;
+    image = RenderEditSession(source, state, options);
+    if (!image || image->width > 4097u || image->height > 4097u ||
+        image->outputWidth != 6000u || image->outputHeight != 3000u || !image->displayProxy) return false;
+    resize = ProjectCanvasResizeDraft({32u,16u}, read.State().crop,
+        3000u, 24u, CanvasResizeFitMode::Contain, false, 0u, 96u);
+    if (!resize) return false;
+    state.crop = *resize;
+    image = RenderEditSession(source, state);
+    if (!image || image->width != 3000u || image->height != 24u || image->displayProxy) return false;
+    return session.StateVersion() == version && session.History().size() == 1u &&
+        !session.HasUnsavedChanges() && read.State().crop.IsIdentity();
+}
+
 // Repeated orientation previews use a discardable snapshot. Check actual pixels
 // and prove that cancel/confirm preserves the settled state and history boundary.
 static bool TestCropOrientationDraftIsolation() {
@@ -1322,6 +1357,7 @@ int main(){
     if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
     if (!TestCanvasDraftLifetime()) { std::cerr << "canvas draft lifetime FAILED\n"; return 1; }
     if (!TestCanvasDraftRenderIsolation()) { std::cerr << "canvas draft render isolation FAILED\n"; return 1; }
+    if (!TestBoundedCanvasDraftPreview()) { std::cerr << "bounded canvas draft preview FAILED\n"; return 1; }
     if (!TestCropOrientationDraftIsolation()) { std::cerr << "crop orientation draft isolation FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
