@@ -3280,13 +3280,15 @@
         EndRedactGesture(eraserX, eraserY);
         check(confirmedClickIds.size() == 1u && confirmedClickIds.front() == annotationLassoId,
             L"Annotation eraser click commits the exact highlighted ID");
-        check(!EditorAnnotationById(annotationLassoId) && EditorAnnotationById(annotationRectangleId) &&
+        check(EditorAnnotationById(annotationLassoId) && !EditorAnnotationById(annotationLassoId)->erasures.empty() &&
+            EditorAnnotationById(annotationRectangleId) && EditorAnnotationById(annotationRectangleId)->erasures.empty() &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != eraserBeforeNode,
-            L"Annotation click eraser removes only topmost object");
+            L"Annotation click eraser cuts only the topmost object's covered pixels");
         UndoEditSessionState();
         check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()), L"Annotation eraser Undo restores exact state");
         RedoEditSessionState();
-        check(!EditorAnnotationById(annotationLassoId), L"Annotation eraser Redo removes the same object");
+        check(EditorAnnotationById(annotationLassoId) && !EditorAnnotationById(annotationLassoId)->erasures.empty(),
+            L"Annotation eraser Redo restores the same cutout");
         UndoEditSessionState();
         // The actual drag path must commit its preview IDs as one undo operation.
         SetEditorAnnotationEraser();
@@ -3303,9 +3305,10 @@
             L"Annotation eraser drag highlights overlapping objects before mutating Session");
         EndRedactGesture(dragX, dragY);
         check(!dragIds.empty() &&
-            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) { return EditorAnnotationById(id) == nullptr; }) &&
-            CurrentEditSessionState().annotation.objects.size() + dragIds.size() == eraserBefore.annotation.objects.size(),
-            L"Annotation eraser drag removes exactly the pending IDs");
+            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) {
+                const auto* object=EditorAnnotationById(id);return !object||!object->erasures.empty();
+            }) && EditorAnnotationById(annotationRectangleId) && EditorAnnotationById(annotationLassoId),
+            L"Annotation eraser drag cuts touched objects without deleting their untouched regions");
         UndoEditSessionState();
         check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,

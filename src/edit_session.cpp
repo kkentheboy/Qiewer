@@ -181,6 +181,14 @@ bool AnnotationObjectEqual(const AnnotationObject& a, const AnnotationObject& b)
     for (std::size_t i = 0; i < a.points.size(); ++i) {
         if (!NearlyEqual(a.points[i].u, b.points[i].u) || !NearlyEqual(a.points[i].v, b.points[i].v)) return false;
     }
+    if (a.erasures.size()!=b.erasures.size()) return false;
+    for (std::size_t i=0;i<a.erasures.size();++i) {
+        const auto& aa=a.erasures[i];const auto& bb=b.erasures[i];
+        if (!NearlyEqual(aa.radiusU,bb.radiusU)||!NearlyEqual(aa.radiusV,bb.radiusV)||
+            aa.points.size()!=bb.points.size()) return false;
+        for (std::size_t j=0;j<aa.points.size();++j)
+            if (!NearlyEqual(aa.points[j].u,bb.points[j].u)||!NearlyEqual(aa.points[j].v,bb.points[j].v)) return false;
+    }
     return true;
 }
 
@@ -1233,6 +1241,7 @@ std::shared_ptr<DecodedImage> ApplyAnnotations(
         op.redactEffect = object.effect;
         op.redactBrushRadius = object.brushRadius;
         op.redactPoints = object.points;
+        op.redactErasures = object.erasures;
         recipe.Append(std::move(op));
     }
     if (recipe.Empty()) return CloneImage(source);

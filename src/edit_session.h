@@ -215,6 +215,7 @@ struct AnnotationObject {
     RedactEffectKind effect = RedactEffectKind::Mosaic;
     float brushRadius = 0.025f;
     std::vector<RedactPoint> points;
+    std::vector<AnnotationEraseStroke> erasures;
 };
 
 struct AnnotationState {

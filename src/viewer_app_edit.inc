@@ -253,9 +253,13 @@
         }
     }
 
+    // Source-coordinate paths for the current erase gesture. Clear on every new
+    // gesture; keep disjoint segments separate across out-of-canvas excursions.
+    std::vector<std::vector<fasticc::RedactPoint>> editorAnnotationErasePaths_;
+
     std::vector<std::uint64_t> EditorAnnotationEraseHits(
         const std::vector<fasticc::RedactPoint>& renderedPath, bool topmostOnly,
-        const std::vector<std::uint64_t>* alreadyMarked = nullptr) const {
+        const std::vector<std::uint64_t>* alreadyMarked = nullptr) {
         if (!editorAnnotationEraserMode_ || !HasErasableEditorAnnotations() || !AnnotationPointMappingSupported() || renderedPath.empty()) return {};
         const auto& state = CurrentEditSessionState();
         fasticc::annotation_projection::Extent source{};
@@ -269,12 +273,20 @@
             if (!q) return {}; // never bridge through background or clipped corners
             path.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});
         }
+        if (!alreadyMarked || (alreadyMarked->empty() && editorAnnotationEraserDragged_))
+            editorAnnotationErasePaths_.clear();
+        if (path.size()>1 && !editorAnnotationErasePaths_.empty() &&
+            editorAnnotationErasePaths_.back().back().u==path.front().u &&
+            editorAnnotationErasePaths_.back().back().v==path.front().v) {
+            editorAnnotationErasePaths_.back().insert(editorAnnotationErasePaths_.back().end(),
+                path.begin()+1,path.end());
+        } else editorAnnotationErasePaths_.push_back(path);
         std::vector<std::uint64_t> hits;
         for (auto it = state.annotation.objects.rbegin(); it != state.annotation.objects.rend(); ++it) {
             if (!IsErasableAnnotationObject(*it)) continue;
             if (alreadyMarked && std::find(alreadyMarked->begin(),alreadyMarked->end(),it->id)!=alreadyMarked->end()) continue;
-            const bool hit=fasticc::annotation_raster::SweepHit(EditorRasterShape(it->tool),
-                it->points,path,source.w,source.h,it->brushRadius,radius);
+            const bool hit=fasticc::annotation_raster::EraseStrokeHits(EditorRasterShape(it->tool),
+                it->points,source.w,source.h,it->brushRadius,it->erasures,path,radius);
             if (hit) {
                 hits.push_back(it->id);
                 if (topmostOnly) break;
@@ -292,10 +304,37 @@
             const auto* object = EditorAnnotationById(id);
             if (!object || !IsErasableAnnotationObject(*object)) return;
         }
-        auto& annotation = editWorkspaceRuntime_.Session().State().annotation;
-        for (const auto id : hits) annotation.Remove(id);
+        auto paths=std::move(editorAnnotationErasePaths_);
+        editorAnnotationErasePaths_.clear();
+        if (paths.empty()) return;
+        const auto source=EditorAnnotationSourcePixels();
+        if (!source.w||!source.h) return;
+        using namespace fasticc::annotation_raster;
+        const float radius=0.5f*static_cast<float>(editorAnnotationEraserDiameterPx_);
+        // Work on a value copy first: no mutation/version/history for a miss,
+        // including a second sweep over an already erased area.
+        auto next=CurrentEditSessionState().annotation;
+        bool changed=false;
+        for (const auto id:hits) {
+            auto it=std::find_if(next.objects.begin(),next.objects.end(),[&](const auto& o){return o.id==id;});
+            if (it==next.objects.end()) continue;
+            const auto shape=EditorRasterShape(it->tool);
+            const auto frame=ErasureFrame(shape,it->points,source.w,source.h,it->brushRadius);
+            bool objectChanged=false;
+            for (const auto& path:paths) {
+                if (!EraseStrokeHits(shape,it->points,source.w,source.h,it->brushRadius,it->erasures,path,radius)) continue;
+                it->erasures.push_back(LocalEraseStroke(frame,path,radius,source.w,source.h));
+                objectChanged=changed=true;
+            }
+            if (objectChanged && !VisitVisibleRows(shape,it->points,source.w,source.h,it->brushRadius,
+                    it->erasures,ImageClip(source.w,source.h),[](int,int,int){return true;}))
+                next.Remove(id);
+        }
+        if (!changed) return;
+        ++next.revision;
+        editWorkspaceRuntime_.Session().State().annotation=std::move(next);
         editorAnnotationSelectedId_ = 0u;
-        editWorkspaceRuntime_.Session().Checkpoint(L"橡皮擦：擦除批注对象");
+        editWorkspaceRuntime_.Session().Checkpoint(L"橡皮擦：局部擦除批注");
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
         InvalidateImageViewport();
@@ -486,7 +525,7 @@
         AddToolbarTooltip(redactRectButton_, L"选框：拖出矩形批注区域");
         AddToolbarTooltip(redactLassoButton_, L"套索：拖动圈出任意批注区域");
         AddToolbarTooltip(redactBrushButton_, L"画笔：拖动涂抹批注区域");
-        AddToolbarTooltip(redactEraserButton_, L"对象橡皮擦：点击删除顶层对象；拖动擦除经过的整个批注对象，可撤销");
+        AddToolbarTooltip(redactEraserButton_, L"橡皮擦：擦除经过的笔迹区域，保留其余部分，可撤销");
         AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；拖动滑块时在画面中心预览画笔直径");
         UpdateRedactControlText();
     }
@@ -1019,7 +1058,7 @@
                 UpdateAnnotationToolTooltip(redactBrushButton_, L"手绘：按住并拖动，用当前遮盖效果自由涂抹");
                 return redactBrushButton_;
             case EditorInspectorActionId::AnnotationEraser:
-                UpdateAnnotationToolTooltip(redactEraserButton_, L"对象橡皮擦：点击删除顶层对象；拖动擦除经过的整个批注对象，可撤销");
+                UpdateAnnotationToolTooltip(redactEraserButton_, L"橡皮擦：擦除经过的笔迹区域，保留其余部分，可撤销");
                 return redactEraserButton_;
             case EditorInspectorActionId::AnnotationMove:
                 UpdateAnnotationToolTooltip(editorAnnotationMoveButton_, L"移动对象：点击已有批注并拖动；不会新建标注");
