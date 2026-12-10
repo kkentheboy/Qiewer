@@ -394,13 +394,19 @@ identical or resource-invalid proposals before touching the writable state.
 It also rejects confirmation while another uncheckpointed mutation is live,
 validates finite ordered normalized crop bounds, resize parameters, DPI and
 intermediate legacy scale allocation, and advances the state version only
-through the successful checkpoint. The shared logical base dimension resolver
+through the successful checkpoint. `BeginCanvasTransformDraft` returns a
+discardable value carrying the settled crop, logical group input (derived from
+the Session's source dimensions), owner identity and state version. Begin,
+Reset and snapshot restoration invalidate the ephemeral identity without
+changing serialized history/version semantics. A draft from another Session
+or a prior incarnation cannot commit even when numeric versions match. The shared logical base dimension resolver
 rejects non-finite crop geometry and over-budget legacy scale before preview
 or export allocation. The existing ViewerApp input path has not yet been
 migrated to the draft commit API. Resize and expansion
-projection use value-only `ProjectCanvasResizeDraft` and
-`ProjectCanvasExpandDraft`: they preserve the other committed transform stages,
-reject an invalid composed output, and never write the Session. The expansion
+projection and crop selection use value-only `ProjectCanvasResizeDraft`,
+`ProjectCanvasExpandDraft` and `ProjectCanvasCropDraft` in the Inspector:
+they preserve the other committed transform stages, share the commit
+validator, reject an invalid composed output, and never write the Session. The expansion
 proposal inherits the committed output density. `ResolveCenteredCanvasMargins`
 provides checked, deterministic leading/trailing margin splitting for odd totals.
 `ResolveCenteredCanvasExpandMargins` projects a requested final canvas width and

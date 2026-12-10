@@ -1781,14 +1781,9 @@ RecipeDimensions ResolveRenderGroupInputDimensions(
     return original;
 }
 
-bool DocumentSession::CommitCanvasTransformDraft(RecipeDimensions original,
-    const CropTransformState& candidate, std::uint64_t expectedStateVersion,
-    const std::wstring& label) {
-    if (!Active() || StateVersion() != expectedStateVersion ||
-        CropStateEqual(state_.crop, candidate)) return false;
-    // A canvas confirmation must not checkpoint another in-flight mutation,
-    // or return false after replacing state with the existing history node.
-    if (undo_.empty() || !HistoryEquivalent(undo_.back().state, state_)) return false;
+namespace {
+
+bool ValidCanvasDraft(RecipeDimensions input, const CropTransformState& candidate) noexcept {
     if (candidate.outputDpi > 2400u ||
         !std::isfinite(candidate.scale) || candidate.scale < 1.0 ||
         (candidate.enabled && (!std::isfinite(candidate.left) ||
@@ -1800,17 +1795,55 @@ bool DocumentSession::CommitCanvasTransformDraft(RecipeDimensions original,
         (candidate.resizeEnabled && (!candidate.HasResize() ||
             (candidate.resizeFitMode != CanvasResizeFitMode::Contain &&
              candidate.resizeFitMode != CanvasResizeFitMode::Cover)))) return false;
-    const auto input = ResolveRenderGroupInputDimensions(original, state_);
-    if (!input.width || !input.height) return false;
     const auto output = ResolveCropOutputDimensions(input.width, input.height, candidate);
-    if (!CanScaleImageToDimensions(output.width, output.height)) return false;
-    // Check the exact proposed state before publishing it. Checkpoint owns the
-    // single version increment and the history/redo transition.
+    return CanScaleImageToDimensions(output.width, output.height);
+}
+
+} // namespace
+
+std::optional<DocumentSession::CanvasTransformDraft> DocumentSession::BeginCanvasTransformDraft() const {
+    if (!Active() || !canvasDraftEpoch_ || undo_.empty() ||
+        !HistoryEquivalent(undo_.back().state, state_)) return std::nullopt;
+    const auto input = ResolveRenderGroupInputDimensions({sourceWidth_, sourceHeight_}, state_);
+    if (!input.width || !input.height) return std::nullopt;
+    CanvasTransformDraft draft;
+    draft.owner_ = this;
+    draft.epoch_ = canvasDraftEpoch_;
+    draft.version_ = StateVersion();
+    draft.input_ = input;
+    draft.crop = state_.crop;
+    return draft;
+}
+
+bool DocumentSession::CommitCanvasTransformDraft(const CanvasTransformDraft& draft,
+    const std::wstring& label) {
+    if (!Active() || !canvasDraftEpoch_ || draft.owner_ != this ||
+        draft.epoch_.lock() != canvasDraftEpoch_ || StateVersion() != draft.version_ ||
+        CropStateEqual(state_.crop, draft.crop)) return false;
+    // Reject a legacy mutable-reference write that was not checkpointed.
+    if (undo_.empty() || !HistoryEquivalent(undo_.back().state, state_) ||
+        !ValidCanvasDraft(draft.input_, draft.crop)) return false;
     auto proposed = state_;
-    proposed.crop = candidate;
+    proposed.crop = draft.crop;
     if (HistoryEquivalent(undo_.back().state, proposed)) return false;
-    state_.crop = candidate;
+    state_.crop = draft.crop;
     return Checkpoint(label);
+}
+
+std::optional<CropTransformState> ProjectCanvasCropDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    float left, float top, float right, float bottom,
+    float rotationDegrees, double scale) noexcept {
+    auto draft = committed;
+    draft.enabled = true;
+    draft.left = left;
+    draft.top = top;
+    draft.right = right;
+    draft.bottom = bottom;
+    draft.rotationDegrees = rotationDegrees;
+    draft.scale = scale;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
+    return draft;
 }
 
 std::optional<CropTransformState> ProjectCanvasResizeDraft(
@@ -1818,7 +1851,8 @@ std::optional<CropTransformState> ProjectCanvasResizeDraft(
     std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
     bool backgroundEnabled, std::uint32_t backgroundRgb, std::uint32_t outputDpi) noexcept {
     const auto base = ResolveCropBaseDimensions(source.width, source.height, committed);
-    if (!base.width || !base.height || !width || !height || outputDpi > 2400u) return std::nullopt;
+    if (!base.width || !base.height || !width || !height ||
+        (fit != CanvasResizeFitMode::Contain && fit != CanvasResizeFitMode::Cover)) return std::nullopt;
     auto draft = committed;
     draft.resizeEnabled = width != base.width || height != base.height;
     draft.resizeWidthPx = draft.resizeEnabled ? width : 0u;
@@ -1827,8 +1861,7 @@ std::optional<CropTransformState> ProjectCanvasResizeDraft(
     draft.resizeBackgroundEnabled = backgroundEnabled;
     draft.resizeBackgroundRgb = backgroundRgb;
     draft.outputDpi = outputDpi;
-    const auto output = ResolveCropOutputDimensions(source.width, source.height, draft);
-    if (!output.width || !output.height) return std::nullopt;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
     return draft;
 }
 
@@ -1844,8 +1877,7 @@ std::optional<CropTransformState> ProjectCanvasExpandDraft(
     draft.expandEnabled = left || top || right || bottom;
     draft.expandBackgroundEnabled = backgroundEnabled;
     draft.expandBackgroundRgb = backgroundRgb;
-    const auto output = ResolveCropOutputDimensions(source.width, source.height, draft);
-    if (!output.width || !output.height) return std::nullopt;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
     return draft;
 }
 

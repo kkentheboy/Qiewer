@@ -163,6 +163,11 @@ RecipeDimensions ResolveCropOutputDimensions(
     const CropTransformState& crop) noexcept;
 
 // Value-only proposals: a rejected proposal never changes the DocumentSession.
+std::optional<CropTransformState> ProjectCanvasCropDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    float left, float top, float right, float bottom,
+    float rotationDegrees, double scale) noexcept;
+
 std::optional<CropTransformState> ProjectCanvasResizeDraft(
     RecipeDimensions source, const CropTransformState& committed,
     std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
@@ -311,7 +316,21 @@ public:
         }
     };
 
+    // A value draft holds no writable Session reference. Its origin and
+    // version are private so only this Session can issue a valid proposal.
+    struct CanvasTransformDraft {
+        CropTransformState crop{};
+        RecipeDimensions InputDimensions() const noexcept { return input_; }
+    private:
+        friend class DocumentSession;
+        const DocumentSession* owner_ = nullptr;
+        std::weak_ptr<const std::uint8_t> epoch_;
+        std::uint64_t version_ = 0u;
+        RecipeDimensions input_{};
+    };
+
     void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
+        canvasDraftEpoch_ = std::make_shared<const std::uint8_t>(std::uint8_t{0});
         active_ = true;
         sourceWidth_ = sourceWidth;
         sourceHeight_ = sourceHeight;
@@ -329,6 +348,7 @@ public:
         undo_.back().historyNodeId = currentHistoryNodeId_;
     }
     void Reset() noexcept {
+        canvasDraftEpoch_.reset();
         active_ = false;
         sourceWidth_ = sourceHeight_ = 0u;
         state_ = {};
@@ -391,6 +411,8 @@ public:
             restoredRedo.push_back(HistoryEntry{
                 entry.state, entry.label, entry.revision, entry.historyNodeId});
         }
+        // Restoring a persisted version must never revive an old UI draft.
+        canvasDraftEpoch_ = std::make_shared<const std::uint8_t>(std::uint8_t{0});
         active_ = true;
         sourceWidth_ = snapshot.sourceWidth;
         sourceHeight_ = snapshot.sourceHeight;
@@ -419,10 +441,12 @@ public:
     const EditSessionState& State() const noexcept { return state_; }
 
     bool Checkpoint(const std::wstring& label = {});
-    // Only this owner may publish a validated canvas draft. Stale, invalid
-    // and semantically identical proposals do not mutate the state/version.
-    bool CommitCanvasTransformDraft(RecipeDimensions original,
-        const CropTransformState& candidate, std::uint64_t expectedStateVersion,
+    // Captures the settled crop, logical group input, version and live Session
+    // identity. Discarding the value is cancellation, not a Session mutation.
+    std::optional<CanvasTransformDraft> BeginCanvasTransformDraft() const;
+    // Only this owner may publish its validated draft. A stale, invalid or
+    // identical proposal does not mutate state, history or version.
+    bool CommitCanvasTransformDraft(const CanvasTransformDraft& draft,
         const std::wstring& label);
     bool CanUndo() const noexcept;
     bool CanRedo() const noexcept;
@@ -486,6 +510,8 @@ private:
     std::uint64_t currentHistoryNodeId_ = 0u;
     std::uint64_t nextHistoryNodeId_ = 1u;
     std::uint64_t stateVersion_ = 0u;
+    // Ephemeral identity only; not a second history or serialized generation.
+    std::shared_ptr<const std::uint8_t> canvasDraftEpoch_;
 };
 
 // Temporary source-compatibility name only. This is the same type and same

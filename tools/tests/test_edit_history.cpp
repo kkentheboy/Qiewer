@@ -865,13 +865,12 @@ static bool TestCanvasTransformCommitBoundary() {
     EditSession session;
     session.Begin(100,50);
     const auto& read=static_cast<const EditSession&>(session);
+    const auto initialDraft=session.BeginCanvasTransformDraft();
+    if (!initialDraft) return false;
     auto base=std::make_shared<EditSessionState>();
-    base->crop.resizeEnabled=true;base->crop.resizeWidthPx=40;base->crop.resizeHeightPx=20;
     auto oldest=std::make_shared<EditSessionState>();
     oldest->crop.resizeEnabled=true;oldest->crop.resizeWidthPx=60;oldest->crop.resizeHeightPx=30;
     base->renderBaseState=oldest;
-    base->crop.resizeEnabled=false;
-    base->crop.resizeWidthPx=0;base->crop.resizeHeightPx=0;
     base->crop.enabled=true;base->crop.right=.5f;
     base->crop.expandEnabled=true;base->crop.expandLeftPx=10;
     session.State().renderBaseState=base;
@@ -880,18 +879,26 @@ static bool TestCanvasTransformCommitBoundary() {
     if (input.width!=40||input.height!=30) return false;
     const auto version=session.StateVersion(),node=session.CurrentHistoryNodeId();
     const auto count=session.History().size();
+    const auto captured=session.BeginCanvasTransformDraft();
+    if (!captured || captured->InputDimensions().width!=40 ||
+        captured->InputDimensions().height!=30) return false;
     auto draft=read.State().crop;
+    const auto commit=[&](const CropTransformState& crop, const wchar_t* label) {
+        auto proposal=*captured;
+        proposal.crop=crop;
+        return session.CommitCanvasTransformDraft(proposal,label);
+    };
     draft.resizeEnabled=true;draft.resizeWidthPx=20000;draft.resizeHeightPx=20000;
-    if (session.CommitCanvasTransformDraft({100,50},draft,version,L"invalid") ||
+    if (commit(draft,L"invalid") ||
         session.StateVersion()!=version||session.CurrentHistoryNodeId()!=node||
         session.History().size()!=count||read.State().crop.HasResize()) return false;
     draft.resizeWidthPx=100;draft.resizeHeightPx=50;
     draft.expandEnabled=true;draft.expandLeftPx=20000;draft.expandTopPx=20000;
-    if (session.CommitCanvasTransformDraft({100,50},draft,version,L"invalid combined") ||
+    if (commit(draft,L"invalid combined") ||
         session.StateVersion()!=version||session.History().size()!=count) return false;
     draft.expandEnabled=false;draft.expandLeftPx=0;draft.expandTopPx=0;
     const auto reject=[&](const CropTransformState& invalid) {
-        return !session.CommitCanvasTransformDraft({100,50},invalid,version,L"invalid") &&
+        return !commit(invalid,L"invalid") &&
             session.StateVersion()==version && session.CurrentHistoryNodeId()==node &&
             session.History().size()==count && CropStateEqual(read.State().crop,CropTransformState{});
     };
@@ -920,26 +927,79 @@ static bool TestCanvasTransformCommitBoundary() {
     const auto proposal=ProjectCanvasResizeDraft(input,read.State().crop,100,50,
         CanvasResizeFitMode::Cover,false,0xffffffu,2400u);
     if (!proposal || session.StateVersion()!=version || session.History().size()!=count) return false;
-    // Discarding the value proposal must not change the Session.
-    if (session.CommitCanvasTransformDraft({100,50},draft,version-1,L"stale") ||
+    // All three pure projections use the same validation and preserve the
+    // committed fields outside their own stage.
+    const auto cropped=ProjectCanvasCropDraft(input,*proposal,.1f,.2f,.9f,.8f,0.f,1.0);
+    if (!cropped||!cropped->HasResize()||cropped->outputDpi!=2400u||
+        ProjectCanvasCropDraft(input,*proposal,.9f,0.f,.1f,1.f,0.f,1.0)) return false;
+    const auto expanded=ProjectCanvasExpandDraft(input,*cropped,3,4,5,6,false,0xffffffu);
+    if (!expanded||!expanded->HasResize()||!expanded->enabled||expanded->outputDpi!=2400u||
+        expanded->expandLeftPx!=3u||expanded->expandBottomPx!=6u) return false;
+    auto badInherited=*proposal;badInherited.outputDpi=2401u;
+    if (ProjectCanvasExpandDraft(input,badInherited,1,1,1,1,false,0u)||
+        ProjectCanvasResizeDraft(input,read.State().crop,40,30,
+            static_cast<CanvasResizeFitMode>(255),false,0u,0u)) return false;
+    auto stale=*initialDraft;stale.crop=draft;
+    // Discarding the value proposals must not change the Session.
+    if (session.CommitCanvasTransformDraft(stale,L"stale") ||
         session.StateVersion()!=version||session.History().size()!=count) return false;
-    if (!session.CommitCanvasTransformDraft({100,50},draft,version,L"confirmed") ||
+    if (!commit(draft,L"confirmed") ||
         session.StateVersion()!=version+1u || session.History().size()!=count+1||
         read.State().crop.resizeWidthPx!=100) return false;
     const auto confirmedVersion=session.StateVersion();
-    if (session.CommitCanvasTransformDraft({100,50},draft,confirmedVersion,L"duplicate") ||
+    const auto duplicate=session.BeginCanvasTransformDraft();
+    if (!duplicate || session.CommitCanvasTransformDraft(*duplicate,L"duplicate") ||
+        commit(draft,L"duplicate old token") ||
         session.StateVersion()!=confirmedVersion||session.History().size()!=count+1) return false;
     if (!session.Undo()||read.State().crop.HasResize()||!session.Redo()||
         read.State().crop.resizeWidthPx!=100) return false;
     // Reproduce a live, uncheckpointed edit whose reversal equals the last
     // history node. A false return must not write the candidate or advance version.
-    session.MutableState().crop.resizeWidthPx=120;
+    auto& pending=session.MutableState().crop;
+    const auto pendingDraft=session.BeginCanvasTransformDraft();
+    if (!pendingDraft) return false;
+    pending.resizeWidthPx=120;
     const auto pendingVersion=session.StateVersion();
     const auto pendingNode=session.CurrentHistoryNodeId();
-    if (session.CommitCanvasTransformDraft({100,50},draft,pendingVersion,L"pending") ||
+    auto reversal=*pendingDraft;reversal.crop=draft;
+    if (session.BeginCanvasTransformDraft() ||
+        session.CommitCanvasTransformDraft(reversal,L"pending") ||
         session.StateVersion()!=pendingVersion||session.CurrentHistoryNodeId()!=pendingNode||
         session.History().size()!=count+1||read.State().crop.resizeWidthPx!=120) return false;
     return true;
+}
+
+static bool TestCanvasDraftLifetime() {
+    EditSession session;
+    if (session.BeginCanvasTransformDraft()) return false;
+    session.Begin(100,50);
+    auto old=session.BeginCanvasTransformDraft();
+    if (!old) return false;
+    old->crop.resizeEnabled=true;
+    old->crop.resizeWidthPx=80;old->crop.resizeHeightPx=40;
+    const auto snapshot=session.CaptureSnapshot();
+    const auto unchanged=[&](const EditSession& owner) {
+        return owner.StateVersion()==snapshot.stateVersion &&
+            owner.History().size()==1u && owner.State().crop.IsIdentity();
+    };
+    EditSession other;other.Begin(100,50);
+    if (other.CommitCanvasTransformDraft(*old,L"other document")||!unchanged(other)) return false;
+    session.Reset();
+    if (session.CommitCanvasTransformDraft(*old,L"inactive")||session.BeginCanvasTransformDraft()) return false;
+    session.Begin(100,50);
+    if (session.CommitCanvasTransformDraft(*old,L"new document")||!unchanged(session)) return false;
+    auto restored=session.BeginCanvasTransformDraft();
+    if (!restored) return false;
+    restored->crop=old->crop;
+    if (!session.RestoreSnapshot(snapshot)||
+        session.CommitCanvasTransformDraft(*restored,L"old snapshot draft")||!unchanged(session)) return false;
+    auto fresh=session.BeginCanvasTransformDraft();
+    if (!fresh) return false;
+    fresh->crop=old->crop;
+    if (!session.CommitCanvasTransformDraft(*fresh,L"fresh")||session.History().size()!=2u||
+        !session.Undo()||session.CommitCanvasTransformDraft(*fresh,L"undo stale")||
+        !session.CanRedo()||!session.Redo()) return false;
+    return static_cast<const EditSession&>(session).State().crop.resizeWidthPx==80u;
 }
 
 static bool TestLegacyRedactBrushRaster() {
@@ -1061,6 +1121,32 @@ static bool TestAnnotationProjection() {
     const auto historyRender=RenderEditSession(original,history);
     if (!historyRender||!m.valid||m.output.w!=2600||m.output.h!=2||
         historyRender->width!=m.output.w||historyRender->height!=m.output.h||!verify(m,.5,.5)) return false;
+    // Multi-group replay: resize and crop/expand the earlier groups, then
+    // compare live-group projection with actual pixels for both fit modes.
+    auto first=std::make_shared<EditSessionState>();
+    first->crop.resizeEnabled=true;first->crop.resizeWidthPx=60;first->crop.resizeHeightPx=30;
+    auto second=std::make_shared<EditSessionState>();
+    second->renderBaseState=first;
+    second->crop.enabled=true;second->crop.right=.5f;
+    second->crop.expandEnabled=true;second->crop.expandLeftPx=10;
+    history.renderBaseState=second;
+    for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+        frame={100,50};logical={100,50};proxy=false;
+        if (!ReplayGroupInput(*second,frame,logical,proxy)||frame.w!=40||frame.h!=30||
+            logical.w!=40||logical.h!=30||proxy) return false;
+        const auto group=ResolveRenderGroupInputDimensions({100,50},history);
+        if (group.width!=logical.w||group.height!=logical.h) return false;
+        history.crop={};history.crop.resizeEnabled=true;
+        history.crop.resizeWidthPx=70;history.crop.resizeHeightPx=70;history.crop.resizeFitMode=fit;
+        history.crop.expandEnabled=true;history.crop.expandLeftPx=3;history.crop.expandTopPx=5;
+        m=Build(frame,logical,true,history.crop);
+        const auto rendered=RenderEditSession(original,history);
+        if (!rendered||!m.valid||rendered->width!=73u||rendered->height!=75u||
+            rendered->width!=m.output.w||rendered->height!=m.output.h||!verify(m,.5,.5)||
+            m.Unproject(1.0/73.0,1.0/75.0)) return false;
+        if (fit==CanvasResizeFitMode::Contain&&m.Unproject(35.0/73.0,6.0/75.0)) return false;
+        if (fit==CanvasResizeFitMode::Cover&&m.IsVisibleSource(0,.5)) return false;
+    }
     // Compare actual renderer dimensions for the full and proxy branches.
     for (bool full:{false,true}) {
         auto source=MakeUniformFixture(120,80,120);
@@ -1084,6 +1170,7 @@ int main(){
     if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
     if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
     if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
+    if (!TestCanvasDraftLifetime()) { std::cerr << "canvas draft lifetime FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }

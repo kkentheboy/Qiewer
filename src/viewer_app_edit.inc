@@ -649,15 +649,17 @@
                     const auto selected = NormalizeRect(cropRectImage_);
                     const float width = static_cast<float>(currentImage_->width);
                     const float height = static_cast<float>(currentImage_->height);
-                    projected.enabled = true;
-                    projected.left = std::clamp(selected.left / width, 0.0f, 1.0f);
-                    projected.top = std::clamp(selected.top / height, 0.0f, 1.0f);
-                    projected.right = std::clamp(selected.right / width, 0.0f, 1.0f);
-                    projected.bottom = std::clamp(selected.bottom / height, 0.0f, 1.0f);
-                    projected.scale = 1.0;
-                    projected.rotationDegrees = cropRotationDegrees_;
-                    ApplyFlipToNormalizedCrop(projected.left, projected.top, projected.right, projected.bottom,
-                        projected.rotationDegrees, projected.flipHorizontal, projected.flipVertical);
+                    float left = std::clamp(selected.left / width, 0.0f, 1.0f);
+                    float top = std::clamp(selected.top / height, 0.0f, 1.0f);
+                    float right = std::clamp(selected.right / width, 0.0f, 1.0f);
+                    float bottom = std::clamp(selected.bottom / height, 0.0f, 1.0f);
+                    float rotation = cropRotationDegrees_;
+                    ApplyFlipToNormalizedCrop(left, top, right, bottom, rotation,
+                        projected.flipHorizontal, projected.flipVertical);
+                    const auto draft = fasticc::ProjectCanvasCropDraft(sourceDimensions,
+                        projected, left, top, right, bottom, rotation, 1.0);
+                    validProjection = draft.has_value();
+                    if (draft) projected = *draft;
                 }
                 if (validProjection) {
                     input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
