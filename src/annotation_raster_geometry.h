@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <utility>
 
 namespace fasticc::annotation_raster {
 
@@ -174,6 +175,176 @@ bool VisitRows(Shape shape,const std::vector<Point>& points,std::uint32_t w,std:
     if (shape==Shape::Lasso&&points.size()>=3u) return Lasso(points,w,h,clip,visit);
     return Brush(points,w,h,radius,clip,visit,legacyBrush);
 }
+
+ // Erasures are stored in the annotation's own bounding frame, so moving or
+ // resizing the object also moves/resizes its cutouts. The two radii preserve
+ // the shape of a cutout across a non-uniform resize.
+template<class Point> struct EraseStroke {
+    float radiusU = 0.0f, radiusV = 0.0f;
+    std::vector<Point> points;
+};
+struct EraseFrame { float left, top, width, height; };
+template<class Point>
+EraseFrame ErasureFrame(Shape shape,const std::vector<Point>& points,
+    std::uint32_t w,std::uint32_t h,float brushRadius) {
+    const float wx=static_cast<float>((std::max)(2u,w)-1u);
+    const float hy=static_cast<float>((std::max)(2u,h)-1u);
+    if (points.empty()) return {0,0,1,1};
+    float l=points.front().u,r=l,t=points.front().v,b=t;
+    for (auto p:points) {
+        l=(std::min)(l,p.u);r=(std::max)(r,p.u);
+        t=(std::min)(t,p.v);b=(std::max)(b,p.v);
+    }
+    if (shape==Shape::Brush) {
+        const float radius=BrushRadius(brushRadius,w,h);
+        l-=radius/wx;r+=radius/wx;t-=radius/hy;b+=radius/hy;
+    }
+    return {l,t,(std::max)(1.0f/wx,r-l),(std::max)(1.0f/hy,b-t)};
+}
+template<class Point>
+EraseStroke<Point> LocalEraseStroke(const EraseFrame& frame,const std::vector<Point>& path,
+    float radius,std::uint32_t w,std::uint32_t h) {
+    EraseStroke<Point> stroke;
+    stroke.radiusU=radius/(static_cast<float>((std::max)(2u,w)-1u)*frame.width);
+    stroke.radiusV=radius/(static_cast<float>((std::max)(2u,h)-1u)*frame.height);
+    stroke.points.reserve(path.size());
+    for (auto p:path) stroke.points.push_back({(p.u-frame.left)/frame.width,(p.v-frame.top)/frame.height});
+    return stroke;
+}
+using EraseIntervals=std::vector<std::vector<std::pair<int,int>>>;
+template<class Point>
+EraseIntervals ErasedRows(const EraseFrame& frame,const std::vector<EraseStroke<Point>>& holes,
+    std::uint32_t w,std::uint32_t h,Clip clip) {
+    if (clip.Empty()) return {};
+    EraseIntervals rows(static_cast<std::size_t>(clip.bottom-clip.top)+1u);
+    const double wx=(std::max)(2u,w)-1u,hy=(std::max)(2u,h)-1u;
+    for (const auto& hole:holes) {
+        if (hole.points.empty()||!Finite(hole.points)||!std::isfinite(hole.radiusU)||
+            !std::isfinite(hole.radiusV)||hole.radiusU<=0||hole.radiusV<=0) continue;
+        const double rx=(std::max)(0.5,static_cast<double>(hole.radiusU)*frame.width*wx);
+        const double ry=(std::max)(0.5,static_cast<double>(hole.radiusV)*frame.height*hy);
+        if (!std::isfinite(rx)||!std::isfinite(ry)) continue;
+        const auto pixel=[&](Point p) {
+            return XY{static_cast<float>((frame.left+p.u*frame.width)*wx),
+                static_cast<float>((frame.top+p.v*frame.height)*hy)};
+        };
+        int lastX=(std::numeric_limits<int>::min)(),lastY=lastX;
+        const auto stamp=[&](double x,double y) {
+            if (x+rx+1<clip.left||x-rx-1>clip.right||
+                y+ry+1<clip.top||y-ry-1>clip.bottom) return;
+            const int cx=static_cast<int>(std::lround(x)),cy=static_cast<int>(std::lround(y));
+            if (cx==lastX&&cy==lastY) return;
+            lastX=cx;lastY=cy;
+            const int top=static_cast<int>(std::ceil((std::max)(static_cast<double>(clip.top),cy-ry)));
+            const int bottom=static_cast<int>(std::floor((std::min)(static_cast<double>(clip.bottom),cy+ry)));
+            for (int yy=top;yy<=bottom;++yy) {
+                const double dy=(yy-static_cast<double>(cy))/ry;
+                const double dx=rx*std::sqrt((std::max)(0.0,1.0-dy*dy));
+                const int l=static_cast<int>(std::ceil((std::max)(static_cast<double>(clip.left),cx-dx)));
+                const int r=static_cast<int>(std::floor((std::min)(static_cast<double>(clip.right),cx+dx)));
+                if (l<=r) rows[static_cast<std::size_t>(yy-clip.top)].emplace_back(l,r);
+            }
+        };
+        auto prev=pixel(hole.points.front());stamp(prev.x,prev.y);
+        for (std::size_t i=1;i<hole.points.size();++i) {
+            const auto p=pixel(hole.points[i]);
+            const double dx=p.x-prev.x,dy=p.y-prev.y;
+            // ImageClip accepts dimensions up to INT_MAX, so a valid diagonal
+            // segment can require more than INT_MAX half-pixel samples. Keep
+            // the original count and clipped indices wide enough for that
+            // range; ordinary-size paths retain the same sampling indices.
+            const std::int64_t n=(std::max)(std::int64_t{1},
+                static_cast<std::int64_t>(std::ceil(std::hypot(dx,dy)*2.0)));
+            // Skip stamps outside this query's clipped rectangle. Repeated
+            // small cursor hits must not replay every pixel of a long cutout.
+            double lo=0.0,hi=1.0;
+            const auto axis=[&](double a,double d,double low,double high,double pad) {
+                if (d==0) return a>=low-pad&&a<=high+pad;
+                double t0=(low-pad-a)/d,t1=(high+pad-a)/d;
+                if (t0>t1) std::swap(t0,t1);
+                lo=(std::max)(lo,t0);hi=(std::min)(hi,t1);
+                return lo<=hi;
+            };
+            if (!axis(prev.x,dx,clip.left,clip.right,rx+2.0)||
+                !axis(prev.y,dy,clip.top,clip.bottom,ry+2.0)) {
+                prev=p;continue;
+            }
+            const std::int64_t first=(std::max)(std::int64_t{1},
+                static_cast<std::int64_t>(std::ceil(lo*static_cast<double>(n)))-2);
+            const std::int64_t last=(std::min)(n,
+                static_cast<std::int64_t>(std::floor(hi*static_cast<double>(n)))+2);
+            for (std::int64_t j=first;j<=last;++j) {
+                const double a=static_cast<double>(j)/static_cast<double>(n);
+                stamp(prev.x+dx*a,prev.y+dy*a);
+            }
+            prev=p;
+        }
+    }
+    for (auto& row:rows) {
+        if (row.empty()) continue;
+        std::sort(row.begin(),row.end());
+        std::size_t count=1;
+        for (std::size_t i=1;i<row.size();++i) {
+            if (row[i].first<=row[count-1].second+1)
+                row[count-1].second=(std::max)(row[count-1].second,row[i].second);
+            else row[count++]=row[i];
+        }
+        row.resize(count);
+    }
+    return rows;
+}
+template<class Point,class Visit>
+bool VisitVisibleRows(Shape shape,const std::vector<Point>& points,std::uint32_t w,std::uint32_t h,
+    float radius,const std::vector<EraseStroke<Point>>& holes,Clip clip,Visit&& visit,bool legacy=false) {
+    clip=Intersect(clip,ImageClip(w,h));
+    if (clip.Empty()) return false;
+    if (holes.empty()) return VisitRows(shape,points,w,h,radius,clip,visit,legacy);
+    const auto frame=ErasureFrame(shape,points,w,h,radius);
+    const auto rows=ErasedRows(frame,holes,w,h,clip);
+    return VisitRows(shape,points,w,h,radius,clip,[&](int y,int l,int r) {
+        int start=l;
+        for (const auto& span:rows[static_cast<std::size_t>(y-clip.top)]) {
+            if (span.second<start) continue;
+            if (span.first>r) break;
+            if (start<span.first && visit(y,start,(std::min)(r,span.first-1))) return true;
+            start=(std::max)(start,span.second+1);
+            if (start>r) return false;
+        }
+        return start<=r&&visit(y,start,r);
+    },legacy);
+}
+template<class Point>
+bool EraseStrokeHits(Shape shape,const std::vector<Point>& points,
+    std::uint32_t w,std::uint32_t h,float brushRadius,
+    const std::vector<EraseStroke<Point>>& holes,const std::vector<Point>& path,float radius) {
+    if (points.empty()||path.empty()||!Finite(path)||!std::isfinite(radius)||radius<=0) return false;
+    const auto whole=ImageClip(w,h);
+    if (whole.Empty()) return false;
+    const auto frame=ErasureFrame(shape,points,w,h,brushRadius);
+    const auto candidate=LocalEraseStroke(frame,path,radius,w,h);
+    double l=w,t=h,r=0,b=0;
+    for (auto p:path) {
+        const auto q=ToPixel(p,w,h);
+        l=(std::min)(l,static_cast<double>(q.x));r=(std::max)(r,static_cast<double>(q.x));
+        t=(std::min)(t,static_cast<double>(q.y));b=(std::max)(b,static_cast<double>(q.y));
+    }
+    const double pad=radius+1.0;
+    const Clip clip{static_cast<int>(std::floor((std::max)(0.0,l-pad))),
+        static_cast<int>(std::floor((std::max)(0.0,t-pad))),
+        static_cast<int>(std::ceil((std::min)(static_cast<double>(whole.right),r+pad))),
+        static_cast<int>(std::ceil((std::min)(static_cast<double>(whole.bottom),b+pad)))};
+    if (clip.Empty()) return false;
+    const auto erased=ErasedRows(frame,std::vector<EraseStroke<Point>>{candidate},w,h,clip);
+    return VisitVisibleRows(shape,points,w,h,brushRadius,holes,clip,[&](int y,int left,int right) {
+        for (const auto& span:erased[static_cast<std::size_t>(y-clip.top)]) {
+            if (span.second<left) continue;
+            if (span.first>right) break;
+            return true;
+        }
+        return false;
+    });
+}
+
 inline double DistanceSquared(double x,double y,XY a,XY b) noexcept {
     const double dx=static_cast<double>(b.x)-a.x,dy=static_cast<double>(b.y)-a.y;
     const double len=dx*dx+dy*dy;

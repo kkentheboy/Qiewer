@@ -169,7 +169,7 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::Color: icon = Icon::SlidersHorizontal; break;
         case ToolGlyph::Crop: icon = Icon::Crop; break;
         case ToolGlyph::Mask: icon = Icon::Scissors; break;
-        case ToolGlyph::Annotation: icon = Icon::Paintbrush; break;
+        case ToolGlyph::Annotation: icon = Icon::Pencil; break;
         case ToolGlyph::Select: icon = Icon::MousePointer2; break;
         case ToolGlyph::Text: icon = Icon::Type; break;
         case ToolGlyph::Image: icon = Icon::Image; break;

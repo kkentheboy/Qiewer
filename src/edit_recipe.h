@@ -4,6 +4,7 @@
 #include "chroma_key.h"
 #include "image_types.h"
 #include "image_scale.h"
+#include "annotation_raster_geometry.h"
 
 #include <cstdint>
 #include <functional>
@@ -49,6 +50,8 @@ struct RedactPoint {
     float v = 0.0f;
 };
 
+using AnnotationEraseStroke = annotation_raster::EraseStroke<RedactPoint>;
+
 struct EditOperation {
     EditOperationKind kind = EditOperationKind::AutoOptimize;
 
@@ -89,6 +92,7 @@ struct EditOperation {
     RedactEffectKind redactEffect = RedactEffectKind::Mosaic;
     float redactBrushRadius = 0.025f; // fraction of the shorter image edge
     std::vector<RedactPoint> redactPoints;
+    std::vector<AnnotationEraseStroke> redactErasures; // object-frame cutouts
 };
 
 struct EditRecipe {

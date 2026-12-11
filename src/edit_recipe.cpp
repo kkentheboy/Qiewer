@@ -407,8 +407,8 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
     using namespace annotation_raster;
     const auto shape = operation.redactTool == RedactToolKind::Rectangle ? Shape::Rectangle :
         operation.redactTool == RedactToolKind::Lasso ? Shape::Lasso : Shape::Brush;
-    VisitRows(shape, operation.redactPoints, source.width, source.height,
-        operation.redactBrushRadius, ImageClip(source.width, source.height),
+    VisitVisibleRows(shape, operation.redactPoints, source.width, source.height,
+        operation.redactBrushRadius, operation.redactErasures, ImageClip(source.width, source.height),
         [&](int y, int left, int right) {
             const auto index = static_cast<std::size_t>(y) * source.width + left;
             std::fill_n(result.mask.data() + index, static_cast<std::size_t>(right-left+1), BYTE{255});

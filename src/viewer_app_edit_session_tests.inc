@@ -2396,6 +2396,11 @@
                 L"EDIT_SESSION_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + label);
         };
 
+        check(AnnotationPenSampleCount(256u) == 256u && AnnotationPenSampleCount(257u) == 256u &&
+            AnnotationPenSampleCount(257u, 256u) == 256u && AnnotationPenSampleCount(3u, 8u) == 3u &&
+            AnnotationPenSampleCount(8u, 3u) == 3u,
+            L"Pen pointer history clamps 256 and 257 reported samples to the allocated buffer");
+
         const std::wstring sourcePath = CurrentSourcePath();
         const auto sourceImage = currentImage_;
         const bool sourceWasDirty = dirty_;
@@ -3153,22 +3158,104 @@
         // particular redactSessionUsesDocument_ must stay false while the
         // production handler still commits the object into DocumentSession.
         SelectEditTool(fasticc::EditTool::Annotation);
+        SetRedactTool(fasticc::RedactToolKind::Brush);
         const auto annotationBefore = CurrentEditSessionState();
         const auto annotationBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         const std::size_t annotationCount = annotationBefore.annotation.objects.size();
+        {
+            const int savedSlider = ActiveRedactBrushSliderValue();
+            SetRedactBrushDiameterPercent(74);
+            const float fractionalRadius = redactBrushRadius_;
+            SyncAnnotationEraserSizeText();
+            CommitAnnotationEraserSizeInput();
+            check(redactBrushRadius_ == fractionalRadius,
+                L"Unchanged brush field preserves the precise slider radius on blur");
+            SetWindowTextW(redactEraserSizeEdit_, L"7");
+            CommitAnnotationEraserSizeInput();
+            check(CurrentAnnotationDiameterPixels() == 7 &&
+                std::abs(AnnotationBrushSourceDiameterFactor() * redactBrushRadius_ - 7.0) < 0.001 &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationBeforeNode,
+                L"Brush entry uses source pixel diameter without changing history");
+            SetRedactBrushDiameterPercent(savedSlider);
+        }
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back({0.20f, 0.20f});
         redactGesturePoints_.push_back({0.65f, 0.65f});
+        {
+            auto draft=annotationBefore.annotation;
+            check(BuildEditorAnnotationGesturePreviewState(draft) && draft.objects.size()==annotationCount+1u &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==annotationBeforeNode &&
+                HistoryEquivalent(annotationBefore,CurrentEditSessionState()),
+                L"Annotation drawing snapshot adds an object without touching live history");
+        }
+        {
+            const auto savedTool=redactTool_;
+            SetRedactTool(fasticc::RedactToolKind::Rectangle);
+            redactGestureActive_=true;
+            redactGestureStartVersion_=editWorkspaceRuntime_.Session().StateVersion();
+            redactGesturePoints_={{0.20f,0.20f},{0.80f,0.80f}};
+            auto validDraft=annotationBefore.annotation;
+            const bool validPreview=BuildEditorAnnotationGesturePreviewState(validDraft);
+            const auto stalePreview=editWorkspaceRuntime_.BeginRestoreRequest();
+            pendingRestorePreviewToken_=stalePreview;
+            editorAnnotationGesturePreviewActive_=true; // prior valid frame is in flight or presented
+            redactGesturePoints_[1].u=redactGesturePoints_[0].u+0.25f/
+                static_cast<float>((std::max)(1u,currentImage_->width));
+            check(validPreview && editWorkspaceRuntime_.CanCommitRestore(stalePreview,editWorkspaceRuntime_.SourcePath()),
+                L"valid rectangle draft can own its temporary preview request");
+            QueueEditorAnnotationGesturePreview();
+            check(!editorAnnotationGesturePreviewActive_ &&
+                pendingRestorePreviewToken_.generation==0u &&
+                !editWorkspaceRuntime_.CanCommitRestore(stalePreview,editWorkspaceRuntime_.SourcePath()) &&
+                editorAnnotationGesturePreviewRestore_,
+                L"invalid rectangle draft retires the older temporary preview request");
+            PumpEditorAnnotationGesturePreview();
+            ClearRedactGesture(false);
+            SetRedactTool(savedTool);
+            check(!editorAnnotationGesturePreviewRestore_ &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==annotationBeforeNode &&
+                HistoryEquivalent(annotationBefore,CurrentEditSessionState()) &&
+                waitRestoreIdleForEditTest(10000u),
+                L"invalid rectangle preview restores the canonical frame without changing history");
+            redactGesturePoints_={{0.20f,0.20f},{0.65f,0.65f}};
+        }
         ApplyCurrentRedactGesture();
         check(IsRedactMode() && editActiveTool_ == fasticc::EditTool::Annotation &&
             !redactSessionUsesDocument_ &&
             CurrentEditSessionState().annotation.objects.size() == annotationCount + 1u &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != annotationBeforeNode && dirty_,
             L"Full Annotation selection commits a brush into DocumentSession without the legacy redact flag");
+        const auto committedAnnotation = CurrentEditSessionState();
+        const auto committedAnnotationNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const auto startAnnotationDraft = [this]() {
+            redactGestureActive_=true;
+            redactGestureStartVersion_=editWorkspaceRuntime_.Session().StateVersion();
+            redactGesturePoints_={{0.30f,0.30f},{0.70f,0.70f}};
+        };
+        startAnnotationDraft();
+        UndoEditSessionState();
+        check(!redactGestureActive_ &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==committedAnnotationNode &&
+            HistoryEquivalent(committedAnnotation,CurrentEditSessionState()),
+            L"Full Annotation Undo during drawing cancels only the active draft");
         UndoEditSessionState();
         check(HistoryEquivalent(annotationBefore, CurrentEditSessionState()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationBeforeNode && !dirty_,
-            L"Full Annotation brush Undo restores the exact pre-gesture state");
+            L"Full Annotation next Undo restores the previous committed state");
+        startAnnotationDraft();
+        RedoEditSessionState();
+        check(!redactGestureActive_ && editWorkspaceRuntime_.Session().CanRedo() &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==annotationBeforeNode &&
+            HistoryEquivalent(annotationBefore,CurrentEditSessionState()),
+            L"Full Annotation Redo during drawing cancels only the active draft");
+        RedoEditSessionState();
+        check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==committedAnnotationNode &&
+            HistoryEquivalent(committedAnnotation,CurrentEditSessionState()),
+            L"Full Annotation next Redo restores the committed brush");
+        UndoEditSessionState();
+        check(HistoryEquivalent(annotationBefore,CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==annotationBeforeNode && !dirty_,
+            L"Full Annotation history regression returns to its original state");
 
         // Annotation object operations must remain in AnnotationState and use
         // the same DocumentSession checkpoints as the production handlers.
@@ -3217,6 +3304,32 @@
 
         check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
             L"Annotation overlap hit testing selects the newest topmost object");
+        // Pixel coverage, not just object identity: retain both ends of a cut
+        // brush stroke, reject a repeated erasure, and carry its hole on move.
+        {
+            using namespace fasticc::annotation_raster;
+            using P=fasticc::RedactPoint;
+            constexpr UINT w=101u,h=101u;
+            const float radius=0.02f;
+            std::vector<P> stroke{{0.2f,0.5f},{0.8f,0.5f}};
+            std::vector<P> cut{{0.5f,0.4f},{0.5f,0.6f}};
+            std::vector<EraseStroke<P>> holes;
+            check(EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,cut,4.0f),
+                L"Annotation eraser intersects the brush's actual covered pixels");
+            holes.push_back(LocalEraseStroke(ErasureFrame(Shape::Brush,stroke,w,h,radius),cut,4.0f,w,h));
+            std::vector<bool> coverage(w*h,false);
+            VisitVisibleRows(Shape::Brush,stroke,w,h,radius,holes,ImageClip(w,h),[&](int y,int l,int r){
+                for (int x=l;x<=r;++x) coverage[static_cast<std::size_t>(y)*w+x]=true;
+                return false;
+            });
+            check(coverage[50u*w+20u] && coverage[50u*w+80u] && !coverage[50u*w+50u] &&
+                !EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,cut,4.0f),
+                L"Annotation eraser retains both ends, cuts the middle, and repeated erase is a no-op");
+            for (auto& p:stroke) p.v+=0.1f;
+            const std::vector<P> movedCut{{0.5f,0.5f},{0.5f,0.7f}};
+            check(!EraseStrokeHits(Shape::Brush,stroke,w,h,radius,holes,movedCut,4.0f),
+                L"Annotation erasure follows object movement");
+        }
         const auto eraserBefore = CurrentEditSessionState();
         const auto eraserBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         const auto readVersion = editWorkspaceRuntime_.Session().StateVersion();
@@ -3255,8 +3368,12 @@
         BeginRedactGesture(eraserX, eraserY);
         UpdateRedactGesture(eraserX + std::max(1, Ui(1)), eraserY);
         check(redactGestureActive_ && !editorAnnotationEraserDragged_ &&
-            redactGesturePoints_.size() == 1u && editorAnnotationEraserPendingIds_.size() == 1u,
-            L"Annotation small pointer jitter remains a topmost-only eraser click");
+            redactGesturePoints_.size() == 1u && editorAnnotationEraserPendingIds_.size() == 2u,
+            L"Annotation small pointer jitter remains a click with the same layer policy as drag");
+        UpdateRedactGesture(static_cast<int>(std::floor(DestinationRect().left))-10, eraserY);
+        check(editorAnnotationEraserOutside_ && editorAnnotationEraserPendingIds_.empty() &&
+            editorAnnotationErasePaths_.empty(),
+            L"Leaving the canvas before drag discards the initial erase point as well as its hits");
         ClearRedactGesture(false);
         check(editorAnnotationEraserPendingIds_.empty() &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
@@ -3278,15 +3395,19 @@
         BeginRedactGesture(eraserX, eraserY);
         const auto confirmedClickIds = editorAnnotationEraserPendingIds_;
         EndRedactGesture(eraserX, eraserY);
-        check(confirmedClickIds.size() == 1u && confirmedClickIds.front() == annotationLassoId,
-            L"Annotation eraser click commits the exact highlighted ID");
-        check(!EditorAnnotationById(annotationLassoId) && EditorAnnotationById(annotationRectangleId) &&
+        check(confirmedClickIds.size() == 2u &&
+            std::find(confirmedClickIds.begin(),confirmedClickIds.end(),annotationLassoId)!=confirmedClickIds.end() &&
+            std::find(confirmedClickIds.begin(),confirmedClickIds.end(),annotationRectangleId)!=confirmedClickIds.end(),
+            L"Annotation eraser click cuts all touched layers, just like drag");
+        check(EditorAnnotationById(annotationLassoId) && !EditorAnnotationById(annotationLassoId)->erasures.empty() &&
+            EditorAnnotationById(annotationRectangleId) && !EditorAnnotationById(annotationRectangleId)->erasures.empty() &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != eraserBeforeNode,
-            L"Annotation click eraser removes only topmost object");
+            L"Annotation click eraser cuts covered pixels on both overlapping objects");
         UndoEditSessionState();
         check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()), L"Annotation eraser Undo restores exact state");
         RedoEditSessionState();
-        check(!EditorAnnotationById(annotationLassoId), L"Annotation eraser Redo removes the same object");
+        check(EditorAnnotationById(annotationLassoId) && !EditorAnnotationById(annotationLassoId)->erasures.empty(),
+            L"Annotation eraser Redo restores the same cutout");
         UndoEditSessionState();
         // The actual drag path must commit its preview IDs as one undo operation.
         SetEditorAnnotationEraser();
@@ -3300,12 +3421,13 @@
             std::find(dragIds.begin(), dragIds.end(), annotationRectangleId) != dragIds.end() &&
             std::find(dragIds.begin(), dragIds.end(), annotationLassoId) != dragIds.end() &&
             HistoryEquivalent(eraserBefore, CurrentEditSessionState()),
-            L"Annotation eraser drag highlights overlapping objects before mutating Session");
+            L"Annotation eraser drag queues a temporary snapshot without mutating Session");
         EndRedactGesture(dragX, dragY);
         check(!dragIds.empty() &&
-            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) { return EditorAnnotationById(id) == nullptr; }) &&
-            CurrentEditSessionState().annotation.objects.size() + dragIds.size() == eraserBefore.annotation.objects.size(),
-            L"Annotation eraser drag removes exactly the pending IDs");
+            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) {
+                const auto* object=EditorAnnotationById(id);return !object||!object->erasures.empty();
+            }) && EditorAnnotationById(annotationRectangleId) && EditorAnnotationById(annotationLassoId),
+            L"Annotation eraser drag cuts touched objects without deleting their untouched regions");
         UndoEditSessionState();
         check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
@@ -4042,11 +4164,21 @@
         check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == redactBaselineNode &&
             HistoryEquivalent(redactBaselineState, editWorkspaceRuntime_.Session().State()),
             L"redact modal Undo stops at entry history node");
+        HandleRedactKeyRoute('Y', true);
+        check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == redactBaselineNode,
+            L"Quick Redact cannot redo a branch that predates entry");
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back({0.20f, 0.20f});
         ApplyCurrentRedactGesture();
         check(!editWorkspaceRuntime_.Session().State().annotation.Empty() && dirty_,
             L"quick redact commits AnnotationState through handler");
+        const auto modalStroke = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        HandleRedactKeyRoute('Z', true);
+        check(!redactSessionApplied_ && editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == redactBaselineNode,
+            L"Quick Redact Undo returns to the entry node");
+        HandleRedactKeyRoute('Y', true);
+        check(redactSessionApplied_ && editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == modalStroke,
+            L"Quick Redact Redo restores the stroke made after entry");
         CancelRedactMode();
         check(!IsRedactMode() &&
             HistoryEquivalent(redactBaselineState, editWorkspaceRuntime_.Session().State()) && dirty_,
@@ -6234,6 +6366,8 @@
                 cropRotationDegrees_ = 0.0f;
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
                 waitRestoreIdleForEditTest(10000u);
+                check(!fitMode_ && std::fabs(CurrentScale() - 0.8f * FitScale()) < 0.0001f,
+                    L"FixedSize starts at 80 percent of logical Fit");
                 // Hidden unit selectors must not carry centimetres into pixel-only modes.
                 SetTransformSizeUnit(TransformSizeUnit::Centimeters);
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
@@ -6438,11 +6572,13 @@
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor &&
                     transformApplyButton_ && IsWindowVisible(transformApplyButton_),
                     L"ExpandMargins canvas hover preserves IDC_ARROW and retains confirmation");
+                check(fitMode_ && CanvasExpansionMustFit(),L"ExpandMargins enters and retains Fit");
                 const auto beforeCancelCrop = CurrentEditSessionState().crop;
                 const auto beforeCancelVersion = editWorkspaceRuntime_.Session().StateVersion();
                 check(SetValidatedTransformExpandMargins({7u, 9u, 11u, 13u}), L"Expand draft input accepted");
                 PreviewEditorCanvasTransformLive();
-                check(editorCanvasTransformDraft_.has_value(), L"Expand draft created for live preview");
+                check(editorCanvasTransformDraft_.has_value() && fitMode_,
+                    L"Expand draft created for live preview without leaving Fit");
                 ResetEditorCanvasTransformState();
                 check(!editorCanvasTransformDraft_ &&
                     fasticc::CropStateEqual(beforeCancelCrop, CurrentEditSessionState().crop) &&

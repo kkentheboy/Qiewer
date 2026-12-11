@@ -42,6 +42,7 @@
         append(kRedactFillGreen, fasticc::RedactEffectKind::SolidGreen, L"绿色");
         append(kRedactFillBlack, fasticc::RedactEffectKind::SolidBlack, L"黑色");
         append(kRedactFillWhite, fasticc::RedactEffectKind::SolidWhite, L"白色");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         append(kRedactFillMosaic, fasticc::RedactEffectKind::Mosaic, L"马赛克");
         append(kRedactFillBlur, fasticc::RedactEffectKind::Blur, L"模糊");
 
@@ -57,13 +58,24 @@
         }
     }
 
+    double AnnotationBrushSourceDiameterFactor() const {
+        fasticc::annotation_projection::Extent source{};
+        const auto map=EditorAnnotationProjection(&source);
+        if (!map.valid || !source.w || !source.h || !map.output.w || !map.output.h) return 0.0;
+        const auto axes=map.CircleAxes(1.0,source);
+        const double ax=std::hypot(axes.first.x*map.output.w,axes.first.y*map.output.h);
+        const double ay=std::hypot(axes.second.x*map.output.w,axes.second.y*map.output.h);
+        const double scale=std::min(ax,ay);
+        return scale>1e-9 ? 2.0*std::min(map.output.w,map.output.h)/scale : 0.0;
+    }
+
 // PR01_MOVED: RedactBrushRadiusFromSlider
     float RedactBrushRadiusFromSlider(int value) const noexcept {
         const float t = static_cast<float>(std::clamp(value, kRedactBrushSliderMinimum, kRedactBrushSliderMaximum)) /
             static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum);
         // Exponential radius mapping gives the small-size end much finer control.
         // Radius is expressed as a fraction of the shorter displayed image edge.
-        constexpr float kMinimumRadius = 0.0025f;
+        constexpr float kMinimumRadius = 0.00035f;
         constexpr float kMaximumRadius = 0.1200f;
         return kMinimumRadius * std::pow(kMaximumRadius / kMinimumRadius, t);
     }
@@ -83,6 +95,7 @@
         if (redactBrushDiameterPercent_ == clamped && redactBrushRadius_ > 0.0f) return;
         redactBrushDiameterPercent_ = clamped;
         redactBrushRadius_ = RedactBrushRadiusFromSlider(clamped);
+        SyncAnnotationEraserSizeText();
         EnsureRedactBrushPreviewPoint();
         if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_, nullptr, FALSE);
         if (IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush) InvalidateImageViewport();
@@ -253,9 +266,13 @@
         }
     }
 
+    // Source-coordinate paths for the current erase gesture. Clear on every new
+    // gesture; keep disjoint segments separate across out-of-canvas excursions.
+    std::vector<std::vector<fasticc::RedactPoint>> editorAnnotationErasePaths_;
+
     std::vector<std::uint64_t> EditorAnnotationEraseHits(
-        const std::vector<fasticc::RedactPoint>& renderedPath, bool topmostOnly,
-        const std::vector<std::uint64_t>* alreadyMarked = nullptr) const {
+        const std::vector<fasticc::RedactPoint>& renderedPath,
+        const std::vector<std::uint64_t>* alreadyMarked = nullptr) {
         if (!editorAnnotationEraserMode_ || !HasErasableEditorAnnotations() || !AnnotationPointMappingSupported() || renderedPath.empty()) return {};
         const auto& state = CurrentEditSessionState();
         fasticc::annotation_projection::Extent source{};
@@ -269,33 +286,127 @@
             if (!q) return {}; // never bridge through background or clipped corners
             path.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});
         }
+        // Start a new path only on a new gesture, not on every initial miss.
+        if (!alreadyMarked) editorAnnotationErasePaths_.clear();
+        if (path.size()>1 && !editorAnnotationErasePaths_.empty() &&
+            editorAnnotationErasePaths_.back().back().u==path.front().u &&
+            editorAnnotationErasePaths_.back().back().v==path.front().v) {
+            editorAnnotationErasePaths_.back().insert(editorAnnotationErasePaths_.back().end(),
+                path.begin()+1,path.end());
+        } else editorAnnotationErasePaths_.push_back(path);
         std::vector<std::uint64_t> hits;
         for (auto it = state.annotation.objects.rbegin(); it != state.annotation.objects.rend(); ++it) {
             if (!IsErasableAnnotationObject(*it)) continue;
             if (alreadyMarked && std::find(alreadyMarked->begin(),alreadyMarked->end(),it->id)!=alreadyMarked->end()) continue;
-            const bool hit=fasticc::annotation_raster::SweepHit(EditorRasterShape(it->tool),
-                it->points,path,source.w,source.h,it->brushRadius,radius);
-            if (hit) {
-                hits.push_back(it->id);
-                if (topmostOnly) break;
-            }
+            const bool hit=fasticc::annotation_raster::EraseStrokeHits(EditorRasterShape(it->tool),
+                it->points,source.w,source.h,it->brushRadius,it->erasures,path,radius);
+            if (hit) hits.push_back(it->id);
         }
         return hits;
+    }
+
+    // One pure composition helper for transient preview and committed state.
+    bool BuildEditorAnnotationEraseState(const std::vector<std::uint64_t>& hits,
+        const std::vector<std::vector<fasticc::RedactPoint>>& paths,
+        fasticc::AnnotationState& next) const {
+        if (paths.empty() || hits.empty()) return false;
+        const auto source=EditorAnnotationSourcePixels();
+        if (!source.w||!source.h) return false;
+        using namespace fasticc::annotation_raster;
+        const float radius=0.5f*static_cast<float>(editorAnnotationEraserDiameterPx_);
+        bool changed=false;
+        for (const auto id:hits) {
+            auto it=std::find_if(next.objects.begin(),next.objects.end(),[&](const auto& o){return o.id==id;});
+            if (it==next.objects.end() || !IsErasableAnnotationObject(*it)) continue;
+            const auto shape=EditorRasterShape(it->tool);
+            const auto frame=ErasureFrame(shape,it->points,source.w,source.h,it->brushRadius);
+            bool objectChanged=false;
+            for (const auto& path:paths) {
+                if (!EraseStrokeHits(shape,it->points,source.w,source.h,it->brushRadius,it->erasures,path,radius)) continue;
+                it->erasures.push_back(LocalEraseStroke(frame,path,radius,source.w,source.h));
+                objectChanged=changed=true;
+            }
+            if (objectChanged && !VisitVisibleRows(shape,it->points,source.w,source.h,it->brushRadius,
+                    it->erasures,ImageClip(source.w,source.h),[](int,int,int){return true;}))
+                next.Remove(id);
+        }
+        if (changed) ++next.revision;
+        return changed;
+    }
+
+    bool editorAnnotationGesturePreviewDirty_ = false;
+    bool editorAnnotationGesturePreviewActive_ = false;
+    bool editorAnnotationGesturePreviewRestore_ = false;
+
+    bool NeedsEditorAnnotationGesturePreview() const noexcept {
+        return editorAnnotationEraserMode_ || redactTool_!=fasticc::RedactToolKind::Brush ||
+            redactEffect_==fasticc::RedactEffectKind::Mosaic || redactEffect_==fasticc::RedactEffectKind::Blur;
+    }
+
+    bool BuildEditorAnnotationGesturePreviewState(fasticc::AnnotationState& next) {
+        if (editorAnnotationEraserMode_)
+            return BuildEditorAnnotationEraseState(editorAnnotationEraserPendingIds_,editorAnnotationErasePaths_,next);
+        auto object=BuildCurrentAnnotationGestureObject();
+        if (!object) return false;
+        next.Add(std::move(*object));
+        return true;
+    }
+
+    void PumpEditorAnnotationGesturePreview() {
+        if (editorAnnotationGesturePreviewRestore_) {
+            editorAnnotationGesturePreviewRestore_ = false;
+            if (editWorkspaceRuntime_.Session().Active()) RefreshEditSessionPreview();
+        }
+        if (!editorAnnotationGesturePreviewDirty_ || pendingRestorePreviewToken_.generation != 0u) return;
+        editorAnnotationGesturePreviewDirty_ = false;
+        if (!IsRedactMode() || !redactGestureActive_ || !NeedsEditorAnnotationGesturePreview() ||
+            editWorkspaceRuntime_.Session().StateVersion()!=redactGestureStartVersion_) return;
+        if (editorAnnotationEraserMode_ && editorAnnotationEraserPendingIds_.empty()) {
+            if (editorAnnotationGesturePreviewActive_) RefreshEditSessionPreview();
+            return;
+        }
+        RefreshEditSessionPreview(true);
+    }
+
+    void QueueEditorAnnotationGesturePreview() {
+        // Coalescing must not allow an older valid frame to land once the
+        // pointer has crossed back into an invalid rectangle or an empty erase.
+        if (editorAnnotationGesturePreviewActive_ &&
+            (editorAnnotationEraserMode_ ? editorAnnotationEraserPendingIds_.empty() :
+                redactTool_ == fasticc::RedactToolKind::Rectangle && !BuildCurrentAnnotationGestureObject())) {
+            RetireEditorAnnotationGesturePreview();
+            return;
+        }
+        editorAnnotationGesturePreviewDirty_ = true;
+        PumpEditorAnnotationGesturePreview();
+    }
+
+    void RetireEditorAnnotationGesturePreview() noexcept {
+        editorAnnotationGesturePreviewDirty_ = false;
+        if (!editorAnnotationGesturePreviewActive_) return;
+        editorAnnotationGesturePreviewActive_ = false;
+        editWorkspaceRuntime_.CancelPreviewRequest();
+        pendingRestorePreviewToken_ = {};
+        editorAnnotationGesturePreviewRestore_ = true;
+        // Reuse the existing preview dispatch, not another worker or cache.
+        if (hwnd_ && !shuttingDown_.load(std::memory_order_acquire))
+            PostMessageW(hwnd_,kMessageRestorePreviewReady,0,0);
     }
 
     void CommitEditorAnnotationEraseHits(const std::vector<std::uint64_t>& hits, std::uint64_t expectedVersion) {
         if (hits.empty() || !editorAnnotationEraserMode_ || !CanEditAnnotationObjects() ||
             editWorkspaceRuntime_.Session().StateVersion() != expectedVersion) return;
-        // Releasing capture may dispatch messages synchronously. Reject stale IDs
-        // before mutable State() is accessed, preserving no-op history semantics.
         for (const auto id : hits) {
             const auto* object = EditorAnnotationById(id);
             if (!object || !IsErasableAnnotationObject(*object)) return;
         }
-        auto& annotation = editWorkspaceRuntime_.Session().State().annotation;
-        for (const auto id : hits) annotation.Remove(id);
+        auto paths=std::move(editorAnnotationErasePaths_);
+        editorAnnotationErasePaths_.clear();
+        auto next=CurrentEditSessionState().annotation;
+        if (!BuildEditorAnnotationEraseState(hits,paths,next)) return;
+        editWorkspaceRuntime_.Session().State().annotation=std::move(next);
         editorAnnotationSelectedId_ = 0u;
-        editWorkspaceRuntime_.Session().Checkpoint(L"橡皮擦：擦除批注对象");
+        editWorkspaceRuntime_.Session().Checkpoint(L"橡皮擦：局部擦除批注");
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
         InvalidateImageViewport();
@@ -304,7 +415,7 @@
     void ApplyEditorAnnotationEraseGesture(const std::vector<fasticc::RedactPoint>& renderedPath) {
         if (!editorAnnotationEraserMode_ || !CanEditAnnotationObjects() || renderedPath.empty()) return;
         const auto version = editWorkspaceRuntime_.Session().StateVersion();
-        CommitEditorAnnotationEraseHits(EditorAnnotationEraseHits(renderedPath, renderedPath.size() == 1u), version);
+        CommitEditorAnnotationEraseHits(EditorAnnotationEraseHits(renderedPath), version);
     }
 
     int ActiveRedactBrushSliderValue() const noexcept {
@@ -315,19 +426,55 @@
         return std::max(Ui(10) + 1, width - Ui(10));
     }
 
+    int CurrentAnnotationDiameterPixels() const {
+        if (editorAnnotationEraserMode_) return editorAnnotationEraserDiameterPx_;
+        const double factor=AnnotationBrushSourceDiameterFactor();
+        return factor>0.0 ? static_cast<int>(std::lround(std::clamp(factor*redactBrushRadius_,1.0,32768.0))) : 1;
+    }
+
+    // Share the existing number edit for original-pixel brush and eraser size.
     void SyncAnnotationEraserSizeText() {
         if (redactEraserSizeEdit_)
-            SetControlTextIfChanged(redactEraserSizeEdit_, std::to_wstring(editorAnnotationEraserDiameterPx_));
+            SetControlTextIfChanged(redactEraserSizeEdit_,std::to_wstring(CurrentAnnotationDiameterPixels()));
+    }
+
+    void SetAnnotationBrushDiameterPixels(long requested) {
+        if (redactGestureActive_ || editorAnnotationMoveMode_ || editorAnnotationEraserMode_ ||
+            !IsRedactMode() || redactTool_!=fasticc::RedactToolKind::Brush) return;
+        if (FullEditorVisible() && !CurrentOperationGate().CanMutateImage().allowed) return;
+        const double factor=AnnotationBrushSourceDiameterFactor();
+        if (!(factor>0.0)) return;
+        const double maxPx=std::max(1.0,std::floor(factor*0.12));
+        const double diameter=std::clamp(static_cast<double>(requested),1.0,std::min(32768.0,maxPx));
+        redactBrushRadius_=static_cast<float>(std::min(0.12,diameter/factor));
+        const double lo=RedactBrushRadiusFromSlider(kRedactBrushSliderMinimum);
+        const double hi=RedactBrushRadiusFromSlider(kRedactBrushSliderMaximum);
+        const double ratio=std::clamp(std::log(std::max<double>(redactBrushRadius_,lo)/lo)/std::log(hi/lo),0.0,1.0);
+        redactBrushDiameterPercent_=static_cast<int>(std::lround(kRedactBrushSliderMinimum+
+            ratio*(kRedactBrushSliderMaximum-kRedactBrushSliderMinimum)));
+        SyncAnnotationEraserSizeText();
+        EnsureRedactBrushPreviewPoint();
+        if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_,nullptr,FALSE);
+        InvalidateImageViewport();
     }
 
     void CommitAnnotationEraserSizeInput() {
         if (!redactEraserSizeEdit_) return;
-        if (editorAnnotationEraserMode_ && !redactGestureActive_ && CanEditAnnotationObjects()) {
+        if (!redactGestureActive_) {
             wchar_t buffer[16]{};
-            const int count = GetWindowTextW(redactEraserSizeEdit_, buffer, static_cast<int>(std::size(buffer)));
-            const int diameter = fasticc::annotation_geometry::ParseEraserDiameter(buffer,
-                static_cast<std::size_t>(std::max(0,count)), editorAnnotationEraserDiameterPx_);
-            SetRedactBrushDiameterPercent(diameter - 1);
+            const int count=GetWindowTextW(redactEraserSizeEdit_,buffer,static_cast<int>(std::size(buffer)));
+            if (editorAnnotationEraserMode_ && CanEditAnnotationObjects()) {
+                const int diameter=fasticc::annotation_geometry::ParseEraserDiameter(buffer,
+                    static_cast<std::size_t>(std::max(0,count)),editorAnnotationEraserDiameterPx_);
+                SetRedactBrushDiameterPercent(diameter-1);
+            } else if (count>0) {
+                wchar_t* end=nullptr;
+                const long requested=wcstol(buffer,&end,10);
+                // Blur also follows Escape. An unchanged rounded label must
+                // not quantize the fractional radius selected on the slider.
+                if (end == buffer + count && requested != CurrentAnnotationDiameterPixels())
+                    SetAnnotationBrushDiameterPixels(requested);
+            }
         }
         SyncAnnotationEraserSizeText();
     }
@@ -347,8 +494,11 @@
             if (wParam == VK_UP || wParam == VK_DOWN) {
                 app->CommitAnnotationEraserSizeInput();
                 const int step = (GetKeyState(VK_SHIFT)&0x8000) ? 10 : 1;
-                if (app->editorAnnotationEraserMode_ && app->CanEditAnnotationObjects() && !app->redactGestureActive_)
-                    app->SetRedactBrushDiameterPercent(app->ActiveRedactBrushSliderValue() + (wParam==VK_UP?step:-step));
+                if (!app->redactGestureActive_) {
+                    if (app->editorAnnotationEraserMode_ && app->CanEditAnnotationObjects())
+                        app->SetRedactBrushDiameterPercent(app->ActiveRedactBrushSliderValue()+(wParam==VK_UP?step:-step));
+                    else app->SetAnnotationBrushDiameterPixels(app->CurrentAnnotationDiameterPixels()+(wParam==VK_UP?step:-step));
+                }
                 return 0;
             }
         }
@@ -451,8 +601,13 @@
 // PR01_MOVED: EnsureRedactControls
     void EnsureRedactControls() {
         if (redactExitButton_) return;
-        redactExitButton_ = CreateOwnerButton(L"退出", kButtonRedactExit, 50);
-        redactConfirmButton_ = CreateOwnerButton(L"确认", kButtonRedactConfirm, 54);
+        // Initialize the first-use tool settings through the same slider mapping
+        // as subsequent user changes; a ~1 MP image needs a genuinely fine pen.
+        redactEffect_ = fasticc::RedactEffectKind::SolidRed;
+        redactBrushDiameterPercent_ = 60;
+        redactBrushRadius_ = RedactBrushRadiusFromSlider(redactBrushDiameterPercent_);
+        redactExitButton_ = CreateOwnerButton(L"取消", kButtonRedactExit, 50);
+        redactConfirmButton_ = CreateOwnerButton(L"应用", kButtonRedactConfirm, 54);
         redactFillButton_ = CreateOwnerButton(L"", kButtonRedactFill, 48);
         redactRectButton_ = CreateOwnerButton(L"选框", kButtonRedactRect, 52);
         redactLassoButton_ = CreateOwnerButton(L"套索", kButtonRedactLasso, 52);
@@ -464,7 +619,7 @@
             WS_CHILD|WS_TABSTOP|ES_NUMBER|ES_CENTER|ES_AUTOHSCROLL,
             0,0,Ui(56),Ui(24),hwnd_,reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditAnnotationEraserSize)),instance_,nullptr);
         if (redactEraserSizeEdit_) {
-            SendMessageW(redactEraserSizeEdit_,EM_SETLIMITTEXT,3,0);
+            SendMessageW(redactEraserSizeEdit_,EM_SETLIMITTEXT,5,0);
             fasticc::MakeEditControlVerticallyCentered(redactEraserSizeEdit_);
             fasticc::EnableCenteredEditRoundedBorder(redactEraserSizeEdit_);
             fasticc::SetCenteredEditRoundedBorderBaseColor(redactEraserSizeEdit_,RGB(255,255,255));
@@ -472,16 +627,16 @@
                 kEditAnnotationEraserSize,reinterpret_cast<DWORD_PTR>(this));
             SyncAnnotationEraserSizeText();
             SetControlEnabledIfChanged(redactEraserSizeEdit_,false);
-            AddToolbarTooltip(redactEraserSizeEdit_,L"橡皮擦直径（原图像素，1–200）：输入数字后回车确认，Esc 取消");
+            AddToolbarTooltip(redactEraserSizeEdit_,L"笔尖直径（原图像素）：输入数字后回车确认，Esc 取消");
         }
         ApplyToolbarFonts();
-        AddToolbarTooltip(redactExitButton_, L"退出批注打码；有本次修改时会先确认，并丢弃本次修改");
-        AddToolbarTooltip(redactConfirmButton_, L"确认本次批注打码并返回浏览");
+        AddToolbarTooltip(redactExitButton_, L"取消本次批注打码；已有修改时先确认是否放弃");
+        AddToolbarTooltip(redactConfirmButton_, L"应用本次批注打码并返回浏览；不会直接覆盖原文件");
         AddToolbarTooltip(redactFillButton_, L"颜色/填充类型：红、绿、黑、白、马赛克或模糊");
         AddToolbarTooltip(redactRectButton_, L"选框：拖出矩形批注区域");
         AddToolbarTooltip(redactLassoButton_, L"套索：拖动圈出任意批注区域");
         AddToolbarTooltip(redactBrushButton_, L"画笔：拖动涂抹批注区域");
-        AddToolbarTooltip(redactEraserButton_, L"对象橡皮擦：点击删除顶层对象；拖动擦除经过的整个批注对象，可撤销");
+        AddToolbarTooltip(redactEraserButton_, L"橡皮擦：擦除经过的笔迹区域，保留其余部分，可撤销");
         AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；拖动滑块时在画面中心预览画笔直径");
         UpdateRedactControlText();
     }
@@ -1014,18 +1169,18 @@
                 UpdateAnnotationToolTooltip(redactBrushButton_, L"手绘：按住并拖动，用当前遮盖效果自由涂抹");
                 return redactBrushButton_;
             case EditorInspectorActionId::AnnotationEraser:
-                UpdateAnnotationToolTooltip(redactEraserButton_, L"对象橡皮擦：点击删除顶层对象；拖动擦除经过的整个批注对象，可撤销");
+                UpdateAnnotationToolTooltip(redactEraserButton_, L"橡皮擦：擦除经过的笔迹区域，保留其余部分，可撤销");
                 return redactEraserButton_;
             case EditorInspectorActionId::AnnotationMove:
                 UpdateAnnotationToolTooltip(editorAnnotationMoveButton_, L"移动对象：点击已有批注并拖动；不会新建标注");
                 return editorAnnotationMoveButton_;
             case EditorInspectorActionId::AnnotationFill:
-                UpdateAnnotationToolTooltip(redactFillButton_, L"遮盖效果：选择马赛克、模糊或纯色遮挡");
+                UpdateAnnotationToolTooltip(redactFillButton_, L"批注颜色或打码效果；高度敏感信息优先使用实色遮挡");
                 return redactFillButton_;
             case EditorInspectorActionId::AnnotationBrushSize:
                 UpdateAnnotationToolTooltip(redactBrushSizeButton_, editorAnnotationEraserMode_
-                    ? L"橡皮擦直径（原图像素）：滑块或滚轮调节；擦除整个命中的批注对象"
-                    : L"画笔大小：拖动滑块；在图像上移动鼠标预览画笔直径");
+                    ? L"橡皮擦直径（原图像素）：滑块或滚轮调节；只擦除经过的区域"
+                    : L"画笔直径（原图像素）：滑块粗调，数字精调；在画布上预览实际尺寸");
                 return redactBrushSizeButton_;
             case EditorInspectorActionId::AnnotationEraserSizeValue:
                 if (GetFocus() != redactEraserSizeEdit_) SyncAnnotationEraserSizeText();

@@ -912,36 +912,42 @@ int TestInstantRemeshQuadDominantAndWireframe(const std::filesystem::path& tmpDi
     return 0;
 }
 
-int TestRealModelRetopoQuality() {
-    const std::filesystem::path realPath =
-        L"c:\\Users\\Ken\\Desktop\\Qiewer\\test_artifacts\\retopo_poc\\retopo_output.glb";
-    if (!std::filesystem::exists(realPath)) {
-        std::cout << "[SKIP] Real-model quality test skipped (fixture absent)\n";
-        return 0;
-    }
-
+// Absolute counts and angle targets describe the reproducible mixed-density
+// fixture. For a supplied scan, feature protection can exceed the soft budget.
+// Measure that case against its own cleanup and verify topology independently.
+int TestGlbRetopoQuality(const std::filesystem::path& path, bool referenceFixture) {
     ModelData src{};
     std::wstring err;
-    CHECK(LoadModelAsset(realPath.wstring(), src, err) && !src.empty(), "Failed to load real GLB fixture");
+    CHECK(LoadModelAsset(path.wstring(), src, err) && !src.empty(), "Failed to load GLB quality fixture");
     const ModelTextureSummary sum = AnalyzeModelTextures(src);
     double inputOpenRatio = 0.0;
+    double cleanAngle = 0.0;
+    std::uint64_t cleanTriangles = 0u;
     {
         OptimizedModelResult cleanOnly{};
         ModelOptimizeOptions copt = DefaultModelOptimizeOptions(src.indices.size() / 3u, sum);
         copt.enableRetopo = false;
         copt.enableBake = false;
-        RunModelOptimizePipeline(src, copt, cleanOnly, err);
+        CHECK(RunModelOptimizePipeline(src, copt, cleanOnly, err) && cleanOnly.model,
+              "Failed to prepare GLB cleanup comparison");
         const MeshQualityMetrics cqm = MeasureMeshQuality(cleanOnly);
+        cleanTriangles = cleanOnly.stats.outputTriangles;
+        cleanAngle = cqm.meanMinTriAngleDeg;
         inputOpenRatio = cqm.totalEdges > 0u
             ? static_cast<double>(cqm.openEdges) / static_cast<double>(cqm.totalEdges)
             : 0.0;
-        std::cout << "[REAL CLEAN INPUT] tris=" << cleanOnly.stats.outputTriangles
+        std::cout << "[GLB CLEAN INPUT] tris=" << cleanOnly.stats.outputTriangles
                   << " open=" << cqm.openEdges << "/" << cqm.totalEdges
                   << " nonManifold=" << cqm.nonManifoldEdges << "\n";
     }
     const double maxAllowedOpenRatio = std::max(0.05, inputOpenRatio);
 
-    // 4-Sy Quad-Dominant on real complex model
+    const auto checkTopology = [](const MeshQualityMetrics& quality) {
+        return quality.totalEdges > 0u && quality.vertexLinkNonManifoldVertices == 0u &&
+            quality.windingConflictEdges == 0u && quality.degenerateTriangles == 0u;
+    };
+
+    // 4-Sy Quad-Dominant
     {
         ModelOptimizeOptions opt = DefaultModelOptimizeOptions(src.indices.size() / 3u, sum);
         opt.faceType = OptimizeFaceType::QuadDominant;
@@ -951,31 +957,38 @@ int TestRealModelRetopoQuality() {
         opt.enableBake = false;
 
         OptimizedModelResult res{};
-        CHECK(RunModelOptimizePipeline(src, opt, res, err), "Real model 4-Sy failed");
+        CHECK(RunModelOptimizePipeline(src, opt, res, err), "GLB 4-Sy failed");
         const MeshQualityMetrics qm = MeasureMeshQuality(res);
         const double openRatio = qm.totalEdges > 0u
             ? static_cast<double>(qm.openEdges) / static_cast<double>(qm.totalEdges)
             : 1.0;
-        std::cout << "[REAL 4-Sy] inTris=" << (src.indices.size() / 3u)
+        std::cout << "[GLB 4-Sy] inTris=" << (src.indices.size() / 3u)
                   << " outQuads=" << res.stats.outputQuads
                   << " remTris=" << res.triFaces.size()
                   << " open=" << qm.openEdges << "/" << qm.totalEdges
                   << " nonManifold=" << qm.nonManifoldEdges
                   << " edgeRatio=" << qm.edgeRatio
                   << " ms=" << res.stats.elapsedMs << "\n";
-        CHECK(res.stats.outputQuads >= 1600u && res.stats.outputQuads <= 8000u,
-              "Real model 4-Sy quad count out of expected range");
-        CHECK(res.stats.usedQuadDominant, "Real model 4-Sy must use the quad-dominant path");
+        CHECK(checkTopology(qm), "GLB 4-Sy has invalid vertex fans, winding or degenerate faces");
+        if (referenceFixture) {
+            CHECK(res.stats.outputQuads >= 1600u && res.stats.outputQuads <= 8000u,
+                  "GLB 4-Sy quad count out of expected range");
+        } else {
+            CHECK(res.stats.outputQuads > 0u && res.stats.outputTriangles < cleanTriangles &&
+                  res.quadFaces.size() + res.triFaces.size() < res.stats.inputTriangles,
+                  "Supplied GLB 4-Sy must reduce polygon count and retain quads");
+        }
+        CHECK(res.stats.usedQuadDominant, "GLB 4-Sy must use the quad-dominant path");
         CHECK(res.quadFaces.size() == res.stats.outputQuads &&
               res.triFaces.size() + 2u * res.quadFaces.size() == res.stats.outputTriangles,
-              "Real model 4-Sy triangle count must match its retained mixed-topology face list");
-        CHECK(!res.model->wireframeEdgeIndices.empty(), "Real model 4-Sy must populate wireframeEdgeIndices");
-        CHECK(qm.nonManifoldEdges == 0u, "Real model 4-Sy must have 0 non-manifold edges");
-        CHECK(openRatio <= maxAllowedOpenRatio, "Real model 4-Sy open edge ratio must not exceed input");
-        CHECK(qm.edgeRatio < 4.5, "Real model 4-Sy must not create long slice chords");
+              "GLB 4-Sy triangle count must match its retained mixed-topology face list");
+        CHECK(!res.model->wireframeEdgeIndices.empty(), "GLB 4-Sy must populate wireframeEdgeIndices");
+        CHECK(qm.nonManifoldEdges == 0u, "GLB 4-Sy must have 0 non-manifold edges");
+        CHECK(openRatio <= maxAllowedOpenRatio, "GLB 4-Sy open edge ratio must not exceed input");
+        CHECK(qm.edgeRatio < 4.5, "GLB 4-Sy must not create long slice chords");
     }
 
-    // 6-Sy Uniform Triangles on real complex model
+    // 6-Sy Uniform Triangles
     {
         ModelOptimizeOptions opt = DefaultModelOptimizeOptions(src.indices.size() / 3u, sum);
         opt.faceType = OptimizeFaceType::Triangles;
@@ -985,27 +998,35 @@ int TestRealModelRetopoQuality() {
         opt.enableBake = false;
 
         OptimizedModelResult res{};
-        CHECK(RunModelOptimizePipeline(src, opt, res, err), "Real model 6-Sy failed");
+        CHECK(RunModelOptimizePipeline(src, opt, res, err), "GLB 6-Sy failed");
         const MeshQualityMetrics qm = MeasureMeshQuality(res);
         const double openRatio = qm.totalEdges > 0u
             ? static_cast<double>(qm.openEdges) / static_cast<double>(qm.totalEdges)
             : 1.0;
-        std::cout << "[REAL 6-Sy] inTris=" << (src.indices.size() / 3u)
+        std::cout << "[GLB 6-Sy] inTris=" << (src.indices.size() / 3u)
                   << " outTris=" << res.stats.outputTriangles
                   << " open=" << qm.openEdges << "/" << qm.totalEdges
                   << " nonManifold=" << qm.nonManifoldEdges
                   << " edgeRatio=" << qm.edgeRatio
                   << " meanMinAngle=" << qm.meanMinTriAngleDeg
                   << " deg ms=" << res.stats.elapsedMs << "\n";
-        CHECK(res.stats.outputTriangles >= 3200u && res.stats.outputTriangles <= 16000u,
-              "Real model 6-Sy triangle count out of expected range");
-        CHECK(qm.nonManifoldEdges == 0u, "Real model 6-Sy must have 0 non-manifold edges");
-        CHECK(openRatio <= maxAllowedOpenRatio, "Real model 6-Sy open edge ratio must not exceed input");
-        CHECK(qm.edgeRatio < 4.5, "Real model 6-Sy must not create long slice chords");
-        CHECK(qm.meanMinTriAngleDeg > 42.0, "Real model 6-Sy must have high triangle isotropy (>42 deg)");
+        CHECK(checkTopology(qm), "GLB 6-Sy has invalid vertex fans, winding or degenerate faces");
+        CHECK(res.triFaces.size() == res.stats.outputTriangles && res.quadFaces.empty(),
+              "GLB 6-Sy must report its retained triangles");
+        if (referenceFixture) {
+            CHECK(res.stats.outputTriangles >= 3200u && res.stats.outputTriangles <= 16000u,
+                  "GLB 6-Sy triangle count out of expected range");
+            CHECK(qm.meanMinTriAngleDeg > 42.0, "GLB 6-Sy must have high triangle isotropy (>42 deg)");
+        } else {
+            CHECK(res.stats.outputTriangles < cleanTriangles && qm.meanMinTriAngleDeg > cleanAngle,
+                  "Supplied GLB 6-Sy must reduce cleaned triangles and improve minimum angles");
+        }
+        CHECK(qm.nonManifoldEdges == 0u, "GLB 6-Sy must have 0 non-manifold edges");
+        CHECK(openRatio <= maxAllowedOpenRatio, "GLB 6-Sy open edge ratio must not exceed input");
+        CHECK(qm.edgeRatio < 4.5, "GLB 6-Sy must not create long slice chords");
     }
 
-    std::cout << "[PASS] Real complex 3D model 4-Sy & 6-Sy quality checks\n";
+    std::cout << "[PASS] GLB 4-Sy & 6-Sy quality checks\n";
     return 0;
 }
 
@@ -1113,7 +1134,7 @@ int TestUnimodularRotationSymmetry() {
     return 0;
 }
 
-int TestRealGlb(const std::wstring& realPath, const std::filesystem::path& /*tmpDir*/) {
+int TestRealGlb(const std::wstring& realPath, const std::filesystem::path& tmpDir) {
     ModelData src{};
     std::wstring err;
     CHECK(LoadModelAsset(realPath, src, err), "Failed to load real GLB");
@@ -1136,9 +1157,7 @@ int TestRealGlb(const std::wstring& realPath, const std::filesystem::path& /*tmp
               << " charts=" << res.stats.uvChartCount
               << " elapsedMs=" << res.stats.elapsedMs << "\n";
 
-    const auto outGlb = std::filesystem::path(L"c:\\Users\\Ken\\Desktop\\Qiewer\\test_artifacts\\retopo_poc\\real_cpp_optimized.glb");
-    std::error_code mkEc;
-    std::filesystem::create_directories(outGlb.parent_path(), mkEc);
+    const auto outGlb = tmpDir / L"real_cpp_optimized.glb";
     CHECK(ExportModelToFile(*res.model, nullptr, nullptr, outGlb.wstring(), ModelExportFormat::Glb, err),
           "Real GLB export failed");
     ModelData reloaded{};
@@ -1770,10 +1789,17 @@ int TestThinWallBenchmark(const std::wstring& realPath, const std::filesystem::p
 
 int wmain(int argc, wchar_t** argv) {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const auto tmpDir = std::filesystem::temp_directory_path() / L"qiewer_model_optimize_tests";
+    const auto tmpDir = std::filesystem::temp_directory_path() /
+        (L"qiewer_model_optimize_tests_" + std::to_wstring(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::create_directories(tmpDir, ec);
 
+    if (argc >= 2 && std::wstring(argv[1]) == L"--quality-glb") {
+        const int result = argc == 3 ? TestGlbRetopoQuality(argv[2], false) : 1;
+        std::filesystem::remove_all(tmpDir, ec);
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return result;
+    }
     for (int i=1;i<argc;++i) if(std::wstring(argv[i])==L"--feature-geometry") {
         const int featureResult=TestFeatureGeometryRegressions();
         std::filesystem::remove_all(tmpDir,ec);
@@ -1872,7 +1898,19 @@ int wmain(int argc, wchar_t** argv) {
     if (rc == 0 && TestSourceRetopoShadingFans() != 0) rc = 1;
     if (rc == 0 && TestThreeLayerThinBoxRetopo() != 0) rc = 1;
     if (rc == 0 && TestMixedDensitySculptureOnFlatBase() != 0) rc = 1;
-    if (rc == 0 && TestRealModelRetopoQuality() != 0) rc = 1;
+    if (rc == 0) {
+        // Always exercise export, reload and both optimizers on the same input,
+        // regardless of which local models happen to exist on the runner.
+        const auto fixture = tmpDir / L"mixed_density.glb";
+        std::wstring error;
+        if (!ExportModelToFile(MakeMixedDensitySculptureOnPlinth(), nullptr, nullptr,
+                               fixture.wstring(), ModelExportFormat::Glb, error)) {
+            std::wcerr << L"[FAIL] Cannot export GLB quality fixture: " << error << L"\n";
+            rc = 1;
+        } else {
+            rc = TestGlbRetopoQuality(fixture, true);
+        }
+    }
 
     for (int i = 1; rc == 0 && i + 1 < argc; ++i) {
         if (std::wstring(argv[i]) == L"--real-glb") {
