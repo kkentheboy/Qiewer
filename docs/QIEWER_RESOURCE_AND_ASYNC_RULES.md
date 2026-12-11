@@ -1246,6 +1246,12 @@ snapshots may display in monotonically accepted request order, without entering
 settled CPU/GPU or Restore artifact caches. Ending the gesture invalidates these
 snapshots; its one checkpoint precedes the final settled request. Cache hits
 retire older requests through the same Runtime's presentation barrier.
+Annotation gesture snapshots share this executor and retain the Session
+version captured on contact. ViewerApp coalesces pointer updates while a
+frame is pending. A valid preview requires the current request, matching
+source, document and context, and an active gesture. Invalid or cancelled
+drafts retire the transient presentation and restore the settled image.
+Transient previews bypass rendered and Restore artifact cache writes.
 Empty results do not use that intermediate-frame allowance: only the exact
 active request can report a failure. Cancelled colour renders and cancelled
 empty worker completions retain typed Cancelled status and no error toast;

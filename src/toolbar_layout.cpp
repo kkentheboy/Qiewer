@@ -399,10 +399,10 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 Action::AnnotationLasso, Action::AnnotationEraser})}},
         {EditorCardId::AnnotationObjectTools, L"对象操作", false, {
             ActionRow(Shape::Full, {Action::AnnotationMove})}},
-        {EditorCardId::RedactionStyle, L"遮盖效果", false, {
+        {EditorCardId::RedactionStyle, L"颜色 / 打码效果", false, {
             ActionRow(Shape::Full, {Action::AnnotationFill})}},
-        {EditorCardId::BrushSize, L"画笔大小", true, {
-            ActionRow(Shape::Full, {Action::AnnotationBrushSize})}}};
+        {EditorCardId::BrushSize, L"画笔大小（px）", true, {
+            ActionRow(Shape::ParameterValuePair,{Action::AnnotationBrushSize,Action::AnnotationEraserSizeValue})}}};
     static const std::vector<InspectorCardDefinition> annotationEraser = [] {
         auto result = annotation;
         result.erase(result.begin() + 2); // no fill setting in eraser mode

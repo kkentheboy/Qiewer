@@ -857,8 +857,37 @@ static bool TestAnnotationRasterSweep() {
     // A 100k-pixel stroke outside a narrow query must not enumerate its
     // full stamp sequence; the near endpoint must still be reachable.
     const std::vector<P> longStroke{{0,.1f},{1,.1f},{1,.9f}};
-    return SweepHit(Shape::Brush,longStroke,std::vector<P>{{.95f,.1f}},100001,1001,0,1) &&
-        !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
+    if (!SweepHit(Shape::Brush,longStroke,std::vector<P>{{.95f,.1f}},100001,1001,0,1) ||
+        SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1)) return false;
+
+    // The usual-size clipped raster remains pixel-exact after widening the
+    // sample indices: a 0.5px stroke covers every integer center in the row.
+    const EraseFrame frame{0,0,1,1};
+    EraseStroke<P> ordinaryHole{};
+    ordinaryHole.radiusU=.5f/100.0f;
+    ordinaryHole.radiusV=.5f;
+    ordinaryHole.points={{0,0},{1,0}};
+    const auto ordinaryFull=ErasedRows(frame,std::vector<EraseStroke<P>>{ordinaryHole},
+        101u,1u,ImageClip(101u,1u));
+    const auto ordinaryClip=ErasedRows(frame,std::vector<EraseStroke<P>>{ordinaryHole},
+        101u,1u,{49,0,51,0});
+    if (ordinaryFull.size()!=1u || ordinaryFull[0].size()!=1u ||
+        ordinaryFull[0][0]!=std::pair<int,int>{0,100} || ordinaryClip.size()!=1u ||
+        ordinaryClip[0].size()!=1u || ordinaryClip[0][0]!=std::pair<int,int>{49,51}) return false;
+
+    // This accepted geometry range needs >INT_MAX half-pixel samples overall,
+    // while the clipped query should still enumerate only the nearby indices.
+    constexpr std::uint32_t hugeWidth=1'100'000'000u;
+    constexpr int middle=550'000'000;
+    EraseStroke<P> hugeHole{};
+    hugeHole.radiusU=.5f/static_cast<float>(hugeWidth-1u);
+    hugeHole.radiusV=.5f;
+    hugeHole.points={{0,0},{1,0}};
+    const auto hugeClip=ErasedRows(frame,std::vector<EraseStroke<P>>{hugeHole},
+        hugeWidth,1u,{middle-2,0,middle+2,0});
+    return hugeClip.size()==1u && std::any_of(hugeClip[0].begin(),hugeClip[0].end(),[](const auto& span) {
+        return span.first<=middle && span.second>=middle;
+    });
 }
 
 static bool TestCanvasTransformCommitBoundary() {

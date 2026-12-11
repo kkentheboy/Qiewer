@@ -146,26 +146,39 @@ mouse = body('void HandleLeftButtonDown(', 'void HandleMouseMove(')
 assert 'MapRenderedPointToOriginal' in mouse
 assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceRuntime_.Active())' in mouse
 assert 'BeginEditorAnnotationMove' in mouse
+annotation_build = body('BuildCurrentAnnotationGestureObject() {', 'void ApplyCurrentRedactGesture()')
 annotation_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
-for token in ('AnnotationObject', 'EditorAnnotationProjection(&source)',
-              'if (!map.valid) return;', 'map.Unproject(p.u,p.v)',
-              'if (!q) return;', 'object.points.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});',
-              'editWorkspaceRuntime_.Session().State().annotation.Add',
-              'editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");',
-              'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();',
-              'RefreshEditSessionPreview();'):
-    assert token in annotation_apply, token
-# The new affine mapping must reject invalid/background points before the Session write.
-assert annotation_apply.index('if (!map.valid) return;') < annotation_apply.index('map.Unproject(p.u,p.v)')
-assert annotation_apply.index('map.Unproject(p.u,p.v)') < annotation_apply.index('if (!q) return;') < annotation_apply.index('editWorkspaceRuntime_.Session().State().annotation.Add')
-assert 'MapRenderedPointToOriginal' not in annotation_apply
-assert 'AppendRecipeOperation' not in annotation_apply
+# The preview and commit share the same checked projection. Only the commit
+# may write to the live Session, after the optional object was accepted.
+def check_ordered_tokens(source: str, *tokens: str) -> None:
+    compact = ''.join(source.split())
+    cursor = 0
+    for token in tokens:
+        needle = ''.join(token.split())
+        start = compact.find(needle, cursor)
+        assert start >= 0, token
+        cursor = start + len(needle)
+
+check_ordered_tokens(annotation_build, 'AnnotationObject object;', 'EditorAnnotationProjection(&source)',
+                     'if (!map.valid) return std::nullopt;', 'map.Unproject(p.u,p.v)',
+                     'if (!q) return std::nullopt;',
+                     'object.points.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});',
+                     'return object;')
+check_ordered_tokens(annotation_apply, 'auto object = BuildCurrentAnnotationGestureObject();',
+                     'if (!object) return;', 'editWorkspaceRuntime_.Session().State().annotation.Add(std::move(*object));',
+                     'editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");',
+                     'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();', 'RefreshEditSessionPreview();')
+assert 'Session().State()' not in annotation_build and 'Checkpoint(' not in annotation_build
+for section in (annotation_build, annotation_apply):
+    assert 'MapRenderedPointToOriginal' not in section
+    assert 'AppendRecipeOperation' not in section
 assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
 for label in ('移动对象', '手绘', '矩形', '套索', '橡皮擦'):
     assert f'L"{label}")' in VIEWER_APP_IMPL
 assert 'HasErasableEditorAnnotations()' in MAIN
-assert 'CommitEditorAnnotationEraseHits(hits, version)' in MAIN
-assert 'auto hits = std::move(editorAnnotationEraserPendingIds_);' in MAIN
+check_ordered_tokens(body('void EndRedactGesture(', 'bool BeginRedactRightLoopGesture('),
+                     'auto hits = std::move(editorAnnotationEraserPendingIds_);',
+                     'if (valid) CommitEditorAnnotationEraseHits(hits, version);')
 assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
 assert 'void UpdateAnnotationToolButtonCaptions()' in VIEWER_APP_IMPL

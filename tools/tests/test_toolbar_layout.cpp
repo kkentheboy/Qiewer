@@ -546,7 +546,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(annotationBrush.cards[3].id == fasticc::EditorCardId::BrushSize);
     CHECK(std::wstring(annotationBrush.cards[0].title) == L"绘制工具");
     CHECK(std::wstring(annotationBrush.cards[1].title) == L"对象操作");
-    CHECK(std::wstring(annotationBrush.cards[2].title) == L"遮盖效果");
+    CHECK(std::wstring(annotationBrush.cards[2].title) == L"颜色 / 打码效果");
     CHECK(!annotationBrush.cards[0].canReset && !annotationBrush.cards[1].canReset);
     const auto* annotationBrushTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrush);
     const auto* annotationRectTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationRect);
@@ -601,7 +601,7 @@ void TestEditorInspectorGeometryAndStableIds() {
         CHECK(NearlyEqual(slider.bottom - value.bottom, 3.0f * input.uiScale));
         CHECK(NearlyEqual(slider.top + slider.bottom, value.top + value.bottom));
     }
-    CHECK(FindInspectorAction(annotationBrush,fasticc::EditorInspectorActionId::AnnotationEraserSizeValue)==nullptr);
+    CHECK(FindInspectorAction(annotationBrush,fasticc::EditorInspectorActionId::AnnotationEraserSizeValue)!=nullptr);
     CHECK(FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationEraser) != nullptr);
     input.annotationEraserActive = false;
     input.annotationBrushActive = true;

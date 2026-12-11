@@ -368,7 +368,20 @@ not entire objects. Erasure paths and two radii live in the object's normalized
 bounding frame in AnnotationState; movement and resize carry the cutouts with the
 object, and the same visible-row geometry is used for preview, export and eraser
 hit testing. Empty/no-op sweeps do not create history. A fully erased object is
-removed, and a completed gesture produces one Session checkpoint.
+removed, and a completed gesture produces one Session checkpoint. Click and drag
+subtract coverage from all touched annotation layers. Live eraser previews compose
+a value snapshot using the same subtraction helper on the existing preview lane;
+they do not modify Session, enter history or populate rendered/Restore caches.
+Pointer cancellation retires the temporary request and restores canonical preview.
+The same temporary preview lane composes rectangle/lasso and source-sampled
+mosaic/blur drawing gestures with the object-construction helper shared by
+final Session application. Solid brush feedback uses its selected color;
+temporary frames are never saved or cached as canonical state.
+Both annotation surfaces share in-window drawing preferences. The numeric
+brush field projects the current radius to the source pixels of the active
+render group. Pen history is replayed oldest first within the available
+buffer. Cancelling a stroke or navigating history during drawing discards
+the temporary gesture before any committed history action.
 Annotation resize-handle geometry rejects non-finite coordinates, invalid or
 opposing directions and invalid hit radii; separated handles preserve their
 direction and reject a layout if float screen-coordinate rounding collapses
@@ -484,11 +497,12 @@ requires a clean baseline; unchanged confirmation exits without saving, and a
 changed confirmation queues the existing one-shot safe save/exit transaction.
 Save failure retains the marker and confirmed parameters for retry; Escape
 discards only this one-shot workflow and returns to browsing. SaveBusy blocks
-mutation and repeated confirmation. Native GUI verification remains pending. Resize/expand use the accepted
-frame's logical output dimensions for viewport geometry, convert view units
-without moving the existing center, freeze Fit before a draft adjustment, and
-retain the view scale as newer frames arrive. Explicit zoom/Fit remains a view
-operation. A hit or captured annotation resize handle uses an unconstrained affine inverse
+mutation and repeated confirmation. Resize and expansion use the accepted
+frame's logical output dimensions for viewport geometry. FixedSize starts at
+80% of Fit and keeps the observation scale across parameter changes, even
+when the result exceeds the viewport. ExpandMargins keeps the complete canvas
+in Fit, including after preview replacement and zoom commands.
+A hit or captured annotation resize handle uses an unconstrained affine inverse
 for pointer deltas, so handles separated into padding remain draggable. Eraser
 and ordinary hit testing retain the strict visible-source mapping; resize bounds
 remain constrained by the existing geometry helpers.
@@ -500,10 +514,8 @@ converted via effective DPI, and opaque sources default padding backgrounds to w
 while alpha-capable sources default to transparent. `FixedSize` defaults to ratio-locked,
 hides the fit-mode and fill-background controls whenever target dimensions naturally fill
 the source aspect ratio (even when unlocked), and reveals fit-mode/background controls only
-when `CanvasResizeNeedsFitChoice` is true. The bottom confirmation button is
-visible, but the current `FixedSize` and `ExpandMargins` handlers also apply
-immediately (including debounced text input); this is the known incomplete
-transaction described above, not the intended confirmation-only contract. The ExpandMargins inspector places the four
+when `CanvasResizeNeedsFitChoice` is true. Debounced text input previews the
+draft. Only confirmation commits the change. The ExpandMargins inspector places the four
 margin input fields on a three-row cross with equal field sizes and an empty
 center, retains the final canvas width/height and background controls below,
 and uses the existing draft/session input routes. Crop hover cursors update only while
