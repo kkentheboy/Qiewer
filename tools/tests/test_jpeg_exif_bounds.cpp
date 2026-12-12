@@ -635,15 +635,14 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
             CHECK(*(j + 7u) == 1u);
             CHECK(Read16(&*(j + 8u), ByteOrder::Big) == dpi);
             CHECK(Read16(&*(j + 10u), ByteOrder::Big) == dpi);
+            CHECK(JfifThumbnailsCleared(encoded));
         };
-        CHECK(JfifThumbnailsCleared(encoded));
         const auto wicOutput = root / (std::string("edit_metadata_wic_output_") + suffix + ".jpg");
         WriteBytes(wicOutput, ReadBytes(source));
         CHECK(fasticc::NormalizeEditedJpegMetadata(
             wicOutput.wstring(), image.width, image.height, 240u) == S_OK);
         const auto wicBytes = ReadBytes(wicOutput);
         verify(wicBytes, 240u);
-        CHECK(JfifThumbnailsCleared(wicBytes));
 
         // The independent lossless-rotate path must wipe the same embedded preview.
         const auto losslessOutput = root / (std::string("edit_metadata_lossless_") + suffix + ".jpg");

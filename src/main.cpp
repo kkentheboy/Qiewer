@@ -31213,7 +31213,7 @@ void RefreshUiFeedbackTicker() {
 
     CompareEmptyPickerLayout BuildThumbnailGridLayout(
         const D2D1_RECT_F& side, std::size_t candidateCount, int& scrollRow,
-        const ThumbnailGridStyle& style) {
+        const ThumbnailGridStyle& style) const {
         CompareEmptyPickerLayout layout;
         layout.content = D2D1::RectF(
             side.left + style.horizontalPadding, side.top + style.topPadding,
@@ -33494,6 +33494,27 @@ void RefreshUiFeedbackTicker() {
         layout.sizeLargeButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeLargeButton.right + UiF(2.0f);
         layout.sizeMediumButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeMediumButton.right + UiF(2.0f);
         layout.sizeSmallButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom);
+        const float contentTop = layout.topBar.bottom;
+        const float contentBottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.canvas));
+        // Keep the Compare folder dock attached to the pane bottom. Its content
+        // avoids the toolbar only where the dock itself actually intersects it.
+        const float sidebarBottom = compact ? std::max(contentTop, layout.canvas.bottom) : contentBottom;
+        const float visibility = ThumbnailSidebarVisibilityProgress();
+        const float fullSidebarWidth = compact
+            ? std::min(std::clamp(paneWidth * 0.30f, UiF(178.0f), UiF(238.0f)), std::max(UiF(144.0f), paneWidth * 0.42f))
+            : UiF(static_cast<float>(std::clamp(settings_.thumbnailSidebarWidth, 250, 320)));
+        const float sidebarWidth = std::max(0.0f, fullSidebarWidth * visibility);
+        const float gridVisibility = thumbnailSidebarAnimationActive_
+            ? (thumbnailSidebarAnimationFrom_ >= 0.5f ? 1.0f : 0.0f)
+            : visibility;
+        const float gridSidebarWidth = std::max(0.0f, fullSidebarWidth * gridVisibility);
+        layout.sidebar = D2D1::RectF(layout.canvas.left, contentTop,
+            std::min(layout.canvas.right, layout.canvas.left + sidebarWidth), sidebarBottom);
+        layout.sidebarContent = layout.sidebar;
+        layout.sidebarContent.bottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.sidebar));
+        layout.grid = D2D1::RectF(std::min(layout.canvas.right, layout.canvas.left + gridSidebarWidth),
+            contentTop, layout.canvas.right, contentBottom);
+
         const std::size_t selectedCount = normalThumbnailSelection_.size();
         const float countSpaceLeft = layout.sizeSmallButton.right + UiF(compact ? 8.0f : 10.0f);
         const float minimumCountWidth = compact ? UiF(88.0f)
@@ -33503,13 +33524,9 @@ void RefreshUiFeedbackTicker() {
             const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
             std::size_t total = 0u, matched = 0u;
             if (compact) {
-                const std::wstring originalPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
-                for (const auto& path : sourceFiles) {
-                    if (!IsCompareRasterPath(path)) continue;
-                    if (!originalPath.empty() && SamePath(path, originalPath)) continue;
-                    ++total;
-                    if (ThumbnailMetadataPassesFilter(path)) ++matched;
-                }
+                matched = CompareEmptyPickerCandidateIndices(comparePane).size();
+                total = static_cast<std::size_t>(std::count_if(sourceFiles.begin(), sourceFiles.end(),
+                    [](const std::wstring& path) { return IsCompareRasterPath(path); }));
             } else {
                 matched = NormalThumbnailBrowserCandidateIndices().size();
                 total = sourceFiles.size();
@@ -33518,9 +33535,15 @@ void RefreshUiFeedbackTicker() {
                 layout.resultCountLabel = (filterCount > 0 || ThumbnailSearchApplied())
                     ? (L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项")
                     : (L"共 " + std::to_wstring(matched) + L" 项");
-                const std::size_t candidateCount = matched;
-                const std::size_t displayed = std::min(layout.visibleCapacity, candidateCount);
-                if (candidateCount > displayed) {
+                const std::size_t folderCount = ThumbnailBrowserChildFolders().size();
+                const std::size_t totalItems = folderCount + matched;
+                int scrollRow = compareThumbnailBrowserStates_[
+                    CompareRoleIndex(CompareRoleAtPane(comparePane))].scrollRow;
+                const auto gridLayout = BuildCompareEmptyPickerLayout(layout.grid, totalItems, scrollRow);
+                const std::size_t visibleEnd = std::min(totalItems, gridLayout.firstItem + gridLayout.visibleCapacity);
+                const std::size_t firstVisibleImage = std::max(folderCount, gridLayout.firstItem);
+                const std::size_t displayed = visibleEnd > firstVisibleImage ? visibleEnd - firstVisibleImage : 0u;
+                if (matched > displayed) {
                     layout.resultCountLabel += L" · 当前显示 " + std::to_wstring(displayed);
                 }
             } else {
@@ -33542,26 +33565,6 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
-        const float contentTop = layout.topBar.bottom;
-        const float contentBottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.canvas));
-        // Keep the Compare folder dock attached to the pane bottom. Its content
-        // avoids the toolbar only where the dock itself actually intersects it.
-        const float sidebarBottom = compact ? std::max(contentTop, layout.canvas.bottom) : contentBottom;
-        const float visibility = ThumbnailSidebarVisibilityProgress();
-        const float fullSidebarWidth = compact
-            ? std::min(std::clamp(paneWidth * 0.30f, UiF(178.0f), UiF(238.0f)), std::max(UiF(144.0f), paneWidth * 0.42f))
-            : UiF(static_cast<float>(std::clamp(settings_.thumbnailSidebarWidth, 250, 320)));
-        const float sidebarWidth = std::max(0.0f, fullSidebarWidth * visibility);
-        const float gridVisibility = thumbnailSidebarAnimationActive_
-            ? (thumbnailSidebarAnimationFrom_ >= 0.5f ? 1.0f : 0.0f)
-            : visibility;
-        const float gridSidebarWidth = std::max(0.0f, fullSidebarWidth * gridVisibility);
-        layout.sidebar = D2D1::RectF(layout.canvas.left, contentTop,
-            std::min(layout.canvas.right, layout.canvas.left + sidebarWidth), sidebarBottom);
-        layout.sidebarContent = layout.sidebar;
-        layout.sidebarContent.bottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.sidebar));
-        layout.grid = D2D1::RectF(std::min(layout.canvas.right, layout.canvas.left + gridSidebarWidth),
-            contentTop, layout.canvas.right, contentBottom);
         const float toggleHeight = UiF(compact ? 38.0f : 42.0f);
         const float toggleY = contentTop + std::max(0.0f, (layout.canvas.bottom - contentTop - toggleHeight) * 0.5f);
         const float toggleHalfW = UiF(compact ? 7.0f : 9.0f);
@@ -34146,7 +34149,7 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
                 normalThumbnailFocusedItem_ = next;
-        ClearThumbnailFilenameTooltip();
+                ClearThumbnailFilenameTooltip();
                 if (next < folders.size()) {
                     if (!shiftDown) {
                         normalThumbnailSelection_.clear();
@@ -39575,12 +39578,15 @@ void RefreshUiFeedbackTicker() {
 
     CompareEmptyPickerLayout BuildCompareEmptyPickerLayout(
         int pane, const D2D1_RECT_F& side, std::size_t candidateCount) {
-        const CompareRole role = CompareRoleAtPane(pane);
-        const std::size_t roleIndex = CompareRoleIndex(role);
+        const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
+        return BuildCompareEmptyPickerLayout(side, candidateCount, compareThumbnailBrowserStates_[roleIndex].scrollRow);
+    }
+
+    CompareEmptyPickerLayout BuildCompareEmptyPickerLayout(
+        const D2D1_RECT_F& side, std::size_t candidateCount, int& scrollRow) const {
         const float availableW = std::max(UiF(1.0f), side.right - side.left - UiF(24.0f));
         const ThumbnailGridStyle style = BuildAdaptiveThumbnailGridStyle(availableW, true);
-        return BuildThumbnailGridLayout(
-            side, candidateCount, compareThumbnailBrowserStates_[roleIndex].scrollRow, style);
+        return BuildThumbnailGridLayout(side, candidateCount, scrollRow, style);
     }
 
     D2D1_RECT_F CompareEmptyPickerCellRect(
@@ -68492,7 +68498,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (SUCCEEDED(hr) && jpeg &&
             FAILED(fasticc::NormalizeEditedJpegMetadata(path, encodeWidth, encodeHeight,
-                densityDpi, metadataCopied && IsJpegFamilyExtension(metadataSource)))) {
+                densityDpi, metadataCopied && fasticc::IsJpegFamilyExtension(metadataSource)))) {
             encodeStage = L"normalize-jpeg-metadata";
             hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         }

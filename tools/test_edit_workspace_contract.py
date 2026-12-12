@@ -394,14 +394,11 @@ assert 'NormalizeEditedJpegMetadata(path' in MAIN
 
 # 02A #5: a focused native trackbar must forward the configured original/result
 # shortcut to the editor owner, while key-up remains paired with the key-down.
-require('ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam)',
-    'focused editor trackbar forwards configured original/result shortcut', VIEWER_APP_IMPL)
-require('message == WM_KEYUP && app->editOriginalActiveKey_ != 0',
-    'focused editor trackbar forwards the matching shortcut key-up', VIEWER_APP_IMPL)
-require('SendMessageW(app->hwnd_, message, wParam, lParam)',
-    'editor trackbar routes shortcut messages to the owning window', VIEWER_APP_IMPL)
+assert 'ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam)' in VIEWER_APP_IMPL
+assert 'message == WM_KEYUP && app->editOriginalActiveKey_ != 0' in VIEWER_APP_IMPL
+assert 'app->editOriginalActiveKey_ == wParam' in VIEWER_APP_IMPL
+assert 'SendMessageW(app->hwnd_, message, wParam, lParam)' in VIEWER_APP_IMPL
 
 # 02A #8: the pencil/edit action must describe the editor, not auto-optimization.
 TOOLTIP_CATALOG = (ROOT / 'src' / 'tooltip_catalog.cpp').read_text(encoding='utf-8')
-require('打开图片编辑器，调整曝光、颜色、裁切和批注；不会直接修改原图。',
-    'pencil tooltip accurately describes the non-destructive editor', TOOLTIP_CATALOG)
+assert '打开图片编辑器，调整曝光、颜色、裁切和批注；不会直接修改原图。' in TOOLTIP_CATALOG

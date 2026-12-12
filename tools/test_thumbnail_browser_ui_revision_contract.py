@@ -213,9 +213,9 @@ require('浏览源图：', 'selected candidate card must identify the current br
 
 # 02A #6: leaving the thumbnail wall or changing its active file retires the
 # previous card's filename tooltip even when the pointer does not move.
-require('ClearThumbnailFilenameTooltip();\\n        const std::wstring selectedPath = *path;',
+require('ClearThumbnailFilenameTooltip();\n        const std::wstring selectedPath = *path;',
     'opening a thumbnail clears the previous card tooltip before switching files', MAIN)
-require('normalThumbnailFocusedItem_ = next;\\n                ClearThumbnailFilenameTooltip();',
+require('normalThumbnailFocusedItem_ = next;\n                ClearThumbnailFilenameTooltip();',
     'keyboard navigation clears the previous thumbnail tooltip', MAIN)
 
 # 02A #10: keep a recognized comparison-family suffix visible when the filename
@@ -230,5 +230,5 @@ require('const std::wstring tail = preferredStemTail + suffix;',
     'comparison filename compaction appends the file suffix to the variant tail', compare_filename)
 require('return tail;',
     'comparison filename compaction returns the preserved variant tail when it fits', compare_filename)
-require('SetThumbnailFilenameTooltip(fullName, compareHudFilenameRects_[nextIndex])',
+require('SetThumbnailFilenameTooltip(\n                compareHudFilenameFullNames_[nextIndex], compareHudFilenameRects_[nextIndex])',
     'comparison filename hover exposes the full filename', MAIN)
