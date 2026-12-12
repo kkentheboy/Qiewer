@@ -467,7 +467,11 @@ float InspectorCardHeightDip(const InspectorCardDefinition& card,
             continue;
         }
         const auto index = static_cast<std::size_t>(row.parameter);
-        if (index < input.expandedParameters.size() && input.expandedParameters[index]) {
+        // Exposure is frequently followed immediately by another lighting control.
+        // Reserve its details band even when collapsed so hit targets do not move.
+        const bool reserveExposure = input.tool == EditTool::ColorAdjustment &&
+            card.id == EditorCardId::BasicLighting && row.parameter == EditorParameterKind::Exposure;
+        if (reserveExposure || (index < input.expandedParameters.size() && input.expandedParameters[index])) {
             expandedHeight += ParameterUsesInlineSlider(input.tool, card.id, row.parameter, innerWidthDip)
                 ? kInspectorInlineDetailsRowHeightDip
                 : kInspectorSliderRowHeightDip;
@@ -781,6 +785,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                     innerWidth - valueWidth - valueGap - inlineSliderGap - inlineLabelMinimum);
                 const bool sliderInline = basicLightingParameter &&
                     inlineSliderMaximum >= inlineSliderMinimum;
+                const bool reserveExposure = basicLightingParameter &&
+                    row.parameter == EditorParameterKind::Exposure;
                 EditorInspectorParameterLayout parameter;
                 parameter.cardId = card.id;
                 parameter.kind = row.parameter;
@@ -838,7 +844,7 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                         parameter.expandedDetailsVisible = parameter.visible &&
                             FitsVertical(layout.controlClip, detailsY, detailsHeight);
                     }
-                    rowY += rowHeight + rowGap + (expanded
+                    rowY += rowHeight + rowGap + ((expanded || reserveExposure)
                         ? Scale(kInspectorInlineDetailsRowHeightDip, uiScale) : 0.0f);
                 } else if (expanded) {
                     const float sliderY = rowY + rowHeight + rowGap;
@@ -865,7 +871,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                     parameter.expandedDetailsVisible = parameter.sliderVisible;
                     rowY += rowHeight + rowGap + Scale(kInspectorSliderRowHeightDip, uiScale);
                 } else {
-                    rowY += rowHeight + rowGap;
+                    rowY += rowHeight + rowGap + (reserveExposure
+                        ? Scale(kInspectorSliderRowHeightDip, uiScale) : 0.0f);
                 }
                 layout.parameters.push_back(parameter);
             } else {

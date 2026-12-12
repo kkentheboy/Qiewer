@@ -1429,6 +1429,18 @@
     static LRESULT CALLBACK EditorParameterSliderSubclassProc(HWND control, UINT message,
         WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
         auto* app = reinterpret_cast<ViewerApp*>(data);
+        // A focused native trackbar must route the workspace's configured
+        // original/result shortcut, but retain its own arrow-key behavior.
+        if (app && app->hwnd_ && app->editWorkspaceRuntime_.Active()) {
+            if (message == WM_KEYDOWN &&
+                app->ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam)) {
+                return SendMessageW(app->hwnd_, message, wParam, lParam);
+            }
+            if (message == WM_KEYUP && app->editOriginalActiveKey_ != 0 &&
+                app->editOriginalActiveKey_ == wParam) {
+                return SendMessageW(app->hwnd_, message, wParam, lParam);
+            }
+        }
         if (message == WM_ERASEBKGND) return 1;
         if (message == WM_MOUSEWHEEL) {
             if (app && app->hwnd_) {

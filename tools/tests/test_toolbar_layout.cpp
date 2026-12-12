@@ -286,6 +286,17 @@ void TestEditorInspectorGeometryAndStableIds() {
     const auto color = fasticc::BuildEditorInspectorLayout(input);
     CHECK(color.cards.size() == 5u);
     CHECK(color.parameters.size() == 17u);
+    // Expanding exposure may reveal its range labels but must not shift the
+    // next hit target or change the inspector's scroll extent.
+    auto collapsedInput = input;
+    collapsedInput.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::Exposure)] = false;
+    const auto collapsedExposureLayout = fasticc::BuildEditorInspectorLayout(collapsedInput);
+    const auto* collapsedContrast = FindInspectorParameter(collapsedExposureLayout, fasticc::EditorParameterKind::Contrast);
+    const auto* expandedContrast = FindInspectorParameter(color, fasticc::EditorParameterKind::Contrast);
+    CHECK(collapsedContrast && expandedContrast);
+    CHECK(collapsedContrast->label.top == expandedContrast->label.top);
+    CHECK(collapsedContrast->value.top == expandedContrast->value.top);
+    CHECK(collapsedExposureLayout.maximumScrollOffsetPx == color.maximumScrollOffsetPx);
     CHECK(color.cards[0].id == fasticc::EditorCardId::BasicLighting);
     CHECK(color.cards[1].id == fasticc::EditorCardId::WhiteBalance);
     CHECK(color.cards[2].id == fasticc::EditorCardId::Saturation);
