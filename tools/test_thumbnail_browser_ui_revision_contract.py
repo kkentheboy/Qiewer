@@ -209,3 +209,26 @@ require('normalThumbnailSelection_.front()', 'selected candidate path must be th
 require('已选项目', 'selected candidate card must be identified separately from the browse source', shared_chrome_draw)
 require('浏览源图：', 'selected candidate card must identify the current browsing source', shared_chrome_draw)
 
+
+
+# 02A #6: leaving the thumbnail wall or changing its active file retires the
+# previous card's filename tooltip even when the pointer does not move.
+require('ClearThumbnailFilenameTooltip();\\n        const std::wstring selectedPath = *path;',
+    'opening a thumbnail clears the previous card tooltip before switching files', MAIN)
+require('normalThumbnailFocusedItem_ = next;\\n                ClearThumbnailFilenameTooltip();',
+    'keyboard navigation clears the previous thumbnail tooltip', MAIN)
+
+# 02A #10: keep a recognized comparison-family suffix visible when the filename
+# lane is narrow, and expose the full name through the hover tooltip.
+compare_filename = fn_slice('std::wstring CompactCompareFilenameToWidth(',
+    'std::wstring BuildCompareFilenamePresentation(')
+require('CompareRuleSuffixForFilename(filename)',
+    'comparison filename compaction detects the variant suffix', MAIN)
+require('preferredStemTail',
+    'comparison filename compaction reserves the preferred variant tail', compare_filename)
+require('const std::wstring tail = preferredStemTail + suffix;',
+    'comparison filename compaction appends the file suffix to the variant tail', compare_filename)
+require('return tail;',
+    'comparison filename compaction returns the preserved variant tail when it fits', compare_filename)
+require('SetThumbnailFilenameTooltip(fullName, compareHudFilenameRects_[nextIndex])',
+    'comparison filename hover exposes the full filename', MAIN)

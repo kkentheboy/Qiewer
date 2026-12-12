@@ -124,7 +124,8 @@ std::vector<BYTE> AddExifApp1(
 
 std::vector<BYTE> AddJfifThumbnailApp0(const std::vector<BYTE>& jpeg) {
     const std::vector<BYTE> payload{
-        'J', 'F', 'I', 'F', 0u, 1u, 2u, 1u, 0u, 72u, 0u, 72u,
+        // JFIF says inch units but zero density; EXIF below supplies 350 DPI.
+        'J', 'F', 'I', 'F', 0u, 1u, 2u, 1u, 0u, 0u, 0u, 0u,
         1u, 1u, 0x11u, 0x22u, 0x33u};
     std::vector<BYTE> result;
     result.reserve(jpeg.size() + payload.size() + 4u);
