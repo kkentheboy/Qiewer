@@ -122,6 +122,40 @@ std::vector<BYTE> AddExifApp1(
     return result;
 }
 
+std::vector<BYTE> AddJfifThumbnailApp0(const std::vector<BYTE>& jpeg) {
+    const std::vector<BYTE> payload{
+        'J', 'F', 'I', 'F', 0u, 1u, 2u, 1u, 0u, 72u, 0u, 72u,
+        1u, 1u, 0x11u, 0x22u, 0x33u};
+    std::vector<BYTE> result;
+    result.reserve(jpeg.size() + payload.size() + 4u);
+    result.insert(result.end(), jpeg.begin(), jpeg.begin() + 2);
+    result.push_back(0xffu);
+    result.push_back(0xe0u);
+    Append16(result, static_cast<std::uint16_t>(payload.size() + 2u), ByteOrder::Big);
+    result.insert(result.end(), payload.begin(), payload.end());
+    result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
+    return result;
+}
+
+bool JfifThumbnailsCleared(const std::vector<BYTE>& jpeg) {
+    const BYTE signature[] = {'J', 'F', 'I', 'F', 0u};
+    auto cursor = jpeg.begin();
+    while (cursor != jpeg.end()) {
+        const auto found = std::search(cursor, jpeg.end(), std::begin(signature), std::end(signature));
+        if (found == jpeg.end()) break;
+        const auto offset = static_cast<std::size_t>(found - jpeg.begin());
+        if (offset < 4u) return false;
+        const std::uint16_t segmentLength = Read16(&jpeg[offset - 2u], ByteOrder::Big);
+        if (segmentLength < 16u || segmentLength - 2u > jpeg.size() - offset) return false;
+        const std::size_t payloadBytes = segmentLength - 2u;
+        if (*(found + 12) != 0u || *(found + 13) != 0u) return false;
+        if (!std::all_of(found + 14, found + static_cast<std::ptrdiff_t>(payloadBytes),
+                [](BYTE value) { return value == 0u; })) return false;
+        cursor = found + static_cast<std::ptrdiff_t>(payloadBytes);
+    }
+    return true;
+}
+
 std::filesystem::path SourceRoot() {
     const std::filesystem::path sourceFile = std::filesystem::absolute(__FILE__);
     return sourceFile.parent_path().parent_path().parent_path();
@@ -571,7 +605,7 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
         payload.insert(payload.end(), thumbnail.begin(), thumbnail.end());
         const auto source = root / (std::string("edit_metadata_source_") + suffix + ".jpg");
         const auto output = root / (std::string("edit_metadata_output_") + suffix + ".jpg");
-        WriteBytes(source, AddExifApp1(ReadBytes(fixture), payload));
+        WriteBytes(source, AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload)));
 
         fasticc::FastJpegEncodeOptions options{};
         options.metadataSource = source.wstring();
@@ -601,6 +635,33 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
             CHECK(Read16(&*(j + 8u), ByteOrder::Big) == dpi);
             CHECK(Read16(&*(j + 10u), ByteOrder::Big) == dpi);
         };
+        CHECK(JfifThumbnailsCleared(encoded));
+        const auto wicOutput = root / (std::string("edit_metadata_wic_output_") + suffix + ".jpg");
+        WriteBytes(wicOutput, ReadBytes(source));
+        CHECK(fasticc::NormalizeEditedJpegMetadata(
+            wicOutput.wstring(), image.width, image.height, 240u) == S_OK);
+        const auto wicBytes = ReadBytes(wicOutput);
+        verify(wicBytes, 240u);
+        CHECK(JfifThumbnailsCleared(wicBytes));
+
+        // The independent lossless-rotate path must wipe the same embedded preview.
+        const auto losslessOutput = root / (std::string("edit_metadata_lossless_") + suffix + ".jpg");
+        CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
+            source.wstring(), losslessOutput.wstring(), 1) == S_OK);
+        const auto losslessBytes = ReadBytes(losslessOutput);
+        const BYTE losslessExifSignature[] = {'E','x','i','f',0u,0u};
+        const auto losslessExif = std::search(losslessBytes.begin(), losslessBytes.end(),
+            std::begin(losslessExifSignature), std::end(losslessExifSignature));
+        CHECK(losslessExif != losslessBytes.end());
+        if (losslessExif != losslessBytes.end()) {
+            const auto* tiff = &*losslessExif + 6u;
+            CHECK(Read32(tiff + 70u, order) == 0u);
+            CHECK(std::all_of(tiff + 132u, tiff + 162u + thumbnail.size(),
+                [](BYTE b) { return b == 0u; }));
+            CHECK(Read16(tiff + 18u, order) == 3u);
+        }
+        CHECK(JfifThumbnailsCleared(losslessBytes));
+
         std::wstring error;
         CHECK(fasticc::EncodeJpegFast(output.wstring(), image, options, {}, &error));
         verify(ReadBytes(output), 350u);

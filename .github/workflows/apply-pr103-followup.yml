@@ -1,0 +1,50 @@
+name: Apply PR 103 follow-up patch
+
+on:
+  push:
+    branches:
+      - fix/confirmed-review-20261212
+    paths:
+      - tools/apply_pr103_followup.py
+      - .github/workflows/apply-pr103-followup.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pr103-followup-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apply-and-validate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/fix/confirmed-review-20261212'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.ref_name }}
+          token: \${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: Apply bounded source edits
+        run: python tools/apply_pr103_followup.py
+
+      - name: Run source and UI contracts
+        run: |
+          python tools/validate_source.py
+          python tools/test_edit_workspace_contract.py
+          python tools/test_thumbnail_browser_ui_revision_contract.py
+          python tools/test_compare_version_strip_contract.py
+
+      - name: Remove one-time patch bootstrap
+        run: |
+          rm tools/apply_pr103_followup.py
+          rm .github/workflows/apply-pr103-followup.yml
+
+      - name: Commit and push patched source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Complete remaining 02A UI and JPEG safeguards"
+          git push origin "HEAD:\${GITHUB_REF_NAME}"

@@ -375,3 +375,18 @@ assert 'Checkpoint(' not in flip_draft and '.State().crop' not in flip_draft
 assert 'CommitCanvasTransformDraft(*draft' in editor_crop
 assert 'EditorCropOrientation()' in crop_proposal and 'EditorCropOverlayProposal()' in editor_crop
 assert 'ResetEditorCropDraft();' in VIEWER_APP_IMPL
+
+# 02A: crop hints must use committed source-canvas dimensions, not proxy pixels.
+quick_hint_start = MAIN.index('void DrawQuickCropModeHint()')
+quick_hint_end = MAIN.index('const RECT viewport = OverlaySafeViewportRect()', quick_hint_start)
+assert 'CropSelectionLogicalDimensions()' in MAIN[quick_hint_start:quick_hint_end]
+crop_confirm = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')
+assert 'keepFullEditorCropContext' in crop_confirm
+assert 'fasticc::EditTool::CropTransform' in crop_confirm
+assert '裁剪已确认' in crop_confirm
+assert 'CropAspectPreset::FourFive' in MAIN
+assert 'kButtonCropAspectFourFive' in MAIN
+assert 'std::array<CropAspectPreset, 9>' in MAIN
+assert 'quickCropSourceDimensions.width == 3600u' in CORE
+assert 'NormalizeEditedJpegMetadata(path' in MAIN
+

@@ -189,3 +189,23 @@ require('SetTrimming(', 'long addresses must retain a visible ellipsis', address
 require('D2D1_DRAW_TEXT_OPTIONS_CLIP', 'address painting must stay inside its field', address)
 require('ThumbnailBrowserContentBottom(layout.canvas)', 'browser content must reserve the stable toolbar footprint')
 require('暂无可比较图片', 'empty Compare picker must explain the next action')
+
+# 02A confirmed UI regressions: close ownership, save reconciliation and selected-item details.
+normal_hover = fn_slice('void UpdateNormalThumbnailBrowserHover(', 'void DrawThumbnailFolderGlyph(')
+require('normalThumbnailBrowserState_.closing', 'normal thumbnail hover must clear while its wall is closing', normal_hover)
+compare_hover = fn_slice('void UpdateCompareThumbnailBrowserHover(', 'void DrawCompareEmptyPicker(')
+require('!compareThumbnailBrowserStates_[roleIndex].closing', 'compare thumbnail hover must not survive a closing pane', compare_hover)
+tracked_tip = fn_slice('void ActivatePendingTrackedTooltip()', 'void SetThumbnailFilenameTooltip(')
+require('!normalThumbnailBrowserState_.closing', 'pending tooltip must be rejected after normal wall close', tracked_tip)
+require('!state.closing && state.hoverItem', 'pending tooltip must be owned by a live compare wall', tracked_tip)
+save_start = MAIN.index('if (result->editSessionSave) {')
+save_end = MAIN.index('result->rendered.reset();', save_start)
+require('ApplyVerifiedBrowseChange(', 'successful save must update the live folder projection', MAIN[save_start:save_end])
+require('L"已选 " + std::to_wstring(selectedCount)', 'normal multi-select count must be explicit', MAIN)
+require('当前显示 ', 'compact compare picker must disclose visible candidate count', MAIN)
+sidebar_path = fn_slice('std::wstring ThumbnailBrowserSidebarInfoPath(', 'std::size_t ThumbnailSidebarListRowLimit()')
+require('normalThumbnailSelection_.size() == 1u', 'sidebar details must follow the single selected candidate', sidebar_path)
+require('normalThumbnailSelection_.front()', 'selected candidate path must be the sidebar detail source', sidebar_path)
+require('已选项目', 'selected candidate card must be identified separately from the browse source', shared_chrome_draw)
+require('浏览源图：', 'selected candidate card must identify the current browsing source', shared_chrome_draw)
+

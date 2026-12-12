@@ -72,6 +72,281 @@ void Write16(BYTE* bytes, std::uint16_t value, bool littleEndian) {
     }
 }
 
+
+void Write32(BYTE* bytes, std::uint32_t value, bool littleEndian) {
+    for (unsigned int index = 0u; index < 4u; ++index) {
+        bytes[littleEndian ? index : 3u - index] = static_cast<BYTE>((value >> (index * 8u)) & 0xFFu);
+    }
+}
+bool ReadExifIfd(const BYTE* tiff, std::size_t tiffBytes, bool littleEndian,
+    std::uint32_t offset, std::uint16_t& count, std::size_t& nextPointerOffset) noexcept {
+    if (!tiff || offset < 8u || offset > tiffBytes) return false;
+    const std::size_t start = static_cast<std::size_t>(offset);
+    if (tiffBytes - start < 2u) return false;
+    count = Read16(tiff + start, littleEndian);
+    const std::size_t entriesBytes = static_cast<std::size_t>(count) * 12u;
+    if (entriesBytes > tiffBytes - start - 2u) return false;
+    nextPointerOffset = start + 2u + entriesBytes;
+    return tiffBytes - nextPointerOffset >= 4u;
+}
+BYTE* FindExifEntry(BYTE* tiff, std::size_t tiffBytes, bool littleEndian,
+    std::uint32_t ifdOffset, std::uint16_t wantedTag) noexcept {
+    std::uint16_t count = 0u;
+    std::size_t nextPointerOffset = 0u;
+    if (!ReadExifIfd(tiff, tiffBytes, littleEndian, ifdOffset, count, nextPointerOffset)) return nullptr;
+    const std::size_t start = static_cast<std::size_t>(ifdOffset) + 2u;
+    for (std::uint16_t index = 0u; index < count; ++index) {
+        BYTE* entry = tiff + start + static_cast<std::size_t>(index) * 12u;
+        if (Read16(entry, littleEndian) == wantedTag) return entry;
+    }
+    return nullptr;
+}
+bool ReadExifLongScalar(const BYTE* entry, bool littleEndian, std::uint32_t& value) noexcept {
+    if (!entry || Read16(entry + 2u, littleEndian) != 4u || Read32(entry + 4u, littleEndian) != 1u) return false;
+    value = Read32(entry + 8u, littleEndian);
+    return true;
+}
+bool RemoveExifThumbnailFromTiff(BYTE* tiff, std::size_t tiffBytes) noexcept {
+    if (!tiff || tiffBytes < 8u) return false;
+    const bool littleEndian = tiff[0] == 'I' && tiff[1] == 'I';
+    if (!littleEndian && !(tiff[0] == 'M' && tiff[1] == 'M')) return false;
+    if (Read16(tiff + 2u, littleEndian) != 42u) return false;
+    const std::uint32_t ifd0Offset = Read32(tiff + 4u, littleEndian);
+    std::uint16_t ifd0Count = 0u;
+    std::size_t ifd0NextPointerOffset = 0u;
+    if (!ReadExifIfd(tiff, tiffBytes, littleEndian, ifd0Offset, ifd0Count, ifd0NextPointerOffset)) return false;
+    BYTE* nextIfdPointer = tiff + ifd0NextPointerOffset;
+    const std::uint32_t ifd1Offset = Read32(nextIfdPointer, littleEndian);
+    if (ifd1Offset == 0u) return true;
+    std::uint16_t ifd1Count = 0u;
+    std::size_t ifd1NextPointerOffset = 0u;
+    if (static_cast<std::uint64_t>(ifd1Offset) < static_cast<std::uint64_t>(ifd0NextPointerOffset) + 4u ||
+        !ReadExifIfd(tiff, tiffBytes, littleEndian, ifd1Offset, ifd1Count, ifd1NextPointerOffset) ||
+        Read32(tiff + ifd1NextPointerOffset, littleEndian) != 0u) return false;
+    if (FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0111u) ||
+        FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0117u) ||
+        FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0144u) ||
+        FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0145u)) return false;
+    const BYTE* offsetEntry = FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0201u);
+    const BYTE* lengthEntry = FindExifEntry(tiff, tiffBytes, littleEndian, ifd1Offset, 0x0202u);
+    if ((offsetEntry == nullptr) != (lengthEntry == nullptr)) return false;
+    if (offsetEntry) {
+        std::uint32_t thumbnailOffset = 0u, thumbnailLength = 0u;
+        const std::size_t directoryEnd = ifd1NextPointerOffset + 4u;
+        if (!ReadExifLongScalar(offsetEntry, littleEndian, thumbnailOffset) ||
+            !ReadExifLongScalar(lengthEntry, littleEndian, thumbnailLength) ||
+            thumbnailOffset < directoryEnd || thumbnailOffset > tiffBytes ||
+            thumbnailLength < 4u || thumbnailLength > tiffBytes - thumbnailOffset ||
+            tiff[thumbnailOffset] != 0xffu || tiff[thumbnailOffset + 1u] != 0xd8u) return false;
+        const BYTE* previewEnd = tiff + thumbnailOffset + thumbnailLength;
+        bool sawEoi = false;
+        for (const BYTE* cursor = tiff + thumbnailOffset + 2u; cursor + 1u < previewEnd; ++cursor) {
+            if (cursor[0] == 0xffu && cursor[1] == 0xd9u) { sawEoi = true; break; }
+        }
+        if (!sawEoi) return false;
+        std::fill(tiff + thumbnailOffset, previewEnd, static_cast<BYTE>(0));
+    }
+    std::fill(tiff + ifd1Offset, tiff + ifd1NextPointerOffset + 4u, static_cast<BYTE>(0));
+    std::fill(nextIfdPointer, nextIfdPointer + 4u, static_cast<BYTE>(0));
+    return true;
+}
+void ClearJfifThumbnail(BYTE* payload, std::size_t payloadBytes) noexcept {
+    if (!payload || payloadBytes < 14u || std::memcmp(payload, "JFIF\0", 5u) != 0) return;
+    payload[12u] = 0u; payload[13u] = 0u;
+    std::fill(payload + 14u, payload + payloadBytes, static_cast<BYTE>(0));
+}
+bool RemoveExifThumbnailsFromJpegBuffer(BYTE* data, std::size_t length) noexcept {
+    if (!data || length < 4u || data[0] != 0xffu || data[1] != 0xd8u) return false;
+    std::size_t position = 2u;
+    while (position + 2u <= length) {
+        if (data[position] != 0xffu) return false;
+        while (position < length && data[position] == 0xffu) ++position;
+        if (position >= length) return false;
+        const BYTE marker = data[position++];
+        if (marker == 0xdau || marker == 0xd9u) return true;
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
+        if (position + 2u > length) return false;
+        const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
+        if (segmentLength < 2u || segmentLength > length - position) return false;
+        const std::size_t payload = position + 2u;
+        const std::size_t payloadBytes = segmentLength - 2u;
+        if (marker == 0xe0u) ClearJfifThumbnail(data + payload, payloadBytes);
+        else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
+            if (!RemoveExifThumbnailFromTiff(data + payload + 6u, payloadBytes - 6u)) return false;
+        }
+        position += segmentLength;
+    }
+    return false;
+}
+bool RemoveExifThumbnailsFromJpegHandle(HANDLE handle) noexcept {
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 4 ||
+        static_cast<ULONGLONG>(size.QuadPart) > static_cast<ULONGLONG>(SIZE_MAX)) return false;
+    HANDLE mapping = CreateFileMappingW(handle, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    if (!mapping) return false;
+    BYTE* data = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
+    if (!data) { CloseHandle(mapping); return false; }
+    const bool sanitized = RemoveExifThumbnailsFromJpegBuffer(data, static_cast<std::size_t>(size.QuadPart));
+    const bool flushed = sanitized && FlushViewOfFile(data, 0) != FALSE;
+    UnmapViewOfFile(data); CloseHandle(mapping);
+    return flushed;
+}
+struct JpegOutputDensity { unsigned int x = 1u; unsigned int y = 1u; bool physical = false; };
+BYTE* ExifRationalValue(BYTE* tiff, std::size_t tiffBytes, bool littleEndian, const BYTE* entry) noexcept {
+    if (!entry || Read16(entry + 2u, littleEndian) != 5u || Read32(entry + 4u, littleEndian) != 1u) return nullptr;
+    const std::uint32_t offset = Read32(entry + 8u, littleEndian);
+    if (offset < 8u || offset > tiffBytes || tiffBytes - offset < 8u) return nullptr;
+    return tiff + offset;
+}
+bool ReadExifDensityFromTiff(BYTE* tiff, std::size_t tiffBytes, JpegOutputDensity& density) noexcept {
+    if (!tiff || tiffBytes < 8u) return false;
+    const bool littleEndian = tiff[0] == 'I' && tiff[1] == 'I';
+    if (!littleEndian && !(tiff[0] == 'M' && tiff[1] == 'M')) return false;
+    if (Read16(tiff + 2u, littleEndian) != 42u) return false;
+    const std::uint32_t ifd0Offset = Read32(tiff + 4u, littleEndian);
+    std::uint16_t count = 0u; std::size_t next = 0u;
+    if (!ReadExifIfd(tiff, tiffBytes, littleEndian, ifd0Offset, count, next)) return false;
+    const BYTE* unitEntry = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x0128u);
+    const BYTE* xEntry = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011au);
+    const BYTE* yEntry = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011bu);
+    if (!unitEntry || Read16(unitEntry + 2u, littleEndian) != 3u || Read32(unitEntry + 4u, littleEndian) != 1u) return false;
+    const std::uint16_t unit = Read16(unitEntry + 8u, littleEndian);
+    if (unit != 2u && unit != 3u) return false;
+    BYTE* x = ExifRationalValue(tiff, tiffBytes, littleEndian, xEntry);
+    BYTE* y = ExifRationalValue(tiff, tiffBytes, littleEndian, yEntry);
+    if (!x || !y) return false;
+    const std::uint32_t xd = Read32(x + 4u, littleEndian), yd = Read32(y + 4u, littleEndian);
+    if (!xd || !yd) return false;
+    const double conversion = unit == 3u ? 2.54 : 1.0;
+    const double xDpi = static_cast<double>(Read32(x, littleEndian)) / xd * conversion;
+    const double yDpi = static_cast<double>(Read32(y, littleEndian)) / yd * conversion;
+    if (xDpi < 0.5 || yDpi < 0.5 || xDpi >= 65535.5 || yDpi >= 65535.5) return false;
+    density.x = static_cast<unsigned int>(xDpi + 0.5);
+    density.y = static_cast<unsigned int>(yDpi + 0.5);
+    density.physical = density.x > 0u && density.y > 0u;
+    return density.physical;
+}
+JpegOutputDensity ReadJpegOutputDensity(BYTE* data, std::size_t length, bool allowJfifSourceDensity) noexcept {
+    JpegOutputDensity exifDensity{}, jfifDensity{};
+    if (!data || length < 4u || data[0] != 0xffu || data[1] != 0xd8u) return {};
+    std::size_t position = 2u;
+    while (position + 2u <= length) {
+        if (data[position] != 0xffu) break;
+        while (position < length && data[position] == 0xffu) ++position;
+        if (position >= length) break;
+        const BYTE marker = data[position++];
+        if (marker == 0xdau || marker == 0xd9u) break;
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
+        if (position + 2u > length) break;
+        const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
+        if (segmentLength < 2u || segmentLength > length - position) break;
+        const std::size_t payload = position + 2u, payloadBytes = segmentLength - 2u;
+        if (marker == 0xe1u && payloadBytes >= 14u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0 && !exifDensity.physical) {
+            ReadExifDensityFromTiff(data + payload + 6u, payloadBytes - 6u, exifDensity);
+        } else if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
+            const BYTE unit = data[payload + 7u];
+            const unsigned int x = Read16(data + payload + 8u, false), y = Read16(data + payload + 10u, false);
+            if ((unit == 1u || unit == 2u) && x && y) {
+                const double conversion = unit == 2u ? 2.54 : 1.0;
+                const double xd = static_cast<double>(x) * conversion, yd = static_cast<double>(y) * conversion;
+                if (xd < 65535.5 && yd < 65535.5) jfifDensity = {static_cast<unsigned int>(xd + 0.5), static_cast<unsigned int>(yd + 0.5), true};
+            }
+        }
+        position += segmentLength;
+    }
+    return exifDensity.physical ? exifDensity : (allowJfifSourceDensity ? jfifDensity : JpegOutputDensity{});
+}
+bool SetExifScalarIfPresent(BYTE* tiff, std::size_t tiffBytes, bool littleEndian,
+    std::uint32_t ifdOffset, std::uint16_t tag, std::uint32_t value) noexcept {
+    BYTE* entry = FindExifEntry(tiff, tiffBytes, littleEndian, ifdOffset, tag);
+    if (!entry) return true;
+    if (Read32(entry + 4u, littleEndian) != 1u) return false;
+    const std::uint16_t type = Read16(entry + 2u, littleEndian);
+    if (type == 3u && value <= 65535u) {
+        Write16(entry + 8u, static_cast<std::uint16_t>(value), littleEndian);
+        Write16(entry + 10u, 0u, littleEndian);
+        return true;
+    }
+    if (type == 4u) { Write32(entry + 8u, value, littleEndian); return true; }
+    return false;
+}
+bool SetExifRationalIfPresent(BYTE* tiff, std::size_t tiffBytes, bool littleEndian,
+    std::uint32_t ifdOffset, std::uint16_t tag, std::uint32_t numerator) noexcept {
+    BYTE* entry = FindExifEntry(tiff, tiffBytes, littleEndian, ifdOffset, tag);
+    if (!entry) return true;
+    BYTE* rational = ExifRationalValue(tiff, tiffBytes, littleEndian, entry);
+    if (!rational) return false;
+    Write32(rational, numerator, littleEndian); Write32(rational + 4u, 1u, littleEndian);
+    return true;
+}
+bool NormalizeExifTiffForEditedJpeg(BYTE* tiff, std::size_t tiffBytes, UINT outputWidth, UINT outputHeight,
+    const JpegOutputDensity& density) noexcept {
+    if (!RemoveExifThumbnailFromTiff(tiff, tiffBytes)) return false;
+    const bool littleEndian = tiff[0] == 'I' && tiff[1] == 'I';
+    const std::uint32_t ifd0Offset = Read32(tiff + 4u, littleEndian);
+    std::uint16_t ifd0Count = 0u; std::size_t ifd0Next = 0u;
+    if (!ReadExifIfd(tiff, tiffBytes, littleEndian, ifd0Offset, ifd0Count, ifd0Next)) return false;
+    if (!SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x0112u, 1u) ||
+        !SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x0100u, outputWidth) ||
+        !SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x0101u, outputHeight)) return false;
+    BYTE* exifPointer = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x8769u);
+    if (exifPointer) {
+        std::uint32_t exifIfdOffset = 0u; std::uint16_t exifCount = 0u; std::size_t exifNext = 0u;
+        if (!ReadExifLongScalar(exifPointer, littleEndian, exifIfdOffset) ||
+            !ReadExifIfd(tiff, tiffBytes, littleEndian, exifIfdOffset, exifCount, exifNext) ||
+            !SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, exifIfdOffset, 0xa002u, outputWidth) ||
+            !SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, exifIfdOffset, 0xa003u, outputHeight)) return false;
+    }
+    BYTE* xResolution = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011au);
+    BYTE* yResolution = FindExifEntry(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011bu);
+    if (xResolution && yResolution) {
+        if (!SetExifRationalIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011au, density.physical ? density.x : 1u) ||
+            !SetExifRationalIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011bu, density.physical ? density.y : 1u)) return false;
+    } else {
+        if (xResolution && !SetExifRationalIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011au, 1u)) return false;
+        if (yResolution && !SetExifRationalIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x011bu, 1u)) return false;
+    }
+    return SetExifScalarIfPresent(tiff, tiffBytes, littleEndian, ifd0Offset, 0x0128u,
+        density.physical && xResolution && yResolution ? 2u : 1u);
+}
+bool NormalizeEditedJpegMetadataBuffer(BYTE* data, std::size_t length, UINT outputWidth, UINT outputHeight,
+    unsigned int requestedDpi, bool allowJfifSourceDensity) noexcept {
+    if (!data || length < 4u || data[0] != 0xffu || data[1] != 0xd8u ||
+        outputWidth == 0u || outputHeight == 0u || outputWidth > 65535u || outputHeight > 65535u) return false;
+    JpegOutputDensity density = requestedDpi
+        ? JpegOutputDensity{std::clamp(requestedDpi, 1u, 65535u), std::clamp(requestedDpi, 1u, 65535u), true}
+        : ReadJpegOutputDensity(data, length, allowJfifSourceDensity);
+    if (!density.physical) density = {};
+    std::size_t position = 2u; bool sawEndMarker = false;
+    while (position + 2u <= length) {
+        if (data[position] != 0xffu) return false;
+        while (position < length && data[position] == 0xffu) ++position;
+        if (position >= length) return false;
+        const BYTE marker = data[position++];
+        if (marker == 0xdau || marker == 0xd9u) { sawEndMarker = true; break; }
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
+        if (position + 2u > length) return false;
+        const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
+        if (segmentLength < 2u || segmentLength > length - position) return false;
+        const std::size_t payload = position + 2u, payloadBytes = segmentLength - 2u;
+        if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
+            ClearJfifThumbnail(data + payload, payloadBytes);
+            data[payload + 7u] = density.physical ? 1u : 0u;
+            Write16(data + payload + 8u, static_cast<std::uint16_t>(density.x), false);
+            Write16(data + payload + 10u, static_cast<std::uint16_t>(density.y), false);
+        } else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
+            if (!NormalizeExifTiffForEditedJpeg(data + payload + 6u, payloadBytes - 6u,
+                    outputWidth, outputHeight, density)) {
+                data[position - 1u] = 0xfeu; // Preserve segment length as a zeroed COM marker.
+                std::fill(data + payload, data + payload + payloadBytes, static_cast<BYTE>(0));
+            }
+        }
+        position += segmentLength;
+    }
+    return sawEndMarker;
+}
+
 std::uint16_t RotatedOrientation(std::uint16_t orientation, int quarterTurns) {
     static constexpr std::uint16_t clockwiseMap[9] = {0, 6, 7, 8, 5, 2, 3, 4, 1};
     orientation = std::clamp<std::uint16_t>(orientation, 1, 8);
@@ -283,9 +558,8 @@ bool CopyAndPatchExifOrientation(
         }
     }
 
-    if (patched) {
-        patched = FlushViewOfFile(data, 0) != FALSE;
-    }
+    if (patched) patched = RemoveExifThumbnailsFromJpegBuffer(data, length);
+    if (patched) patched = FlushViewOfFile(data, 0) != FALSE;
     UnmapViewOfFile(data);
     CloseHandle(mapping);
     if (!patched) {
@@ -297,6 +571,40 @@ bool CopyAndPatchExifOrientation(
 }
 
 }  // namespace
+
+
+HRESULT NormalizeEditedJpegMetadata(
+    const std::wstring& path, UINT outputWidth, UINT outputHeight,
+    unsigned int densityDpi, bool allowJfifSourceDensity) {
+    if (path.empty() || outputWidth == 0u || outputHeight == 0u ||
+        outputWidth > 65535u || outputHeight > 65535u) return E_INVALIDARG;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size)) {
+        const DWORD error = GetLastError(); CloseHandle(file); return HRESULT_FROM_WIN32(error);
+    }
+    if (size.QuadPart < 4 || static_cast<ULONGLONG>(size.QuadPart) > static_cast<ULONGLONG>(SIZE_MAX)) {
+        CloseHandle(file); return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    if (!mapping) {
+        const DWORD error = GetLastError(); CloseHandle(file); return HRESULT_FROM_WIN32(error);
+    }
+    BYTE* data = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
+    if (!data) {
+        const DWORD error = GetLastError(); CloseHandle(mapping); CloseHandle(file); return HRESULT_FROM_WIN32(error);
+    }
+    const bool normalized = NormalizeEditedJpegMetadataBuffer(data, static_cast<std::size_t>(size.QuadPart),
+        outputWidth, outputHeight, densityDpi, allowJfifSourceDensity);
+    DWORD error = normalized ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+    if (normalized && !FlushViewOfFile(data, 0)) error = GetLastError();
+    UnmapViewOfFile(data); CloseHandle(mapping);
+    if (error == ERROR_SUCCESS && !FlushFileBuffers(file)) error = GetLastError();
+    CloseHandle(file);
+    return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
+}
 
 HRESULT RotateJpegLosslesslyQuarterTurns(
     const std::wstring& sourcePath,
@@ -355,6 +663,7 @@ HRESULT RotateJpegLosslesslyQuarterTurns(
     }
     stream->Release();
     if (status != Gdiplus::Ok || FAILED(streamHr) ||
+        !RemoveExifThumbnailsFromJpegHandle(output.handle) ||
         !CommitJpegOutput(output, outIdentity)) {
         AbandonJpegOutput(output);
         return E_FAIL;

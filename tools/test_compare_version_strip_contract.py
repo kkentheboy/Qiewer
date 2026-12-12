@@ -40,6 +40,17 @@ need("D2D1_RECT_F collageButton{};" in MAIN and
      "layout.collageButton" in MAIN[MAIN.index("void DrawCompareCandidateStrip()"):MAIN.index("void DrawCompareView()")],
      "Compare candidate strip must expose and render the Compare-to-Collage action button")
 
+# 02A: narrow compare panes must keep a meaningful variant suffix and expose the full name on hover.
+filename_compaction = MAIN[MAIN.index("std::wstring CompactCompareFilenameToWidth"):MAIN.index("std::wstring BuildCompareFilenamePresentation")]
+need("preferredStemTail.substr(preferredStemTail.size() - keep)" in filename_compaction,
+     "narrow compare filename fallback must preserve the version suffix tail")
+need("minimumFilenameLane" in MAIN and "variantTailWidth" in MAIN,
+     "creation-time pill must yield space to the distinguishing filename suffix")
+need("UpdateCompareHudFilenameHover" in MAIN and "compareHudFilenameFullNames_[index] = displayName" in MAIN,
+     "compare filename hover must expose the full, untruncated name")
+need("compareHudFilenameHoveredPane_" in MAIN and "compareHudFilenameRects_[index] = nameBox" in MAIN,
+     "compare filename hover must be tied to the pane's live label rectangle")
+
 if fail:
     print("COMPARE VERSION RETIREMENT CONTRACT FAILED")
     for item in fail: print("-", item)
