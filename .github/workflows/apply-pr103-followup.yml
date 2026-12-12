@@ -11,19 +11,13 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: pr103-followup-\${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   apply-and-validate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/fix/confirmed-review-20261212'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: \${{ github.ref_name }}
-          token: \${{ secrets.GITHUB_TOKEN }}
+          ref: fix/confirmed-review-20261212
           persist-credentials: true
 
       - name: Apply bounded source edits
@@ -47,4 +41,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "Complete remaining 02A UI and JPEG safeguards"
-          git push origin "HEAD:\${GITHUB_REF_NAME}"
+          git push origin HEAD:fix/confirmed-review-20261212
