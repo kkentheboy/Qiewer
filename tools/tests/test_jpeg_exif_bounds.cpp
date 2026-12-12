@@ -577,7 +577,7 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
         options.metadataSource = source.wstring();
         auto image = MakeImage();
         // Different output pixels, while using the old source metadata.
-        std::fill(image.srgbPixels.begin(), image.srgbPixels.end(), 255u);
+        std::fill(image.srgbPixels.begin(), image.srgbPixels.end(), static_cast<std::uint8_t>(255u));
         const auto verify = [&](const std::vector<BYTE>& encoded, unsigned int dpi) {
             const BYTE exif[] = {'E','x','i','f',0u,0u};
             const BYTE jfif[] = {'J','F','I','F',0u};
