@@ -138,6 +138,21 @@ std::vector<BYTE> AddJfifThumbnailApp0(const std::vector<BYTE>& jpeg) {
     return result;
 }
 
+std::vector<BYTE> AddStaleMultiPictureIndex(const std::vector<BYTE>& jpeg) {
+    const BYTE index[] = {0xffu, 0xe2u, 0u, 14u, 'M', 'P', 'F', 0u,
+        'M', 'M', 0u, 42u, 0u, 0u, 0u, 8u};
+    const BYTE otherApp2[] = {0xffu, 0xe2u, 0u, 9u, 'Q', 'i', 'e', 'w', 'e', 'r', 0u};
+    auto result = jpeg;
+    result.insert(result.begin() + 2, std::begin(index), std::end(index));
+    result.insert(result.begin() + 2, std::begin(otherApp2), std::end(otherApp2));
+    return result;
+}
+
+bool HasMultiPictureIndex(const std::vector<BYTE>& jpeg) {
+    const BYTE signature[] = {'M', 'P', 'F', 0u};
+    return std::search(jpeg.begin(), jpeg.end(), std::begin(signature), std::end(signature)) != jpeg.end();
+}
+
 bool JfifThumbnailsCleared(const std::vector<BYTE>& jpeg) {
     const BYTE signature[] = {'J', 'F', 'I', 'F', 0u};
     auto cursor = jpeg.begin();
@@ -606,7 +621,8 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
         payload.insert(payload.end(), thumbnail.begin(), thumbnail.end());
         const auto source = root / (std::string("edit_metadata_source_") + suffix + ".jpg");
         const auto output = root / (std::string("edit_metadata_output_") + suffix + ".jpg");
-        WriteBytes(source, AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload)));
+        WriteBytes(source, AddStaleMultiPictureIndex(
+            AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload))));
 
         fasticc::FastJpegEncodeOptions options{};
         options.metadataSource = source.wstring();
@@ -636,6 +652,7 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
             CHECK(Read16(&*(j + 8u), ByteOrder::Big) == dpi);
             CHECK(Read16(&*(j + 10u), ByteOrder::Big) == dpi);
             CHECK(JfifThumbnailsCleared(encoded));
+            CHECK(!HasMultiPictureIndex(encoded));
         };
         const auto wicOutput = root / (std::string("edit_metadata_wic_output_") + suffix + ".jpg");
         WriteBytes(wicOutput, ReadBytes(source));
@@ -643,6 +660,8 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
             wicOutput.wstring(), image.width, image.height, 240u) == S_OK);
         const auto wicBytes = ReadBytes(wicOutput);
         verify(wicBytes, 240u);
+        const BYTE otherApp2[] = {0xffu, 0xe2u, 0u, 9u, 'Q', 'i', 'e', 'w', 'e', 'r', 0u};
+        CHECK(std::search(wicBytes.begin(), wicBytes.end(), std::begin(otherApp2), std::end(otherApp2)) != wicBytes.end());
 
         // The independent lossless-rotate path must wipe the same embedded preview.
         const auto losslessOutput = root / (std::string("edit_metadata_lossless_") + suffix + ".jpg");

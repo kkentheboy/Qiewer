@@ -155,6 +155,15 @@ void ClearJfifThumbnail(BYTE* payload, std::size_t payloadBytes) noexcept {
     payload[12u] = 0u; payload[13u] = 0u;
     std::fill(payload + 14u, payload + payloadBytes, static_cast<BYTE>(0));
 }
+bool IsJpegMultiPictureIndex(BYTE marker, const BYTE* payload, std::size_t size) noexcept {
+    return marker == 0xe2u && size >= 4u && std::memcmp(payload, "MPF\0", 4u) == 0;
+}
+
+void ClearJpegMetadataSegment(BYTE& marker, BYTE* payload, std::size_t size) noexcept {
+    marker = 0xfeu; // Use a zeroed COM segment to retain all following offsets.
+    std::fill(payload, payload + size, static_cast<BYTE>(0));
+}
+
 bool RemoveExifThumbnailsFromJpegBuffer(BYTE* data, std::size_t length) noexcept {
     if (!data || length < 4u || data[0] != 0xffu || data[1] != 0xd8u) return false;
     std::size_t position = 2u;
@@ -330,7 +339,10 @@ bool NormalizeEditedJpegMetadataBuffer(BYTE* data, std::size_t length, UINT outp
         const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
         if (segmentLength < 2u || segmentLength > length - position) return false;
         const std::size_t payload = position + 2u, payloadBytes = segmentLength - 2u;
-        if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
+        if (IsJpegMultiPictureIndex(marker, data + payload, payloadBytes)) {
+            // Edited exports contain one frame; a copied MPO index points outside it.
+            ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
+        } else if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
             ClearJfifThumbnail(data + payload, payloadBytes);
             data[payload + 7u] = density.physical ? 1u : 0u;
             Write16(data + payload + 8u, static_cast<std::uint16_t>(density.x), false);
@@ -338,8 +350,7 @@ bool NormalizeEditedJpegMetadataBuffer(BYTE* data, std::size_t length, UINT outp
         } else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
             if (!NormalizeExifTiffForEditedJpeg(data + payload + 6u, payloadBytes - 6u,
                     outputWidth, outputHeight, density)) {
-                data[position - 1u] = 0xfeu; // Preserve segment length as a zeroed COM marker.
-                std::fill(data + payload, data + payload + payloadBytes, static_cast<BYTE>(0));
+                ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
             }
         }
         position += segmentLength;

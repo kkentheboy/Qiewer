@@ -30826,9 +30826,20 @@ void RefreshUiFeedbackTicker() {
     std::wstring CompareRuleSuffixForFilename(const std::wstring& filename) const {
         if (filename.empty()) return {};
         const auto descriptor = fasticc::DescribeCompareFamilyPath(filename);
-        if (!descriptor.explicitVariant) return {};
-        if (!descriptor.variantLabel.empty()) return descriptor.variantLabel;
-        return descriptor.variantKey;
+        if (descriptor.explicitVariant) {
+            return descriptor.variantLabel.empty() ? descriptor.variantKey : descriptor.variantLabel;
+        }
+        // Keep the suffix of Qiewer's crop exports in Compare labels.
+        const std::wstring stem = std::filesystem::path(filename).stem().wstring();
+        constexpr wchar_t cropSuffix[] = L"_crop";
+        constexpr std::size_t cropSuffixLength = std::size(cropSuffix) - 1u;
+        if (stem.size() > cropSuffixLength) {
+            const std::size_t suffixStart = stem.size() - cropSuffixLength;
+            if (_wcsicmp(stem.c_str() + suffixStart, cropSuffix) == 0) {
+                return stem.substr(suffixStart + 1u);
+            }
+        }
+        return {};
     }
 
     std::wstring CompactCompareFilenameToWidth(
@@ -33373,8 +33384,7 @@ void RefreshUiFeedbackTicker() {
         layout.sortLabel = ThumbnailSortLabel();
         layout.similarityLabel = compact ? L"相似度" : L"相似度匹配";
         layout.compareLabel = compact ? L"追加对比" : L"对比";
-        layout.collageLabel = compact ? L"" : (normalThumbnailSelection_.size() >= 2u
-            ? (L"拼合(" + std::to_wstring(normalThumbnailSelection_.size()) + L")") : L"拼合");
+        layout.collageLabel = compact ? L"" : L"拼合";
         layout.sortDirectionIconOnly = false;
         bool compactSizeSeg = false;
 
@@ -33494,6 +33504,20 @@ void RefreshUiFeedbackTicker() {
         layout.sizeLargeButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeLargeButton.right + UiF(2.0f);
         layout.sizeMediumButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeMediumButton.right + UiF(2.0f);
         layout.sizeSmallButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom);
+        const std::size_t selectedCount = normalThumbnailSelection_.size();
+        const float countSpaceLeft = layout.sizeSmallButton.right + UiF(compact ? 8.0f : 10.0f);
+        const float minimumCountWidth = UiF(compact ? 180.0f : 160.0f);
+        if (cmdRightLimit - countSpaceLeft >= minimumCountWidth) {
+            layout.resultCountRect = D2D1::RectF(countSpaceLeft, commandTop, cmdRightLimit, commandBottom);
+        } else {
+            const float statusTop = commandBottom + UiF(2.0f);
+            const float statusBottom = std::min(layout.canvas.bottom, statusTop + UiF(20.0f));
+            layout.resultCountRect = D2D1::RectF(layout.canvas.left + edgePad,
+                statusTop, cmdRightLimit, statusBottom);
+            layout.topBar.bottom = std::max(layout.topBar.bottom,
+                std::min(layout.canvas.bottom, statusBottom + UiF(4.0f)));
+        }
+
         const float contentTop = layout.topBar.bottom;
         const float contentBottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.canvas));
         // Keep the Compare folder dock attached to the pane bottom. Its content
@@ -33515,52 +33539,42 @@ void RefreshUiFeedbackTicker() {
         layout.grid = D2D1::RectF(std::min(layout.canvas.right, layout.canvas.left + gridSidebarWidth),
             contentTop, layout.canvas.right, contentBottom);
 
-        const std::size_t selectedCount = normalThumbnailSelection_.size();
-        const float countSpaceLeft = layout.sizeSmallButton.right + UiF(compact ? 8.0f : 10.0f);
-        const float minimumCountWidth = compact ? UiF(88.0f)
-            : (selectedCount > 0u ? UiF(66.0f) : UiF(88.0f));
-        if (cmdRightLimit - countSpaceLeft >= minimumCountWidth) {
-            layout.resultCountRect = D2D1::RectF(countSpaceLeft, commandTop, cmdRightLimit, commandBottom);
-            const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
-            std::size_t total = 0u, matched = 0u;
-            if (compact) {
-                matched = CompareEmptyPickerCandidateIndices(comparePane).size();
-                total = static_cast<std::size_t>(std::count_if(sourceFiles.begin(), sourceFiles.end(),
-                    [](const std::wstring& path) { return IsCompareRasterPath(path); }));
-            } else {
-                matched = NormalThumbnailBrowserCandidateIndices().size();
-                total = sourceFiles.size();
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        std::size_t total = 0u, matched = 0u;
+        if (compact) {
+            matched = CompareEmptyPickerCandidateIndices(comparePane).size();
+            total = static_cast<std::size_t>(std::count_if(sourceFiles.begin(), sourceFiles.end(),
+                [](const std::wstring& path) { return IsCompareRasterPath(path); }));
+        } else {
+            matched = NormalThumbnailBrowserCandidateIndices().size();
+            total = sourceFiles.size();
+        }
+        if (compact) {
+            layout.resultCountLabel = (filterCount > 0 || ThumbnailSearchApplied())
+                ? (L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项")
+                : (L"共 " + std::to_wstring(matched) + L" 项");
+            const std::size_t folderCount = ThumbnailBrowserChildFolders().size();
+            const std::size_t totalItems = folderCount + matched;
+            int scrollRow = compareThumbnailBrowserStates_[
+                CompareRoleIndex(CompareRoleAtPane(comparePane))].scrollRow;
+            const auto gridLayout = BuildCompareEmptyPickerLayout(layout.grid, totalItems, scrollRow);
+            const std::size_t visibleEnd = std::min(totalItems, gridLayout.firstItem + gridLayout.visibleCapacity);
+            const std::size_t firstVisibleImage = std::max(folderCount, gridLayout.firstItem);
+            const std::size_t displayed = visibleEnd > firstVisibleImage ? visibleEnd - firstVisibleImage : 0u;
+            if (matched > displayed) {
+                layout.resultCountLabel += L" · 当前显示 " + std::to_wstring(displayed);
             }
-            if (compact) {
-                layout.resultCountLabel = (filterCount > 0 || ThumbnailSearchApplied())
-                    ? (L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项")
-                    : (L"共 " + std::to_wstring(matched) + L" 项");
-                const std::size_t folderCount = ThumbnailBrowserChildFolders().size();
-                const std::size_t totalItems = folderCount + matched;
-                int scrollRow = compareThumbnailBrowserStates_[
-                    CompareRoleIndex(CompareRoleAtPane(comparePane))].scrollRow;
-                const auto gridLayout = BuildCompareEmptyPickerLayout(layout.grid, totalItems, scrollRow);
-                const std::size_t visibleEnd = std::min(totalItems, gridLayout.firstItem + gridLayout.visibleCapacity);
-                const std::size_t firstVisibleImage = std::max(folderCount, gridLayout.firstItem);
-                const std::size_t displayed = visibleEnd > firstVisibleImage ? visibleEnd - firstVisibleImage : 0u;
-                if (matched > displayed) {
-                    layout.resultCountLabel += L" · 当前显示 " + std::to_wstring(displayed);
-                }
-            } else {
-                if (selectedCount > 0u) {
-                    layout.resultCountLabel = L"已选 " + std::to_wstring(selectedCount) + L" 张";
-                    if (filterCount > 0 || ThumbnailSearchApplied()) {
-                        layout.resultCountLabel += L" · 匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total);
-                    } else {
-                        layout.resultCountLabel += L" · 共 " + std::to_wstring(matched);
-                    }
-                } else if (filterCount > 0 || ThumbnailSearchApplied()) {
-                    layout.resultCountLabel = L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项";
+        } else {
+            if (selectedCount > 0u) {
+                layout.resultCountLabel = L"已选 " + std::to_wstring(selectedCount) + L" 张";
+                if (filterCount > 0 || ThumbnailSearchApplied()) {
+                    layout.resultCountLabel += L" · 匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total);
                 } else {
-                    layout.resultCountLabel = L"共 " + std::to_wstring(matched) + L" 项";
+                    layout.resultCountLabel += L" · 共 " + std::to_wstring(matched);
                 }
-            }
-            if (layout.resultCountLabel.empty()) {
+            } else if (filterCount > 0 || ThumbnailSearchApplied()) {
+                layout.resultCountLabel = L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项";
+            } else {
                 layout.resultCountLabel = L"共 " + std::to_wstring(matched) + L" 项";
             }
         }
