@@ -138,7 +138,7 @@ bool RemoveExifThumbnailFromTiff(BYTE* tiff, std::size_t tiffBytes) noexcept {
             thumbnailOffset < directoryEnd || thumbnailOffset > tiffBytes ||
             thumbnailLength < 4u || thumbnailLength > tiffBytes - thumbnailOffset ||
             tiff[thumbnailOffset] != 0xffu || tiff[thumbnailOffset + 1u] != 0xd8u) return false;
-        const BYTE* previewEnd = tiff + thumbnailOffset + thumbnailLength;
+        BYTE* previewEnd = tiff + thumbnailOffset + thumbnailLength;
         bool sawEoi = false;
         for (const BYTE* cursor = tiff + thumbnailOffset + 2u; cursor + 1u < previewEnd; ++cursor) {
             if (cursor[0] == 0xffu && cursor[1] == 0xd9u) { sawEoi = true; break; }
