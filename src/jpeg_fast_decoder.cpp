@@ -1279,8 +1279,8 @@ struct ExifOutputView {
             length > size - offset || tiff[offset] != 0xffu || tiff[offset + 1u] != 0xd8u) return false;
         // Unlink IFD1 AND wipe the old preview bytes, so scanning the APP1
         // payload cannot recover the original JPEG after a redaction or crop.
-        std::fill(tiff + offset, tiff + offset + length, 0u);
-        std::fill(tiff + ifd1, tiff + end + 4u, 0u);
+        std::fill(tiff + offset, tiff + offset + length, static_cast<unsigned char>(0));
+        std::fill(tiff + ifd1, tiff + end + 4u, static_cast<unsigned char>(0));
         Write32(nextIfd, 0u, little);
         return true;
     }
