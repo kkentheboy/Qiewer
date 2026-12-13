@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "diagnostics.h"
 
 #include <windows.h>
@@ -47,7 +48,7 @@ thread_local std::size_t gPendingTimingBytes = 0u;
 bool IsControlledTimingCategory(const wchar_t* category) noexcept {
     static const bool controlled = []() noexcept {
         wchar_t value[8]{};
-        return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", value, 8u) > 0u && value[0] == L'1';
+        return ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST", value, 8u) > 0u && value[0] == L'1';
     }();
     if (!controlled || !category) return false;
     return std::wcsncmp(category, L"NAV_", 4u) == 0 ||
@@ -80,10 +81,10 @@ std::wstring ResolveLogFolder() {
     // Controlled GUI tests already isolate settings with this root. Keep their
     // diagnostics there too, so production-route tests do not touch user logs.
     constexpr wchar_t testRootVariable[] = L"QIEWER_CONTROLLED_GUI_TEST_ROOT";
-    const DWORD rootLength = GetEnvironmentVariableW(testRootVariable, nullptr, 0u);
+    const DWORD rootLength = ::qiewer::test_hooks::ReadEnvironmentVariable(testRootVariable, nullptr, 0u);
     if (rootLength > 0u) {
         std::vector<wchar_t> buffer(rootLength);
-        const DWORD copied = GetEnvironmentVariableW(testRootVariable, buffer.data(), rootLength);
+        const DWORD copied = ::qiewer::test_hooks::ReadEnvironmentVariable(testRootVariable, buffer.data(), rootLength);
         if (copied > 0u && copied < rootLength) {
             folder = (std::filesystem::path(std::wstring(buffer.data(), copied)) / L"Logs").wstring();
         }
@@ -282,7 +283,7 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
         // invalidates it so the next diagnostic can reopen cleanly.
         if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path) {
             if (gLogFile != INVALID_HANDLE_VALUE) CloseHandle(gLogFile);
-            gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+            gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             gLogFilePath = gLogFile != INVALID_HANDLE_VALUE ? path : std::wstring{};
@@ -301,7 +302,7 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
                 const DWORD wait = WaitForSingleObject(rotation, 0u);
                 if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
                     CloseHandle(gLogFile);
-                    gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                    gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                     if (gLogFile != INVALID_HANDLE_VALUE &&
@@ -309,7 +310,7 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
                         CloseHandle(gLogFile);
                         gLogFile = INVALID_HANDLE_VALUE;
                         (void)MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
-                        gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                        gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                     }
@@ -356,7 +357,7 @@ void PrepareCurrentThreadCrashDiagnostics() noexcept {
 bool VerboseDiagnosticsEnabled() noexcept {
     static const bool enabled = []() noexcept {
         wchar_t value[8]{};
-        const DWORD length = GetEnvironmentVariableW(
+        const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
             L"QIEWER_VERBOSE_DIAGNOSTICS", value, static_cast<DWORD>(std::size(value)));
         return length > 0u && value[0] != L'0';
     }();

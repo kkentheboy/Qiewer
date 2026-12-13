@@ -339,8 +339,19 @@ if(WIN32)
         src/collage_ui.inc
         PROPERTIES HEADER_FILE_ONLY TRUE)
 
+    set(QIEWER_GUI_SOURCE src/main.cpp)
+    if(NOT QIEWER_ENABLE_TEST_HOOKS)
+        set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+        set(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/main.production.cpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${INPUT}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake")
+        include("${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake")
+        set(QIEWER_GUI_SOURCE "${OUTPUT}")
+        unset(INPUT)
+        unset(OUTPUT)
+    endif()
     add_executable(Qiewer WIN32
-        src/main.cpp
+        ${QIEWER_GUI_SOURCE}
         src/viewer_app_chrome.inc
         src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc

@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "file_identity.h"
 
 #include <algorithm>
@@ -42,7 +43,7 @@ IdentityPerfCounters& IdentityPerf() noexcept {
 bool IdentityPerfEnabled() noexcept {
     static const bool enabled = []() noexcept {
         wchar_t value[8]{};
-        const DWORD length = GetEnvironmentVariableW(
+        const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
             L"QIEWER_VERBOSE_DIAGNOSTICS", value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
         return length > 0u && value[0] != L'0';
     }();

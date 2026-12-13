@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "settings_persistence.h"
 #include "atomic_file_writer.h"
 #include "file_associations.h"
@@ -244,10 +245,10 @@ std::wstring KnownFolderLocalAppData() {
 
 std::wstring ControlledGuiTestRoot() {
     constexpr wchar_t variable[] = L"QIEWER_CONTROLLED_GUI_TEST_ROOT";
-    const DWORD length = GetEnvironmentVariableW(variable, nullptr, 0u);
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(variable, nullptr, 0u);
     if (length == 0u) return {};
     std::vector<wchar_t> buffer(static_cast<std::size_t>(length), L'\0');
-    const DWORD copied = GetEnvironmentVariableW(variable, buffer.data(), length);
+    const DWORD copied = ::qiewer::test_hooks::ReadEnvironmentVariable(variable, buffer.data(), length);
     return copied == 0u || copied >= length ? std::wstring{} : std::wstring(buffer.data(), copied);
 }
 
