@@ -201,6 +201,11 @@ require('!state.closing && state.hoverItem', 'pending tooltip must be owned by a
 save_start = MAIN.index('if (result->editSessionSave) {')
 save_end = MAIN.index('result->rendered.reset();', save_start)
 require('ApplyVerifiedBrowseChange(', 'successful save must update the live folder projection', MAIN[save_start:save_end])
+require('ApplyVerifiedThumbnailSave(output, result->committedIdentity, result->rendered.get())',
+    'the same accepted save must update an already-opened thumbnail directory snapshot', MAIN[save_start:save_end])
+save_snapshot = fn_slice('void ApplyVerifiedThumbnailSave(', 'void PrepareThumbnailBrowserForSource(')
+require('normalThumbnailBrowseFiles_.insert(position, path);', 'thumbnail directory saves include new copies', save_snapshot)
+require('metadata.fileSize = identity.fileSize;', 'thumbnail size comes from the committed file identity', save_snapshot)
 require('L"已选 " + std::to_wstring(selectedCount)', 'normal multi-select count must be explicit', MAIN)
 require('当前显示 ', 'compact compare picker must disclose visible candidate count', MAIN)
 sidebar_path = fn_slice('std::wstring ThumbnailBrowserSidebarInfoPath(', 'std::size_t ThumbnailSidebarListRowLimit()')

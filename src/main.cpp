@@ -73935,6 +73935,7 @@ void RefreshUiFeedbackTicker() {
                     LogicalCacheKey(std::filesystem::path(browseTarget).parent_path().wstring())) {
                 ApplyVerifiedBrowseChange(
                     browseTarget, {}, {{output, result->committedIdentity}}, browseTarget);
+                ApplyVerifiedThumbnailSave(output, result->committedIdentity, result->rendered.get());
             }
             result->rendered.reset();
 
@@ -76932,6 +76933,39 @@ void RefreshUiFeedbackTicker() {
     void EnsureCompareThumbnailDirectory() {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
         PrepareThumbnailBrowserForSource(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)]);
+    }
+
+    void ApplyVerifiedThumbnailSave(const std::wstring& path, const FileIdentityRecord& identity,
+        const DecodedImage* rendered) {
+        const auto directory = std::filesystem::path(path).parent_path().lexically_normal().wstring();
+        if (!normalThumbnailBrowseOverrideActive_ || !SamePath(directory, normalThumbnailBrowseCommittedDirectory_) ||
+            BrowseContentKindForPath(path) != BrowseContentKind::Image2D) return;
+
+        const auto key = LogicalCacheKey(path);
+        const auto found = std::find_if(normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
+            [&](const std::wstring& listed) { return LogicalCacheKey(listed) == key; });
+        if (found == normalThumbnailBrowseFiles_.end()) {
+            const auto position = std::find_if(normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
+                [&](const std::wstring& listed) { return CompareBrowseNaturalFileNames(path, listed) < 0; });
+            normalThumbnailBrowseFiles_.insert(position, path);
+        }
+        UpsertPublishedBrowsePath(path, identity, folderBrowse_.CompleteFolderProjectionPolicy(), false);
+        fasticc::ThumbnailFileMetadata metadata{};
+        metadata.fileSize = identity.fileSize;
+        metadata.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
+            identity.lastWrite.dwLowDateTime;
+        metadata.created = (static_cast<std::uint64_t>(identity.creationTime.dwHighDateTime) << 32u) |
+            identity.creationTime.dwLowDateTime;
+        if (rendered && rendered->width && rendered->height) {
+            metadata.width = rendered->width;
+            metadata.height = rendered->height;
+            metadata.dimensionsKnown = true;
+            metadata.dimensionsProbed = true;
+        }
+        folderBrowse_.UpsertThumbnailMetadata(key, metadata);
+        CancelThumbnailDimensionProbes();
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        normalThumbnailBrowserState_.prefetchPending = true;
     }
 
     void PrepareThumbnailBrowserForSource(const std::wstring& sourcePath) {
