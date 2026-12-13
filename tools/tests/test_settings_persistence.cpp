@@ -685,6 +685,49 @@ int main() {
     CHECK(GetPrivateProfileStringW(L"General", L"UnknownFutureKey", L"", preserved,
         static_cast<DWORD>(std::size(preserved)), options.settingsPath.c_str()) > 0u);
     CHECK(std::wstring(preserved) == L"preserve-me");
+    CHECK(WritePrivateProfileStringW(L"FutureSection", L"UnknownFutureKey", L"keep-section",
+        options.settingsPath.c_str()) != FALSE);
+    CHECK(reader.Save(preserveUnknown));
+    CHECK(GetPrivateProfileStringW(L"FutureSection", L"UnknownFutureKey", L"", preserved,
+        static_cast<DWORD>(std::size(preserved)), options.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(preserved) == L"keep-section");
+
+    // Corruption recovery preserves byte-for-byte evidence and rebuilds from
+    // the current in-memory settings, rather than merging an invalid disk file.
+    const auto utf16Bytes = [](const std::wstring& value) {
+        return std::string(reinterpret_cast<const char*>(value.data()), value.size() * sizeof(wchar_t));
+    };
+    const std::vector<std::string> damagedInputs = {
+        "[Playback]\r\nDefaultFps=31\r\n",
+        std::string("\xFE\xFF", 2) + "wrong byte order",
+        std::string("\xFF\xFE\x5B", 3),
+        utf16Bytes(L"\uFEFF[Playback\r\nDefaultFps=31\r\n"),
+        utf16Bytes(L"\uFEFF[Playback]\r\nbroken key\r\n")
+    };
+    for (std::size_t i = 0; i < damagedInputs.size(); ++i) {
+        SettingsPersistenceOptions recoverOptions = options;
+        recoverOptions.settingsPath = (root / (L"corrupt-" + std::to_wstring(i) + L".ini")).wstring();
+        recoverOptions.windowStatePath = (root / (L"corrupt-" + std::to_wstring(i) + L".bin")).wstring();
+        recoverOptions.mutexName += L".corrupt-" + std::to_wstring(i);
+        recoverOptions.migrateLegacySettings = false;
+        {
+            std::ofstream broken(recoverOptions.settingsPath.c_str(), std::ios::binary);
+            broken.write(damagedInputs[i].data(), static_cast<std::streamsize>(damagedInputs[i].size()));
+        }
+        SettingsPersistenceStore recoveryStore(recoverOptions);
+        AppSettings current;
+        current.lastSequenceFps = 83;
+        CHECK(recoveryStore.Save(current));
+        CHECK(SettingsPersistenceStore(recoverOptions).Load().lastSequenceFps == 83);
+        std::ifstream backup(recoveryStore.inspectionPath().c_str(), std::ios::binary);
+        CHECK(backup.good());
+        const std::string preservedBytes((std::istreambuf_iterator<char>(backup)), std::istreambuf_iterator<char>());
+        CHECK(preservedBytes == damagedInputs[i]);
+        std::ifstream rebuilt(recoverOptions.settingsPath.c_str(), std::ios::binary);
+        char bom[2]{};
+        rebuilt.read(bom, 2);
+        CHECK(static_cast<unsigned char>(bom[0]) == 0xffu && static_cast<unsigned char>(bom[1]) == 0xfeu);
+    }
     persisted.normalWindowPlacementValid = true;
     persisted.normalWindowWidth = 1300;
     persisted.normalWindowHeight = 800;
@@ -765,6 +808,11 @@ int main() {
     legacyOptions.legacySettingsPath = (root / L"legacy.ini").wstring();
     legacyOptions.windowStatePath = (root / L"migrated_window.bin").wstring();
     legacyOptions.mutexName += L".legacy";
+    const unsigned char legacyBom[] = {0xffu, 0xfeu};
+    {
+        std::ofstream legacyFile(legacyOptions.legacySettingsPath.c_str(), std::ios::binary);
+        legacyFile.write(reinterpret_cast<const char*>(legacyBom), sizeof(legacyBom));
+    }
     CHECK(WritePrivateProfileStringW(L"OCR", L"SecretKey", L"legacy-plaintext",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
     CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Open", L"27",

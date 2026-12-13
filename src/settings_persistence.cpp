@@ -263,6 +263,71 @@ std::uint32_t StablePathHash(std::wstring_view path) noexcept {
     return hash;
 }
 
+enum class SettingsIniFileStatus { Missing, Valid, Invalid, IoError };
+
+// Validate the original on a read handle that denies concurrent writes and
+// rename. Capture its identity here, not after parsing or making a backup.
+SettingsIniFileStatus InspectSettingsIni(const std::wstring& path, FileIdentityRecord& identity) {
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+            ? SettingsIniFileStatus::Missing : SettingsIniFileStatus::IoError;
+    }
+    struct HandleGuard { HANDLE value; ~HandleGuard() { CloseHandle(value); } } guard{handle};
+    BY_HANDLE_FILE_INFORMATION info{};
+    identity = QueryFileHandleIdentity(handle);
+    if (!GetFileInformationByHandle(handle, &info) || !identity.valid || !identity.hasStableFileId ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        return SettingsIniFileStatus::IoError;
+    }
+    const auto size = identity.fileSize;
+    if (size < 2u || size % 2u != 0u) return SettingsIniFileStatus::Invalid;
+    // An unexpectedly huge file is not safe to parse or overwrite.
+    constexpr std::uint64_t maximumIniBytes = 32u * 1024u * 1024u;
+    if (size > maximumIniBytes) return SettingsIniFileStatus::IoError;
+    std::wstring text(static_cast<std::size_t>(size / 2u), L'\0');
+    DWORD read = 0;
+    if (!ReadFile(handle, text.data(), static_cast<DWORD>(size), &read, nullptr) || read != size)
+        return SettingsIniFileStatus::IoError;
+    if (text.front() != L'\uFEFF') return SettingsIniFileStatus::Invalid;
+    // Reject embedded NUL, a second BOM, and incomplete surrogate pairs.
+    for (std::size_t i = 1u; i < text.size(); ++i) {
+        const auto ch = static_cast<unsigned>(text[i]);
+        if (ch == 0u || ch == 0xFEFFu || ch == 0xFFFEu) return SettingsIniFileStatus::Invalid;
+        if (ch >= 0xD800u && ch <= 0xDBFFu) {
+            if (++i >= text.size() || text[i] < 0xDC00u || text[i] > 0xDFFFu)
+                return SettingsIniFileStatus::Invalid;
+        } else if (ch >= 0xDC00u && ch <= 0xDFFFu) return SettingsIniFileStatus::Invalid;
+    }
+    bool inSection = false;
+    bool foundSection = false;
+    std::size_t cursor = 1u;
+    while (cursor < text.size()) {
+        const auto end = text.find_first_of(L"\r\n", cursor);
+        const std::wstring line = Trim(std::wstring_view(text).substr(cursor,
+            end == std::wstring::npos ? text.size() - cursor : end - cursor));
+        if (!line.empty() && line.front() != L';' && line.front() != L'#') {
+            if (line.front() == L'[') {
+                if (line.size() < 3u || line.back() != L']' ||
+                    Trim(std::wstring_view(line).substr(1u, line.size() - 2u)).empty())
+                    return SettingsIniFileStatus::Invalid;
+                inSection = foundSection = true;
+            } else {
+                const auto equals = line.find(L'=');
+                if (!inSection || equals == std::wstring::npos ||
+                    Trim(std::wstring_view(line).substr(0, equals)).empty())
+                    return SettingsIniFileStatus::Invalid;
+            }
+        }
+        if (end == std::wstring::npos) break;
+        cursor = end + 1u;
+    }
+    return foundSection ? SettingsIniFileStatus::Valid : SettingsIniFileStatus::Invalid;
+}
+
 SettingsIniDocument ReadProfileDocument(const std::wstring& path) {
     SettingsIniDocument document;
     std::vector<wchar_t> buffer(4096u, L'\0');
@@ -795,7 +860,20 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
         CloseHandle(namedMutex); return false;
     }
     const auto release = [&] { ReleaseMutex(namedMutex); CloseHandle(namedMutex); };
-    const SettingsIniDocument diskDocument = ReadProfileDocument(options_.settingsPath);
+    FileIdentityRecord expectedSettings{};
+    const auto iniStatus = InspectSettingsIni(options_.settingsPath, expectedSettings);
+    if (iniStatus == SettingsIniFileStatus::IoError) {
+        lastError_ = ERROR_INVALID_DATA; release(); return false;
+    }
+    const bool settingsFileExists = iniStatus != SettingsIniFileStatus::Missing;
+    const bool recoverInvalidIni = iniStatus == SettingsIniFileStatus::Invalid;
+    const SettingsIniDocument diskDocument = iniStatus == SettingsIniFileStatus::Valid
+        ? ReadProfileDocument(options_.settingsPath) : SettingsIniDocument{};
+    if (iniStatus == SettingsIniFileStatus::Valid &&
+        !SameFileIdentity(expectedSettings, QueryFileIdentity(
+            options_.settingsPath, FileIdentityQuerySite::WriteBoundary, false))) {
+        lastError_ = ERROR_INVALID_DATA; release(); return false;
+    }
     AppSettings disk = DecodeSettingsIni(diskDocument);
     if (noticeClaimed && (disk.rawJpegPreviewNoticeShown || settings.rawJpegPreviewNoticeShown)) {
         settings.rawJpegPreviewNoticeShown = true;
@@ -806,7 +884,8 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
     bool diskSecretDecodeFailed = false;
     disk.ocrSecretKey = UnprotectSecretFromStorage(
         rawDiskSecret, nullptr, &diskSecretDecodeFailed);
-    AppSettings merged = MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
+    AppSettings merged = recoverInvalidIni ? settings :
+        MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
     if (noticeClaimed) merged.rawJpegPreviewNoticeShown = true;
     if (ocrSecretExplicitlyEdited) merged.ocrSecretKey = settings.ocrSecretKey;
     std::wstring protectedSecret;
@@ -828,21 +907,33 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
     if (error) { lastError_ = ERROR_PATH_NOT_FOUND; release(); return false; }
+    // Preserve the exact damaged object before admitting a replacement. The
+    // existing transaction copies from an identity-bound protected handle,
+    // flushes, and publishes a unique sibling without overwriting evidence.
+    if (recoverInvalidIni) {
+        const std::wstring backup = options_.settingsPath + L".corrupt." +
+            std::to_wstring(GetCurrentProcessId()) + L"." +
+            std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(tempSequence_++) + L".bak";
+        const auto preserved = FileCommitTransaction::RestoreCheckpointNew(
+            options_.settingsPath, backup, expectedSettings);
+        if (!preserved.committed) {
+            lastError_ = preserved.errorCode ? preserved.errorCode : ERROR_WRITE_FAULT;
+            inspectionPath_ = preserved.recoveryPath;
+            release(); return false;
+        }
+        inspectionPath_ = backup;
+    }
     bool commitAttempted = false;
     bool commitDiagnostic = false;
     const auto writeOnce = [&]() {
         const std::wstring temporary = (path.parent_path() /
             (L"settings." + std::to_wstring(GetCurrentProcessId()) + L"." +
                 std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(tempSequence_++) + L".ini")).wstring();
-        const bool settingsFileExists = GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES;
-        FileIdentityRecord expectedSettings{};
-        if (settingsFileExists) {
-            expectedSettings = QueryFileIdentity(
-                options_.settingsPath, FileIdentityQuerySite::WriteBoundary, false);
-            if (!expectedSettings.valid || !expectedSettings.hasStableFileId) {
-                lastError_ = ERROR_INVALID_DATA;
-                return false;
-            }
+        if (settingsFileExists &&
+            !SameFileIdentity(expectedSettings, QueryFileIdentity(
+                options_.settingsPath, FileIdentityQuerySite::WriteBoundary, false))) {
+            lastError_ = ERROR_INVALID_DATA;
+            return false;
         }
         SettingsOwnedTemporaryFile temporaryFile;
         // The profile APIs open the path themselves, so keep the creator handle
@@ -852,9 +943,17 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
             lastError_ = GetLastError();
             return false;
         }
-        if (settingsFileExists) {
-            if (!CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE)) {
-                const DWORD errorCode = GetLastError();
+        if (settingsFileExists && !recoverInvalidIni) {
+            HANDLE original = CreateFileW(options_.settingsPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            const bool sameOriginal = original != INVALID_HANDLE_VALUE &&
+                SameFileIdentity(expectedSettings, QueryFileHandleIdentity(original));
+            const bool copied = sameOriginal &&
+                CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE);
+            const DWORD copyError = copied ? ERROR_SUCCESS : (sameOriginal ? GetLastError() : ERROR_INVALID_DATA);
+            if (original != INVALID_HANDLE_VALUE) CloseHandle(original);
+            if (!copied) {
+                const DWORD errorCode = copyError;
                 (void)temporaryFile.Abandon();
                 lastError_ = errorCode;
                 return false;
@@ -906,7 +1005,7 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
             cursor = end + 1u;
             if (encoded[end] == L'\r' && cursor < encoded.size() && encoded[cursor] == L'\n') ++cursor;
         }
-        if (ok && (shortcutGroupChanged || !settingsFileExists)) {
+        if (ok && (shortcutGroupChanged || !settingsFileExists || recoverInvalidIni)) {
             for (const auto& definition : kShortcutDefinitions) {
                 const std::wstring value = document.Get(L"Shortcuts", definition.iniKey);
                 if (!WritePrivateProfileStringW(L"Shortcuts", definition.iniKey, value.c_str(), temporary.c_str())) {
