@@ -306,7 +306,8 @@ public:
             if (browse2dOnly_ &&
                 (type == MessageType::LoadModel || type == MessageType::Resize ||
                  type == MessageType::ActivateStagedModel || type == MessageType::Environment ||
-                 type == MessageType::Control || type == MessageType::SetModelMaterialPreset)) {
+                 type == MessageType::Control || type == MessageType::SetModelMaterialPreset ||
+                 type == MessageType::SetModelShading)) {
                 if (header.payloadSize > 0u) {
                     std::vector<std::uint8_t> drain(header.payloadSize);
                     if (!ReadExact(pipe_.Get(), drain.data(), header.payloadSize)) {
@@ -343,6 +344,10 @@ public:
             }
             if (type == MessageType::SetModelMaterialPreset) {
                 if (!HandleModelMaterialPreset(header)) return 32;
+                continue;
+            }
+            if (type == MessageType::SetModelShading) {
+                if (!HandleModelShading(header)) return 33;
                 continue;
             }
             SendError(header, Status::InvalidMessage, L"3D worker: unsupported request type.");
@@ -513,6 +518,32 @@ private:
         return SendSurface(header);
     }
 
+    bool HandleModelShading(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(ModelShadingPayload)) {
+            if (!DiscardExact(header.payloadSize)) return false;
+            return SendError(header, Status::InvalidPayload, L"Invalid model shading payload.");
+        }
+        ModelShadingPayload payload{};
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
+        if (ValidateModelShadingPayload(payload, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"Invalid model shading parameters.");
+        }
+        if (currentPath_.empty() || header.generation.Value() != currentGeneration_) {
+            return SendError(header, Status::Cancelled, L"Model shading request is no longer current.");
+        }
+        std::wstring error;
+        if (!session_.SetModelShadingMode(
+                static_cast<qiewer::preview::ModelShadingMode>(payload.mode),
+                payload.angleDeg,
+                error)) {
+            return SendError(header, Status::RenderFailed, error.empty() ? L"Failed to update model shading." : error);
+        }
+        if (!RenderAndPublish(error)) {
+            return SendError(header, Status::RenderFailed, error);
+        }
+        return SendSurface(header);
+    }
+
     bool HandleControl(const MessageHeader& header) {
         if (header.payloadSize != sizeof(ControlPayload)) return false;
         ControlPayload payload{};
@@ -532,9 +563,6 @@ private:
             break;
         case ControlCommand::ToggleWireframe:
             session_.Execute(qiewer::preview::PreviewCommand::ToggleWireframe);
-            break;
-        case ControlCommand::ToggleSmoothShading:
-            session_.Execute(qiewer::preview::PreviewCommand::ToggleSmoothShading);
             break;
         case ControlCommand::Orbit:
             session_.Orbit(payload.x, payload.y);
@@ -651,6 +679,9 @@ private:
         payload.sourceBytes = sourceBytes_;
         payload.hasOriginalMaterial = session_.HasOriginalModelMaterial() ? 1u : 0u;
         payload.materialPreset = static_cast<std::uint8_t>(session_.ModelMaterialPreview());
+        payload.shadingMode = static_cast<std::uint8_t>(session_.ShadingMode());
+        payload.shadingAvailable = session_.HasShadingTopology() ? 1u : 0u;
+        payload.shadingAngleDeg = session_.ShadingAngleDeg();
         MessageHeader response{};
         response.version = kModelProtocolVersion;
         response.type = WireType(MessageType::SurfaceReady);

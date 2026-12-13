@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace qiewer::preview {
@@ -36,6 +37,7 @@ struct PreparedPreview {
     // intentionally deferring GPU allocation.  The parsed CPU model is moved
     // into the first realtime request and realized on the preview worker.
     std::shared_ptr<ModelData> deferredModel;
+    std::shared_ptr<const ModelData> shadingSourceModel;
     D3D11PreviewRenderer::PreparedImage image;
     std::shared_ptr<pbr::Result> resolvedPbr;
     std::wstring pbrProjectName;
@@ -180,6 +182,15 @@ public:
     bool HasOriginalModelTexture() const noexcept {
         return activeMode_ == AdvancedPreviewMode::Model3D && renderer_.HasOriginalModelTexture();
     }
+    ModelShadingMode ShadingMode() const noexcept { return renderer_.ShadingMode(); }
+    std::uint16_t ShadingAngleDeg() const noexcept { return renderer_.ShadingAngleDeg(); }
+    bool HasShadingTopology() const noexcept {
+        return activeMode_ == AdvancedPreviewMode::Model3D &&
+               activeShadingModel_ && activeShadingModel_->shadingTopology;
+    }
+    bool SetModelShadingMode(ModelShadingMode mode, std::uint16_t angleDeg,
+                             std::wstring& error,
+                             const shading::Cancel& cancelled = {});
     pbr::Params PbrGeneratorParams() const;
     void SetPbrGeneratorParams(const pbr::Params& params);
     const std::shared_ptr<pbr::Result>& ResolvedPbr() const noexcept { return resolvedPbr_; }
@@ -230,6 +241,8 @@ private:
     pbr::PreviewState pbrPreviewState_ = pbr::DefaultPreviewState();
     std::shared_ptr<pbr::Result> resolvedPbr_;
     std::wstring pbrProjectName_;
+    std::shared_ptr<const ModelData> activeShadingModel_;
+    std::optional<shading::Cache> activeShadingCache_;
 };
 
 } // namespace qiewer::preview

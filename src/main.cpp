@@ -733,8 +733,11 @@ constexpr UINT kContextTemporaryGroupUnpin = 1115;
 constexpr UINT kContextTemporaryGroupCollage = 1116;
 constexpr UINT kContextPsdQuickEdit = 1117;
 constexpr UINT kContextRawJpegMember = 1818;
-constexpr UINT kContextModelSmoothShading = 1825;
+constexpr UINT kContextModelShadingOriginal = 1825;
 constexpr UINT kContextToggleViewLock = 1826;
+constexpr UINT kContextModelShadingFlat = 1827;
+constexpr UINT kContextModelShadingAngle = 1829;
+constexpr UINT kContextModelShadingAngleCustom = 1830;
 constexpr UINT kThumbnailSearchEdit = 1840;
 constexpr UINT kThumbnailCustomFilterEdit = 1844;
 constexpr UINT kThumbnailFilterDateStartEdit = 1860;
@@ -25094,11 +25097,11 @@ void RefreshUiFeedbackTicker() {
             case kContextReveal:
                 RevealPathInExplorer(CurrentSourcePath());
                 return true;
-            case kContextModelSmoothShading:
-                if (ModelContextMenuAvailable()) {
-                    ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleSmoothShading);
-                }
-                return true;
+            case kContextModelShadingOriginal:
+            case kContextModelShadingFlat:
+            case kContextModelShadingAngle:
+            case kContextModelShadingAngleCustom:
+                return HandleModelShadingCommand(id);
             case kContextCopyPath:
                 if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
                 else ShowToast(L"复制路径失败", fasticc::UiToastKind::WarningOrError);
@@ -55236,10 +55239,6 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const auto effect = advancedPreviewHost_.Execute(command);
-        if (command == qiewer::preview::PreviewCommand::ToggleSmoothShading) {
-            if (effect.redraw) RefreshUiFeedbackTicker();
-            else ShowToast(L"暂时无法切换平滑着色，请重试");
-        }
         if (command == qiewer::preview::PreviewCommand::ToggleEnvironment) {
             fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT",
                 effect.redraw ? L"event=toggle-submitted" : L"event=toggle-unavailable");
@@ -81906,6 +81905,236 @@ void RefreshUiFeedbackTicker() {
                 (modelStaticPreviewActive_ && !modelRealtimeActivationPending_));
     }
 
+    std::vector<ContextPopupItem> BuildModelShadingMenuItems() const {
+        const bool realtimeModel = !modelStaticPreviewActive_ &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        const bool canRecompute = realtimeModel && advancedPreviewHost_.HasModelShadingTopology();
+        const auto activeMode = realtimeModel
+            ? advancedPreviewHost_.ModelShadingMode()
+            : qiewer::preview::ModelShadingMode::Original;
+        const std::uint16_t angleDeg = realtimeModel
+            ? advancedPreviewHost_.ModelShadingAngleDeg()
+            : qiewer::preview::kDefaultModelShadingAngleDeg;
+        auto mark = [&](qiewer::preview::ModelShadingMode mode) {
+            return activeMode == mode ? std::wstring(L"✓  ") : std::wstring(L"    ");
+        };
+        std::vector<ContextPopupItem> items;
+        items.reserve(5u);
+        items.push_back({kContextModelShadingAngle,
+            mark(qiewer::preview::ModelShadingMode::Angle) + L"平滑着色（" + std::to_wstring(angleDeg) + L"°）",
+            canRecompute, false});
+        items.push_back({kContextModelShadingFlat, mark(qiewer::preview::ModelShadingMode::Flat) + L"平直着色", canRecompute, false});
+        items.push_back({kContextModelShadingOriginal, mark(qiewer::preview::ModelShadingMode::Original) + L"原始着色", true, false});
+        items.push_back({0u, L"", false, true});
+        items.push_back({kContextModelShadingAngleCustom, L"    设置平滑角度…（0–180°）", canRecompute, false});
+        return items;
+    }
+
+    std::optional<std::uint16_t> PromptModelShadingAngleDeg(std::uint16_t currentDeg) {
+        struct DialogState {
+            HWND edit = nullptr;
+            HFONT font = nullptr;
+            bool accepted = false;
+            std::uint16_t angleDeg = qiewer::preview::kDefaultModelShadingAngleDeg;
+            bool closed = false;
+        } state{};
+        state.angleDeg = std::min<std::uint16_t>(currentDeg, qiewer::preview::kMaxModelShadingAngleDeg);
+
+        static constexpr wchar_t kClassName[] = L"QiewerShadingAngleDialog";
+        const HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        if (!GetClassInfoExW(hInst, kClassName, &wc)) {
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (msg == WM_NCCREATE) {
+                    const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+                    st = reinterpret_cast<DialogState*>(cs->lpCreateParams);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                    return TRUE;
+                }
+                if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+                switch (msg) {
+                case WM_COMMAND: {
+                    const WORD id = LOWORD(wParam);
+                    if (id == IDOK) {
+                        wchar_t buf[32]{};
+                        GetWindowTextW(st->edit, buf, static_cast<int>(std::size(buf)));
+                        std::wstring text(buf);
+                        const auto first = text.find_first_not_of(L" \t\r\n");
+                        const auto last = text.find_last_not_of(L" \t\r\n");
+                        bool valid = first != std::wstring::npos;
+                        unsigned long parsed = 0;
+                        if (valid) {
+                            text = text.substr(first, last - first + 1);
+                            for (wchar_t ch : text) {
+                                if (ch < L'0' || ch > L'9') { valid = false; break; }
+                            }
+                        }
+                        if (valid) {
+                            try {
+                                std::size_t pos = 0;
+                                parsed = std::stoul(text, &pos, 10);
+                                valid = (pos == text.size() && parsed <= qiewer::preview::kMaxModelShadingAngleDeg);
+                            } catch (...) {
+                                valid = false;
+                            }
+                        }
+                        if (!valid) {
+                            MessageBoxW(hwnd, L"请输入 0 到 180 之间的整数角度。", L"平滑着色角度", MB_OK | MB_ICONWARNING);
+                            SetFocus(st->edit);
+                            SendMessageW(st->edit, EM_SETSEL, 0, -1);
+                            return 0;
+                        }
+                        st->angleDeg = static_cast<std::uint16_t>(parsed);
+                        st->accepted = true;
+                        st->closed = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if (id == IDCANCEL) {
+                        st->closed = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    break;
+                }
+                case WM_CLOSE:
+                    st->closed = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+                case WM_NCDESTROY:
+                    if (st->font) {
+                        DeleteObject(st->font);
+                        st->font = nullptr;
+                    }
+                    st->closed = true;
+                    break;
+                default:
+                    break;
+                }
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            };
+            wc.hInstance = hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.lpszClassName = kClassName;
+            RegisterClassExW(&wc);
+        }
+
+        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+        auto scale = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+        const int clientW = scale(300);
+        const int clientH = scale(122);
+        RECT winRect{0, 0, clientW, clientH};
+        const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+        AdjustWindowRectExForDpi(&winRect, style, FALSE, exStyle, dpi);
+        const int winW = winRect.right - winRect.left;
+        const int winH = winRect.bottom - winRect.top;
+
+        RECT ownerRect{};
+        GetWindowRect(hwnd_, &ownerRect);
+        const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - winW) / 2;
+        const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - winH) / 2;
+
+        HWND dlg = CreateWindowExW(exStyle, kClassName, L"平滑着色角度", style, x, y, winW, winH,
+            hwnd_, nullptr, hInst, &state);
+        if (!dlg) return std::nullopt;
+
+        state.font = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        HFONT font = state.font ? state.font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        HWND label = CreateWindowExW(0, L"STATIC", L"平滑夹角阈值（0–180°）：",
+            WS_CHILD | WS_VISIBLE, scale(16), scale(16), scale(268), scale(20),
+            dlg, nullptr, hInst, nullptr);
+        state.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(state.angleDeg).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+            scale(16), scale(40), scale(268), scale(26),
+            dlg, nullptr, hInst, nullptr);
+        HWND okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            scale(128), scale(78), scale(74), scale(28),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
+        HWND cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            scale(210), scale(78), scale(74), scale(28),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst, nullptr);
+
+        for (HWND ctrl : {label, state.edit, okBtn, cancelBtn}) {
+            if (ctrl) SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        }
+
+        const bool ownerWasEnabled = IsWindowEnabled(hwnd_) != FALSE;
+        if (ownerWasEnabled) EnableWindow(hwnd_, FALSE);
+        ShowWindow(dlg, SW_SHOWNORMAL);
+        SetFocus(state.edit);
+        SendMessageW(state.edit, EM_LIMITTEXT, 3, 0);
+        SendMessageW(state.edit, EM_SETSEL, 0, -1);
+
+        MSG msg{};
+        BOOL gm = FALSE;
+        while (!state.closed && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+            if (IsDialogMessageW(dlg, &msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+        if (IsWindow(dlg)) DestroyWindow(dlg);
+        if (ownerWasEnabled && IsWindow(hwnd_)) {
+            EnableWindow(hwnd_, TRUE);
+            SetForegroundWindow(hwnd_);
+            SetFocus(hwnd_);
+        }
+        if (!state.accepted) return std::nullopt;
+        return state.angleDeg;
+    }
+
+    bool HandleModelShadingCommand(UINT id) {
+        if (!ModelContextMenuAvailable()) return true;
+        const bool realtimeModel = !modelStaticPreviewActive_ &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        if (id == kContextModelShadingOriginal) {
+            if (realtimeModel &&
+                advancedPreviewHost_.ModelShadingMode() != qiewer::preview::ModelShadingMode::Original) {
+                if (!advancedPreviewHost_.SetModelShading(qiewer::preview::ModelShadingMode::Original)) {
+                    ShowToast(L"暂时无法恢复原始着色，请重试", fasticc::UiToastKind::WarningOrError);
+                }
+                RefreshUiFeedbackTicker();
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        if (!realtimeModel || !advancedPreviewHost_.HasModelShadingTopology()) return true;
+        std::optional<qiewer::preview::ModelShadingMode> mode;
+        std::uint16_t angleDeg = advancedPreviewHost_.ModelShadingAngleDeg();
+        switch (id) {
+        case kContextModelShadingFlat:
+            mode = qiewer::preview::ModelShadingMode::Flat;
+            break;
+        case kContextModelShadingAngle:
+            mode = qiewer::preview::ModelShadingMode::Angle;
+            break;
+        case kContextModelShadingAngleCustom: {
+            const auto chosen = PromptModelShadingAngleDeg(angleDeg);
+            if (!chosen) return true;
+            mode = qiewer::preview::ModelShadingMode::Angle;
+            angleDeg = *chosen;
+            break;
+        }
+        default:
+            return false;
+        }
+        if (!advancedPreviewHost_.SetModelShading(*mode, angleDeg)) {
+            ShowToast(L"暂时无法切换模型着色，请重试", fasticc::UiToastKind::WarningOrError);
+        }
+        RefreshUiFeedbackTicker();
+        InvalidateImageViewport();
+        return true;
+    }
+
     void ShowModelContextMenu(int x, int y) {
         const RECT canvas = ImageCanvasRect();
         if (x == -1 && y == -1) {
@@ -81918,9 +82147,7 @@ void RefreshUiFeedbackTicker() {
             ScreenToClient(hwnd_, &client);
             if (!PtInRect(&canvas, client) || ToolbarPanelContainsPoint(client.x, client.y)) return;
         }
-        const bool smooth = advancedPreviewHost_.CurrentModelInfo().smoothShading;
-        ShowRoundedContextPopup({{kContextModelSmoothShading,
-            smooth ? L"平滑着色（开）" : L"平滑着色（关）", true, false}}, x, y);
+        ShowRoundedContextPopup(BuildModelShadingMenuItems(), x, y);
     }
 
     void ShowImageContextMenu(int x, int y) {

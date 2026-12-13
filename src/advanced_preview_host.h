@@ -228,6 +228,20 @@ public:
             ? bridge_.CurrentModelInfo().materialPreset : qiewer::preview::ModelMaterialPreset::Gray;
     }
     bool SetModelMaterialPreview(qiewer::preview::ModelMaterialPreset preset);
+    qiewer::preview::ModelShadingMode ModelShadingMode() const {
+        return ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D
+            ? bridge_.CurrentModelInfo().shadingMode : qiewer::preview::ModelShadingMode::Original;
+    }
+    std::uint16_t ModelShadingAngleDeg() const {
+        return ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D
+            ? bridge_.CurrentModelInfo().shadingAngleDeg : qiewer::preview::kDefaultModelShadingAngleDeg;
+    }
+    bool HasModelShadingTopology() const {
+        return ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+            bridge_.CurrentModelInfo().shadingAvailable;
+    }
+    bool SetModelShading(qiewer::preview::ModelShadingMode mode,
+                         std::uint16_t angleDeg = qiewer::preview::kDefaultModelShadingAngleDeg);
     bool ModelOrbitFramePending() const noexcept { return bridge_.ModelOrbitFramePending(); }
     void PollModelOrbitFrame() { bridge_.PollModelOrbitFrame(); }
     void OrbitLight(float dx, float dy);
@@ -263,6 +277,9 @@ private:
         std::uint32_t viewportHeight = 0u;
         qiewer::preview::ModelMaterialPreset materialPreset = qiewer::preview::ModelMaterialPreset::Gray;
         std::uint64_t materialSerial = 0u;
+        qiewer::preview::ModelShadingMode shadingMode = qiewer::preview::ModelShadingMode::Original;
+        std::uint16_t shadingAngleDeg = qiewer::preview::kDefaultModelShadingAngleDeg;
+        std::uint64_t shadingSerial = 0u;
     };
 
     void TrimRetained2DLocked();
@@ -319,6 +336,8 @@ private:
     std::optional<WorkRequest> pending_;
     std::optional<WorkRequest> pendingMaterial_;
     std::atomic<std::uint64_t> materialSerial_{0u};
+    std::optional<WorkRequest> pendingShading_;
+    std::atomic<std::uint64_t> shadingSerial_{0u};
     std::optional<Completion> retainedWorkCompletion_;
     bool pendingResizeWork_ = false; // existing executor, coalesced independently of navigation work
     // Protected by workMutex_. Prevent the 180 ms settled timer from restarting

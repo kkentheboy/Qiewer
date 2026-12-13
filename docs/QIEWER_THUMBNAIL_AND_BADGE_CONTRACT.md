@@ -16,6 +16,7 @@
    - Qiewer 只能按根 `AGENTS.md` 的既定条件处理自己拥有的 `TypeOverlay` suppression；**非空第三方 `TypeOverlay` 永远优先，绝不得覆盖、清空或据此宣称 Qiewer 已接管默认程序**。
    - **PSB Photoshop compatibility exception**：当真实 PSB 默认 ProgID 的 `shell\\open\\command` 解析出实际存在的绝对 `Photoshop.exe` 时，Qiewer 可仅为缺失或空的 HKCU `SystemFileAssociations\\.psb\\TypeOverlay` 写入该可执行文件的 `,1` overlay。若真实 ProgID 确切为 `Photoshop.PSBFile` 且其命令确实缺失，才可使用 PSD 真实默认 ProgID 的同样命令作为证据；错误、无效、未正确引用而有歧义或其他程序命令均不得 fallback。direct/SFA/ProgID 任意非空外部值优先，绝不修改 UserChoice、扩展名默认 ProgID 或 open command。
    - 该 PSB 值必须沿用 `thumbnail_registration` 的 HKCU ownership/backup：保存原始注册表类型及数据和实际派生字符串；默认变化、关闭接管或卸载只在当前值仍等于派生字符串时恢复。
+   - **OBJ `PerceivedType=image` compatibility exception**：Windows 常在 `.obj` 上注册 `PerceivedType=Image`，导致 Explorer 继承 `SystemFileAssociations\image\TypeOverlay=""` 并屏蔽右下角默认程序角标。仅当 `.obj` 的真实默认 ProgID 为 `Qiewer.OBJ`、`.obj` 带有 `PerceivedType=image` 且 `Qiewer.OBJ\shell\open\command` 解析出实际存在的 `Qiewer.exe` 时，Qiewer 可仅在自有 ProgID `Qiewer.OBJ` 上配置非空 `TypeOverlay`（安装器写入 HKLM `Qiewer.OBJ\TypeOverlay`；运行时按同套 HKCU typed backup/guard 仅在缺失外部非空值时写入 `Qiewer.OBJ\TypeOverlay` 为 `<Qiewer.exe>,0`）。绝不修改 `.obj`、`SystemFileAssociations\.obj` 或任何第三方 ProgID；真实默认程序不再是 `Qiewer.OBJ`、关闭接管或卸载时仅在当前值仍由 Qiewer 持有时恢复。
    - **Qiewer 不通过缩略图接管强加自己的程序 Logo**。真实默认程序存在时恢复本产品仍持有的空值 suppression；关闭接管、真实默认程序变化或卸载时，只恢复 Qiewer 自己曾写入且仍由 Qiewer 持有的值，不覆盖用户或第三方后续选择。下文“无 Qiewer Logo”均指本产品不主动添加 Logo，不授权改写 Windows 依据用户真实默认选择呈现的程序角标。
 
 ---
@@ -63,7 +64,7 @@
 | 6 | **文档** | `.pdf` | **有 (红色 PDF 标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
 | 7 | **动图与矢量** | `.gif` / `.webp` | **有 (橙黄动图标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
 | 8 | 动图与矢量 | `.svg` / `.ico` | **有 (蓝色标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
-| 9 | **3D 模型** | `.fbx` / `.obj` / `.stl` / `.glb` / `.gltf` | **有 (深灰 3D 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 9 | **3D 模型** | `.fbx` / `.obj` / `.stl` / `.glb` / `.gltf` | **有 (深灰 3D 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；当 `.obj` 真实默认是 `Qiewer.OBJ` 且 `.obj` 存在 `PerceivedType=image` 时仅在自有 `Qiewer.OBJ` 上设置 `TypeOverlay`；不主动加 Qiewer Logo 到其他格式或第三方 ProgID** |
 | 10 | **相机 RAW** | `.cr2` / `.cr3` / `.crw` (佳能) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
 | 11 | 相机 RAW | `.nef` / `.nrw` (尼康) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
 | 12 | 相机 RAW | `.arw` / `.srf` / `.sr2` (索尼) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |

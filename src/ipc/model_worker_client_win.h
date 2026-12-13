@@ -56,6 +56,9 @@ struct SurfaceReply final {
     std::uint64_t sourceBytes = 0u;
     std::uint8_t hasOriginalMaterial = 0u;
     std::uint8_t materialPreset = 0u;
+    std::uint8_t shadingMode = 0u;
+    std::uint8_t shadingAvailable = 0u;
+    std::uint16_t shadingAngleDeg = 30u;
     UniqueWinHandle transferredHandle{};
 };
 
@@ -318,6 +321,41 @@ public:
             generation, requestId, &surface, kControlTimeoutMs, shouldCancel, error);
         if (outcome == ResponseOutcome::Success && surface.materialPreset != preset) {
             error = L"3D worker acknowledged a different material preset.";
+            ResetWorkerLocked();
+            return false;
+        }
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
+    bool SetModelShading(std::uint64_t generation, std::uint8_t mode, std::uint16_t angleDeg,
+        SurfaceReply& surface, std::wstring& error, const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (mode > 3u || angleDeg > 180u || (shouldCancel && shouldCancel())) return false;
+        ResetCancelEventLocked();
+        if (!WorkerAliveLocked() || !pipe_) {
+            error = L"3D 模型工作进程未就绪。";
+            return false;
+        }
+        ModelShadingPayload payload{};
+        payload.mode = mode;
+        payload.angleDeg = angleDeg;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(MessageType::SetModelShading, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome = ReadSurfaceLocked(
+            generation, requestId, &surface, kLoadTimeoutMs, shouldCancel, error);
+        if (outcome == ResponseOutcome::Success &&
+            (surface.shadingMode != mode || (mode == 3u && surface.shadingAngleDeg != angleDeg))) {
+            error = L"3D worker acknowledged a different shading mode.";
             ResetWorkerLocked();
             return false;
         }
@@ -762,6 +800,9 @@ private:
         surface->sourceBytes = payload.sourceBytes;
         surface->hasOriginalMaterial = payload.hasOriginalMaterial;
         surface->materialPreset = payload.materialPreset;
+        surface->shadingMode = payload.shadingMode;
+        surface->shadingAvailable = payload.shadingAvailable;
+        surface->shadingAngleDeg = payload.shadingAngleDeg;
         surface->transferredHandle.Reset(localHandle);
         return ResponseOutcome::Success;
     }

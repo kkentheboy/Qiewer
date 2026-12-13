@@ -2204,6 +2204,7 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerRecycleNativeProbe
     QiewerOcrTests
     QiewerPreviewPbrTests
+    QiewerModelShadingNormalsTests
     QiewerModelWorkerTests
     QiewerModelWorkerHostCrashTests
     QiewerModelWorkerSoakTests

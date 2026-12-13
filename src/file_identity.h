@@ -1,15 +1,15 @@
 #pragma once
 #include "path_utils.h"
 
+#include <cstdint>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <cstdint>
 struct FILETIME { std::uint32_t dwLowDateTime = 0u; std::uint32_t dwHighDateTime = 0u; };
 using DWORD = std::uint32_t;
 #endif
 
-#include <cstdint>
 #include <string>
 
 namespace fasticc {

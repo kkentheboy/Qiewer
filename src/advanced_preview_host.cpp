@@ -481,12 +481,14 @@ void AdvancedPreviewHost::SetBackdropWindow(HWND backdrop) noexcept {
 
 void AdvancedPreviewHost::RequestStop() noexcept {
     materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
+    shadingSerial_.fetch_add(1u, std::memory_order_acq_rel);
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
     stop_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
         pendingMaterial_.reset();
+        pendingShading_.reset();
         retainedWorkCompletion_.reset();
         pendingResizeWork_ = false;
     }
@@ -539,9 +541,11 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
     std::uint64_t generation,
     bool preserveVisibleSurface) {
     materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
+    shadingSerial_.fetch_add(1u, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pendingMaterial_.reset();
+        pendingShading_.reset();
     }
     const LogicalPathKey key = MakeKey(path);
     // An EXR neighbour may already be almost finished on this same PreviewCore
@@ -1082,17 +1086,45 @@ bool AdvancedPreviewHost::SetModelMaterialPreview(qiewer::preview::ModelMaterial
     return true;
 }
 
+bool AdvancedPreviewHost::SetModelShading(qiewer::preview::ModelShadingMode mode,
+                                          std::uint16_t angleDeg) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) ||
+        ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D ||
+        !qiewer::preview::IsValidModelShadingMode(mode) ||
+        !qiewer::preview::IsValidModelShadingAngle(angleDeg) ||
+        (mode != qiewer::preview::ModelShadingMode::Original && !HasModelShadingTopology())) {
+        return false;
+    }
+    if (!EnsureWorker()) return false;
+    WorkRequest request;
+    {
+        std::lock_guard<std::mutex> lock(currentStateMutex_);
+        request.path = currentPath_;
+        request.generation = currentGeneration_;
+    }
+    request.shadingMode = mode;
+    request.shadingAngleDeg = angleDeg;
+    request.shadingSerial = shadingSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pendingShading_ = std::move(request);
+    }
+    workCv_.notify_one();
+    return true;
+}
+
 void AdvancedPreviewHost::WorkerMain() {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         WorkRequest request;
         bool resizeOnly = false;
         bool materialOnly = false;
+        bool shadingOnly = false;
         {
             std::unique_lock<std::mutex> lock(workMutex_);
             workCv_.wait(lock, [this]() {
                 return stop_.load(std::memory_order_acquire) || pending_.has_value() ||
-                    pendingMaterial_.has_value() || pendingResizeWork_;
+                    pendingMaterial_.has_value() || pendingShading_.has_value() || pendingResizeWork_;
             });
             if (stop_.load(std::memory_order_acquire)) break;
             if (pending_) {
@@ -1102,6 +1134,10 @@ void AdvancedPreviewHost::WorkerMain() {
                 request = std::move(*pendingMaterial_);
                 pendingMaterial_.reset();
                 materialOnly = true;
+            } else if (pendingShading_) {
+                request = std::move(*pendingShading_);
+                pendingShading_.reset();
+                shadingOnly = true;
             } else {
                 pendingResizeWork_ = false;
                 resizeOnly = true;
@@ -1143,6 +1179,37 @@ void AdvancedPreviewHost::WorkerMain() {
             // Consume every acknowledged same-scene frame, including a choice
             // superseded while its response was in flight. Its keyed texture
             // must reach key=0 before the next material can publish a frame.
+            if (applied && !cancelled() && owner_ && completionMessage_)
+                PostMessageW(owner_, completionMessage_, 1u, 0);
+            continue;
+        }
+
+        if (shadingOnly) {
+            const auto obsolete = [this, &request]() {
+                return stop_.load(std::memory_order_acquire) ||
+                    shadingSerial_.load(std::memory_order_acquire) != request.shadingSerial ||
+                    !SameCurrent(request.path, request.generation);
+            };
+            if (obsolete()) continue;
+            std::wstring error;
+            const auto cancelled = [this, &request]() {
+                return stop_.load(std::memory_order_acquire) || !SameCurrent(request.path, request.generation);
+            };
+            bool applied = false;
+            try {
+                applied = bridge_.SetModelShading(
+                    request.shadingMode, request.shadingAngleDeg, request.generation, error, cancelled);
+            } catch (...) {
+                fasticc::AppendDiagnosticLog(L"MODEL_SHADING", L"event=failed exception");
+            }
+            if (!obsolete()) {
+                fasticc::AppendDiagnosticLog(L"MODEL_SHADING", applied
+                    ? L"event=applied mode=" + std::to_wstring(static_cast<unsigned>(request.shadingMode)) +
+                      L" angle=" + std::to_wstring(request.shadingAngleDeg)
+                    : L"event=failed error=" + error);
+            } else if (applied && !cancelled()) {
+                fasticc::AppendDiagnosticLog(L"MODEL_SHADING", L"event=ack-superseded");
+            }
             if (applied && !cancelled() && owner_ && completionMessage_)
                 PostMessageW(owner_, completionMessage_, 1u, 0);
             continue;
@@ -1875,6 +1942,7 @@ void AdvancedPreviewHost::HideSurface() {
 
 void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
     materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
+    shadingSerial_.fetch_add(1u, std::memory_order_acq_rel);
     // Exit is a hard presentation boundary. Invalidate any environment/preview
     // preparation still running for the same file so a late completion cannot
     // resurrect the D3D child after the user has already left realtime mode.
@@ -1884,6 +1952,7 @@ void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
         pendingMaterial_.reset();
+        pendingShading_.reset();
     }
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     stagedAdvanced_.reset();

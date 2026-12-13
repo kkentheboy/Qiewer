@@ -128,7 +128,6 @@ Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/ufbx.c" 'thir
 Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/LICENSE" 'licenses/ufbx-LICENSE.txt'
 Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/cgltf.h" 'third_party/cgltf/cgltf.h'
 Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/LICENSE" 'licenses/cgltf-LICENSE.txt'
-
 $OpenExrSource = Join-Path $SourceRoot "openexr-$OpenExrVersion"
 $ImathSource = Join-Path $SourceRoot "Imath-$ImathVersion"
 $DeflateSource = Join-Path $SourceRoot "libdeflate-$DeflateVersion"

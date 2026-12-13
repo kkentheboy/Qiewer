@@ -615,6 +615,25 @@
         check(HandleModelMaterialCommand(kModelMaterialMenuFirst + 3u) &&
             advancedPreviewHost_.ModelMaterialPreview() == materialBeforeNon3dCommand,
             L"model-material command is consumed without changing host material outside 3D");
+        const auto modelShadingMenu = BuildModelShadingMenuItems();
+        check(modelShadingMenu.size() == 5u &&
+            modelShadingMenu[0].id == kContextModelShadingAngle &&
+            !modelShadingMenu[0].enabled &&
+            modelShadingMenu[0].text.find(L"平滑着色") != std::wstring::npos &&
+            modelShadingMenu[0].text.find(L"30°") != std::wstring::npos &&
+            modelShadingMenu[1].id == kContextModelShadingFlat &&
+            !modelShadingMenu[1].enabled &&
+            modelShadingMenu[1].text.find(L"平直着色") != std::wstring::npos &&
+            modelShadingMenu[2].id == kContextModelShadingOriginal &&
+            modelShadingMenu[2].enabled &&
+            modelShadingMenu[2].text.find(L"✓") == 0u &&
+            modelShadingMenu[2].text.find(L"原始着色") != std::wstring::npos &&
+            modelShadingMenu[3].separator &&
+            modelShadingMenu[4].id == kContextModelShadingAngleCustom &&
+            !modelShadingMenu[4].enabled &&
+            advancedPreviewHost_.ModelShadingMode() == qiewer::preview::ModelShadingMode::Original &&
+            advancedPreviewHost_.ModelShadingAngleDeg() == qiewer::preview::kDefaultModelShadingAngleDeg,
+            L"model-shading menu lists Angle(30)/Flat/Original/custom, defaults Angle to 30 deg, and disables recompute outside realtime 3D");
         for (int context = 0; context < 2; ++context) {
             for (int focusKind = 0; focusKind < 3; ++focusKind) {
                 normal(); if (context) compare();

@@ -1,5 +1,6 @@
 #pragma once
 #include <qiewer_preview/preview_api.h>
+#include <qiewer_preview/model_shading_normals.h>
 #include <DirectXMath.h>
 #include <cstdint>
 #include <memory>
@@ -125,9 +126,27 @@ struct ModelData {
     std::wstring materialSetName;
     bool materialPreview = false;
     ModelFaceCounts sourceFaces{};
+    // Optional, immutable source polygon/corner mapping. A null value means
+    // collection was not requested or exceeded its own bounded budget.
+    std::shared_ptr<const shading::SourceTopology> shadingTopology;
 
     bool empty() const { return vertices.empty() || indices.empty(); }
 };
+
+// Geometry-only variant. Material textures, submesh ranges, face counts,
+// bounds and file identity remain owned by the original ModelData.
+struct ModelShadingGeometry {
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> wireframeEdgeIndices;
+};
+
+// The cache must have been built from this immutable model's topology. The
+// caller supplies the remaining transient budget after resident CPU/GPU data,
+// excluding output (its retained capacity is charged here).
+shading::Status BuildModelShadingGeometry(const ModelData& original, const shading::Cache& cache,
+    shading::Mode mode, unsigned angleDeg, size_t byteBudget, ModelShadingGeometry& output,
+    const shading::Cancel& cancelled = {});
 
 struct ModelMaterialAvailability final {
     bool hasOriginalMaterial = false;

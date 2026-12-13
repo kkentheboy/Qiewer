@@ -32,6 +32,13 @@ public:
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> height;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> opacity;
     };
+    struct PreparedShadingGeometry {
+        Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
+        uint32_t wireEdgeIndexCount = 0u;
+        bool empty() const { return !vb || !ib; }
+    };
     struct PreparedModel {
         Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
@@ -76,6 +83,9 @@ public:
     // Device-only preparation. ID3D11Device is free-threaded; these methods do
     // not touch the immediate context and are intended for Qiewer's worker thread.
     bool PrepareModel(const ModelData& model, PreparedModel& out, std::wstring& error) const;
+    bool PrepareShadingGeometry(const ModelShadingGeometry& geometry,
+                                PreparedShadingGeometry& out,
+                                std::wstring& error) const;
     bool PrepareHdr(const HdrImageData& image, bool buildMips, PreparedImage& out, std::wstring& error) const;
     bool PrepareLdrImage(const TextureImagePtr& image, PreparedImage& out, std::wstring& error) const;
 
@@ -228,6 +238,10 @@ public:
     // UI-thread commit/presentation.
     void CommitModel(PreparedModel&& model);
     void CommitModelPreservingViewAndEnvironment(PreparedModel&& model);
+    void CommitShadingGeometry(PreparedShadingGeometry&& geometry,
+                               ModelShadingMode mode,
+                               std::uint16_t angleDeg) noexcept;
+    bool RestoreOriginalShadingGeometry() noexcept;
     void CommitImage(PreparedImage&& image);
     void CommitEnvironment(PreparedImage&& image);
     void ApplyPbrPreviewState(const pbr::PreviewState& state) noexcept;
@@ -267,7 +281,8 @@ public:
 
     void SetWireframe(bool enabled) noexcept { wireframe_ = enabled; }
     bool Wireframe() const noexcept { return wireframe_; }
-    void ToggleSmoothShading() noexcept { smoothShading_ = !smoothShading_; }
+    ModelShadingMode ShadingMode() const noexcept { return modelShadingMode_; }
+    std::uint16_t ShadingAngleDeg() const noexcept { return modelShadingAngleDeg_; }
     void SetEnvironmentEnabled(bool enabled) noexcept { environmentEnabled_ = enabled; }
     bool EnvironmentEnabled() const noexcept { return environmentEnabled_; }
     bool SetModelMaterialPreview(ModelMaterialPreset preset) noexcept;
@@ -303,12 +318,21 @@ private:
                                Microsoft::WRL::ComPtr<ID3D11Buffer>& vb,
                                Microsoft::WRL::ComPtr<ID3D11Buffer>& ib,
                                std::wstring& error) const;
+    bool CreateImmutableMeshBuffers(const std::vector<Vertex>& vertices,
+                                    const std::vector<uint32_t>& indices,
+                                    const std::vector<uint32_t>* wireEdges,
+                                    Microsoft::WRL::ComPtr<ID3D11Buffer>& vb,
+                                    Microsoft::WRL::ComPtr<ID3D11Buffer>& ib,
+                                    Microsoft::WRL::ComPtr<ID3D11Buffer>& wireEdgeIb,
+                                    uint32_t& wireEdgeIndexCount,
+                                    std::wstring& error) const;
     ID3D11SamplerState* MaterialSampler(const TextureSamplingData& s) const;
     float ModelVerticalFov() const noexcept;
     void ComputeCamera(DirectX::XMMATRIX& view, DirectX::XMMATRIX& proj, DirectX::XMVECTOR& eye) const;
     void RenderEnvironmentBackground();
     void RenderNeutralBackground();
     void RenderPbrBackground();
+    void UnbindModelInputAssembler() noexcept;
     void ReleaseModelContent();
     void ReleaseImageContent();
     float ImageActualZoom() const noexcept;
@@ -382,6 +406,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> ib_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb_;
     uint32_t wireEdgeIndexCount_ = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> originalVb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> originalIb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> originalWireEdgeIb_;
+    uint32_t originalWireEdgeIndexCount_ = 0u;
     std::vector<SubmeshData> submeshes_;
     std::vector<PreparedMaterial> materials_;
     DirectX::XMFLOAT3 boundsMin_{}, boundsMax_{};
@@ -399,8 +427,8 @@ private:
     bool imageSuggested360_ = false;
     bool imageHdr_ = true;
 
-    float yaw_ = 0.65f;
-    float pitch_ = 0.35f;
+    float yaw_ = 0.0f;
+    float pitch_ = 0.0f;
     float roll_ = 0.0f;
     static constexpr float kModelSensorHeightMm = 24.0f;
     float modelFocalLengthMm_ = kDefaultModelFocalLengthMm;
@@ -419,7 +447,8 @@ private:
     RECT image2DPresentationRect_{};
     float imagePanY_ = 0.0f;
     bool wireframe_ = false;
-    bool smoothShading_ = true;
+    ModelShadingMode modelShadingMode_ = ModelShadingMode::Original;
+    std::uint16_t modelShadingAngleDeg_ = kDefaultModelShadingAngleDeg;
     ModelFaceCounts sourceModelFaces_{};
     bool environmentEnabled_ = true;
     bool materialPreview_ = false;

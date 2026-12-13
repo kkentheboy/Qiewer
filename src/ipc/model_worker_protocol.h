@@ -24,6 +24,7 @@ enum class MessageType : std::uint16_t {
     ReleaseBrowse2DResource = 0x0108,
     // 0x0109-0x010b were retired with the model-optimization module and stay unused.
     SetModelMaterialPreset = 0x010c,
+    SetModelShading = 0x010d,
     Result = 0x0180,
     SurfaceReady = 0x0181,
     Error = 0x0182,
@@ -41,7 +42,7 @@ enum class ControlCommand : std::uint16_t {
     Zoom = 8,
     Focus = 9,
     AdjustFocalLength = 10,
-    ToggleSmoothShading = 11,
+    // 11 (ToggleSmoothShading) was retired in favor of SetModelShading.
     Roll = 12,
     ResetRoll = 13,
 };
@@ -63,7 +64,7 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
-constexpr ProtocolVersion kModelProtocolVersion{1u, 7u};
+constexpr ProtocolVersion kModelProtocolVersion{1u, 8u};
 
 constexpr std::uint64_t kMaxBrowse2DPayloadBytes = 512ull * 1024ull * 1024ull;
 
@@ -148,6 +149,12 @@ struct ModelMaterialPresetPayload final {
     std::uint8_t reserved[3]{};
 };
 
+struct ModelShadingPayload final {
+    std::uint8_t mode = 0u; // ModelShadingMode, Original through Angle.
+    std::uint8_t reserved0 = 0u;
+    std::uint16_t angleDeg = 30u;
+};
+
 struct SurfaceReadyPayload final {
     SurfaceDescriptor surface{};
     ResourceLease lease{};
@@ -157,7 +164,10 @@ struct SurfaceReadyPayload final {
     std::uint64_t sourceBytes = 0u;
     std::uint8_t hasOriginalMaterial = 0u;
     std::uint8_t materialPreset = 0u;
-    std::uint8_t reserved[6]{};
+    std::uint8_t shadingMode = 0u;
+    std::uint8_t shadingAvailable = 0u;
+    std::uint16_t shadingAngleDeg = 30u;
+    std::uint8_t reserved[2]{};
 };
 
 static_assert(std::is_standard_layout_v<LoadModelPayload> && std::is_trivially_copyable_v<LoadModelPayload>);
@@ -171,6 +181,8 @@ static_assert(sizeof(EnvironmentPayload) == 8u, "EnvironmentPayload wire size ch
 static_assert(sizeof(ControlPayload) == 12u, "ControlPayload wire size changed");
 static_assert(sizeof(ResizePayload) == 8u, "ResizePayload wire size changed");
 static_assert(sizeof(ResultPayload) == 8u, "ResultPayload wire size changed");
+static_assert(std::is_standard_layout_v<ModelShadingPayload> && std::is_trivially_copyable_v<ModelShadingPayload>);
+static_assert(sizeof(ModelShadingPayload) == 4u, "ModelShadingPayload wire size changed");
 static_assert(sizeof(SurfaceReadyPayload) == sizeof(SurfaceDescriptor) + sizeof(ResourceLease) + 40u);
 
 constexpr fasticc::ipc::MessageType WireType(MessageType type) noexcept {
@@ -193,6 +205,7 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::DecodeBrowse2D:
     case MessageType::ReleaseBrowse2DResource:
     case MessageType::SetModelMaterialPreset:
+    case MessageType::SetModelShading:
     case MessageType::Result:
     case MessageType::SurfaceReady:
     case MessageType::Error:
@@ -264,13 +277,24 @@ inline ErrorCode ValidateControlPayload(const ControlPayload& payload, std::uint
     case ControlCommand::Zoom:
     case ControlCommand::Focus:
     case ControlCommand::AdjustFocalLength:
-    case ControlCommand::ToggleSmoothShading:
     case ControlCommand::Roll:
     case ControlCommand::ResetRoll:
         return ErrorCode::None;
     default:
         return ErrorCode::InvalidMessageType;
     }
+}
+
+inline ErrorCode ValidateModelShadingPayload(
+    const ModelShadingPayload& payload,
+    std::uint32_t payloadBytes) noexcept {
+    if (payloadBytes != sizeof(ModelShadingPayload) ||
+        payload.mode > 3u ||
+        payload.reserved0 != 0u ||
+        payload.angleDeg > 180u) {
+        return ErrorCode::InvalidCount;
+    }
+    return ErrorCode::None;
 }
 
 inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std::uint32_t payloadBytes) noexcept {
@@ -287,9 +311,11 @@ inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std:
     if (payload.hasOriginalMaterial > 1u ||
         payload.materialPreset > 6u ||
         (payload.materialPreset == 2u && payload.hasOriginalMaterial == 0u) ||
-        payload.reserved[0] != 0u || payload.reserved[1] != 0u ||
-        payload.reserved[2] != 0u || payload.reserved[3] != 0u ||
-        payload.reserved[4] != 0u || payload.reserved[5] != 0u) {
+        payload.shadingMode > 3u ||
+        payload.shadingAvailable > 1u ||
+        payload.shadingAngleDeg > 180u ||
+        (payload.shadingMode != 0u && payload.shadingAvailable == 0u) ||
+        payload.reserved[0] != 0u || payload.reserved[1] != 0u) {
         return ErrorCode::InvalidHeader;
     }
     return ErrorCode::None;

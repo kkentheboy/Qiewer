@@ -13,6 +13,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -40,6 +41,8 @@ using fasticc::ipc::model3d::SurfaceReply;
 
 static_assert(sizeof(fasticc::ipc::model3d::ModelMaterialPresetPayload) == 4u,
               "Model material preset wire payload size changed");
+static_assert(sizeof(fasticc::ipc::model3d::ModelShadingPayload) == 4u,
+              "Model shading wire payload size changed");
 
 namespace {
 
@@ -778,6 +781,141 @@ bool TestModelMaterialPresetWorker(ModelWorkerClient& client, const fs::path& te
     return true;
 }
 
+bool VerifyModelShadingModes(const fs::path& root, ModelWorkerClient& client,
+                             std::uint64_t& generation) {
+    using qiewer::preview::ModelMaterialPreset;
+    using qiewer::preview::ModelShadingMode;
+
+    // Build an angled faceted OBJ (one 20-degree gentle bend and one 90-degree
+    // hard corner) with intentionally tilted authored normals so Original,
+    // Flat, Smooth, and Angle(0/30/180) are all visually distinguishable.
+    const fs::path shadingObj = root / L"shading-modes-fixture.obj";
+    const double a20 = 20.0 * 3.14159265358979323846 / 180.0;
+    const double c20 = std::cos(a20);
+    const double s20 = std::sin(a20);
+    std::ostringstream obj;
+    obj << "o ShadingFixture\n"
+        << "v -1.2 -1 0\n"
+        << "v 0 -1 0\n"
+        << "v 0 1 0\n"
+        << "v -1.2 1 0\n"
+        << "v " << c20 << " -1 " << -s20 << "\n"
+        << "v " << c20 << " 1 " << -s20 << "\n"
+        << "v " << c20 << " -1 " << (-s20 - 1.0) << "\n"
+        << "v " << c20 << " 1 " << (-s20 - 1.0) << "\n"
+        << "vn 0 0.70710678 0.70710678\n"
+        << "vn 0.6 0 0.8\n"
+        << "f 1//1 2//2 3//2 4//1\n"
+        << "f 2//2 5//1 6//1 3//2\n"
+        << "f 5//1 7//2 8//2 6//1\n";
+    if (!Check(WriteText(shadingObj, obj.str()),
+               "could not write shading modes OBJ fixture")) return false;
+
+    const std::uint64_t shadingGeneration = generation++;
+    SurfaceReply frame;
+    std::wstring error;
+    if (!Check(client.LoadModel(shadingObj.wstring(), shadingGeneration, 320u, 240u, false, &frame, error) &&
+               frame.shadingMode == static_cast<std::uint8_t>(ModelShadingMode::Angle) &&
+               frame.shadingAvailable == 1u &&
+               frame.shadingAngleDeg == qiewer::preview::kDefaultModelShadingAngleDeg &&
+               frame.quadCount == 3u && frame.triangleCount == 0u && frame.ngonCount == 0u,
+               "shading fixture must load in Angle(30) mode by default with shading topology available")) {
+        PrintError(error);
+        return false;
+    }
+    if (!Check(OpenAndConsumeSharedSurface(frame),
+               "initial shading fixture surface was not consumable")) return false;
+
+    // Apply Gold material preset before cycling shading modes to verify shading
+    // changes preserve material preset and source face statistics.
+    SurfaceReply goldAck;
+    std::vector<std::uint8_t> initialAngle30Pixels, originalPixels, flatPixels, smoothPixels, angle30Pixels, angle0Pixels, angle180Pixels, restoredOriginalPixels;
+    if (!Check(client.SetModelMaterialPreset(
+                   shadingGeneration, static_cast<std::uint8_t>(ModelMaterialPreset::Gold), goldAck, error) &&
+               OpenAndConsumeSharedSurface(goldAck, false, nullptr, &initialAngle30Pixels),
+               "failed to set Gold material before shading checks")) {
+        PrintError(error);
+        return false;
+    }
+
+    auto setAndRead = [&](ModelShadingMode mode, std::uint16_t angleDeg,
+                          std::vector<std::uint8_t>& outPixels, const char* label) -> bool {
+        SurfaceReply ack;
+        error.clear();
+        if (!Check(client.SetModelShading(
+                       shadingGeneration, static_cast<std::uint8_t>(mode), angleDeg, ack, error),
+                   label)) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(ack.shadingMode == static_cast<std::uint8_t>(mode) &&
+                   ack.shadingAvailable == 1u &&
+                   ack.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Gold) &&
+                   ack.quadCount == 3u && ack.triangleCount == 0u && ack.ngonCount == 0u &&
+                   (mode != ModelShadingMode::Angle || ack.shadingAngleDeg == angleDeg),
+                   "shading ack must preserve Gold material, source face counts, and report active mode/angle")) {
+            return false;
+        }
+        return Check(OpenAndConsumeSharedSurface(ack, false, nullptr, &outPixels),
+                     "shading mode did not publish a consumable shared frame");
+    };
+
+    if (!setAndRead(ModelShadingMode::Original, 30u, originalPixels, "Original shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Flat, 30u, flatPixels, "Flat shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Smooth, 30u, smoothPixels, "Smooth shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Angle, 30u, angle30Pixels, "Angle 30 shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Angle, 0u, angle0Pixels, "Angle 0 shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Angle, 180u, angle180Pixels, "Angle 180 shading failed")) return false;
+    if (!setAndRead(ModelShadingMode::Original, 30u, restoredOriginalPixels, "Original restore failed")) return false;
+
+    if (!Check(initialAngle30Pixels == angle30Pixels &&
+               MeanAbsolutePixelError(originalPixels, flatPixels) > 0.5 &&
+               MeanAbsolutePixelError(flatPixels, smoothPixels) > 0.5 &&
+               MeanAbsolutePixelError(angle30Pixels, flatPixels) > 0.2 &&
+               MeanAbsolutePixelError(angle30Pixels, smoothPixels) > 0.2,
+               "Initial Angle(30) must match explicit Angle(30), and Original/Flat/Smooth/Angle(30) must be distinct")) return false;
+    if (!Check(MeanAbsolutePixelError(angle0Pixels, flatPixels) <= 0.1 &&
+               MeanAbsolutePixelError(angle180Pixels, smoothPixels) <= 0.1 &&
+               originalPixels == restoredOriginalPixels,
+               "Angle(0) must match Flat, Angle(180) must match Smooth, and Original must restore exact pixels")) return false;
+
+    // Verify wireframe state survives shading recomputation and Original restore.
+    std::vector<std::uint8_t> wireOriginalPixels, wireFlatPixels, wireRestoredPixels;
+    if (!Check(client.TryControl(fasticc::ipc::model3d::ControlCommand::ToggleWireframe, shadingGeneration) &&
+               OpenAndConsumeSharedSurface(goldAck, false, nullptr, &wireOriginalPixels) &&
+               MeanAbsolutePixelError(originalPixels, wireOriginalPixels) > 0.1,
+               "enabling wireframe before shading switch did not change rendered pixels")) return false;
+    if (!setAndRead(ModelShadingMode::Flat, 30u, wireFlatPixels, "Flat shading with wireframe failed")) return false;
+    if (!setAndRead(ModelShadingMode::Original, 30u, wireRestoredPixels, "Original restore with wireframe failed")) return false;
+    if (!Check(wireOriginalPixels == wireRestoredPixels &&
+               MeanAbsolutePixelError(flatPixels, wireFlatPixels) > 0.1,
+               "wireframe overlay was not preserved across shading mode changes")) return false;
+
+    // Invalid mode/angle and stale generation must be rejected cleanly without
+    // killing the worker or altering the active shading state.
+    SurfaceReply rejected;
+    error.clear();
+    if (!Check(!client.SetModelShading(shadingGeneration, 4u, 30u, rejected, error) &&
+               !client.SetModelShading(shadingGeneration, 3u, 181u, rejected, error) &&
+               client.WorkerAlive(),
+               "out-of-range shading mode or angle must be rejected before transport")) return false;
+    if (!Check(!client.SetModelShading(shadingGeneration - 1u,
+                                       static_cast<std::uint8_t>(ModelShadingMode::Flat), 30u, rejected, error) &&
+               client.WorkerAlive() && !error.empty(),
+               "stale shading request must be rejected without retiring the worker")) return false;
+
+    SurfaceReply resizedAfter;
+    if (!Check(client.ResizeModel(shadingGeneration, 320u, 240u, resizedAfter, error) &&
+               resizedAfter.shadingMode == static_cast<std::uint8_t>(ModelShadingMode::Original) &&
+               resizedAfter.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Gold) &&
+               OpenAndConsumeSharedSurface(resizedAfter),
+               "rejected shading requests altered active shading or material state")) {
+        PrintError(error);
+        return false;
+    }
+    return true;
+}
+
 bool GrayForegroundPercentiles(const std::vector<std::uint8_t>& redPixels,
                                std::uint8_t& p10, std::uint8_t& p90) {
     std::vector<std::uint8_t> foreground;
@@ -840,8 +978,8 @@ bool WriteGrayLightingFixture(const fs::path& path) {
     // A camera-relative triptych with known face normals: one camera-facing
     // panel and two grazing panels on opposite sides. STL preserves these
     // normals and coordinates without importing material or texture state.
-    constexpr float yaw = 0.65f;
-    constexpr float pitch = 0.35f;
+    constexpr float yaw = 0.0f;
+    constexpr float pitch = 0.0f;
     const float cp = std::cos(pitch), sp = std::sin(pitch);
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const LightingTestVec3 cameraDirection{cp * sy, sp, cp * cy};
@@ -895,8 +1033,8 @@ bool WriteOppositeWindingLightingFixture(const fs::path& path) {
     // visible-side normal. The right panel reverses both its winding and its
     // authored facet normal, so it is rasterized as a backface of a two-sided
     // gray surface and should receive the same lighting after normal flipping.
-    constexpr float yaw = 0.65f;
-    constexpr float pitch = 0.35f;
+    constexpr float yaw = 0.0f;
+    constexpr float pitch = 0.0f;
     const float cp = std::cos(pitch), sp = std::sin(pitch);
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const LightingTestVec3 cameraDirection{cp * sy, sp, cp * cy};
@@ -1264,6 +1402,7 @@ int wmain(int argc, wchar_t** argv) {
 
     std::cerr << "PHASE material preset worker\n";
     if (!TestModelMaterialPresetWorker(client, realMaterialObj, models.front(), generation)) return 1;
+    if (!VerifyModelShadingModes(temp.root, client, generation)) return 1;
 
     // OBJ / FBX / glTF / GLB all traverse the actual worker PreviewCore loader.
     for (const auto& model : models) {
@@ -1319,23 +1458,26 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(OpenAndConsumeSharedSurface(frame, true, &initialModel),
                "worker neutral gradient was not dithered on its shared output")) return 1;
     using fasticc::ipc::model3d::ControlCommand;
-    RECT panned{}, compensated{}, dollied{}, reset{};
+    RECT panned{}, tiltedInitial{}, compensated{}, dollied{}, reset{};
     if (!Check(client.TryControl(ControlCommand::Pan, loadedGeneration, 20.0f, 10.0f) &&
                OpenAndConsumeSharedSurface(frame, false, &panned) &&
                panned.left >= initialModel.left + 19 && panned.top >= initialModel.top + 9,
                "middle-pan command did not translate the rendered model down and right")) return 1;
     if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
                OpenAndConsumeSharedSurface(frame) &&
+               client.TryControl(ControlCommand::Orbit, loadedGeneration, 90.0f, 45.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &tiltedInitial) &&
                client.TryControl(ControlCommand::AdjustFocalLength, loadedGeneration, 240.0f) &&
                OpenAndConsumeSharedSurface(frame, false, &compensated),
                "focal adjustment did not publish a frame")) return 1;
-    // The fixture is tilted relative to the camera. A compensated lens
-    // changes its perspective but retains near-original framing.
+    // After orbiting so the planar fixture spans depth relative to the camera,
+    // a compensated lens changes its perspective while retaining near-original framing.
     const LONG initialWidth = initialModel.right - initialModel.left;
-    const LONG initialHeight = initialModel.bottom - initialModel.top;
-    if (!Check(!EqualRect(&initialModel, &compensated) &&
-               std::abs((compensated.right - compensated.left) - initialWidth) <= initialWidth / 12 &&
-               std::abs((compensated.bottom - compensated.top) - initialHeight) <= initialHeight / 12,
+    const LONG tiltedWidth = tiltedInitial.right - tiltedInitial.left;
+    const LONG tiltedHeight = tiltedInitial.bottom - tiltedInitial.top;
+    if (!Check(!EqualRect(&tiltedInitial, &compensated) &&
+               std::abs((compensated.right - compensated.left) - tiltedWidth) <= tiltedWidth / 12 &&
+               std::abs((compensated.bottom - compensated.top) - tiltedHeight) <= tiltedHeight / 12,
                "focal adjustment should change perspective while retaining framing")) return 1;
     if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
                OpenAndConsumeSharedSurface(frame) &&
@@ -1347,7 +1489,7 @@ int wmain(int argc, wchar_t** argv) {
                OpenAndConsumeSharedSurface(frame, false, &reset) &&
                EqualRect(&reset, &initialModel),
                "model reset did not restore the original lens and framing")) return 1;
-    RECT rolledSmall{}, rolledMore{}, pannedBeforeRoll{}, pannedRolled{}, afterResetRoll{}, rolledReset{};
+    RECT rolledSmall{}, rolledMore{}, unpannedRolled{}, pannedBeforeRoll{}, pannedRolled{}, afterResetRoll{}, rolledReset{};
     if (!Check(client.TryControl(ControlCommand::Roll, loadedGeneration, 25.0f, 0.0f) &&
                OpenAndConsumeSharedSurface(frame, false, &rolledSmall) &&
                client.TryControl(ControlCommand::Roll, loadedGeneration, 90.0f, 0.0f) &&
@@ -1357,18 +1499,27 @@ int wmain(int argc, wchar_t** argv) {
                "camera roll should rotate the viewport incrementally rather than snapping")) return 1;
     if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
                OpenAndConsumeSharedSurface(frame) &&
+               client.TryControl(ControlCommand::Roll, loadedGeneration, 196.0f, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &unpannedRolled),
+               "unpanned camera roll did not publish a frame")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame) &&
                client.TryControl(ControlCommand::Pan, loadedGeneration, 35.0f, 20.0f) &&
                OpenAndConsumeSharedSurface(frame, false, &pannedBeforeRoll) &&
                client.TryControl(ControlCommand::Roll, loadedGeneration, 196.0f, 0.0f) &&
                OpenAndConsumeSharedSurface(frame, false, &pannedRolled),
                "panned camera roll did not publish a frame")) return 1;
-    const LONG pannedCenterX = (pannedBeforeRoll.left + pannedBeforeRoll.right) / 2;
-    const LONG pannedCenterY = (pannedBeforeRoll.top + pannedBeforeRoll.bottom) / 2;
-    const LONG rolledCenterX = (pannedRolled.left + pannedRolled.right) / 2;
-    const LONG rolledCenterY = (pannedRolled.top + pannedRolled.bottom) / 2;
+    const LONG panDx = ((pannedBeforeRoll.left + pannedBeforeRoll.right) / 2) -
+                       ((initialModel.left + initialModel.right) / 2);
+    const LONG panDy = ((pannedBeforeRoll.top + pannedBeforeRoll.bottom) / 2) -
+                       ((initialModel.top + initialModel.bottom) / 2);
+    const LONG rolledDx = ((pannedRolled.left + pannedRolled.right) / 2) -
+                          ((unpannedRolled.left + unpannedRolled.right) / 2);
+    const LONG rolledDy = ((pannedRolled.top + pannedRolled.bottom) / 2) -
+                          ((unpannedRolled.top + unpannedRolled.bottom) / 2);
     if (!Check(!EqualRect(&pannedBeforeRoll, &pannedRolled) &&
-               std::abs(rolledCenterX - pannedCenterX) <= 12 &&
-               std::abs(rolledCenterY - pannedCenterY) <= 12,
+               std::abs(rolledDx - panDx) <= 4 &&
+               std::abs(rolledDy - panDy) <= 4,
                "camera roll should pivot around the model geometric center instead of viewport center")) return 1;
     if (!Check(client.TryControl(ControlCommand::ResetRoll, loadedGeneration) &&
                OpenAndConsumeSharedSurface(frame, false, &afterResetRoll) &&
@@ -1444,14 +1595,21 @@ int wmain(int argc, wchar_t** argv) {
         PrintError(error);
         return 1;
     }
-    std::vector<std::uint8_t> smooth, flat, restored;
-    if (!Check(OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &smooth) &&
-               client.TryControl(ControlCommand::ToggleSmoothShading, mixedGeneration) &&
-               OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &flat) &&
-               client.TryControl(ControlCommand::ToggleSmoothShading, mixedGeneration) &&
-               OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &restored) &&
-               smooth != flat && smooth == restored,
-               "shading control must change the rendered surface and restore it on the second toggle")) return 1;
+    std::vector<std::uint8_t> initialShading, originalShading, flatShading, restoredShading;
+    SurfaceReply mixedInitialOriginal, mixedFlat, mixedOriginal;
+    if (!Check(mixedFrame.shadingMode == static_cast<std::uint8_t>(qiewer::preview::ModelShadingMode::Angle) &&
+               OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &initialShading) &&
+               client.SetModelShading(mixedGeneration, static_cast<std::uint8_t>(qiewer::preview::ModelShadingMode::Original), 30u, mixedInitialOriginal, error) &&
+               OpenAndConsumeSharedSurface(mixedInitialOriginal, false, nullptr, &originalShading) &&
+               client.SetModelShading(mixedGeneration, static_cast<std::uint8_t>(qiewer::preview::ModelShadingMode::Flat), 30u, mixedFlat, error) &&
+               OpenAndConsumeSharedSurface(mixedFlat, false, nullptr, &flatShading) &&
+               client.SetModelShading(mixedGeneration, static_cast<std::uint8_t>(qiewer::preview::ModelShadingMode::Original), 30u, mixedOriginal, error) &&
+               OpenAndConsumeSharedSurface(mixedOriginal, false, nullptr, &restoredShading) &&
+               initialShading == flatShading && originalShading != flatShading && originalShading == restoredShading,
+               "shading mode switch must change the rendered surface and restore exact Original pixels")) {
+        PrintError(error);
+        return 1;
+    }
 
     const fs::path fbxSample = temp.projectRoot / L"tools" / L"test_assets" / L"model_stream_fixture.fbx";
     SurfaceReply fbxFrame;
@@ -1525,9 +1683,15 @@ int wmain(int argc, wchar_t** argv) {
               << " back=" << static_cast<unsigned>(smoothBackMedian) << '\n';
     if (!Check(std::abs(static_cast<int>(smoothFrontMedian) - static_cast<int>(smoothBackMedian)) <= 4,
                "smooth double-sided shading did not flip backface normals before lighting")) return 1;
-    if (!Check(client.TryControl(ControlCommand::ToggleSmoothShading, oppositeWindingGeneration) &&
-               OpenAndConsumeSharedSurface(oppositeWindingFrame, false, nullptr, &flatBackfacePixels),
-               "flat-shading toggle did not publish the double-sided test frame")) return 1;
+    SurfaceReply oppositeFlat;
+    if (!Check(client.SetModelShading(oppositeWindingGeneration,
+                                      static_cast<std::uint8_t>(qiewer::preview::ModelShadingMode::Flat),
+                                      30u, oppositeFlat, error) &&
+               OpenAndConsumeSharedSurface(oppositeFlat, false, nullptr, &flatBackfacePixels),
+               "flat-shading switch did not publish the double-sided test frame")) {
+        PrintError(error);
+        return 1;
+    }
     std::uint8_t flatFrontMedian = 0u, flatBackMedian = 0u;
     if (!Check(PairedPanelMedians(flatBackfacePixels, kLightingSurfaceWidth, kLightingSurfaceHeight,
                                   flatFrontMedian, flatBackMedian),
@@ -1593,7 +1757,6 @@ int wmain(int argc, wchar_t** argv) {
                    std::abs(glbBounds.right - binBounds.right) <= 2,
                    "STL rendered silhouette bounds diverged from reference GLB")) return 1;
     }
-
     // Ordinary mesh loading keeps source face metadata and returns a consumable surface.
     {
         std::string gridObj = "o Grid\n";

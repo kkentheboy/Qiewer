@@ -41,6 +41,7 @@ find_package(OpenEXR CONFIG REQUIRED)
 
 add_library(QiewerPreviewCore STATIC
     preview/src/asset_loaders.cpp
+    preview/src/model_shading_normals.cpp
     preview/src/preview_probe.cpp
     preview/src/preview_renderer.cpp
     preview/src/preview_session.cpp
@@ -120,6 +121,7 @@ endif()
 add_executable(QiewerPreviewPbrTests tests/pbr_generator_tests.cpp)
 target_link_libraries(QiewerPreviewPbrTests PRIVATE QiewerPreviewCore)
 target_compile_definitions(QiewerPreviewPbrTests PRIVATE
+    QIEWER_SHADING_FBX_FIXTURE="${_QIEWER_REPO_ROOT}/tools/test_assets/model_stream_fixture.fbx"
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 if(MSVC)
@@ -127,6 +129,14 @@ if(MSVC)
     target_compile_options(QiewerPreviewPbrTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
+
+add_executable(QiewerModelShadingNormalsTests tests/model_shading_normals_tests.cpp)
+target_link_libraries(QiewerModelShadingNormalsTests PRIVATE QiewerPreviewCore)
+if(MSVC)
+    set_property(TARGET QiewerModelShadingNormalsTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelShadingNormalsTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8)
+endif()
+add_test(NAME QiewerModelShadingNormalsTests COMMAND QiewerModelShadingNormalsTests)
 
 add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
 target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")

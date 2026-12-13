@@ -1215,7 +1215,7 @@ Worker process/thread responsibilities are deliberately narrow:
 
 Workers do not own current file, page, zoom, selection, tool, mode, document dirty state or session generation.
 
-For 3D and 2D HDR/EXR/DDS browse isolation, `AdvancedPreviewHost` / `ViewerApp` remain path/generation/mode/presentation authorities (`QiewerModelWorker.exe` v1.7 is execution-only). The host checks the path and generation before accepting model surfaces. Navigation, leaving Advanced preview and shutdown retire pending work and cancel active model I/O. The worker releases scene resources on scene release, replacement or shutdown. Independent PBR texture exports retain host-owned staging, file identity checks and publication through `FileCommitTransaction`.
+For 3D and 2D HDR/EXR/DDS browse isolation, `AdvancedPreviewHost` / `ViewerApp` remain path/generation/mode/presentation authorities (`QiewerModelWorker.exe` v1.8 is execution-only). The host checks the path and generation before accepting model surfaces. Navigation, leaving Advanced preview and shutdown retire pending work and cancel active model I/O. The worker releases scene resources on scene release, replacement or shutdown. Independent PBR texture exports retain host-owned staging, file identity checks and publication through `FileCommitTransaction`.
 
 For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority (`QiewerPdfWorker.exe` v1.4 executes WinRT full-page and `SourceRect` region renders). `QiewerMediaWorker.exe` (RAW + PNG quantization) and `QiewerRestoreWorker.exe` (OpenCV restore) execute isolated compute over shared memory without owning Viewer/Edit generations, caches, or shutdown decisions.
 

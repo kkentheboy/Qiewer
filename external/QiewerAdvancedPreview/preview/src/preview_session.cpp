@@ -19,6 +19,33 @@ std::wstring Normalized(const std::wstring& path) {
 #endif
     return s;
 }
+
+std::shared_ptr<const ModelData> RetainShadingSourceModel(ModelData&& model) noexcept {
+    if (!model.shadingTopology) return {};
+    for (auto& mat : model.materials) {
+        mat.baseColorTexture.reset();
+        mat.normalTexture.reset();
+        mat.roughnessTexture.reset();
+        mat.metallicTexture.reset();
+        mat.aoTexture.reset();
+        mat.heightTexture.reset();
+        mat.opacityTexture.reset();
+    }
+    try {
+        return std::make_shared<ModelData>(std::move(model));
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
+std::wstring ShadingFailureMessage(shading::Status status) {
+    switch (status) {
+        case shading::Status::Cancelled: return L"着色计算已取消。";
+        case shading::Status::Budget: return L"模型着色重算超过安全内存预算。";
+        case shading::Status::Invalid: return L"当前模型拓扑不支持着色重算。";
+        default: return L"着色计算失败。";
+    }
+}
 } // namespace
 
 bool PreviewSession::SamePath(const std::wstring& a, const std::wstring& b) {
@@ -144,7 +171,7 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
     if (mode == AdvancedPreviewMode::Model3D) {
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         ModelData model;
-        if (!LoadModelAsset(path, model, error)) return false;
+        if (!LoadModelAsset(path, model, error, true)) return false;
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         out.kind = PreparedPreviewKind::AdvancedModel;
         out.formatLabel = model.formatLabel;
@@ -159,6 +186,7 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
         }
         if (!renderer_.PrepareModel(model, out.model, error)) return false;
         if (cancelled && cancelled()) { out.model = {}; error = L"模型加载已取消。"; return false; }
+        out.shadingSourceModel = RetainShadingSourceModel(std::move(model));
         return true;
     }
     if (mode == AdvancedPreviewMode::PbrMaterial) {
@@ -209,6 +237,7 @@ bool PreviewSession::RealizeDeferredModel(PreparedPreview& prepared, std::wstrin
     if (!renderer_.PrepareModel(*prepared.deferredModel, gpuModel, error)) return false;
     if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
     prepared.model = std::move(gpuModel);
+    prepared.shadingSourceModel = RetainShadingSourceModel(std::move(*prepared.deferredModel));
     prepared.deferredModel.reset();
     return true;
 }
@@ -261,18 +290,30 @@ bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGen
 
     switch (prepared.kind) {
         case PreparedPreviewKind::Browse2D:
+            activeShadingModel_.reset();
+            activeShadingCache_.reset();
             renderer_.CommitImage(std::move(prepared.image));
             activeMode_ = AdvancedPreviewMode::None;
             presentation_ = SessionPresentation::BrowsePreview2D;
             break;
         case PreparedPreviewKind::AdvancedModel:
             if (prepared.model.empty()) return false;
+            activeShadingModel_.reset();
+            activeShadingCache_.reset();
             renderer_.CommitModel(std::move(prepared.model));
+            activeShadingModel_ = std::move(prepared.shadingSourceModel);
             activeMode_ = AdvancedPreviewMode::Model3D;
             shape_ = PreviewShape::Sphere;
             presentation_ = SessionPresentation::Advanced;
+            if (HasShadingTopology()) {
+                std::wstring shadingError;
+                (void)SetModelShadingMode(
+                    ModelShadingMode::Angle, kDefaultModelShadingAngleDeg, shadingError);
+            }
             break;
         case PreparedPreviewKind::AdvancedPbr:
+            activeShadingModel_.reset();
+            activeShadingCache_.reset();
             if (activeMode_ == AdvancedPreviewMode::PbrMaterial && SamePath(committedPath_, currentPath))
                 renderer_.CommitModelPreservingViewAndEnvironment(std::move(prepared.model));
             else
@@ -287,6 +328,8 @@ bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGen
             break;
         case PreparedPreviewKind::AdvancedHdr360:
             if (prepared.image.empty()) return false;
+            activeShadingModel_.reset();
+            activeShadingCache_.reset();
             if (presentation_ == SessionPresentation::BrowsePreview2D && SamePath(committedPath_, currentPath))
                 hdrBrowseBeforeObservation_ = renderer_.CaptureFlatImage();
             renderer_.CommitImage(std::move(prepared.image));
@@ -318,18 +361,24 @@ void PreviewSession::LeaveAdvanced(bool clearContent) {
     hdrBrowseBeforeObservation_ = {};
     activeMode_ = AdvancedPreviewMode::None;
     if (clearContent) {
+        activeShadingModel_.reset();
+        activeShadingCache_.reset();
         renderer_.ClearContent();
         presentation_ = SessionPresentation::None;
         committedPath_.clear();
         resolvedPbr_.reset();
         pbrProjectName_.clear();
     } else if (presentation_ == SessionPresentation::Advanced) {
+        activeShadingModel_.reset();
+        activeShadingCache_.reset();
         presentation_ = SessionPresentation::None;
     }
 }
 
 void PreviewSession::ClearForNavigation() {
     hdrBrowseBeforeObservation_ = {};
+    activeShadingModel_.reset();
+    activeShadingCache_.reset();
     renderer_.ClearContent();
     activeMode_ = AdvancedPreviewMode::None;
     presentation_ = SessionPresentation::None;
@@ -384,6 +433,71 @@ void PreviewSession::OrbitLight(float dx, float dy) {
     }
 }
 
+bool PreviewSession::SetModelShadingMode(ModelShadingMode mode, std::uint16_t angleDeg,
+                                         std::wstring& error,
+                                         const shading::Cancel& cancelled) {
+    error.clear();
+    if (activeMode_ != AdvancedPreviewMode::Model3D ||
+        !IsValidModelShadingMode(mode) ||
+        !IsValidModelShadingAngle(angleDeg)) {
+        error = L"当前不支持切换模型着色模式。";
+        return false;
+    }
+    if (mode == renderer_.ShadingMode() &&
+        (mode != ModelShadingMode::Angle || angleDeg == renderer_.ShadingAngleDeg())) {
+        return true;
+    }
+    if (mode == ModelShadingMode::Original) {
+        if (!renderer_.RestoreOriginalShadingGeometry()) {
+            error = L"当前无法恢复原始着色。";
+            return false;
+        }
+        return true;
+    }
+    if (!activeShadingModel_ || !activeShadingModel_->shadingTopology) {
+        error = L"当前模型几何规模超出着色重算安全预算，仅支持原始着色。";
+        return false;
+    }
+    constexpr std::size_t kShadingTransientBudget = 256u * 1024u * 1024u;
+    if (!activeShadingCache_) {
+        shading::Cache cache;
+        const auto cacheStatus = shading::BuildCache(
+            *activeShadingModel_->shadingTopology,
+            activeShadingModel_->vertices.size(),
+            [&](std::uint32_t i) {
+                const auto& p = activeShadingModel_->vertices[i].position;
+                return shading::Position{p.x, p.y, p.z};
+            },
+            kShadingTransientBudget,
+            cache,
+            cancelled);
+        if (cacheStatus != shading::Status::Ok) {
+            error = ShadingFailureMessage(cacheStatus);
+            return false;
+        }
+        activeShadingCache_ = std::move(cache);
+    }
+    ModelShadingGeometry geom;
+    const auto geomStatus = BuildModelShadingGeometry(
+        *activeShadingModel_,
+        *activeShadingCache_,
+        static_cast<shading::Mode>(mode),
+        angleDeg,
+        kShadingTransientBudget,
+        geom,
+        cancelled);
+    if (geomStatus != shading::Status::Ok) {
+        error = ShadingFailureMessage(geomStatus);
+        return false;
+    }
+    D3D11PreviewRenderer::PreparedShadingGeometry preparedGeom;
+    if (!renderer_.PrepareShadingGeometry(geom, preparedGeom, error)) {
+        return false;
+    }
+    renderer_.CommitShadingGeometry(std::move(preparedGeom), mode, angleDeg);
+    return true;
+}
+
 PreviewCommandEffect PreviewSession::Execute(PreviewCommand command) {
     PreviewCommandEffect out{};
     switch (command) {
@@ -399,12 +513,6 @@ PreviewCommandEffect PreviewSession::Execute(PreviewCommand command) {
             renderer_.SetEnvironmentEnabled(!renderer_.EnvironmentEnabled()); out.redraw = true; break;
         case PreviewCommand::ToggleWireframe:
             renderer_.SetWireframe(!renderer_.Wireframe()); out.redraw = true; break;
-        case PreviewCommand::ToggleSmoothShading:
-            if (activeMode_ == AdvancedPreviewMode::Model3D) {
-                renderer_.ToggleSmoothShading();
-                out.redraw = true;
-            }
-            break;
         case PreviewCommand::ToggleHdr360: renderer_.ToggleHdr360(); out.redraw = true; break;
         case PreviewCommand::ShapeSphere:
         case PreviewCommand::ShapePlane:

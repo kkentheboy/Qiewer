@@ -45,7 +45,9 @@ public:
         qiewer::preview::ModelFaceCounts sourceFaces{};
         std::uint64_t sourceBytes = 0u;
         float focalLengthMm = qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
-        bool smoothShading = true;
+        qiewer::preview::ModelShadingMode shadingMode = qiewer::preview::ModelShadingMode::Original;
+        std::uint16_t shadingAngleDeg = qiewer::preview::kDefaultModelShadingAngleDeg;
+        bool shadingAvailable = false;
         bool hasOriginalMaterial = false;
         qiewer::preview::ModelMaterialPreset materialPreset = qiewer::preview::ModelMaterialPreset::Gray;
     };
@@ -80,6 +82,37 @@ public:
         if (pendingResourceId_ == reply.lease.resourceId) {
             pendingModelInfo_.hasOriginalMaterial = currentModelInfo_.hasOriginalMaterial;
             pendingModelInfo_.materialPreset = currentModelInfo_.materialPreset;
+        }
+        NoteExternalFrameRequested(true);
+        return true;
+    }
+
+    bool SetModelShading(qiewer::preview::ModelShadingMode mode, std::uint16_t angleDeg,
+        std::uint64_t generation, std::wstring& error, const std::function<bool()>& cancelled) {
+        if (!externalActive_.load(std::memory_order_acquire) ||
+            currentGeneration_.load(std::memory_order_acquire) != generation ||
+            !qiewer::preview::IsValidModelShadingMode(mode) ||
+            !qiewer::preview::IsValidModelShadingAngle(angleDeg) ||
+            (cancelled && cancelled())) return false;
+        SurfaceReply reply;
+        if (!client_.SetModelShading(
+                generation, static_cast<std::uint8_t>(mode), angleDeg, reply, error, cancelled)) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(externalMutex_);
+        if (!externalActive_.load(std::memory_order_acquire) ||
+            currentGeneration_.load(std::memory_order_acquire) != generation || (cancelled && cancelled())) {
+            lock.unlock();
+            client_.ResetForNavigation();
+            return false;
+        }
+        currentModelInfo_.shadingMode = static_cast<qiewer::preview::ModelShadingMode>(reply.shadingMode);
+        currentModelInfo_.shadingAngleDeg = reply.shadingAngleDeg;
+        currentModelInfo_.shadingAvailable = reply.shadingAvailable != 0u;
+        if (pendingResourceId_ == reply.lease.resourceId) {
+            pendingModelInfo_.shadingMode = currentModelInfo_.shadingMode;
+            pendingModelInfo_.shadingAngleDeg = currentModelInfo_.shadingAngleDeg;
+            pendingModelInfo_.shadingAvailable = currentModelInfo_.shadingAvailable;
         }
         NoteExternalFrameRequested(true);
         return true;
@@ -580,16 +613,6 @@ public:
             if (client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration())) NoteExternalFrameRequested(false);
             effect.redraw = true;
             return effect;
-        case qiewer::preview::PreviewCommand::ToggleSmoothShading:
-            PollModelOrbitFrame();
-            if (ModelOrbitFramePending()) return effect;
-            effect.redraw = client_.TryControl(ControlCommand::ToggleSmoothShading, CurrentGeneration());
-            if (effect.redraw) {
-                std::lock_guard<std::mutex> lock(externalMutex_);
-                currentModelInfo_.smoothShading = !currentModelInfo_.smoothShading;
-                NoteExternalFrameRequested(true);
-            }
-            return effect;
         default:
             return legacy_.Execute(command);
         }
@@ -837,7 +860,9 @@ private:
         info.focalLengthMm = currentModelInfo_.focalLengthMm > 0.0f
             ? currentModelInfo_.focalLengthMm
             : qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
-        info.smoothShading = currentModelInfo_.smoothShading;
+        info.shadingMode = static_cast<qiewer::preview::ModelShadingMode>(reply.shadingMode);
+        info.shadingAngleDeg = reply.shadingAngleDeg;
+        info.shadingAvailable = reply.shadingAvailable != 0u;
         info.hasOriginalMaterial = reply.hasOriginalMaterial != 0u;
         info.materialPreset = static_cast<qiewer::preview::ModelMaterialPreset>(reply.materialPreset);
         pendingModelInfo_ = info;
