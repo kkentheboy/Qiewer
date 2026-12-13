@@ -1178,56 +1178,148 @@ void Write16(unsigned char* p, std::uint16_t value, bool little) noexcept {
     else { p[0] = static_cast<unsigned char>(value >> 8u); p[1] = static_cast<unsigned char>(value & 0xffu); }
 }
 
-void NormalizeExifOrientation(std::vector<unsigned char>& payload) {
-    if (payload.size() < 14u || std::memcmp(payload.data(), "Exif\0\0", 6u) != 0) return;
-    unsigned char* tiff = payload.data() + 6u;
-    const std::size_t tiffSize = payload.size() - 6u;
-    if (tiffSize < 8u) return;
-    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
-    const bool big = tiff[0] == 'M' && tiff[1] == 'M';
-    if (!little && !big) return;
-    if (Read16(tiff + 2u, little) != 42u) return;
-    const std::uint32_t ifdOffset = Read32(tiff + 4u, little);
-    const std::size_t ifdOffsetSize = static_cast<std::size_t>(ifdOffset);
-    if (ifdOffsetSize > tiffSize) return;
-    const std::size_t ifdRemaining = tiffSize - ifdOffsetSize;
-    if (ifdRemaining < 2u) return;
-    unsigned char* ifd = tiff + ifdOffsetSize;
-    const std::uint16_t count = Read16(ifd, little);
-    const std::size_t entryBytes = static_cast<std::size_t>(count) * 12u;
-    if (entryBytes > ifdRemaining - 2u) return;
-    std::uint32_t exifIfdOffset = 0u;
-    for (std::uint16_t i = 0u; i < count; ++i) {
-        unsigned char* entry = ifd + 2u + static_cast<std::size_t>(i) * 12u;
-        const std::uint16_t tag = Read16(entry, little);
-        const std::uint16_t type = Read16(entry + 2u, little);
-        const std::uint32_t valueCount = Read32(entry + 4u, little);
-        if (tag == 0x0112u && type == 3u && valueCount >= 1u) {
-            Write16(entry + 8u, 1u, little);
-        } else if (tag == 0x8769u && type == 4u && valueCount == 1u) {
-            exifIfdOffset = Read32(entry + 8u, little);
-        }
-    }
-    if (exifIfdOffset == 0u) return;
-    const std::size_t exifOffsetSize = static_cast<std::size_t>(exifIfdOffset);
-    if (exifOffsetSize > tiffSize) return;
-    const std::size_t exifRemaining = tiffSize - exifOffsetSize;
-    if (exifRemaining < 2u) return;
-    unsigned char* exifIfd = tiff + exifOffsetSize;
-    const std::uint16_t exifCount = Read16(exifIfd, little);
-    const std::size_t exifEntryBytes = static_cast<std::size_t>(exifCount) * 12u;
-    if (exifEntryBytes > exifRemaining - 2u) return;
-    for (std::uint16_t i = 0u; i < exifCount; ++i) {
-        unsigned char* entry = exifIfd + 2u + static_cast<std::size_t>(i) * 12u;
-        if (Read16(entry, little) == 0xa001u && Read16(entry + 2u, little) == 3u &&
-            Read32(entry + 4u, little) >= 1u) {
-            Write16(entry + 8u, 1u, little);
-            return;
-        }
-    }
+void Write32(unsigned char* p, std::uint32_t value, bool little) noexcept {
+    for (unsigned int i = 0; i < 4u; ++i)
+        p[little ? i : 3u - i] = static_cast<unsigned char>(value >> (i * 8u));
 }
 
-std::vector<JpegMarkerCopy> CollectMetadataMarkers(const std::wstring& sourcePath) {
+struct JpegOutputDensity {
+    unsigned int x = 1u;
+    unsigned int y = 1u;
+    bool physical = false;
+};
+
+// Reuse the existing bounds-checked TIFF readers. Do not move any TIFF data:
+// MakerNote and shooting metadata may contain offsets relative to this header.
+struct ExifOutputView {
+    unsigned char* tiff = nullptr;
+    std::size_t size = 0;
+    bool little = false;
+    std::uint32_t ifd0 = 0;
+    unsigned char* nextIfd = nullptr;
+
+    explicit ExifOutputView(std::vector<unsigned char>& payload) {
+        if (payload.size() < 14u || std::memcmp(payload.data(), "Exif\0\0", 6u) != 0) return;
+        auto* data = payload.data() + 6u;
+        const auto length = payload.size() - 6u;
+        little = data[0] == 'I' && data[1] == 'I';
+        if ((!little && !(data[0] == 'M' && data[1] == 'M')) ||
+            Read16(data + 2u, little) != 42u) return;
+        ifd0 = Read32(data + 4u, little);
+        std::uint16_t count = 0u;
+        if (ifd0 < 8u || !ExifIfdAt(data, length, little, ifd0, &count)) return;
+        const auto next = static_cast<std::size_t>(ifd0) + 2u + static_cast<std::size_t>(count) * 12u;
+        if (length - next < 4u) return;
+        tiff = data;
+        size = length;
+        nextIfd = tiff + next;
+    }
+
+    unsigned char* Entry(std::uint32_t ifd, std::uint16_t tag) const {
+        if (!tiff || ifd < 8u) return nullptr;
+        return const_cast<unsigned char*>(FindExifIfdEntry(tiff, size, little, ifd, tag));
+    }
+
+    unsigned char* Rational(std::uint16_t tag) const {
+        const auto* entry = Entry(ifd0, tag);
+        if (!entry || Read16(entry + 2u, little) != 5u || Read32(entry + 4u, little) != 1u)
+            return nullptr;
+        const auto offset = Read32(entry + 8u, little);
+        if (offset < 8u || offset > size || size - offset < 8u) return nullptr;
+        return tiff + offset;
+    }
+
+    void SetScalar(std::uint32_t ifd, std::uint16_t tag, std::uint32_t value) const {
+        auto* entry = Entry(ifd, tag);
+        if (!entry || Read32(entry + 4u, little) != 1u) return;
+        const auto type = Read16(entry + 2u, little);
+        if (type == 4u || (type == 3u && value > 65535u)) {
+            Write16(entry + 2u, 4u, little);
+            Write32(entry + 8u, value, little);
+        } else if (type == 3u) {
+            Write16(entry + 8u, static_cast<std::uint16_t>(value), little);
+            Write16(entry + 10u, 0u, little);
+        }
+    }
+
+    JpegOutputDensity Density() const {
+        std::uint16_t unit = 0u;
+        const auto* x = Rational(0x011au);
+        const auto* y = Rational(0x011bu);
+        if (!x || !y || !ReadExifIfdShort(Entry(ifd0, 0x0128u), little, unit) ||
+            (unit != 2u && unit != 3u)) return {};
+        const auto dpi = [&](const unsigned char* p) {
+            const auto den = Read32(p + 4u, little);
+            if (!den) return 0u;
+            const double value = static_cast<double>(Read32(p, little)) / den *
+                (unit == 3u ? 2.54 : 1.0);
+            if (value < 0.5 || value >= 65535.5) return 0u;
+            return static_cast<unsigned int>(value + 0.5);
+        };
+        const auto dx = dpi(x), dy = dpi(y);
+        return dx && dy ? JpegOutputDensity{dx, dy, true} : JpegOutputDensity{};
+    }
+
+    bool RemoveThumbnail() const {
+        if (!tiff) return false;
+        const auto ifd1 = Read32(nextIfd, little);
+        if (!ifd1) return true;
+        std::uint16_t count = 0u;
+        if (ifd1 < 8u || ifd1 <= static_cast<std::size_t>(nextIfd - tiff) ||
+            !ExifIfdAt(tiff, size, little, ifd1, &count)) return false;
+        const auto end = static_cast<std::size_t>(ifd1) + 2u + static_cast<std::size_t>(count) * 12u;
+        if (size - end < 4u || Read32(tiff + end, little) != 0u) return false;
+        // EXIF IFD1 can also contain uncompressed strips. If this is not a
+        // normal JPEG thumbnail, drop the APP1 rather than retain source pixels.
+        if (Entry(ifd1, 0x0111u) || Entry(ifd1, 0x0144u)) return false;
+        std::uint32_t offset = 0u, length = 0u;
+        if (!ReadExifIfdU32Pointer(Entry(ifd1, 0x0201u), little, offset) ||
+            !ReadExifIfdU32Pointer(Entry(ifd1, 0x0202u), little, length) ||
+            offset < end + 4u || offset > size || length < 2u ||
+            length > size - offset || tiff[offset] != 0xffu || tiff[offset + 1u] != 0xd8u) return false;
+        // Unlink IFD1 AND wipe the old preview bytes, so scanning the APP1
+        // payload cannot recover the original JPEG after a redaction or crop.
+        std::fill(tiff + offset, tiff + offset + length, static_cast<unsigned char>(0));
+        std::fill(tiff + ifd1, tiff + end + 4u, static_cast<unsigned char>(0));
+        Write32(nextIfd, 0u, little);
+        return true;
+    }
+
+    bool Normalize(std::uint32_t width, std::uint32_t height,
+                   const JpegOutputDensity& density) const {
+        if (!RemoveThumbnail()) return false;
+        SetScalar(ifd0, 0x0112u, 1u);
+        SetScalar(ifd0, 0x0100u, width);
+        SetScalar(ifd0, 0x0101u, height);
+        std::uint32_t exifIfd = 0u;
+        if (ReadExifIfdU32Pointer(Entry(ifd0, 0x8769u), little, exifIfd)) {
+            SetScalar(exifIfd, 0xa001u, 1u);
+            SetScalar(exifIfd, 0xa002u, width);
+            SetScalar(exifIfd, 0xa003u, height);
+        }
+        // Only update valid existing rationals. For an incomplete/invalid
+        // resolution tuple, the EXIF unit must not assert a physical density.
+        auto* x = Rational(0x011au);
+        auto* y = Rational(0x011bu);
+        if (x && y) {
+            Write32(x, density.x, little); Write32(x + 4u, 1u, little);
+            Write32(y, density.y, little); Write32(y + 4u, 1u, little);
+            SetScalar(ifd0, 0x0128u, density.physical ? 2u : 1u);
+        } else {
+            SetScalar(ifd0, 0x0128u, 1u);
+        }
+        return true;
+    }
+};
+
+std::vector<JpegMarkerCopy> CollectMetadataMarkers(const std::wstring& sourcePath,
+    std::uint32_t width, std::uint32_t height, unsigned int requestedDpi,
+    JpegOutputDensity& density) {
+    if (requestedDpi) {
+        const auto dpi = std::clamp(requestedDpi, 1u, 65535u);
+        density = {dpi, dpi, true};
+    }
+    JpegOutputDensity jfifDensity{};
     std::vector<JpegMarkerCopy> result;
     std::vector<unsigned char> bytes;
     if (!ReadMetadataPrefix(sourcePath, bytes) || bytes[0] != 0xffu || bytes[1] != 0xd8u) return result;
@@ -1243,17 +1335,42 @@ std::vector<JpegMarkerCopy> CollectMetadataMarkers(const std::wstring& sourcePat
         const std::size_t length = (static_cast<std::size_t>(bytes[pos]) << 8u) | bytes[pos + 1u];
         pos += 2u;
         if (length < 2u || pos + length - 2u > bytes.size()) break;
+        if (!requestedDpi && marker == 0xe0u && length >= 16u &&
+            std::memcmp(bytes.data() + pos, "JFIF\0", 5u) == 0) {
+            const auto unit = bytes[pos + 7u];
+            const auto x = Read16(bytes.data() + pos + 8u, false);
+            const auto y = Read16(bytes.data() + pos + 10u, false);
+            if ((unit == 1u || unit == 2u) && x && y) {
+                const auto dx = static_cast<unsigned int>(x * (unit == 2u ? 2.54 : 1.0) + 0.5);
+                const auto dy = static_cast<unsigned int>(y * (unit == 2u ? 2.54 : 1.0) + 0.5);
+                if (dx <= 65535u && dy <= 65535u) jfifDensity = {dx, dy, true};
+            }
+        }
         const bool preserve = marker == 0xe1u || marker == 0xedu || marker == 0xfeu;
         if (preserve && length - 2u <= 65533u) {
             JpegMarkerCopy copy;
             copy.marker = marker;
             copy.bytes.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
                 bytes.begin() + static_cast<std::ptrdiff_t>(pos + length - 2u));
-            if (marker == 0xe1u) NormalizeExifOrientation(copy.bytes);
             result.push_back(std::move(copy));
         }
         pos += length - 2u;
     }
+    const auto isExif = [](const JpegMarkerCopy& marker) {
+        return marker.marker == 0xe1u && marker.bytes.size() >= 6u &&
+            std::memcmp(marker.bytes.data(), "Exif\0\0", 6u) == 0;
+    };
+    if (!requestedDpi) {
+        for (auto& marker : result) {
+            if (!isExif(marker)) continue;
+            const auto candidate = ExifOutputView(marker.bytes).Density();
+            if (candidate.physical) { density = candidate; break; }
+        }
+        if (!density.physical) density = jfifDensity;
+    }
+    result.erase(std::remove_if(result.begin(), result.end(), [&](JpegMarkerCopy& marker) {
+        return isExif(marker) && !ExifOutputView(marker.bytes).Normalize(width, height, density);
+    }), result.end());
     return result;
 }
 #endif
@@ -1531,7 +1648,9 @@ bool EncodeJpegFast(
         if (errorMessage) *errorMessage = L"无法创建 JPEG 临时文件";
         return false;
     }
-    const std::vector<JpegMarkerCopy> markers = CollectMetadataMarkers(options.metadataSource);
+    JpegOutputDensity density{};
+    const std::vector<JpegMarkerCopy> markers = CollectMetadataMarkers(
+        options.metadataSource, image.width, image.height, options.densityDpi, density);
     jpeg_compress_struct info{};
     JpegErrorManager errors{};
     info.err = jpeg_std_error(&errors.base);
@@ -1566,11 +1685,9 @@ bool EncodeJpegFast(
     info.in_color_space = JCS_RGB;
 #endif
     jpeg_set_defaults(&info);
-    if (options.densityDpi > 0u) {
-        info.density_unit = 1; // dots per inch
-        info.X_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
-        info.Y_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
-    }
+    info.density_unit = density.physical ? 1 : 0;
+    info.X_density = static_cast<UINT16>(density.x);
+    info.Y_density = static_cast<UINT16>(density.y);
     jpeg_set_quality(&info, std::clamp(options.quality, 1, 100), TRUE);
     info.optimize_coding = options.optimizeHuffman ? TRUE : FALSE;
     if (options.progressive) jpeg_simple_progression(&info);
@@ -1687,7 +1804,9 @@ bool EncodeJpegFastMemory(
         if (errorMessage) *errorMessage = L"JPEG 编码输入无效";
         return false;
     }
-    const std::vector<JpegMarkerCopy> markers = CollectMetadataMarkers(options.metadataSource);
+    JpegOutputDensity density{};
+    const std::vector<JpegMarkerCopy> markers = CollectMetadataMarkers(
+        options.metadataSource, image.width, image.height, options.densityDpi, density);
     jpeg_compress_struct info{};
     JpegErrorManager errors{};
     info.err = jpeg_std_error(&errors.base);
@@ -1720,11 +1839,9 @@ bool EncodeJpegFastMemory(
     info.in_color_space = JCS_RGB;
 #endif
     jpeg_set_defaults(&info);
-    if (options.densityDpi > 0u) {
-        info.density_unit = 1;
-        info.X_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
-        info.Y_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
-    }
+    info.density_unit = density.physical ? 1 : 0;
+    info.X_density = static_cast<UINT16>(density.x);
+    info.Y_density = static_cast<UINT16>(density.y);
     jpeg_set_quality(&info, std::clamp(options.quality, 1, 100), TRUE);
     info.optimize_coding = options.optimizeHuffman ? TRUE : FALSE;
     if (options.progressive) jpeg_simple_progression(&info);

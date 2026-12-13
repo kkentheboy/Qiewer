@@ -349,6 +349,10 @@ fine-angle correction while presenting accepted whole-image quarter turns and
 horizontal/vertical flips live; toggling flip in the Crop tool mirrors any
 pending crop selection across the flip axis, and confirming the crop maps that
 selection back so the committed output matches the live preview.
+Crop dimension projection and pixel replay share the same source-pixel edge
+rounding. At a whole-pixel boundary they absorb the error introduced by normalized
+floating-point coordinates. Fractional leading and trailing edges still round
+outward to include the selection.
 `CropTransformState` also owns non-destructive canvas scaling (`resizeEnabled`,
 `resizeWidthPx`, `resizeHeightPx`, `resizeFitMode` (`Contain` vs `Cover`),
 `resizeBackgroundEnabled`, `resizeBackgroundRgb`), additive canvas expansion (`expandEnabled`,

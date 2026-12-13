@@ -16,6 +16,12 @@ HRESULT RotateJpegLosslesslyQuarterTurns(
     int quarterTurns,
     FileIdentityRecord* outIdentity = nullptr);
 
+// Sanitizes a WIC-encoded edited JPEG after metadata block copy: removes IFD1
+// preview bytes and normalizes final dimensions, orientation and density.
+HRESULT NormalizeEditedJpegMetadata(
+    const std::wstring& path, UINT outputWidth, UINT outputHeight,
+    unsigned int densityDpi = 0u, bool allowJfifSourceDensity = false);
+
 HRESULT RotateJpegLosslessly(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,

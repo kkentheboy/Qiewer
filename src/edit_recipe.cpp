@@ -101,6 +101,29 @@ std::shared_ptr<DecodedImage> CloneSingleAuthoritativePlane(const DecodedImage& 
     return output;
 }
 
+struct CropPixelBounds {
+    std::uint32_t left, top, right, bottom;
+};
+
+CropPixelBounds ResolveCropPixelBounds(RecipeDimensions source, const EditOperation& operation) noexcept {
+    const auto edge = [](float normalized, std::uint32_t extent, bool leading) {
+        const float pixels = std::clamp(normalized, 0.0f, 1.0f) * extent;
+        const float nearest = std::round(pixels);
+        // Normalized float edges can land just past a whole pixel after projection.
+        const float tolerance = 4.0f * std::numeric_limits<float>::epsilon() *
+            std::max(1.0f, static_cast<float>(extent));
+        const float rounded = std::fabs(pixels - nearest) <= tolerance
+            ? nearest : (leading ? std::floor(pixels) : std::ceil(pixels));
+        return std::min(extent, static_cast<std::uint32_t>(rounded));
+    };
+    return {
+        edge(std::min(operation.left, operation.right), source.width, true),
+        edge(std::min(operation.top, operation.bottom), source.height, true),
+        edge(std::max(operation.left, operation.right), source.width, false),
+        edge(std::max(operation.top, operation.bottom), source.height, false)
+    };
+}
+
 std::shared_ptr<DecodedImage> CropImage(
     const DecodedImage& source,
     const EditOperation& operation,
@@ -109,18 +132,8 @@ std::shared_ptr<DecodedImage> CropImage(
     std::size_t sourceBytes = 0u;
     if (!CheckedPixelBufferSize(source.width, source.height, sourceBytes) ||
         pixels.size() < sourceBytes) return nullptr;
-    const float l = std::clamp(std::min(operation.left, operation.right), 0.0f, 1.0f);
-    const float r = std::clamp(std::max(operation.left, operation.right), 0.0f, 1.0f);
-    const float t = std::clamp(std::min(operation.top, operation.bottom), 0.0f, 1.0f);
-    const float b = std::clamp(std::max(operation.top, operation.bottom), 0.0f, 1.0f);
-    const std::uint32_t left = std::min(source.width,
-        static_cast<std::uint32_t>(std::floor(l * source.width)));
-    const std::uint32_t top = std::min(source.height,
-        static_cast<std::uint32_t>(std::floor(t * source.height)));
-    const std::uint32_t right = std::min(source.width,
-        static_cast<std::uint32_t>(std::ceil(r * source.width)));
-    const std::uint32_t bottom = std::min(source.height,
-        static_cast<std::uint32_t>(std::ceil(b * source.height)));
+    const auto [left, top, right, bottom] =
+        ResolveCropPixelBounds({source.width, source.height}, operation);
     if (right <= left || bottom <= top || right - left < 2u || bottom - top < 2u) return nullptr;
 
     auto output = std::make_shared<DecodedImage>();
@@ -605,18 +618,7 @@ RecipeDimensions ResolveEditRecipeDimensions(
         if (dimensions.width == 0u || dimensions.height == 0u) break;
         switch (operation.kind) {
             case EditOperationKind::Crop: {
-                const float l = std::clamp(std::min(operation.left, operation.right), 0.0f, 1.0f);
-                const float r = std::clamp(std::max(operation.left, operation.right), 0.0f, 1.0f);
-                const float t = std::clamp(std::min(operation.top, operation.bottom), 0.0f, 1.0f);
-                const float b = std::clamp(std::max(operation.top, operation.bottom), 0.0f, 1.0f);
-                const std::uint32_t left = std::min(dimensions.width,
-                    static_cast<std::uint32_t>(std::floor(l * dimensions.width)));
-                const std::uint32_t top = std::min(dimensions.height,
-                    static_cast<std::uint32_t>(std::floor(t * dimensions.height)));
-                const std::uint32_t right = std::min(dimensions.width,
-                    static_cast<std::uint32_t>(std::ceil(r * dimensions.width)));
-                const std::uint32_t bottom = std::min(dimensions.height,
-                    static_cast<std::uint32_t>(std::ceil(b * dimensions.height)));
+                const auto [left, top, right, bottom] = ResolveCropPixelBounds(dimensions, operation);
                 const std::uint32_t cropWidth = right > left ? right - left : 0u;
                 const std::uint32_t cropHeight = bottom > top ? bottom - top : 0u;
                 if (cropWidth < 2u || cropHeight < 2u) dimensions = {};

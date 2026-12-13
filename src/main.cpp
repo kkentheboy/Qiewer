@@ -454,6 +454,7 @@ constexpr UINT kButtonCropAspectSixteenNine = 1048;
 constexpr UINT kButtonCropAspectThreeFour = 1066;
 constexpr UINT kButtonCropAspectTwoThree = 1067;
 constexpr UINT kButtonCropAspectNineSixteen = 1068;
+constexpr UINT kButtonCropAspectFourFive = 1069;
 constexpr UINT kButtonCropAspectOriginal = 1255;
 constexpr UINT kButtonCropAspectMenu = 1250;
 constexpr UINT kEditCropWidth = 1251;
@@ -1917,6 +1918,7 @@ enum class CropAspectPreset {
     ThreeTwo,
     SixteenNine,
     ThreeFour,
+    FourFive,
     TwoThree,
     NineSixteen,
     A4
@@ -13206,6 +13208,7 @@ private:
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
                 if (HandleModelViewRollMouseMove(x, y)) return 0;
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
+                UpdateCompareHudFilenameHover(x, y);
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
                     const auto thumbnailChrome = BuildNormalThumbnailBrowserChromeLayout();
@@ -18984,11 +18987,11 @@ void RefreshUiFeedbackTicker() {
 
         std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectSelectionName();
         if (currentImage_) {
-            const D2D1_RECT_F norm = NormalizeRect(cropHasSelection_ ? cropRectImage_
-                : D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height)));
-            const long wPx = std::max(1L, static_cast<long>(std::lround(norm.right - norm.left)));
-            const long hPx = std::max(1L, static_cast<long>(std::lround(norm.bottom - norm.top)));
-            label += L" · " + std::to_wstring(wPx) + L" × " + std::to_wstring(hPx) + L" px";
+            const auto dimensions = CropSelectionLogicalDimensions();
+            if (dimensions.width && dimensions.height) {
+                label += L" · " + std::to_wstring(dimensions.width) + L" × " +
+                    std::to_wstring(dimensions.height) + L" px";
+            }
         }
         const RECT viewport = OverlaySafeViewportRect();
         const float maxW = std::max(UiF(180.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
@@ -24786,6 +24789,7 @@ void RefreshUiFeedbackTicker() {
             case kButtonCropAspectThreeTwo: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::ThreeTwo); return true;
             case kButtonCropAspectSixteenNine: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::SixteenNine); return true;
             case kButtonCropAspectThreeFour: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::ThreeFour); return true;
+            case kButtonCropAspectFourFive: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::FourFive); return true;
             case kButtonCropAspectTwoThree: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::TwoThree); return true;
             case kButtonCropAspectNineSixteen: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::NineSixteen); return true;
             case kButtonCropAspectA4: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::A4); return true;
@@ -27970,6 +27974,7 @@ void RefreshUiFeedbackTicker() {
             (id == kButtonCropAspectThreeFour && CropAspectPresetIsSelected(CropAspectPreset::ThreeFour)) ||
             (id == kButtonCropAspectTwoThree && CropAspectPresetIsSelected(CropAspectPreset::TwoThree)) ||
             (id == kButtonCropAspectNineSixteen && CropAspectPresetIsSelected(CropAspectPreset::NineSixteen)) ||
+            (id == kButtonCropAspectFourFive && CropAspectPresetIsSelected(CropAspectPreset::FourFive)) ||
             (id == kButtonSplitLong && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage) ||
             (id == kButtonSplitWide && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::WideImage) ||
             (id == kButtonSplitGrid && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid) ||
@@ -30821,9 +30826,20 @@ void RefreshUiFeedbackTicker() {
     std::wstring CompareRuleSuffixForFilename(const std::wstring& filename) const {
         if (filename.empty()) return {};
         const auto descriptor = fasticc::DescribeCompareFamilyPath(filename);
-        if (!descriptor.explicitVariant) return {};
-        if (!descriptor.variantLabel.empty()) return descriptor.variantLabel;
-        return descriptor.variantKey;
+        if (descriptor.explicitVariant) {
+            return descriptor.variantLabel.empty() ? descriptor.variantKey : descriptor.variantLabel;
+        }
+        // Keep the suffix of Qiewer's crop exports in Compare labels.
+        const std::wstring stem = std::filesystem::path(filename).stem().wstring();
+        constexpr wchar_t cropSuffix[] = L"_crop";
+        constexpr std::size_t cropSuffixLength = std::size(cropSuffix) - 1u;
+        if (stem.size() > cropSuffixLength) {
+            const std::size_t suffixStart = stem.size() - cropSuffixLength;
+            if (_wcsicmp(stem.c_str() + suffixStart, cropSuffix) == 0) {
+                return stem.substr(suffixStart + 1u);
+            }
+        }
+        return {};
     }
 
     std::wstring CompactCompareFilenameToWidth(
@@ -30857,6 +30873,11 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
                 return best;
+            }
+            if (MeasureCompareInfoTextWidth(tail, true) <= maximumTextWidth) return tail;
+            for (std::size_t keep = preferredStemTail.size(); keep > 0u; --keep) {
+                const std::wstring candidate = L"…" + preferredStemTail.substr(preferredStemTail.size() - keep);
+                if (MeasureCompareInfoTextWidth(candidate, true) <= maximumTextWidth) return candidate;
             }
         }
 
@@ -30948,9 +30969,12 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawComparePaneInfo(int pane, const D2D1_RECT_F& side, const D2D1_RECT_F& roleBox) {
+        if (pane < 0 || pane >= ComparePaneCount()) return;
+        const std::size_t index = CompareStorageIndexForPane(pane);
+        compareHudFilenameRects_[index] = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        compareHudFilenameFullNames_[index].clear();
         if (fileDetailsHidden_ || workspaceMode_ != WorkspaceMode::Compare ||
             !renderTarget_ || !imageInfoTextFormat_ || !dwriteFactory_) return;
-        const std::size_t index = CompareStorageIndexForPane(pane);
         const auto& image = compareSession_.PaneImage()[index];
         if (!image) return;
 
@@ -31028,8 +31052,12 @@ void RefreshUiFeedbackTicker() {
         const float timeWidth = !creationTimeText.empty()
             ? (MeasureCompareInfoTextWidth(creationTimeText, false) + padding * 2.0f)
             : 0.0f;
+        const std::wstring preferredVariantTail = CompareRuleSuffixForFilename(displayName);
+        const float variantTailWidth = preferredVariantTail.empty() ? UiF(0.0f)
+            : MeasureCompareInfoTextWidth(L"…" + preferredVariantTail, true);
+        const float minimumFilenameLane = std::max(UiF(96.0f), variantTailWidth + padding * 2.0f);
         const bool showTimePill = timeWidth > 0.0f &&
-            contentWidth > timeWidth + gap + padding * 2.0f + UiF(24.0f);
+            contentWidth > timeWidth + gap + padding * 2.0f + minimumFilenameLane;
         const float nameBudget = contentWidth - (showTimePill ? (timeWidth + gap) : 0.0f);
         if (nameBudget > padding * 2.0f) {
             const bool duplicate = ComparePaneHasDuplicateSource(pane);
@@ -31043,6 +31071,8 @@ void RefreshUiFeedbackTicker() {
                 MeasureCompareInfoTextWidth(compact, true) + padding * 2.0f);
             const float left = roleBox.right + gap;
             const auto nameBox = D2D1::RectF(left, roleBox.top, left + nameWidth, roleBox.bottom);
+            compareHudFilenameRects_[index] = nameBox;
+            compareHudFilenameFullNames_[index] = displayName;
             if (background) renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(nameBox, UiF(5.0f), UiF(5.0f)), background);
             if (textBrush) {
@@ -31194,7 +31224,7 @@ void RefreshUiFeedbackTicker() {
 
     CompareEmptyPickerLayout BuildThumbnailGridLayout(
         const D2D1_RECT_F& side, std::size_t candidateCount, int& scrollRow,
-        const ThumbnailGridStyle& style) {
+        const ThumbnailGridStyle& style) const {
         CompareEmptyPickerLayout layout;
         layout.content = D2D1::RectF(
             side.left + style.horizontalPadding, side.top + style.topPadding,
@@ -31593,6 +31623,30 @@ void RefreshUiFeedbackTicker() {
         timelineTextFormat_->SetTextAlignment(oldAlignment);
     }
 
+    void UpdateCompareHudFilenameHover(int x, int y) {
+        int nextPane = -1;
+        std::size_t nextIndex = 0u;
+        if (workspaceMode_ == WorkspaceMode::Compare) {
+            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                const std::size_t index = CompareStorageIndexForPane(pane);
+                const auto& rect = compareHudFilenameRects_[index];
+                if (!compareHudFilenameFullNames_[index].empty() &&
+                    IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y))) {
+                    nextPane = pane;
+                    nextIndex = index;
+                    break;
+                }
+            }
+        }
+        if (nextPane == compareHudFilenameHoveredPane_) return;
+        ClearThumbnailFilenameTooltip();
+        if (nextPane >= 0) {
+            SetThumbnailFilenameTooltip(
+                compareHudFilenameFullNames_[nextIndex], compareHudFilenameRects_[nextIndex]);
+        }
+        compareHudFilenameHoveredPane_ = nextPane;
+    }
+
     void ClearThumbnailFilenameTooltip() {
         // Tracked thumbnail/window tips use their own hover debounce because
         // TTF_TRACK bypasses the tooltip control's TTDT_INITIAL delay. Always
@@ -31600,6 +31654,7 @@ void RefreshUiFeedbackTicker() {
         // a tooltip after the thumbnail surface has already closed.
         if (hwnd_) KillTimer(hwnd_, kTrackedTooltipHoverTimerId);
         thumbnailFilenameTooltipPendingText_.clear();
+        compareHudFilenameHoveredPane_ = -1;
         if (tooltipWindow_ && thumbnailFilenameTooltipToolAdded_) {
             TOOLINFOW tool{};
             tool.cbSize = sizeof(tool);
@@ -31646,11 +31701,15 @@ void RefreshUiFeedbackTicker() {
         // from leaking from thumbnail mode into the single-image viewport.
         bool hoverStillOwned = RunningImagePanelEligible() && runningImagePanelWindows_.size() >= 2u &&
             (runningImagePanelHoverIndex_.has_value() || runningImagePanelHoverAction_ != 0);
-        if (!hoverStillOwned && ViewportThumbnailBrowserActive()) {
+        if (!hoverStillOwned && compareHudFilenameHoveredPane_ >= 0) {
+            hoverStillOwned = workspaceMode_ == WorkspaceMode::Compare;
+        }
+        if (!hoverStillOwned && ViewportThumbnailBrowserActive() &&
+            !normalThumbnailBrowserState_.closing) {
             hoverStillOwned = normalThumbnailBrowserState_.hoverItem.has_value();
             if (!hoverStillOwned) {
                 for (const auto& state : compareThumbnailBrowserStates_) {
-                    if (state.hoverItem) { hoverStillOwned = true; break; }
+                    if (!state.closing && state.hoverItem) { hoverStillOwned = true; break; }
                 }
             }
         }
@@ -33325,8 +33384,7 @@ void RefreshUiFeedbackTicker() {
         layout.sortLabel = ThumbnailSortLabel();
         layout.similarityLabel = compact ? L"相似度" : L"相似度匹配";
         layout.compareLabel = compact ? L"追加对比" : L"对比";
-        layout.collageLabel = compact ? L"" : (normalThumbnailSelection_.size() >= 2u
-            ? (L"拼合(" + std::to_wstring(normalThumbnailSelection_.size()) + L")") : L"拼合");
+        layout.collageLabel = compact ? L"" : L"拼合";
         layout.sortDirectionIconOnly = false;
         bool compactSizeSeg = false;
 
@@ -33446,28 +33504,18 @@ void RefreshUiFeedbackTicker() {
         layout.sizeLargeButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeLargeButton.right + UiF(2.0f);
         layout.sizeMediumButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom); x = layout.sizeMediumButton.right + UiF(2.0f);
         layout.sizeSmallButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + sizeSegW), commandBottom);
+        const std::size_t selectedCount = normalThumbnailSelection_.size();
         const float countSpaceLeft = layout.sizeSmallButton.right + UiF(compact ? 8.0f : 10.0f);
-        if (cmdRightLimit - countSpaceLeft >= UiF(compact ? 76.0f : 88.0f)) {
+        const float minimumCountWidth = UiF(compact ? 180.0f : 160.0f);
+        if (cmdRightLimit - countSpaceLeft >= minimumCountWidth) {
             layout.resultCountRect = D2D1::RectF(countSpaceLeft, commandTop, cmdRightLimit, commandBottom);
-            const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
-            std::size_t total = 0u, matched = 0u;
-            if (compact) {
-                const std::wstring originalPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
-                for (const auto& path : sourceFiles) {
-                    if (!IsCompareRasterPath(path)) continue;
-                    if (!originalPath.empty() && SamePath(path, originalPath)) continue;
-                    ++total;
-                    if (ThumbnailMetadataPassesFilter(path)) ++matched;
-                }
-            } else {
-                matched = NormalThumbnailBrowserCandidateIndices().size();
-                total = sourceFiles.size();
-            }
-            if (filterCount > 0 || ThumbnailSearchApplied()) {
-                layout.resultCountLabel = L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项";
-            } else {
-                layout.resultCountLabel = L"共 " + std::to_wstring(matched) + L" 项";
-            }
+        } else {
+            const float statusTop = commandBottom + UiF(2.0f);
+            const float statusBottom = std::min(layout.canvas.bottom, statusTop + UiF(20.0f));
+            layout.resultCountRect = D2D1::RectF(layout.canvas.left + edgePad,
+                statusTop, cmdRightLimit, statusBottom);
+            layout.topBar.bottom = std::max(layout.topBar.bottom,
+                std::min(layout.canvas.bottom, statusBottom + UiF(4.0f)));
         }
 
         const float contentTop = layout.topBar.bottom;
@@ -33490,6 +33538,47 @@ void RefreshUiFeedbackTicker() {
         layout.sidebarContent.bottom = std::max(contentTop, ThumbnailBrowserContentBottom(layout.sidebar));
         layout.grid = D2D1::RectF(std::min(layout.canvas.right, layout.canvas.left + gridSidebarWidth),
             contentTop, layout.canvas.right, contentBottom);
+
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        std::size_t total = 0u, matched = 0u;
+        if (compact) {
+            matched = CompareEmptyPickerCandidateIndices(comparePane).size();
+            total = static_cast<std::size_t>(std::count_if(sourceFiles.begin(), sourceFiles.end(),
+                [](const std::wstring& path) { return IsCompareRasterPath(path); }));
+        } else {
+            matched = NormalThumbnailBrowserCandidateIndices().size();
+            total = sourceFiles.size();
+        }
+        if (compact) {
+            layout.resultCountLabel = (filterCount > 0 || ThumbnailSearchApplied())
+                ? (L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项")
+                : (L"共 " + std::to_wstring(matched) + L" 项");
+            const std::size_t folderCount = ThumbnailBrowserChildFolders().size();
+            const std::size_t totalItems = folderCount + matched;
+            int scrollRow = compareThumbnailBrowserStates_[
+                CompareRoleIndex(CompareRoleAtPane(comparePane))].scrollRow;
+            const auto gridLayout = BuildCompareEmptyPickerLayout(layout.grid, totalItems, scrollRow);
+            const std::size_t visibleEnd = std::min(totalItems, gridLayout.firstItem + gridLayout.visibleCapacity);
+            const std::size_t firstVisibleImage = std::max(folderCount, gridLayout.firstItem);
+            const std::size_t displayed = visibleEnd > firstVisibleImage ? visibleEnd - firstVisibleImage : 0u;
+            if (matched > displayed) {
+                layout.resultCountLabel += L" · 当前显示 " + std::to_wstring(displayed);
+            }
+        } else {
+            if (selectedCount > 0u) {
+                layout.resultCountLabel = L"已选 " + std::to_wstring(selectedCount) + L" 张";
+                if (filterCount > 0 || ThumbnailSearchApplied()) {
+                    layout.resultCountLabel += L" · 匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total);
+                } else {
+                    layout.resultCountLabel += L" · 共 " + std::to_wstring(matched);
+                }
+            } else if (filterCount > 0 || ThumbnailSearchApplied()) {
+                layout.resultCountLabel = L"匹配 " + std::to_wstring(matched) + L" / " + std::to_wstring(total) + L" 项";
+            } else {
+                layout.resultCountLabel = L"共 " + std::to_wstring(matched) + L" 项";
+            }
+        }
+
         const float toggleHeight = UiF(compact ? 38.0f : 42.0f);
         const float toggleY = contentTop + std::max(0.0f, (layout.canvas.bottom - contentTop - toggleHeight) * 0.5f);
         const float toggleHalfW = UiF(compact ? 7.0f : 9.0f);
@@ -34074,7 +34163,7 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
                 normalThumbnailFocusedItem_ = next;
-        ClearThumbnailFilenameTooltip();
+                ClearThumbnailFilenameTooltip();
                 if (next < folders.size()) {
                     if (!shiftDown) {
                         normalThumbnailSelection_.clear();
@@ -35934,7 +36023,9 @@ void RefreshUiFeedbackTicker() {
             std::max<UINT32>(1u, MeasureThumbnailLabelLineCount(filename, textWidth, fontSize));
         const float filenameHeight = static_cast<float>(lines) * (compact ? UiF(15.0f) : UiF(16.0f));
         const float metadataHeight = compact ? UiF(42.0f) : UiF(34.0f);
-        const float titleAndPadding = compact ? UiF(40.0f) : UiF(43.0f);
+        const bool selectedInfo = !compact && !folderBrowse_.ThumbnailFilter().similarityEnabled &&
+            normalThumbnailSelection_.size() == 1u && !SamePath(infoPath, CurrentSourcePath());
+        const float titleAndPadding = compact ? UiF(40.0f) : UiF(selectedInfo ? 59.0f : 43.0f);
         const float thumbnailContentHeight = compact ? UiF(72.0f) : UiF(70.0f);
         const float desired = titleAndPadding + std::max(thumbnailContentHeight, filenameHeight + metadataHeight);
 
@@ -35984,7 +36075,9 @@ void RefreshUiFeedbackTicker() {
     std::wstring ThumbnailBrowserSidebarInfoPath(int comparePane) const {
         const bool similarityOn = folderBrowse_.ThumbnailFilter().similarityEnabled;
         if (comparePane < 0) {
-            return similarityOn ? EffectiveThumbnailSimilarityReferencePath() : CurrentSourcePath();
+            if (similarityOn) return EffectiveThumbnailSimilarityReferencePath();
+            if (normalThumbnailSelection_.size() == 1u) return normalThumbnailSelection_.front();
+            return CurrentSourcePath();
         }
         if (similarityOn) {
             return EffectiveCompareThumbnailSimilarityReferencePath(comparePane);
@@ -37612,12 +37705,17 @@ void RefreshUiFeedbackTicker() {
                         D2D1::RectF(card.left + UiF(8), card.top + UiF(22), card.right - UiF(7), card.bottom - UiF(3)), muted);
                 } else {
                     const float cardPad = UiF(compact ? 8.0f : 10.0f);
-                    DrawThumbnailText(similarityOn ? L"相似基准图" : L"原图信息",
+                    const bool selectedInfo = !compact && !similarityOn &&
+                        normalThumbnailSelection_.size() == 1u &&
+                        !SamePath(infoPath, CurrentSourcePath());
+                    const std::wstring browsingSourcePath = CurrentSourcePath();
+                    const float sourceLineHeight = selectedInfo ? UiF(16.0f) : 0.0f;
+                    DrawThumbnailText(selectedInfo ? L"已选项目" : (similarityOn ? L"相似基准图" : L"原图信息"),
                         D2D1::RectF(card.left + cardPad, card.top + UiF(3), card.right - cardPad, card.top + UiF(compact ? 22.0f : 24.0f)), muted);
                     const D2D1_RECT_F imageBox = D2D1::RectF(
-                        card.left + cardPad, card.top + UiF(compact ? 29.0f : 31.0f),
+                        card.left + cardPad, card.top + UiF(compact ? 29.0f : 31.0f) + sourceLineHeight,
                         card.left + UiF(compact ? 62.0f : 68.0f),
-                        std::min(card.bottom - UiF(compact ? 11.0f : 12.0f), card.top + UiF(compact ? 94.0f : 103.0f)));
+                        std::min(card.bottom - UiF(compact ? 11.0f : 12.0f), card.top + UiF(compact ? 94.0f : 103.0f) + sourceLineHeight));
                     if (ID2D1Bitmap* reference = ThumbnailBitmapForPath(infoPath)) {
                         const D2D1_SIZE_U sz = reference->GetPixelSize();
                         const float aw = std::max(1.0f, imageBox.right - imageBox.left);
@@ -37631,19 +37729,25 @@ void RefreshUiFeedbackTicker() {
                     const float infoLeft = imageBox.right + cardPad;
                     const float filenameBottom = std::max(card.top + UiF(compact ? 62.0f : 67.0f), card.bottom - UiF(compact ? 58.0f : 50.0f));
                     DrawThumbnailInfoFilename(ThumbnailFilename(infoPath),
-                        D2D1::RectF(infoLeft, card.top + UiF(compact ? 25.0f : 27.0f), card.right - UiF(compact ? 7.0f : 8.0f), filenameBottom), text, compact);
+                        D2D1::RectF(infoLeft, card.top + UiF(compact ? 25.0f : (selectedInfo ? 44.0f : 27.0f)), card.right - UiF(compact ? 7.0f : 8.0f), filenameBottom), text, compact);
                     const auto dims = ThumbnailReferenceDimensions(infoPath, preferredImage);
                     const std::wstring dimensionText = dims.first && dims.second
                         ? std::to_wstring(dims.first) + L" × " + std::to_wstring(dims.second) : L"—";
                     std::uint64_t infoBytes = 0u;
                     if (const auto meta = folderBrowse_.FindThumbnailMetadata(infoPath)) infoBytes = meta->fileSize;
-                    else if (!compact && currentSourceFileSizeKnown_) infoBytes = currentSourceFileSize_;
+                    else if (!compact && !selectedInfo && currentSourceFileSizeKnown_) infoBytes = currentSourceFileSize_;
                     if (compact) {
                         DrawThumbnailText(dimensionText, D2D1::RectF(infoLeft, card.bottom - UiF(54), card.right - UiF(7), card.bottom - UiF(34)), text);
                         DrawThumbnailText(infoBytes ? FormatFileSize(infoBytes) : L"—", D2D1::RectF(infoLeft, card.bottom - UiF(34), card.right - UiF(7), card.bottom - UiF(14)), text);
                     } else {
                         const std::wstring detailLine = dimensionText + (infoBytes ? L"  ·  " + FormatFileSize(infoBytes) : L"");
-                        DrawThumbnailText(detailLine, D2D1::RectF(infoLeft, card.bottom - UiF(46), card.right - UiF(8), card.bottom - UiF(22)), text);
+                        if (selectedInfo) {
+                            DrawThumbnailText(detailLine, D2D1::RectF(infoLeft, card.bottom - UiF(64), card.right - UiF(8), card.bottom - UiF(40)), text);
+                            DrawThumbnailAddressText(L"浏览源图：" + ThumbnailFilename(browsingSourcePath),
+                                D2D1::RectF(infoLeft, card.bottom - UiF(38), card.right - UiF(8), card.bottom - UiF(20)), muted);
+                        } else {
+                            DrawThumbnailText(detailLine, D2D1::RectF(infoLeft, card.bottom - UiF(46), card.right - UiF(8), card.bottom - UiF(22)), text);
+                        }
                         if (similarityOn) {
                             const auto& source = NormalThumbnailBrowserSourceFiles();
                             const std::size_t ready = folderBrowse_.SimilarityReadyCount(source);
@@ -38604,6 +38708,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void UpdateNormalThumbnailBrowserHover(int x, int y) {
+        if (!normalThumbnailBrowserState_.visible || normalThumbnailBrowserState_.closing) {
+            if (normalThumbnailBrowserState_.hoverItem) {
+                normalThumbnailBrowserState_.hoverItem.reset();
+                ClearThumbnailFilenameTooltip();
+                InvalidateImageViewport();
+            }
+            return;
+        }
         const auto next = NormalThumbnailBrowserItemAtPoint(x, y);
         if (next == normalThumbnailBrowserState_.hoverItem) return;
         normalThumbnailBrowserState_.hoverItem = next;
@@ -39480,12 +39592,15 @@ void RefreshUiFeedbackTicker() {
 
     CompareEmptyPickerLayout BuildCompareEmptyPickerLayout(
         int pane, const D2D1_RECT_F& side, std::size_t candidateCount) {
-        const CompareRole role = CompareRoleAtPane(pane);
-        const std::size_t roleIndex = CompareRoleIndex(role);
+        const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
+        return BuildCompareEmptyPickerLayout(side, candidateCount, compareThumbnailBrowserStates_[roleIndex].scrollRow);
+    }
+
+    CompareEmptyPickerLayout BuildCompareEmptyPickerLayout(
+        const D2D1_RECT_F& side, std::size_t candidateCount, int& scrollRow) const {
         const float availableW = std::max(UiF(1.0f), side.right - side.left - UiF(24.0f));
         const ThumbnailGridStyle style = BuildAdaptiveThumbnailGridStyle(availableW, true);
-        return BuildThumbnailGridLayout(
-            side, candidateCount, compareThumbnailBrowserStates_[roleIndex].scrollRow, style);
+        return BuildThumbnailGridLayout(side, candidateCount, scrollRow, style);
     }
 
     D2D1_RECT_F CompareEmptyPickerCellRect(
@@ -39649,7 +39764,8 @@ void RefreshUiFeedbackTicker() {
         bool tooltipUpdated = false;
         for (int p = 0; p < ComparePaneCount(); ++p) {
             const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(p));
-            if (p == pane && ComparePaneShowsThumbnailBrowser(p)) {
+            if (p == pane && ComparePaneShowsThumbnailBrowser(p) &&
+                !compareThumbnailBrowserStates_[roleIndex].closing) {
                 const auto next = CompareThumbnailBrowserItemAtPoint(p, x, y);
                 if (next != compareThumbnailBrowserStates_[roleIndex].hoverItem) {
                     compareThumbnailBrowserStates_[roleIndex].hoverItem = next;
@@ -39685,7 +39801,9 @@ void RefreshUiFeedbackTicker() {
                 InvalidateComparePane(p);
             }
         }
-        if (!tooltipUpdated) ClearThumbnailFilenameTooltip();
+        if (!tooltipUpdated && compareHudFilenameHoveredPane_ < 0) {
+            ClearThumbnailFilenameTooltip();
+        }
     }
 
     void DrawCompareEmptyPicker(int pane, const D2D1_RECT_F& side) {
@@ -61423,6 +61541,7 @@ void RefreshUiFeedbackTicker() {
             case CropAspectPreset::ThreeTwo: return (3.0 / 2.0) * frameFactor;
             case CropAspectPreset::SixteenNine: return (16.0 / 9.0) * frameFactor;
             case CropAspectPreset::ThreeFour: return (3.0 / 4.0) * frameFactor;
+            case CropAspectPreset::FourFive: return (4.0 / 5.0) * frameFactor;
             case CropAspectPreset::TwoThree: return (2.0 / 3.0) * frameFactor;
             case CropAspectPreset::NineSixteen: return (9.0 / 16.0) * frameFactor;
             case CropAspectPreset::A4: return (210.0 / 297.0) * frameFactor;
@@ -61467,9 +61586,9 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         // Use the same preset values as the menu, ordered from portrait to landscape.
-        std::array<CropAspectPreset, 8> presets{{
+        std::array<CropAspectPreset, 9> presets{{
             CropAspectPreset::NineSixteen, CropAspectPreset::TwoThree,
-            CropAspectPreset::ThreeFour, CropAspectPreset::Square,
+            CropAspectPreset::FourFive, CropAspectPreset::ThreeFour, CropAspectPreset::Square,
             CropAspectPreset::FourThree, CropAspectPreset::ThreeTwo,
             CropAspectPreset::SixteenNine, CropAspectPreset::Original}};
         std::stable_sort(presets.begin(), presets.end(), [this](auto a, auto b) {
@@ -62180,6 +62299,7 @@ void RefreshUiFeedbackTicker() {
             case CropAspectPreset::ThreeTwo: return L"3:2";
             case CropAspectPreset::SixteenNine: return L"16:9";
             case CropAspectPreset::ThreeFour: return L"3:4";
+            case CropAspectPreset::FourFive: return L"4:5";
             case CropAspectPreset::TwoThree: return L"2:3";
             case CropAspectPreset::NineSixteen: return L"9:16";
             case CropAspectPreset::A4: return L"A4";
@@ -63594,6 +63714,7 @@ void RefreshUiFeedbackTicker() {
         AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::SixteenNine) ? MF_CHECKED : 0), kButtonCropAspectSixteenNine, L"16:9 (宽屏)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::ThreeFour) ? MF_CHECKED : 0), kButtonCropAspectThreeFour, L"3:4 (竖向)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::FourFive) ? MF_CHECKED : 0), kButtonCropAspectFourFive, L"4:5 (人像)");
         AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::TwoThree) ? MF_CHECKED : 0), kButtonCropAspectTwoThree, L"2:3 (竖向单反)");
         AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::NineSixteen) ? MF_CHECKED : 0), kButtonCropAspectNineSixteen, L"9:16 (手机全屏)");
 
@@ -65426,6 +65547,7 @@ void RefreshUiFeedbackTicker() {
             next = *proposal;
         }
 
+        const auto cropOutputDimensions = CropSelectionLogicalDimensions();
         const bool changed = !fasticc::CropStateEqual(current, next);
         if (changed) {
             auto draft = editorCanvasTransformDraft_ ? editorCanvasTransformDraft_ : session.BeginCanvasTransformDraft();
@@ -65440,10 +65562,12 @@ void RefreshUiFeedbackTicker() {
         }
         DiscardEditorCanvasTransformDraft();
         preservePendingCropOverlayOnce_ = false;
+        const bool keepFullEditorCropContext = FullEditorVisible();
         const bool quickCrop = quickEditAction_ == QuickEditAction::Crop;
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
-        editActiveTool_ = FullEditorVisible() ? fasticc::EditTool::ColorAdjustment : fasticc::EditTool::None;
+        editActiveTool_ = keepFullEditorCropContext
+            ? fasticc::EditTool::CropTransform : fasticc::EditTool::None;
         pendingConfirmedCropVersion_ = editWorkspaceRuntime_.Session().StateVersion();
         pendingConfirmedCropContext_ = editWorkspaceRuntime_.ContextEpoch();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -65453,6 +65577,10 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         UpdateTitle();
         InvalidateImageViewport();
+        if (keepFullEditorCropContext && cropOutputDimensions.width && cropOutputDimensions.height) {
+            ShowToast(L"裁剪已确认 · " + std::to_wstring(cropOutputDimensions.width) + L" × " +
+                std::to_wstring(cropOutputDimensions.height) + L" px", fasticc::UiToastKind::Status);
+        }
         if (quickCrop) {
             if (!editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
                 quickEditAction_ = QuickEditAction::None;
@@ -68018,6 +68146,7 @@ void RefreshUiFeedbackTicker() {
         // Opaque JPEGs/BMPs are common cases. Avoid copying the complete
         // full-resolution BGRA buffer unless alpha actually needs flattening.
         const bool jpeg = IsEqualGUID(container, GUID_ContainerFormatJpeg);
+        bool metadataCopied = false;
         const bool bmp = IsEqualGUID(container, GUID_ContainerFormatBmp);
         const bool gif = IsEqualGUID(container, GUID_ContainerFormatGif);
         const bool outputNeedsAlpha = nativeColorInput
@@ -68161,7 +68290,8 @@ void RefreshUiFeedbackTicker() {
                 metadataHr = frame->QueryInterface(IID_PPV_ARGS(&metadataWriter));
             }
             if (SUCCEEDED(metadataHr) && metadataWriter) {
-                metadataWriter->InitializeFromBlockReader(metadataReader);
+                const HRESULT metadataCopyHr = metadataWriter->InitializeFromBlockReader(metadataReader);
+                metadataCopied = SUCCEEDED(metadataCopyHr);
 
                 const HRESULT metadataQueryWriterHr = frame->GetMetadataQueryWriter(&metadataQueryWriter);
                 if (SUCCEEDED(metadataQueryWriterHr) && metadataQueryWriter) {
@@ -68380,6 +68510,12 @@ void RefreshUiFeedbackTicker() {
         if (SUCCEEDED(hr) && !nativeColorInput && IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
             !StripAllJpegIccBlocksFileInPlace(path, &stripIdentity)) {
             encodeStage = L"normalize-jpeg-icc";
+            hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        }
+        if (SUCCEEDED(hr) && jpeg &&
+            FAILED(fasticc::NormalizeEditedJpegMetadata(path, encodeWidth, encodeHeight,
+                densityDpi, metadataCopied && fasticc::IsJpegFamilyExtension(metadataSource)))) {
+            encodeStage = L"normalize-jpeg-metadata";
             hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         }
 
@@ -73794,6 +73930,15 @@ void RefreshUiFeedbackTicker() {
         if (result->editSessionSave) {
             InvalidateCachedPath(result->sourcePath);
             if (!output.empty()) InvalidateCachedPath(output);
+            const std::wstring browseTarget = CurrentSourcePath();
+            if (delivered && isLatestForSource && committedFileMatches &&
+                result->committedIdentity.valid && !output.empty() && !browseTarget.empty() &&
+                LogicalCacheKey(std::filesystem::path(output).parent_path().wstring()) ==
+                    LogicalCacheKey(std::filesystem::path(browseTarget).parent_path().wstring())) {
+                ApplyVerifiedBrowseChange(
+                    browseTarget, {}, {{output, result->committedIdentity}}, browseTarget);
+                ApplyVerifiedThumbnailSave(output, result->committedIdentity, result->rendered.get());
+            }
             result->rendered.reset();
 
             const bool samePathSession = editWorkspaceRuntime_.Session().Active() &&
@@ -76790,6 +76935,39 @@ void RefreshUiFeedbackTicker() {
     void EnsureCompareThumbnailDirectory() {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
         PrepareThumbnailBrowserForSource(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)]);
+    }
+
+    void ApplyVerifiedThumbnailSave(const std::wstring& path, const FileIdentityRecord& identity,
+        const DecodedImage* rendered) {
+        const auto directory = std::filesystem::path(path).parent_path().lexically_normal().wstring();
+        if (!normalThumbnailBrowseOverrideActive_ || !SamePath(directory, normalThumbnailBrowseCommittedDirectory_) ||
+            BrowseContentKindForPath(path) != BrowseContentKind::Image2D) return;
+
+        const auto key = LogicalCacheKey(path);
+        const auto found = std::find_if(normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
+            [&](const std::wstring& listed) { return LogicalCacheKey(listed) == key; });
+        if (found == normalThumbnailBrowseFiles_.end()) {
+            const auto position = std::find_if(normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
+                [&](const std::wstring& listed) { return CompareBrowseNaturalFileNames(path, listed) < 0; });
+            normalThumbnailBrowseFiles_.insert(position, path);
+        }
+        UpsertPublishedBrowsePath(path, identity, folderBrowse_.CompleteFolderProjectionPolicy(), false);
+        fasticc::ThumbnailFileMetadata metadata{};
+        metadata.fileSize = identity.fileSize;
+        metadata.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
+            identity.lastWrite.dwLowDateTime;
+        metadata.created = (static_cast<std::uint64_t>(identity.creationTime.dwHighDateTime) << 32u) |
+            identity.creationTime.dwLowDateTime;
+        if (rendered && rendered->width && rendered->height) {
+            metadata.width = rendered->width;
+            metadata.height = rendered->height;
+            metadata.dimensionsKnown = true;
+            metadata.dimensionsProbed = true;
+        }
+        folderBrowse_.UpsertThumbnailMetadata(key, metadata);
+        CancelThumbnailDimensionProbes();
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        normalThumbnailBrowserState_.prefetchPending = true;
     }
 
     void PrepareThumbnailBrowserForSource(const std::wstring& sourcePath) {
@@ -87925,6 +88103,9 @@ private:
     std::array<float, 4> compareNavigationHudWidth_{};
     std::array<IDWriteTextLayout*, 4> compareHudFilenameLayout_{nullptr, nullptr, nullptr, nullptr};
     std::array<std::wstring, 4> compareHudFilenameLayoutText_{};
+    std::array<D2D1_RECT_F, 4> compareHudFilenameRects_{};
+    std::array<std::wstring, 4> compareHudFilenameFullNames_{};
+    int compareHudFilenameHoveredPane_ = -1;
     std::int64_t navigationInputQpc_ = 0;
     std::int64_t navigationSlaInputQpc_ = 0;
     std::int64_t diagLastKeyDownQpc_ = 0;

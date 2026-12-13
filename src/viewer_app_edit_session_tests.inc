@@ -6641,6 +6641,21 @@
                 compareChrome.customFilterApplyButton.right <= compareChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: compare thumbnail browser & filter popup avoid wrapping and overlap");
 
+            const auto narrowChrome = BuildThumbnailBrowserChromeLayout(
+                D2D1::RectF(0.0f, 0.0f, UiF(420.0f), UiF(270.0f)), 0);
+            check(narrowChrome.resultCountRect.top > narrowChrome.sizeSmallButton.bottom &&
+                narrowChrome.resultCountRect.bottom <= narrowChrome.grid.top &&
+                !narrowChrome.resultCountLabel.empty(),
+                L"02A: narrow Compare browser keeps its count in a visible status row");
+
+            const std::wstring cropName = L"_DSC3883_crop.jpg";
+            const float cropTailWidth = MeasureCompareInfoTextWidth(L"…crop", true) + UiF(0.5f);
+            const auto croppedLabel = BuildCompareFilenamePresentation(cropName, cropTailWidth);
+            check(CompareRuleSuffixForFilename(cropName) == L"crop" &&
+                (croppedLabel == L"…crop" || croppedLabel == L"crop") &&
+                !fasticc::DescribeCompareFamilyPath(cropName).explicitVariant,
+                L"02A: narrow Compare filename preserves the crop suffix without changing family matching");
+
             normalThumbnailFilterExpanded_ = savedFilterExpanded;
             thumbnailChromeActiveComparePane_ = savedComparePane;
 

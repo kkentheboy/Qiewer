@@ -1,6 +1,7 @@
 #include "../../src/jpeg_fast_decoder.h"
 #include "../../src/jpeg_transform.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cwchar>
 #include <cstdlib>
@@ -94,6 +95,7 @@ std::vector<BYTE> MakeExifPayload(
             Append32(payload, 1u, order);
             Append16(payload, 6u, order);
             Append16(payload, 0u, order);
+            Append32(payload, 0u, order);  // complete IFD0 next-directory link
         }
     }
     return payload;
@@ -118,6 +120,56 @@ std::vector<BYTE> AddExifApp1(
     result.insert(result.end(), exifPayload.begin(), exifPayload.end());
     result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
     return result;
+}
+
+std::vector<BYTE> AddJfifThumbnailApp0(const std::vector<BYTE>& jpeg) {
+    const std::vector<BYTE> payload{
+        // JFIF says inch units but zero density; EXIF below supplies 350 DPI.
+        'J', 'F', 'I', 'F', 0u, 1u, 2u, 1u, 0u, 0u, 0u, 0u,
+        1u, 1u, 0x11u, 0x22u, 0x33u};
+    std::vector<BYTE> result;
+    result.reserve(jpeg.size() + payload.size() + 4u);
+    result.insert(result.end(), jpeg.begin(), jpeg.begin() + 2);
+    result.push_back(0xffu);
+    result.push_back(0xe0u);
+    Append16(result, static_cast<std::uint16_t>(payload.size() + 2u), ByteOrder::Big);
+    result.insert(result.end(), payload.begin(), payload.end());
+    result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
+    return result;
+}
+
+std::vector<BYTE> AddStaleMultiPictureIndex(const std::vector<BYTE>& jpeg) {
+    const BYTE index[] = {0xffu, 0xe2u, 0u, 14u, 'M', 'P', 'F', 0u,
+        'M', 'M', 0u, 42u, 0u, 0u, 0u, 8u};
+    const BYTE otherApp2[] = {0xffu, 0xe2u, 0u, 9u, 'Q', 'i', 'e', 'w', 'e', 'r', 0u};
+    auto result = jpeg;
+    result.insert(result.begin() + 2, std::begin(index), std::end(index));
+    result.insert(result.begin() + 2, std::begin(otherApp2), std::end(otherApp2));
+    return result;
+}
+
+bool HasMultiPictureIndex(const std::vector<BYTE>& jpeg) {
+    const BYTE signature[] = {'M', 'P', 'F', 0u};
+    return std::search(jpeg.begin(), jpeg.end(), std::begin(signature), std::end(signature)) != jpeg.end();
+}
+
+bool JfifThumbnailsCleared(const std::vector<BYTE>& jpeg) {
+    const BYTE signature[] = {'J', 'F', 'I', 'F', 0u};
+    auto cursor = jpeg.begin();
+    while (cursor != jpeg.end()) {
+        const auto found = std::search(cursor, jpeg.end(), std::begin(signature), std::end(signature));
+        if (found == jpeg.end()) break;
+        const auto offset = static_cast<std::size_t>(found - jpeg.begin());
+        if (offset < 4u) return false;
+        const std::uint16_t segmentLength = Read16(&jpeg[offset - 2u], ByteOrder::Big);
+        if (segmentLength < 16u || segmentLength - 2u > jpeg.size() - offset) return false;
+        const std::size_t payloadBytes = segmentLength - 2u;
+        if (*(found + 12) != 0u || *(found + 13) != 0u) return false;
+        if (!std::all_of(found + 14, found + static_cast<std::ptrdiff_t>(payloadBytes),
+                [](BYTE value) { return value == 0u; })) return false;
+        cursor = found + static_cast<std::ptrdiff_t>(payloadBytes);
+    }
+    return true;
 }
 
 std::filesystem::path SourceRoot() {
@@ -520,6 +572,125 @@ void CheckFastMemoryEncodeNormalizesExifColorSpace(
     }
 }
 
+void CheckEditedExportMetadata(const std::filesystem::path& fixture,
+    const std::filesystem::path& root) {
+    // Build a genuine embedded JPEG from a distinct source raster. Both
+    // endian layouts contain shooting metadata and stale source dimensions.
+    std::vector<BYTE> thumbnail;
+    CHECK(fasticc::EncodeJpegFastMemory(MakeImage(), {}, thumbnail, {}, nullptr));
+    for (const auto order : {ByteOrder::Little, ByteOrder::Big}) {
+        const auto suffix = IsLittle(order) ? "le" : "be";
+        std::vector<BYTE> payload{'E', 'x', 'i', 'f', 0u, 0u};
+        payload.push_back(IsLittle(order) ? 'I' : 'M');
+        payload.push_back(IsLittle(order) ? 'I' : 'M');
+        Append16(payload, 42u, order);
+        Append32(payload, 8u, order);
+        auto entry = [&](std::uint16_t tag, std::uint16_t type, std::uint32_t value) {
+            Append16(payload, tag, order);
+            Append16(payload, type, order);
+            Append32(payload, 1u, order);
+            if (type == 3u) {
+                Append16(payload, static_cast<std::uint16_t>(value), order);
+                Append16(payload, 0u, order);
+            } else {
+                Append32(payload, value, order);
+            }
+        };
+        // TIFF-relative layout: IFD0 at 8 (5 entries, end 74),
+        // X/Y RATIONAL at 74/82, Exif IFD at 90 (3 entries, end 132),
+        // IFD1 at 132 (2 entries, end 162), JPEG at 162.
+        Append16(payload, 5u, order);
+        entry(0x0112u, 3u, 6u);
+        entry(0x011au, 5u, 74u);
+        entry(0x011bu, 5u, 82u);
+        entry(0x0128u, 3u, 2u);
+        entry(0x8769u, 4u, 90u);
+        Append32(payload, 132u, order);
+        Append32(payload, 350u, order); Append32(payload, 1u, order);
+        Append32(payload, 350u, order); Append32(payload, 1u, order);
+        Append16(payload, 3u, order);
+        entry(0x8827u, 3u, 100u); // ISO must survive
+        entry(0xa002u, 4u, 6000u);
+        entry(0xa003u, 3u, 4000u);
+        Append32(payload, 0u, order);
+        Append16(payload, 2u, order);
+        entry(0x0201u, 4u, 162u);
+        entry(0x0202u, 4u, static_cast<std::uint32_t>(thumbnail.size()));
+        Append32(payload, 0u, order);
+        CHECK(payload.size() == 168u);
+        payload.insert(payload.end(), thumbnail.begin(), thumbnail.end());
+        const auto source = root / (std::string("edit_metadata_source_") + suffix + ".jpg");
+        const auto output = root / (std::string("edit_metadata_output_") + suffix + ".jpg");
+        WriteBytes(source, AddStaleMultiPictureIndex(
+            AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload))));
+
+        fasticc::FastJpegEncodeOptions options{};
+        options.metadataSource = source.wstring();
+        auto image = MakeImage();
+        // Different output pixels, while using the old source metadata.
+        std::fill(image.srgbPixels.begin(), image.srgbPixels.end(), static_cast<std::uint8_t>(255u));
+        const auto verify = [&](const std::vector<BYTE>& encoded, unsigned int dpi) {
+            const BYTE exif[] = {'E','x','i','f',0u,0u};
+            const BYTE jfif[] = {'J','F','I','F',0u};
+            const auto e = std::search(encoded.begin(), encoded.end(), std::begin(exif), std::end(exif));
+            const auto j = std::search(encoded.begin(), encoded.end(), std::begin(jfif), std::end(jfif));
+            CHECK(e != encoded.end() && j != encoded.end());
+            CHECK(static_cast<std::size_t>(encoded.end() - e) >= payload.size());
+            CHECK(encoded.end() - j >= 12);
+            const auto* tiff = &*e + 6u;
+            CHECK(Read32(tiff + 70u, order) == 0u); // IFD1 disconnected
+            CHECK(std::all_of(tiff + 132u, tiff + 162u + thumbnail.size(),
+                [](BYTE b) { return b == 0u; })); // old preview physically removed
+            CHECK(Read16(tiff + 18u, order) == 1u); // orientation
+            CHECK(Read16(tiff + 100u, order) == 100u); // ISO
+            CHECK(Read32(tiff + 112u, order) == image.width);
+            CHECK(Read16(tiff + 124u, order) == image.height);
+            CHECK(Read32(tiff + 74u, order) == dpi && Read32(tiff + 78u, order) == 1u);
+            CHECK(Read32(tiff + 82u, order) == dpi && Read32(tiff + 86u, order) == 1u);
+            CHECK(Read16(tiff + 54u, order) == 2u);
+            CHECK(*(j + 7u) == 1u);
+            CHECK(Read16(&*(j + 8u), ByteOrder::Big) == dpi);
+            CHECK(Read16(&*(j + 10u), ByteOrder::Big) == dpi);
+            CHECK(JfifThumbnailsCleared(encoded));
+            CHECK(!HasMultiPictureIndex(encoded));
+        };
+        const auto wicOutput = root / (std::string("edit_metadata_wic_output_") + suffix + ".jpg");
+        WriteBytes(wicOutput, ReadBytes(source));
+        CHECK(fasticc::NormalizeEditedJpegMetadata(
+            wicOutput.wstring(), image.width, image.height, 240u) == S_OK);
+        const auto wicBytes = ReadBytes(wicOutput);
+        verify(wicBytes, 240u);
+        const BYTE otherApp2[] = {0xffu, 0xe2u, 0u, 9u, 'Q', 'i', 'e', 'w', 'e', 'r', 0u};
+        CHECK(std::search(wicBytes.begin(), wicBytes.end(), std::begin(otherApp2), std::end(otherApp2)) != wicBytes.end());
+
+        // The independent lossless-rotate path must wipe the same embedded preview.
+        const auto losslessOutput = root / (std::string("edit_metadata_lossless_") + suffix + ".jpg");
+        CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
+            source.wstring(), losslessOutput.wstring(), 1) == S_OK);
+        const auto losslessBytes = ReadBytes(losslessOutput);
+        const BYTE losslessExifSignature[] = {'E','x','i','f',0u,0u};
+        const auto losslessExif = std::search(losslessBytes.begin(), losslessBytes.end(),
+            std::begin(losslessExifSignature), std::end(losslessExifSignature));
+        CHECK(losslessExif != losslessBytes.end());
+        if (losslessExif != losslessBytes.end()) {
+            const auto* tiff = &*losslessExif + 6u;
+            CHECK(Read32(tiff + 70u, order) == 0u);
+            CHECK(std::all_of(tiff + 132u, tiff + 162u + thumbnail.size(),
+                [](BYTE b) { return b == 0u; }));
+            CHECK(Read16(tiff + 18u, order) == 3u);
+        }
+        CHECK(JfifThumbnailsCleared(losslessBytes));
+
+        std::wstring error;
+        CHECK(fasticc::EncodeJpegFast(output.wstring(), image, options, {}, &error));
+        verify(ReadBytes(output), 350u);
+        options.densityDpi = 240u;
+        std::vector<BYTE> encoded;
+        CHECK(fasticc::EncodeJpegFastMemory(image, options, encoded, {}, &error));
+        verify(encoded, 240u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +735,7 @@ int main() {
     CheckLosslessRotateQuarterTurnsAndMetadata(fixture, root);
     CheckStreamingMetadataAcrossChunkBoundaryAndBatchedDecode(fixture, root);
     CheckFastMemoryEncodeNormalizesExifColorSpace(fixture, root);
+    CheckEditedExportMetadata(fixture, root);
 
     std::cout << "[PASS] JPEG EXIF bounds and endian regression\n";
     return 0;

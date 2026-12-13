@@ -2411,6 +2411,31 @@ void TestPreviewProxyAndRecipe() {
     geometry.Append(scale);
     const RecipeDimensions dimensions = ResolveEditRecipeDimensions(400u, 200u, geometry);
     CHECK(dimensions.width == 200u && dimensions.height == 400u);
+
+    // A crop overlay may be displayed on a half-resolution proxy, but the
+    // committed recipe dimensions must resolve against the 6000x4000 source.
+    EditRecipe quickCropSourceGeometry;
+    EditOperation quickCropSourceSelection;
+    quickCropSourceSelection.kind = EditOperationKind::Crop;
+    quickCropSourceSelection.left = 0.10f;
+    quickCropSourceSelection.top = 0.20f;
+    quickCropSourceSelection.right = 0.70f;
+    quickCropSourceSelection.bottom = 0.80f;
+    quickCropSourceGeometry.Append(quickCropSourceSelection);
+    const RecipeDimensions quickCropSourceDimensions =
+        ResolveEditRecipeDimensions(6000u, 4000u, quickCropSourceGeometry);
+    CHECK(quickCropSourceDimensions.width == 3600u);
+    CHECK(quickCropSourceDimensions.height == 2400u);
+
+    EditRecipe portraitCrop;
+    auto portraitSelection = crop;
+    portraitSelection.left = std::nextafter(1400.0f / 6000.0f, 0.0f);
+    portraitSelection.top = 0.0f;
+    portraitSelection.right = std::nextafter(4600.0f / 6000.0f, 1.0f);
+    portraitSelection.bottom = 1.0f;
+    portraitCrop.Append(portraitSelection);
+    const auto portraitDimensions = ResolveEditRecipeDimensions(6000u, 4000u, portraitCrop);
+    CHECK(portraitDimensions.width == 3200u && portraitDimensions.height == 4000u);
     std::wstring error;
     auto rendered = ApplyEditRecipe(source, geometry, {}, &error);
     CHECK(rendered != nullptr && error.empty());

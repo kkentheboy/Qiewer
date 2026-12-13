@@ -1,5 +1,12 @@
 # Qiewer Resource and Async Rules
 
+Current edit-save completions reconcile ordinary browsing and any existing
+thumbnail snapshot for the same directory. The thumbnail projection inserts
+the verified output path if needed and uses the committed file identity for
+size and timestamps. A full render supplies output dimensions when available.
+In-flight thumbnail dimension probes are invalidated before the next draw
+recalculates candidates under the existing filter and sort settings.
+
 The ordinary image information panel admits a shooting-metadata read only
 when expanded for a JPEG or RAW file. ViewerApp allows one active read and
 drains it through its existing owner-completion timer and auxiliary-thread
