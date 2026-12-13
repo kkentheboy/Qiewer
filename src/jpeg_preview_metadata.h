@@ -7,7 +7,7 @@
 namespace fasticc {
 // Return true when the whole non-EXIF marker must be discarded. Preserve
 // unrelated Photoshop resources; neutralize only its old thumbnail resources.
-inline bool DiscardOrSanitizeJpegPreviewMarker(unsigned char marker, unsigned char* p, std::size_t n) noexcept {
+inline bool DiscardOrSanitizeJpegPreviewMarker(int marker, unsigned char* p, std::size_t n) noexcept {
     if (!p || !n) return false;
     const std::string_view bytes(reinterpret_cast<const char*>(p), n);
     if (marker == 0xe0u && bytes.substr(0,5) == std::string_view("JFXX\0",5)) return true;
@@ -35,8 +35,9 @@ inline bool DiscardOrSanitizeJpegPreviewMarker(unsigned char marker, unsigned ch
         if (size > n-dataAt || (size & 1u) > n-dataAt-size) return true;
         if (id == 0x0409u || id == 0x040cu) {
             // Keep marker offsets and the unrelated resources unchanged.
-            p[at+4] = p[at+5] = 0xffu;
-            std::fill(p+dataAt,p+dataAt+size,0u);
+            p[at+4] = static_cast<unsigned char>(0xffu);
+            p[at+5] = static_cast<unsigned char>(0xffu);
+            std::fill(p+dataAt,p+dataAt+size,static_cast<unsigned char>(0u));
         }
         at = dataAt + size + (size & 1u);
     }
