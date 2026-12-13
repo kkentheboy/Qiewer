@@ -4,9 +4,17 @@
 #include <fstream>
 #include <string>
 #include <iostream>
+#include <iterator>
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
     namespace fs = std::filesystem;
+    if (argc == 2 && std::wstring(argv[1]) == L"--verbose-child") {
+        const auto childLog = fs::path(fasticc::DiagnosticLogPath());
+        fasticc::AppendDiagnosticLogVerbose(L"JPEG_TRACE", L"verbose-child-marker");
+        std::ifstream input(childLog, std::ios::binary);
+        const std::string content((std::istreambuf_iterator<char>(input)), {});
+        return content.find("verbose-child-marker") != std::string::npos ? 0 : 10;
+    }
     const auto root = fs::temp_directory_path() / (L"QiewerDiagnostics-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     fs::create_directories(root);
@@ -16,6 +24,23 @@ int main() {
     const auto backup = fs::path(log.wstring() + L".1");
     fasticc::AppendDiagnosticLogVerbose(L"JPEG_TRACE", L"must not be recorded");
     if (fs::exists(log)) return 2;
+    // A separate process is required because the verbosity flag is cached.
+    SetEnvironmentVariableW(L"QIEWER_VERBOSE_DIAGNOSTICS", L"1");
+    wchar_t exe[32768]{};
+    if (!GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)))) return 7;
+    std::wstring command = L"\"" + std::wstring(exe) + L"\" --verbose-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0u, nullptr, nullptr,
+            &startup, &child)) return 8;
+    const DWORD wait = WaitForSingleObject(child.hProcess, 15000u);
+    DWORD exitCode = 1u;
+    GetExitCodeProcess(child.hProcess, &exitCode);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    if (wait != WAIT_OBJECT_0 || exitCode != 0u) return 9;
+    SetEnvironmentVariableW(L"QIEWER_VERBOSE_DIAGNOSTICS", L"0");
     const std::wstring payload(1024u * 1024u, L'x');
     for (int i = 0; i < 10; ++i) fasticc::AppendDiagnosticLog(L"RETENTION_TEST", payload);
     if (!fs::exists(backup) || !fs::exists(log) || fs::file_size(backup) < 8ull * 1024 * 1024 ||

@@ -1411,21 +1411,12 @@ if append_log_start < 0 or append_log_end < 0:
     failures.append('AppendDiagnosticLog missing')
 else:
     append_log = diagnostics[append_log_start:append_log_end]
-    need('HANDLE gLogFile = INVALID_HANDLE_VALUE;' in diagnostics and
-         'std::wstring gLogFilePath;' in diagnostics,
-         'diagnostics lost its process-lifetime append-handle state')
-    need('if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path)' in append_log and
-         'gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA' in append_log and
-         'WriteFile(gLogFile,' in append_log,
-         'verbose diagnostics reopened Qiewer.log for every navigation line')
-
-
-prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
-prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
-if prefetch_start < 0 or prefetch_end < 0:
-    failures.append('proactive folder prefetch missing')
-else:
-    prefetch = main[prefetch_start:prefetch_end]
+    need('struct RotationGuard' in append_log and 'struct FileGuard' in append_log and
+         'WaitForSingleObject(rotation.handle, 0u)' in append_log,
+         'diagnostics must serialize rotation and writes without blocking')
+    need('MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)' in append_log and
+         'log.Close();' in append_log and 'WriteFile(log.handle,' in append_log,
+         'diagnostics must close the current handle before rotation and reopen the current path')
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 

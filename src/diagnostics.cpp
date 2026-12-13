@@ -36,8 +36,7 @@ SRWLOCK gLogLock = SRWLOCK_INIT;
 SRWLOCK gLogFolderLock = SRWLOCK_INIT;
 std::atomic<bool> gInstalled{false};
 std::wstring gLogFolder;
-HANDLE gLogFile = INVALID_HANDLE_VALUE;
-std::wstring gLogFilePath;
+
 
 // Controlled timing evidence must survive short cross-thread log contention.
 // Keep a bounded per-thread queue; no wait, worker, global scheduler or crash-
@@ -282,71 +281,65 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
         struct LockRelease {
             ~LockRelease() { ReleaseSRWLockExclusive(&gLogLock); }
         } lockRelease;
-        // Keep one append handle for the process lifetime. Verbose navigation
-        // diagnostics are emitted several times per frame; opening and closing the
-        // log for every line made the diagnostics path itself part of input latency.
-        // The handle remains shareable for readers/deletion, and a failed write
-        // invalidates it so the next diagnostic can reopen cleanly.
-        if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path) {
-            if (gLogFile != INVALID_HANDLE_VALUE) CloseHandle(gLogFile);
-            gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+        // Serialize open/rotate/write/close across Qiewer processes. No
+        // process may keep writing through a handle to a rotated backup.
+        // Never wait in crash-time diagnostics (an interrupted writer may
+        // own either lock). Contention remains best effort.
+        struct RotationGuard {
+            HANDLE handle = CreateMutexW(nullptr, FALSE, L"Local\\Qiewer.DiagnosticLogRotation");
+            bool owned = false;
+            ~RotationGuard() {
+                if (owned) ReleaseMutex(handle);
+                if (handle) CloseHandle(handle);
+            }
+        } rotation;
+        if (rotation.handle) {
+            const DWORD wait = WaitForSingleObject(rotation.handle, 0u);
+            rotation.owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+        }
+        if (!rotation.owned) {
+            if (IsControlledTimingCategory(category)) RetainTimingLine(std::move(utf8));
+            return;
+        }
+        constexpr LONGLONG kLogLimit = 8ll * 1024 * 1024;
+        const auto openCurrent = [&]() {
+            return CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            gLogFilePath = gLogFile != INVALID_HANDLE_VALUE ? path : std::wstring{};
-        }
-        // Rotate only at the size boundary. A second process may have rotated
-        // the mapped file already; reopen the current path before rechecking.
-        // Failure to rename (e.g. a reader denying delete) leaves the original
-        // intact and subsequent writes retry rather than disabling logging.
-        constexpr LONGLONG kLogLimit = 8ll * 1024 * 1024;
-        LARGE_INTEGER logSize{};
-        if (gLogFile != INVALID_HANDLE_VALUE && GetFileSizeEx(gLogFile, &logSize) &&
-            logSize.QuadPart >= kLogLimit) {
-            const std::wstring backup = path + L".1";
-            HANDLE rotation = CreateMutexW(nullptr, FALSE, L"Local\\Qiewer.DiagnosticLogRotation");
-            if (rotation) {
-                const DWORD wait = WaitForSingleObject(rotation, 0u);
-                if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
-                    CloseHandle(gLogFile);
-                    gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (gLogFile != INVALID_HANDLE_VALUE &&
-                        GetFileSizeEx(gLogFile, &logSize) && logSize.QuadPart >= kLogLimit) {
-                        CloseHandle(gLogFile);
-                        gLogFile = INVALID_HANDLE_VALUE;
-                        (void)MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
-                        gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    }
-                    ReleaseMutex(rotation);
-                }
-                CloseHandle(rotation);
+        };
+        struct FileGuard {
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            void Close() noexcept {
+                if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
             }
-        }
-        if (gLogFile != INVALID_HANDLE_VALUE) {
-            while (!gPendingTimingLines.empty()) {
-                const auto& pending = gPendingTimingLines.front();
-                DWORD pendingWritten = 0u;
-                if (!WriteFile(gLogFile, pending.data(), static_cast<DWORD>(pending.size()), &pendingWritten, nullptr) ||
-                    pendingWritten != pending.size()) {
-                    CloseHandle(gLogFile);
-                    gLogFile = INVALID_HANDLE_VALUE;
-                    break;
-                }
-                gPendingTimingBytes -= pending.size();
-                gPendingTimingLines.pop_front();
+            ~FileGuard() { Close(); }
+        } log;
+        const std::wstring backup = path + L".1";
+        const auto append = [&](const std::string& entry) {
+            if (log.handle == INVALID_HANDLE_VALUE) log.handle = openCurrent();
+            if (log.handle == INVALID_HANDLE_VALUE) return false;
+            LARGE_INTEGER size{};
+            if (GetFileSizeEx(log.handle, &size) && size.QuadPart >= kLogLimit) {
+                log.Close();
+                // A locked backup or reader may prevent rotation. Preserve
+                // the current log and retry on the next append instead.
+                (void)MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
+                log.handle = openCurrent();
+                if (log.handle == INVALID_HANDLE_VALUE) return false;
             }
+            DWORD written = 0u;
+            return WriteFile(log.handle, entry.data(), static_cast<DWORD>(entry.size()),
+                &written, nullptr) && written == entry.size();
+        };
+        while (!gPendingTimingLines.empty()) {
+            const auto& pending = gPendingTimingLines.front();
+            if (!append(pending)) return;
+            gPendingTimingBytes -= pending.size();
+            gPendingTimingLines.pop_front();
         }
-        if (gLogFile != INVALID_HANDLE_VALUE) {
-            DWORD written = 0;
-            if (!WriteFile(gLogFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr)) {
-                CloseHandle(gLogFile);
-                gLogFile = INVALID_HANDLE_VALUE;
-                gLogFilePath.clear();
-            }
-        }
+        if (!append(utf8) && IsControlledTimingCategory(category))
+            RetainTimingLine(std::move(utf8));
     } catch (...) {
         // Diagnostics must never be able to crash the viewer.
     }
