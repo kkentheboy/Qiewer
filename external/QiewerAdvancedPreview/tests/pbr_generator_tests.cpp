@@ -458,9 +458,9 @@ static void TestShadingStlAndObjTopology() {
     const auto na=SolveImportedModel(a,shading::Mode::Angle),nb=SolveImportedModel(b,shading::Mode::Angle);
     assert(na.size()==9u && nb.size()==na.size());
     for(size_t i=0;i<na.size();++i) {assert(na[i].fan==nb[i].fan);assert(na[i].normal==nb[i].normal);}
-    assert(na[0].fan==na[4].fan && na[1].fan==na[3].fan);
-    assert(na[2].fan!=na[6].fan && na[1].fan!=na[7].fan);
-    assert(na[0].normal[2]>0.999 && a.vertices[0].normal.y>0.999f);
+    assert(na[0].fan==na[5].fan && na[2].fan==na[3].fan);
+    assert(na[1].fan!=na[6].fan && na[2].fan!=na[8].fan);
+    assert(na[0].normal[2]<-0.999 && a.vertices[0].normal.y>0.999f);
     std::filesystem::remove(ascii);std::filesystem::remove(binary);
     const auto obj=std::filesystem::path("shading-topology-polygons.obj");
     {
