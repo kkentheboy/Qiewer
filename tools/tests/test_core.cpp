@@ -825,7 +825,12 @@ void TestSavePolicy() {
     CHECK(NormalizeSaveCopyBaseName(L"photo.jpeg", SaveFormat::Jpeg, normalizedName, &nameError) &&
         normalizedName == L"photo");
     CHECK(NormalizeSaveCopyBaseName(L"shot.v1.png", SaveFormat::Jpeg, normalizedName, &nameError) &&
-        normalizedName == L"shot.v1.png");
+        normalizedName == L"shot.v1");
+    CHECK(NormalizeSaveCopyBaseName(L"photo.jpg", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"photo");
+    CHECK(NormalizeSaveCopyBaseName(L"photo.jpeg", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"photo");
+    CHECK(NormalizeSaveCopyBaseName(L"client.v2", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"client.v2");
+    CHECK(NormalizeSaveCopyBaseName(L"client.v2.jpg", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"client.v2");
+    CHECK(NormalizeSaveCopyBaseName(L"photo.jpg.png", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"photo");
     CHECK(NormalizeSaveCopyBaseName(L"draft...", SaveFormat::Png, normalizedName, &nameError) &&
         normalizedName == L"draft");
     CHECK(!NormalizeSaveCopyBaseName(L"...", SaveFormat::Png, normalizedName, &nameError) &&

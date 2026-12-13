@@ -108,11 +108,11 @@ bool NormalizeSaveCopyBaseName(
         }
     }
 
-    const std::wstring typedExt = LowerExtension(candidate);
-    if (!typedExt.empty()) {
-        const SaveFormat typedFormat = SaveFormatFromExtension(candidate);
-        if (typedFormat != SaveFormat::PreserveSource && typedFormat == targetFormat &&
-            candidate.size() > typedExt.size()) {
+    if (targetFormat != SaveFormat::PreserveSource) {
+        for (;;) {
+            const std::wstring typedExt = LowerExtension(candidate);
+            if (typedExt.empty() || SaveFormatFromExtension(candidate) == SaveFormat::PreserveSource ||
+                candidate.size() <= typedExt.size()) break;
             candidate.resize(candidate.size() - typedExt.size());
         }
     }

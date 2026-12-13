@@ -14,7 +14,7 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
         case TooltipId::Compare:
             return L"以当前图片进入统一对比；所有分栏都可替换图片，也可自动接入其他普通 Qiewer 窗口并同步缩放、平移。";
         case TooltipId::AutoOptimize:
-            return L"打开图片编辑器，调整曝光、颜色、裁切和批注；不会直接修改原图。";
+            return L"打开 Qiewer 内置编辑器。";
         case TooltipId::SettingsJpegQuality:
             return L"只影响普通 JPEG 保存，不影响快速压缩和转换与导出。";
         case TooltipId::SettingsOverwriteOriginal:
