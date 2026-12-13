@@ -724,9 +724,9 @@ int main() {
             broken.write(damagedInputs[i].data(), static_cast<std::streamsize>(damagedInputs[i].size()));
         }
         SettingsPersistenceStore recoveryStore(recoverOptions);
-        AppSettings current;
-        current.lastSequenceFps = 83;
-        CHECK(recoveryStore.Save(current));
+        AppSettings recoverySettings;
+        recoverySettings.lastSequenceFps = 83;
+        CHECK(recoveryStore.Save(recoverySettings));
         CHECK(SettingsPersistenceStore(recoverOptions).Load().lastSequenceFps == 83);
         std::ifstream backup(recoveryStore.inspectionPath().c_str(), std::ios::binary);
         CHECK(backup.good());

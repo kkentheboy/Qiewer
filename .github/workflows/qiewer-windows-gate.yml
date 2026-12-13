@@ -353,13 +353,14 @@ jobs:
 
       - name: CTest (excluding soak)
         id: ctest
+        if: steps.build.outcome == 'success'
         continue-on-error: true
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
       - name: Annotation editor controlled GUI validation
         id: annotation_gui_validation
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
+        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
         continue-on-error: true
         shell: powershell
         run: |
@@ -377,12 +378,10 @@ jobs:
           path: artifacts/annotation-editor/**
           if-no-files-found: ignore
 
-      - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.annotation_gui_validation.outcome == 'failure'
-        shell: powershell
-        run: exit 1
-
       - name: Build hook-free production binaries and compile installer (no GUI)
+        id: production_package
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
         shell: powershell
         run: |
           cmake -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
@@ -390,6 +389,22 @@ jobs:
           cmake --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
           if ($LASTEXITCODE -ne 0) { throw 'Production build failed' }
           .\tools\test_release_package.ps1 -BuildDir build
+
+      - name: Fail on validation errors
+        if: always()
+        shell: powershell
+        run: |
+          $results = [ordered]@{
+            Build = '${{ steps.build.outcome }}'
+            Source = '${{ steps.source_validation.outcome }}'
+            Architecture = '${{ steps.architecture_documentation.outcome }}'
+            FinalArchitecture = '${{ steps.final_architecture.outcome }}'
+            CTest = '${{ steps.ctest.outcome }}'
+            ProductionPackage = '${{ steps.production_package.outcome }}'
+          }
+          $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
+          if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -gt 0 -or
+              '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure') { exit 1 }
 
       - name: Upload test logs on failure
         if: failure()

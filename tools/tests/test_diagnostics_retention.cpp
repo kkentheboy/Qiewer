@@ -36,6 +36,11 @@ int wmain(int argc, wchar_t** argv) {
             &startup, &child)) return 8;
     const DWORD wait = WaitForSingleObject(child.hProcess, 15000u);
     DWORD exitCode = 1u;
+    if (wait != WAIT_OBJECT_0) {
+        // This is the retained handle of our own fixture child, never a user process.
+        TerminateProcess(child.hProcess, 11u);
+        WaitForSingleObject(child.hProcess, 5000u);
+    }
     GetExitCodeProcess(child.hProcess, &exitCode);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
