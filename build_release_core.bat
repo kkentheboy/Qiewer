@@ -280,9 +280,9 @@ copy /y "build\libraw.dll" "dist\libraw.dll" >nul
 copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
 copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
 copy /y "build\opencv_world4130.dll" "dist\opencv_world4130.dll" >nul
-if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul
-copy /y "build\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul
+copy /y "build\haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul
 copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
@@ -298,8 +298,8 @@ if not exist "dist\libraw.dll" goto :failed
 if not exist "dist\pdfium.dll" goto :failed
 if not exist "dist\libzstd.dll" goto :failed
 if not exist "dist\opencv_world4130.dll" goto :failed
-if not exist "dist\haarcascades\haarcascade_frontalface_alt2.xml" goto :failed
-if not exist "dist\haarcascades\haarcascade_eye.xml" goto :failed
+if not exist "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" goto :failed
+if not exist "dist\opencv_haarcascades\haarcascade_eye.xml" goto :failed
 if not exist "dist\QiewerThumbnail.dll" goto :failed
 if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
 if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
@@ -326,9 +326,9 @@ copy /y "build\libraw.dll" "%PACKAGE_STAGE%\libraw.dll" >nul || goto :failed
 copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
 copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed
 copy /y "build\opencv_world4130.dll" "%PACKAGE_STAGE%\opencv_world4130.dll" >nul || goto :failed
-mkdir "%PACKAGE_STAGE%\haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
-copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_eye.xml" >nul || goto :failed
+mkdir "%PACKAGE_STAGE%\opencv_haarcascades" >nul 2>&1
+copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
+copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_eye.xml" >nul || goto :failed
 copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed
@@ -337,6 +337,8 @@ copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHo
 copy /y "build\QiewerModelWorker.exe" "%PACKAGE_STAGE%\QiewerModelWorker.exe" >nul || goto :failed
 copy /y "build\QiewerRestoreWorker.exe" "%PACKAGE_STAGE%\QiewerRestoreWorker.exe" >nul || goto :failed
 
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "%PACKAGE_STAGE%"
+if errorlevel 1 goto :failed
 rem Compile the installer from the private release stage.
 "%PYTHON_EXE%" tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
 if errorlevel 1 goto :failed

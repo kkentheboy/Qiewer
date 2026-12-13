@@ -58,14 +58,9 @@ if not exist "%QIEWER_RESTORE_CASCADE_ROOT%\haarcascade_eye.xml" goto :restore_m
 call build_release_core.bat
 if errorlevel 1 goto :failed
 
-rem Standalone dist must be self-contained just like the installer. The core
-rem release already carries opencv_world4130.dll and the Haar directory; overwrite
-rem the Haar files with the exact authority package and add the formal SDK+manifest.
-copy /y "%QIEWER_RESTORE_SDK_DLL%" "dist\restore_sdk.dll" >nul || goto :failed
-copy /y "%QIEWER_RESTORE_RUNTIME%\restore_runtime_manifest.txt" "dist\restore_runtime_manifest.txt" >nul || goto :failed
-if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
-copy /y "%QIEWER_RESTORE_CASCADE_ROOT%\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
-copy /y "%QIEWER_RESTORE_CASCADE_ROOT%\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul || goto :failed
+rem Stage verified Restore runtime without overwriting OpenCV resources.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "%QIEWER_RESTORE_RUNTIME%" -DestinationDir "dist"
+if errorlevel 1 goto :failed
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed

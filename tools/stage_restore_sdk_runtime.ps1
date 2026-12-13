@@ -107,7 +107,14 @@ $manifest = @(
     "restore_source=qiewer_third_party_vendor_build",
     "host=Qiewer",
     "resources=haarcascade_frontalface_alt2.xml;haarcascade_eye.xml"
-) -join "`r`n"
+)
+foreach ($name in @("haarcascade_frontalface_alt2.xml","haarcascade_eye.xml")) {
+    $original = Join-Path $restoreSource ("resources\haarcascades\" + $name)
+    $hash = Get-Sha256Lower $original
+    if ((Get-Sha256Lower (Join-Path $OutputDir ("haarcascades\" + $name))) -ne $hash) { throw "Restore resource copy mismatch: $name" }
+    $manifest += "resource_sha256.$name=$hash"
+}
+$manifest = $manifest -join "`r`n"
 Set-Content -LiteralPath (Join-Path $OutputDir "restore_runtime_manifest.txt") -Value ($manifest + "`r`n") -Encoding ascii
 
 Write-Host "[PASS] Qiewer Restore SDK runtime staged from bundled authority $AuthoritySha"

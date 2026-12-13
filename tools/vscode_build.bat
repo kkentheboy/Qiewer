@@ -182,9 +182,9 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
     exit /b 1
   )
 )
-if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
 for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWorker.exe QiewerShellDropHost.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (
   if exist "%BUILD_DIR%\%%F" del /q "%BUILD_DIR%\%%F" >nul 2>&1
@@ -368,10 +368,12 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
   )
 )
 
-if not exist "!PACKAGE_STAGE!\haarcascades" mkdir "!PACKAGE_STAGE!\haarcascades" >nul 2>&1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
+if not exist "!PACKAGE_STAGE!\opencv_haarcascades" mkdir "!PACKAGE_STAGE!\opencv_haarcascades" >nul 2>&1
+copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "!PACKAGE_STAGE!"
+if errorlevel 1 exit /b 1
 rem A running installer is left untouched; it is never force-closed. Stop packaging until it is closed.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "if (Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' }) { Write-Host '[ERROR] Close the running installer and retry.'; exit 23 }"

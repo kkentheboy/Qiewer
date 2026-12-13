@@ -92,8 +92,8 @@ Source: "{#PackageStageDir}\opencv_world4130.dll"; DestDir: "{app}"; DestName: "
 #else
 #error Qiewer Auto Optimize requires installer\_package_stage\opencv_world4130.dll. Run the package/release task first.
 #endif
-Source: "{#PackageStageDir}\haarcascades\haarcascade_frontalface_alt2.xml"; DestDir: "{app}\haarcascades"; Flags: ignoreversion
-Source: "{#PackageStageDir}\haarcascades\haarcascade_eye.xml"; DestDir: "{app}\haarcascades"; Flags: ignoreversion
+Source: "{#PackageStageDir}\opencv_haarcascades\haarcascade_frontalface_alt2.xml"; DestDir: "{app}\opencv_haarcascades"; Flags: ignoreversion
+Source: "{#PackageStageDir}\opencv_haarcascades\haarcascade_eye.xml"; DestDir: "{app}\opencv_haarcascades"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerThumbnail.dll"; DestDir: "{app}"; DestName: "{#ShellProviderFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerCmykThumbnail.dll"; DestDir: "{app}"; DestName: "{#CmykThumbnailFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerAiPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion

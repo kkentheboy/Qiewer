@@ -277,10 +277,11 @@ if ($Mode -eq 'Verify') {
 Remove-ControlledDirectory $incoming
 New-Item -ItemType Directory -Force -Path $incoming | Out-Null
 try {
+    $restoreAuthority = Join-Path $sourceRoot '_deps\restore-sdk-runtime'
+    & (Join-Path $sourceRoot 'tools\copy_restore_runtime.ps1') -SourceDir $restoreAuthority -DestinationDir $incoming
     foreach ($name in $runtimeNames) {
-        $source = if ($name -in @('restore_sdk.dll','restore_runtime_manifest.txt')) {
-            Join-Path $sourceRoot "_deps\restore-sdk-runtime\$name"
-        } else { Join-Path $runtimeBuild $name }
+        if ($name -in @('restore_sdk.dll','restore_runtime_manifest.txt') -or $name.StartsWith('haarcascades\')) { continue }
+        $source = Join-Path $runtimeBuild $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing validated runtime: $source" }
         $destination = Join-Path $incoming $name
         New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
