@@ -195,6 +195,8 @@ normal_hover = fn_slice('void UpdateNormalThumbnailBrowserHover(', 'void DrawThu
 require('normalThumbnailBrowserState_.closing', 'normal thumbnail hover must clear while its wall is closing', normal_hover)
 compare_hover = fn_slice('void UpdateCompareThumbnailBrowserHover(', 'void DrawCompareEmptyPicker(')
 require('!compareThumbnailBrowserStates_[roleIndex].closing', 'compare thumbnail hover must not survive a closing pane', compare_hover)
+require('!tooltipUpdated && compareHudFilenameHoveredPane_ < 0',
+    'empty-picker hover cleanup must preserve a hovered pane filename tooltip', compare_hover)
 tracked_tip = fn_slice('void ActivatePendingTrackedTooltip()', 'void SetThumbnailFilenameTooltip(')
 require('!normalThumbnailBrowserState_.closing', 'pending tooltip must be rejected after normal wall close', tracked_tip)
 require('!state.closing && state.hoverItem', 'pending tooltip must be owned by a live compare wall', tracked_tip)

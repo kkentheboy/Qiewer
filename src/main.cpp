@@ -39801,7 +39801,9 @@ void RefreshUiFeedbackTicker() {
                 InvalidateComparePane(p);
             }
         }
-        if (!tooltipUpdated) ClearThumbnailFilenameTooltip();
+        if (!tooltipUpdated && compareHudFilenameHoveredPane_ < 0) {
+            ClearThumbnailFilenameTooltip();
+        }
     }
 
     void DrawCompareEmptyPicker(int pane, const D2D1_RECT_F& side) {
