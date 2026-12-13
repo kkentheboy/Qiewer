@@ -22,10 +22,9 @@ enum class MessageType : std::uint16_t {
     Resize = 0x0106,
     DecodeBrowse2D = 0x0107,
     ReleaseBrowse2DResource = 0x0108,
-    OptimizeModel = 0x0109,
-    SwitchModelVariant = 0x010a,
-    ExportOptimizedModel = 0x010b,
+    // 0x0109-0x010b were retired with the model-optimization module and stay unused.
     SetModelMaterialPreset = 0x010c,
+    SetModelShading = 0x010d,
     Result = 0x0180,
     SurfaceReady = 0x0181,
     Error = 0x0182,
@@ -43,7 +42,7 @@ enum class ControlCommand : std::uint16_t {
     Zoom = 8,
     Focus = 9,
     AdjustFocalLength = 10,
-    ToggleSmoothShading = 11,
+    // 11 (ToggleSmoothShading) was retired in favor of SetModelShading.
     Roll = 12,
     ResetRoll = 13,
 };
@@ -65,7 +64,7 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
-constexpr ProtocolVersion kModelProtocolVersion{1u, 6u};
+constexpr ProtocolVersion kModelProtocolVersion{1u, 8u};
 
 constexpr std::uint64_t kMaxBrowse2DPayloadBytes = 512ull * 1024ull * 1024ull;
 
@@ -145,45 +144,15 @@ struct ResultPayload final {
     std::uint32_t messageChars = 0u;
 };
 
-struct OptimizeModelPayload final {
-    // Cleanup flags bitmask:
-    // bit0:enableCleanup bit1:weld bit2:cleanDegenerate bit3:unifyNormals
-    // bit4:fillSmallHoles bit5:removeTinyIslands bit6:taubinSmooth
-    std::uint32_t cleanupFlags = 0u;
-    std::uint32_t taubinIterations = 2u;
-    // Retopo flags bitmask:
-    // bit0:enableRetopo bit1:useRatio bit2:preserveSharpEdges bit3:preserveBorders
-    std::uint32_t retopoFlags = 0u;
-    std::uint32_t targetTriangles = 30000u;
-    float targetRatio = 0.15f;
-    float sharpAngleDeg = 45.0f;
-    // Bake flags bitmask:
-    // bit0:enableBake bit1:baseColor bit2:metallicRoughness bit3:normal
-    // bit4:ao bit5:opacity bit6:antiBleedNormalFilter
-    std::uint32_t bakeFlags = 0u;
-    std::uint32_t targetTextureSize = 0u;
-    std::uint32_t edgePaddingPx = 16u;
-    std::uint8_t faceType = 0u;         // 0=Triangles, 1=QuadDominant
-    std::uint8_t symmetryAxis = 0u;     // 0=None, 1=X, 2=Y, 3=Z
-    std::uint8_t symmetryCenter = 0u;   // 0=BoundsCenter, 1=WorldOrigin
-    std::uint8_t uvStrategy = 0u;       // 0=RebuildAndBake, 1=PreserveOriginalUv
-    std::uint8_t reserved[8]{};
-};
-
-struct SwitchModelVariantPayload final {
-    std::uint8_t variant = 0u; // 0=Original, 1=Optimized
-    std::uint8_t reserved[3]{};
-};
-
 struct ModelMaterialPresetPayload final {
     std::uint8_t preset = 0u; // ModelMaterialPreset, Gray through Clay.
     std::uint8_t reserved[3]{};
 };
 
-struct ExportOptimizedModelPayload final {
-    std::uint32_t pathChars = 0u;
-    std::uint8_t format = 0u; // 0=Auto, 1=Glb, 2=Stl, 3=Obj
-    std::uint8_t reserved[3]{};
+struct ModelShadingPayload final {
+    std::uint8_t mode = 0u; // ModelShadingMode, Original through Angle.
+    std::uint8_t reserved0 = 0u;
+    std::uint16_t angleDeg = 30u;
 };
 
 struct SurfaceReadyPayload final {
@@ -193,20 +162,12 @@ struct SurfaceReadyPayload final {
     std::uint64_t quadCount = 0u;
     std::uint64_t ngonCount = 0u;
     std::uint64_t sourceBytes = 0u;
-    // v1.5 texture & optimization metadata
-    std::uint64_t originalTriangleCount = 0u;
-    std::uint32_t maxTextureEdge = 0u;
-    std::uint32_t materialCount = 0u;
-    std::uint32_t uvChartCount = 0u;
-    std::uint32_t bakedTextureEdge = 0u;
-    std::uint8_t hasAnyTexture = 0u;
-    std::uint8_t textureChannelMask = 0u;
-    std::uint8_t hasAlphaMaterial = 0u;
-    std::uint8_t activeVariant = 0u;        // 0=Original, 1=Optimized
-    std::uint8_t hasOptimizedVariant = 0u;
-    std::uint8_t skippedUvAndBake = 0u;
     std::uint8_t hasOriginalMaterial = 0u;
     std::uint8_t materialPreset = 0u;
+    std::uint8_t shadingMode = 0u;
+    std::uint8_t shadingAvailable = 0u;
+    std::uint16_t shadingAngleDeg = 30u;
+    std::uint8_t reserved[2]{};
 };
 
 static_assert(std::is_standard_layout_v<LoadModelPayload> && std::is_trivially_copyable_v<LoadModelPayload>);
@@ -214,19 +175,15 @@ static_assert(std::is_standard_layout_v<EnvironmentPayload> && std::is_trivially
 static_assert(std::is_standard_layout_v<ControlPayload> && std::is_trivially_copyable_v<ControlPayload>);
 static_assert(std::is_standard_layout_v<ResizePayload> && std::is_trivially_copyable_v<ResizePayload>);
 static_assert(std::is_standard_layout_v<ResultPayload> && std::is_trivially_copyable_v<ResultPayload>);
-static_assert(std::is_standard_layout_v<OptimizeModelPayload> && std::is_trivially_copyable_v<OptimizeModelPayload>);
-static_assert(std::is_standard_layout_v<SwitchModelVariantPayload> && std::is_trivially_copyable_v<SwitchModelVariantPayload>);
-static_assert(std::is_standard_layout_v<ExportOptimizedModelPayload> && std::is_trivially_copyable_v<ExportOptimizedModelPayload>);
 static_assert(std::is_standard_layout_v<SurfaceReadyPayload> && std::is_trivially_copyable_v<SurfaceReadyPayload>);
 static_assert(sizeof(LoadModelPayload) == 16u, "LoadModelPayload wire size changed");
 static_assert(sizeof(EnvironmentPayload) == 8u, "EnvironmentPayload wire size changed");
 static_assert(sizeof(ControlPayload) == 12u, "ControlPayload wire size changed");
 static_assert(sizeof(ResizePayload) == 8u, "ResizePayload wire size changed");
 static_assert(sizeof(ResultPayload) == 8u, "ResultPayload wire size changed");
-static_assert(sizeof(OptimizeModelPayload) == 48u, "OptimizeModelPayload wire size changed");
-static_assert(sizeof(SwitchModelVariantPayload) == 4u, "SwitchModelVariantPayload wire size changed");
-static_assert(sizeof(ExportOptimizedModelPayload) == 8u, "ExportOptimizedModelPayload wire size changed");
-static_assert(sizeof(SurfaceReadyPayload) == sizeof(SurfaceDescriptor) + sizeof(ResourceLease) + 64u);
+static_assert(std::is_standard_layout_v<ModelShadingPayload> && std::is_trivially_copyable_v<ModelShadingPayload>);
+static_assert(sizeof(ModelShadingPayload) == 4u, "ModelShadingPayload wire size changed");
+static_assert(sizeof(SurfaceReadyPayload) == sizeof(SurfaceDescriptor) + sizeof(ResourceLease) + 40u);
 
 constexpr fasticc::ipc::MessageType WireType(MessageType type) noexcept {
     return static_cast<fasticc::ipc::MessageType>(static_cast<std::uint16_t>(type));
@@ -247,10 +204,8 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::Resize:
     case MessageType::DecodeBrowse2D:
     case MessageType::ReleaseBrowse2DResource:
-    case MessageType::OptimizeModel:
-    case MessageType::SwitchModelVariant:
-    case MessageType::ExportOptimizedModel:
     case MessageType::SetModelMaterialPreset:
+    case MessageType::SetModelShading:
     case MessageType::Result:
     case MessageType::SurfaceReady:
     case MessageType::Error:
@@ -322,13 +277,24 @@ inline ErrorCode ValidateControlPayload(const ControlPayload& payload, std::uint
     case ControlCommand::Zoom:
     case ControlCommand::Focus:
     case ControlCommand::AdjustFocalLength:
-    case ControlCommand::ToggleSmoothShading:
     case ControlCommand::Roll:
     case ControlCommand::ResetRoll:
         return ErrorCode::None;
     default:
         return ErrorCode::InvalidMessageType;
     }
+}
+
+inline ErrorCode ValidateModelShadingPayload(
+    const ModelShadingPayload& payload,
+    std::uint32_t payloadBytes) noexcept {
+    if (payloadBytes != sizeof(ModelShadingPayload) ||
+        payload.mode > 3u ||
+        payload.reserved0 != 0u ||
+        payload.angleDeg > 180u) {
+        return ErrorCode::InvalidCount;
+    }
+    return ErrorCode::None;
 }
 
 inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std::uint32_t payloadBytes) noexcept {
@@ -342,43 +308,17 @@ inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std:
         payload.surface.transport != SurfaceTransport::DxgiSharedNtHandle) {
         return ErrorCode::InvalidLease;
     }
-    if (payload.hasAnyTexture > 1u || payload.hasAlphaMaterial > 1u ||
-        payload.activeVariant > 1u || payload.hasOptimizedVariant > 1u ||
-        payload.skippedUvAndBake > 1u || payload.hasOriginalMaterial > 1u ||
+    if (payload.hasOriginalMaterial > 1u ||
         payload.materialPreset > 6u ||
-        (payload.materialPreset == 2u && payload.hasOriginalMaterial == 0u)) {
+        (payload.materialPreset == 2u && payload.hasOriginalMaterial == 0u) ||
+        payload.shadingMode > 3u ||
+        payload.shadingAvailable > 1u ||
+        payload.shadingAngleDeg > 180u ||
+        (payload.shadingMode != 0u && payload.shadingAvailable == 0u) ||
+        payload.reserved[0] != 0u || payload.reserved[1] != 0u) {
         return ErrorCode::InvalidHeader;
     }
     return ErrorCode::None;
-}
-
-inline ErrorCode ValidateOptimizePayload(
-    const OptimizeModelPayload& payload,
-    std::uint32_t payloadBytes) noexcept {
-    if (payloadBytes != sizeof(OptimizeModelPayload)) return ErrorCode::InvalidCount;
-    if (payload.faceType > 1u || payload.symmetryAxis > 3u ||
-        payload.symmetryCenter > 1u || payload.uvStrategy > 1u) {
-        return ErrorCode::InvalidHeader;
-    }
-    if (payload.targetTextureSize > 4096u || payload.edgePaddingPx > 64u || payload.taubinIterations > 16u) {
-        return ErrorCode::InvalidSurfaceSize;
-    }
-    return ErrorCode::None;
-}
-
-inline ErrorCode ValidateSwitchVariantPayload(
-    const SwitchModelVariantPayload& payload,
-    std::uint32_t payloadBytes) noexcept {
-    if (payloadBytes != sizeof(SwitchModelVariantPayload)) return ErrorCode::InvalidCount;
-    if (payload.variant > 1u) return ErrorCode::InvalidHeader;
-    return ErrorCode::None;
-}
-
-inline ErrorCode ValidateExportOptimizedPayload(
-    const ExportOptimizedModelPayload& payload,
-    std::uint32_t payloadBytes) noexcept {
-    if (payload.format > 3u) return ErrorCode::InvalidHeader;
-    return ValidateUtf16Payload(sizeof(ExportOptimizedModelPayload), payload.pathChars, kMaxPathChars, payloadBytes);
 }
 
 inline ErrorCode ValidateDecodeBrowse2DPayload(

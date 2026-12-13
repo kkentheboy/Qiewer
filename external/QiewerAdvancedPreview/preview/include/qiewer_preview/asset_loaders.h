@@ -7,7 +7,8 @@
 
 namespace qiewer::preview {
 
-bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error);
+bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error,
+                    bool collectShadingTopology = false);
 bool LoadHdrImage(const std::wstring& path, HdrImageData& out, std::wstring& formatLabel, std::wstring& error,
                   const pbr::CancelFn& cancelled = {});
 bool LoadHdrImageBounded(const std::wstring& path, std::uint32_t maximumEdge,

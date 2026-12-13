@@ -1,4 +1,4 @@
-param([switch]$Offline, [switch]$QuadWild)
+param([switch]$Offline)
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -9,8 +9,6 @@ $ImathVersion = '3.1.12'
 $DeflateVersion = '1.18'
 $UfbxRevision = 'fcc5d6ba444cfd3eb80677dba5e37e493941abe5' # ufbx v0.23.0 integration
 $CgltfRevision = '85cd62382dfea638278962690cf515023f33ed00'
-$MeshoptTag = 'v0.22'
-$XatlasRevision = 'f700c7790aaa030e794b52ba7791a05c085faf0c'
 $DepsRoot = Join-Path $Root '_deps'
 $ArchiveRoot = Join-Path $DepsRoot 'archives'
 $SourceRoot = Join-Path $DepsRoot 'src'
@@ -130,14 +128,6 @@ Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/ufbx.c" 'thir
 Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/LICENSE" 'licenses/ufbx-LICENSE.txt'
 Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/cgltf.h" 'third_party/cgltf/cgltf.h'
 Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/LICENSE" 'licenses/cgltf-LICENSE.txt'
-foreach ($mfile in @('meshoptimizer.h', 'simplifier.cpp', 'allocator.cpp', 'indexgenerator.cpp', 'vcacheoptimizer.cpp', 'vfetchoptimizer.cpp')) {
-    Get-Dep "https://raw.githubusercontent.com/zeux/meshoptimizer/$MeshoptTag/src/$mfile" "third_party/meshoptimizer/$mfile"
-}
-Get-Dep "https://raw.githubusercontent.com/zeux/meshoptimizer/$MeshoptTag/LICENSE.md" 'licenses/meshoptimizer-LICENSE.txt'
-Get-Dep "https://raw.githubusercontent.com/jpcy/xatlas/$XatlasRevision/source/xatlas/xatlas.h" 'third_party/xatlas/xatlas.h'
-Get-Dep "https://raw.githubusercontent.com/jpcy/xatlas/$XatlasRevision/source/xatlas/xatlas.cpp" 'third_party/xatlas/xatlas.cpp'
-Get-Dep "https://raw.githubusercontent.com/jpcy/xatlas/$XatlasRevision/LICENSE" 'licenses/xatlas-LICENSE.txt'
-
 $OpenExrSource = Join-Path $SourceRoot "openexr-$OpenExrVersion"
 $ImathSource = Join-Path $SourceRoot "Imath-$ImathVersion"
 $DeflateSource = Join-Path $SourceRoot "libdeflate-$DeflateVersion"
@@ -242,10 +232,6 @@ $required = @(
     'third_party/ufbx/ufbx.h',
     'third_party/ufbx/ufbx.c',
     'third_party/cgltf/cgltf.h',
-    'third_party/meshoptimizer/meshoptimizer.h',
-    'third_party/meshoptimizer/simplifier.cpp',
-    'third_party/xatlas/xatlas.h',
-    'third_party/xatlas/xatlas.cpp',
     $OpenExrConfig,
     $ImathConfig
 )
@@ -253,6 +239,3 @@ foreach ($file in $required) {
     if (!(Test-Path -LiteralPath $file)) { throw "Missing dependency after preparation: $file" }
 }
 Write-Host '[OK] Qiewer PreviewCore dependencies are ready.'
-if ($QuadWild) {
-    & (Join-Path $PSScriptRoot 'prepare_quadwild_deps.ps1') -Offline:$Offline
-}

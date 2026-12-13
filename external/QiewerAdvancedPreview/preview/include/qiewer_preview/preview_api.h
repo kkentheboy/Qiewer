@@ -57,7 +57,7 @@ enum class PreviewShape : std::uint8_t {
 };
 
 // Interactive Model3D-only shading override. Presets affect presentation and
-// never rewrite ModelData, optimization results, or exported materials.
+// leave the imported model and its source materials unchanged.
 enum class ModelMaterialPreset : std::uint8_t {
     Gray = 0,
     White = 1,
@@ -106,6 +106,26 @@ constexpr ModelMaterialPresetParameters ModelMaterialParameters(ModelMaterialPre
     }
 }
 
+// Interactive Model3D-only normal/shading mode. Original keeps imported geometry
+// unchanged; Flat/Smooth/Angle recompute normals/tangents from source topology.
+enum class ModelShadingMode : std::uint8_t {
+    Original = 0,
+    Flat = 1,
+    Smooth = 2,
+    Angle = 3,
+};
+
+inline constexpr std::uint16_t kDefaultModelShadingAngleDeg = 30u;
+inline constexpr std::uint16_t kMaxModelShadingAngleDeg = 180u;
+
+constexpr bool IsValidModelShadingMode(ModelShadingMode mode) noexcept {
+    return static_cast<std::uint8_t>(mode) <= static_cast<std::uint8_t>(ModelShadingMode::Angle);
+}
+
+constexpr bool IsValidModelShadingAngle(std::uint16_t deg) noexcept {
+    return deg <= kMaxModelShadingAngleDeg;
+}
+
 enum class PreviewToolbarProfile : std::uint8_t {
     None,
     Model,
@@ -125,7 +145,6 @@ enum class PreviewCommand : std::uint8_t {
     ShapePlane,
     ShapeCube,
     ShapeCylinder,
-    ToggleSmoothShading,
 };
 
 struct ExtensionProbeResult {

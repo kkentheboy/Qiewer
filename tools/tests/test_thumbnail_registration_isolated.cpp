@@ -956,11 +956,83 @@ void TestRasterClassOwnedCleanup() {
     }
 }
 
+void TestQiewerObjProgIdOverlayOwnership() {
+    constexpr wchar_t kQiewerExe[] = L"C:\\Program Files\\Qiewer\\Qiewer.exe";
+    constexpr wchar_t kDerivedObjOverlay[] = L"C:\\Program Files\\Qiewer\\Qiewer.exe,0";
+    constexpr wchar_t kObjProgId[] = L"Qiewer.OBJ";
+    constexpr wchar_t kObjProgIdUserPath[] = L"Software\\Classes\\Qiewer.OBJ";
+    const std::wstring objBackup = TakeoverBackupPath(L".obj");
+
+    auto seedObjDefault = [&]() {
+        StoreString(Hive::CurrentUser, UserChoicePath(L".obj"), L"ProgId", kObjProgId);
+        StoreString(Hive::ClassesRoot, L".obj", L"PerceivedType", L"Image");
+        StoreString(Hive::CurrentUser,
+            std::wstring(kObjProgIdUserPath) + L"\\shell\\open\\command",
+            nullptr, PhotoshopCommand(kQiewerExe));
+    };
+
+    // When Qiewer.OBJ is the actual default and .obj carries PerceivedType=Image,
+    // runtime sync sets TypeOverlay solely on HKCU Qiewer.OBJ with typed backup.
+    ResetRegistry();
+    seedObjDefault();
+    bool changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".obj", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, kObjProgIdUserPath, kDerivedObjOverlay);
+    AssertMissingOverlay(Hive::CurrentUser, DirectOverlayPath(L".obj"));
+    AssertMissingOverlay(Hive::CurrentUser, SystemOverlayPath(L".obj"));
+    if (!HasValue(Hive::CurrentUser, objBackup, L"QiewerObjProgIdOverlayCaptured") ||
+        !HasValue(Hive::CurrentUser, objBackup, L"QiewerObjProgIdOverlayDerivedValue")) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+
+    // Idempotent second pass.
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".obj", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, kObjProgIdUserPath, kDerivedObjOverlay);
+
+    // Switching UserChoice to a third-party ProgID removes our owned HKCU
+    // Qiewer.OBJ overlay and leaves .obj and the third-party ProgID untouched.
+    StoreString(Hive::CurrentUser, UserChoicePath(L".obj"), L"ProgId", L"Blender.OBJ");
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".obj", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, kObjProgIdUserPath);
+    AssertMissingOverlay(Hive::CurrentUser, L"Blender.OBJ");
+    if (HasValue(Hive::CurrentUser, objBackup, L"QiewerObjProgIdOverlayCaptured")) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+
+    // Existing HKLM Qiewer.OBJ\TypeOverlay (from formal installer) is external
+    // authority and prevents redundant HKCU write, cleaning up any HKCU copy.
+    ResetRegistry();
+    seedObjDefault();
+    StoreString(Hive::LocalMachine, kObjProgIdUserPath, L"TypeOverlay", kDerivedObjOverlay);
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".obj", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, kObjProgIdUserPath);
+    AssertOverlay(Hive::LocalMachine, kObjProgIdUserPath, kDerivedObjOverlay);
+
+    // Without PerceivedType=Image on .obj, no Qiewer.OBJ overlay is needed/written.
+    ResetRegistry();
+    StoreString(Hive::CurrentUser, UserChoicePath(L".obj"), L"ProgId", kObjProgId);
+    StoreString(Hive::CurrentUser,
+        std::wstring(kObjProgIdUserPath) + L"\\shell\\open\\command",
+        nullptr, PhotoshopCommand(kQiewerExe));
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".obj", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, kObjProgIdUserPath);
+}
+
 int main() {
     TestRasterClassOwnedCleanup();
     TestPsbPhotoshopOverlayOwnership();
     TestPsbInstallerLifecycle();
     TestHdrAndPicOverlayOwnership();
+    TestQiewerObjProgIdOverlayOwnership();
     TestProgIdWriteFailuresDoNotForceTakeover();
     return 0;
 }

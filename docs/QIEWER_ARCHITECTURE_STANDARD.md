@@ -352,7 +352,7 @@ Process isolation is an execution boundary, not a business-state boundary.
 - RAW: the existing RAW worker owns decode execution; after LibRaw unpack, supported Bayer files in the Full profile use production RawCore, with guarded legacy fallback. Sony ARW currently stays on the mature LibRaw production path after real-machine ARW visual acceptance exposed model-dependent colour corruption in RawCore; re-enabling RawCore for ARW requires an ARW-specific visual/reference corpus. RawCore bitmap orientation comes from LibRaw `sizes.flip`; `dcraw_make_mem_image` output is already oriented and must not be rotated a second time. CUDA acceleration is optional, with the frozen CPU math retained as fallback.
 - Main 2D presentation (`ViewerApp`): uses Direct2D 1.1 `ID2D1DeviceContext` over a DXGI Flip-Model swap chain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with high-quality cubic / nearest-neighbor (>=3x) / interactive linear interpolation and opt-in 10/16-bit FP16 HDR output (`QIEWER_HDR_SWAPCHAIN=1`). Setting `QIEWER_LEGACY_D2D_HWND_RT=1` forces the legacy `ID2D1HwndRenderTarget` rollback path.
 - Media & Restore workers (`QiewerMediaWorker.exe`, `QiewerRestoreWorker.exe`): execution-only child processes isolating LibRaw/RAW decode + PNG quantization (`QiewerMediaWorker`) and OpenCV image restoration (`QiewerRestoreWorker`) over overlapped named pipes and shared memory without taking over `ViewerApp`, `ImageLoadRuntime`, or `EditWorkspaceRuntime` ownership.
-- 3D and 2D HDR/EXR/DDS: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/`QiewerModelWorker.exe` (protocol 1.6, including `--browse2d-only` 2D HDR/EXR/DDS isolation and Model3D mesh cleanup, adaptive retopology, untextured UV/bake fast-path skip, unlit texture transfer, non-destructive variant switching, and multi-format export) execute heavy model/HDR decode, optimization and render work and return leased shared surfaces.
+- For 3D and 2D HDR/EXR/DDS, `AdvancedPreviewHost` owns the current path, generation, mode and presentation. `ModelWorkerPreviewBridge` and `QiewerModelWorker.exe` use protocol 1.8 for model loading and rendering, leased shared surfaces and isolated `--browse2d-only` decoding.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; `QiewerPdfWorker.exe` (protocol 1.4) executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work, including `SourceRect` high-zoom viewport region rendering (`RenderPreviewRegion`) when displayed page edges exceed 4096 px while retaining the full-page base bitmap.
 - AI / PSD editors: `AiElementEdit` retains PDFium/native recovery as its object import/edit backend (never the ordinary PDF backend) and accelerates its edit canvas via Direct2D 1.1 (`ID2D1HwndRenderTarget` + `ID2D1DeviceContext` + `ID2D1GdiInteropRenderTarget` with GDI fallback); `PsdQuickEdit` upgrades its existing Direct2D preview target to `ID2D1DeviceContext` with high-quality cubic / nearest / linear interpolation and 1:1 pixel alignment.
 
@@ -389,93 +389,13 @@ Model3D opens its shading menu on a right click and orbits on a right drag.
 Model orbit and viewport roll use 0.0056 radians per input pixel (70 percent
 of the former speed); HDR panorama and light-rig rotation retain their own
 sensitivity. Camera execution stays in the existing preview renderer.
-Model3D also exposes an optimize/retopology entry on its bottom floating toolbar
-that opens a right-centered owned floating presentation panel (`ModelOptimizePanel`).
-The panel is pure Win32 presentation over `ViewerApp` and owns no mesh, session,
-generation or export authority: it groups Mesh Cleanup, Retopology (Triangles or
-Quad-Dominant, target face budget, optional X/Y/Z symmetry, sharp-edge/border locks)
-and Texture Baking (automatically grayed out and skipped in the pipeline when
-`hasAnyTexture == 0`; when textured, supports xatlas UV rebuild + unlit PBR texture
-transfer with edge padding and anti-bleed normal filtering). All optimization,
-Original/Optimized camera-preserving variant switches, and explicit `.glb`/`.obj`/`.stl`
-exports flow through `AdvancedPreviewHost` -> `ModelWorkerPreviewBridge` ->
-`QiewerModelWorker.exe` and publish disk outputs only through host-authorized
-`FileCommitTransaction` staging without silently overwriting the source file.
 
 Model material presets are presentation intent owned by `AdvancedPreviewHost`.
 The bottom toolbar's material menu sends Gray, White, Original, Gold, Silver,
 Skin or Clay through that same model worker path. Overrides affect renderer
-constants only; source materials, optimization input and exported material data
-remain unchanged. A new source restores its texture-dependent default, while
-Original/Optimized variant changes retain the chosen preview where available.
-
-Mesh preparation also has an opt-in, task-local source-correspondence path in
-the existing optimize helpers. WorkingMesh owns its per-triangle corner references
-and shares an immutable snapshot of the original vertices, triangle order and
-material assignments. Source face IDs refer to the original index stream, not
-cleanup order. Tracked preparation retains the input connectivity and reports
-skipped position-based welding rather than guessing sheet identity. Its validator
-checks preprocessing subtriangles of one original face; retopo faces spanning
-multiple source faces require a later piecewise correspondence. Supported
-filtering, winding and symmetry-plane clipping transport
-the corner barycentrics; artificial faces and operations without a valid source
-mapping remain explicitly synthetic or unmapped and fail strict validation.
-This preparation path does not select a new remesher or change the Host/worker
-ownership boundary. The legacy production remesher remains selected below;
-its replacement geometry cannot retain a stale source correspondence.
-
-The optional `QIEWER_PREVIEW_ENABLE_QUADWILD` numerical core extends this same
-execution layer in `preview/src/optimize/quadwild/`. Its task-local helpers build
-indexed halfedge topology and constrained cross-fields, solve shared arc integer
-counts, and construct conforming polygon templates. The numerical packages are
-prepared explicitly with `prepare_deps.ps1 -QuadWild`; ordinary builds keep the
-option off. These helpers introduce no Session, worker, generation or cache owner.
-They are foundations for later streamline layout and surface mapping, and do not
-select a replacement algorithm in the production dispatch.
-
-The retopology execution stays inside the existing optimize pipeline and its
-SurfaceContraction geometry owner. Cleanup first merges exact position/UV
-matches (canonicalizing signed zero); an already closed mesh skips proximity
-welding. Open-boundary proximity candidates must reduce the boundary without
-adding bad edges or collapsed-index faces and must reject opposing sheets.
-Topology eligibility, independent of the thin-surface heuristic, selects source
-contraction for consistently wound manifold edge/vertex fans, including genuine
-open boundaries when border preservation is enabled. Source contact fans are
-separated through unambiguous opposite halfedges, without deleting surfaces.
-
-Each contraction checks the full simplicial link, original normal cone, signed
-orientation against immutable source face references, source-local projection
-and current-surface triangle-interior collisions. Connected plane patches use
-double-precision fits and conservative geometric/support checks. Hard-edge and
-boundary chains retain source membership; intersections remain pinned. Only
-verified, planar, high-confidence near-circular closed chains receive circle
-constraints. Ellipses, irregular chains and open arcs retain their polylines.
-With retopology and border preservation, the same stateless circle fit protects
-verified circular holes from small-hole filling; it does not protect arbitrary
-non-circular damage from the existing fill option.
-
-Local coarsening, tangential quality moves and two-face edge flips all retain
-the source-fit, orientation and collision admission. Flips preserve feature
-edges, require an absent replacement diagonal and improve the pair's minimum
-angle or its valence without reducing that angle. Each new facet independently
-queries unchanged faces; only the two replaced face IDs are excluded. Original
-member vertices and incident source-face centroids check coverage within
-0.05 rho; proposed facets check centroids, midpoints and quarter-interior samples
-against the source with the same allowance and orientation checks. These finite
-samples are an approximation check, not a global Hausdorff guarantee. Admission
-completes before connectivity, incidence and spatial cells are updated; canceled
-execution cannot publish a partially optimized result through the Host.
-
-The face budget is a soft target: preserving features and thin walls can retain
-additional faces, included in actual output counts. Both 6-Sy triangles and
-4-Sy Quad-Dominant use this source route. Pairing retains triangles where a quad
-would damage a feature; source output does not use pure-quad quarter-resolution
-subdivision. After symmetry, planar and crease shading fans are rebuilt without
-moving triangle corners. Explicit render-to-topology representatives survive
-normal seams and xatlas references; coincident source contacts are never merged
-by position for this mapping. Curved unsplit fans retain source-interpolated
-normals. The existing AdvancedPreviewHost request, generation, cancellation,
-staging and final export authority remain unchanged.
+constants only. Source materials stay unchanged. Each new model starts with
+its texture-dependent default. Face counts and polygon wireframes come from
+the imported model. The model viewer does not edit or write the source mesh.
 
 Expanding the ordinary image metadata HUD requests the current JPEG or RAW
 source's shooting parameters. ViewerApp owns the visible result and binds it

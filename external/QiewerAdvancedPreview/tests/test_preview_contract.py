@@ -173,8 +173,11 @@ for token in ["$OpenExrVersion = '3.3.12'","$ImathVersion = '3.1.12'","$UfbxRevi
 material_api=text('preview/include/qiewer_preview/preview_api.h')
 for token in ['enum class ModelMaterialPreset','Gray = 0','White = 1','Original = 2',
               'Gold = 3','Silver = 4','Skin = 5','Clay = 6',
-              'DefaultModelMaterialPreset','EffectiveModelMaterialPreset']:
-    check(token in material_api,f'Model material preset API missing {token}')
+              'DefaultModelMaterialPreset','EffectiveModelMaterialPreset',
+              'enum class ModelShadingMode','kDefaultModelShadingAngleDeg',
+              'kMaxModelShadingAngleDeg','IsValidModelShadingMode','IsValidModelShadingAngle']:
+    check(token in material_api,f'Model material/shading preset API missing {token}')
+check('ToggleSmoothShading' not in material_api,'Retired ToggleSmoothShading command must stay removed')
 asset=text('preview/include/qiewer_preview/preview_asset.h')
 check('bool sourceAuthored = false;' in asset and
       'AnalyzeModelMaterialAvailability' in asset and
@@ -185,9 +188,10 @@ check(loaders.count('md.sourceAuthored = true;') >= 2,
       'Both supported model material loaders must mark authored material records')
 renderer_h=text('preview/include/qiewer_preview/preview_renderer.h')
 renderer_cpp=text('preview/src/preview_renderer.cpp')
-for token in ['SetModelMaterialPreview','HasOriginalModelMaterial','HasOriginalModelTexture']:
+for token in ['SetModelMaterialPreview','HasOriginalModelMaterial','HasOriginalModelTexture',
+              'PrepareShadingGeometry','CommitShadingGeometry','RestoreOriginalShadingGeometry']:
     check(token in renderer_h,
-          f'Model material renderer API missing from its public header: {token}')
+          f'Model material/shading renderer API missing from its public header: {token}')
 check('SetModelMaterialPreview' in renderer_cpp,
       'Model material renderer setter implementation is missing')
 check('DefaultModelMaterialPreset(hasOriginalModelTexture_)' in renderer_cpp and
@@ -202,8 +206,9 @@ check('if(shadingParams.y>0.0)' in renderer_cpp and 'float wrappedDiffuse=' in r
       'Skin preset must use its guarded warm terminator and thin-surface scattering approximation')
 session_h=text('preview/include/qiewer_preview/preview_session.h')
 check('SetModelMaterialPreview(ModelMaterialPreset preset)' in session_h and
+      'SetModelShadingMode(ModelShadingMode mode' in session_h and
       'activeMode_ == AdvancedPreviewMode::Model3D' in session_h,
-      'PreviewSession must guard material controls to Model3D')
+      'PreviewSession must guard material/shading controls to Model3D')
 # No legacy EXR-only public nomenclature after refactor.
 for p in list((ROOT/'preview/include').rglob('*.h'))+list((ROOT/'integration').rglob('*.h')):
     s=p.read_text(encoding='utf-8',errors='replace')

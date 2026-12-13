@@ -40,8 +40,8 @@ Model3D material previews use the same scene-linear shading and display pass.
 the preset constants. Gold and Silver use distinct roughness values; Skin adds
 a local backscatter approximation rather than a volumetric SSS simulation.
 Clay uses a red-brown dielectric base with a broad, soft specular highlight.
-Overrides bypass source texture sampling without rewriting imported materials
-or optimization/export inputs. Original reuses the current variant's materials.
+Overrides bypass source texture sampling and leave imported materials intact.
+Original uses the loaded model's materials.
 Models with usable source textures default to Original; otherwise they default
 to Gray. An unavailable Original choice is disabled in the toolbar menu.
 

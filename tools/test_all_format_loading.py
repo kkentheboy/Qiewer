@@ -1,4 +1,4 @@
-"""Run one controlled Viewer per project-local format-loading sample.
+"""Run one controlled Viewer per format-loading sample.
 
 The script is intentionally independent from the existing case13 RAW/JPEG
 probe.  It creates only project-local fixtures, launches the already-built
@@ -29,6 +29,7 @@ from PIL import Image, ImageGrab, ImageOps
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import test_gui_stress as gui
+from local_test_corpus import desktop_sample, resolve_local_test_input
 from test_progressive_draft_delivery import viewer, wait_for
 
 
@@ -145,10 +146,11 @@ def write_ico(path: Path, image: np.ndarray) -> None:
 
 
 def write_psd_fixture(path: Path, source: Path) -> None:
-    data = source.read_bytes()
-    if data[:4] != b"8BPS" or len(data) < 26:
+    with source.open("rb") as stream:
+        header = stream.read(26)
+    if header[:4] != b"8BPS" or len(header) < 26:
         raise RuntimeError(f"unexpected PSD fixture header: {source}")
-    path.write_bytes(data)
+    shutil.copyfile(source, path)
 
 
 def write_psb_raw_fixture(path: Path) -> None:
@@ -179,11 +181,12 @@ def build_cases(root: Path) -> list[tuple[str, Path, str]]:
     photographic_source = find_photographic_source()
     image = photographic_image()
     source_label = str(photographic_source.relative_to(ARTIFACT_ROOT))
-    psd_source = ARTIFACT_ROOT / "out" / "temp" / "psd_image_core_rle_in.psd"
-    if not psd_source.is_file():
-        raise FileNotFoundError(psd_source)
-    raw_arw = ARTIFACT_ROOT / "test_artifacts" / "repair-e5-final-13-20261008" / "0" / "alias.ARW"
-    raw_cr3 = ARTIFACT_ROOT / "out" / "pr59-scratch-archive" / "pr59-feedback-replay" / "mixed" / "images" / "01.cr3"
+    psd_source = desktop_sample("psd-save-structured-input.psd")
+    raw_arw = desktop_sample("camera-real.ARW")
+    raw_cr3 = desktop_sample("canon_eosr_craw.cr3")
+    for sample in (psd_source, raw_arw, raw_cr3):
+        if not sample.is_file():
+            raise FileNotFoundError(sample)
     cases: list[tuple[str, Path, str]] = []
 
     def case(name: str, suffix: str, writer, provenance: str) -> None:
@@ -221,17 +224,16 @@ def build_cases(root: Path) -> list[tuple[str, Path, str]]:
     case("ico", ".ico", lambda p: write_ico(p, image),
          f"project-local photographic {source_label} -> Pillow ICO encoder")
     case("psd", ".psd", lambda p: write_psd_fixture(p, psd_source),
-         "project PSD RLE structure fixture copied without mutation")
+         f"PSD structure fixture copied from {psd_source}")
     case("psb", ".psb", write_psb_raw_fixture,
          "project-local valid PSB version-2 raw compression=0 fixture; 64-bit layer/mask length")
 
     for name, source, provenance in (
-        ("arw", raw_arw, "project-local real Sony ARW sample; existing artifact, no private H path"),
-        ("cr3", raw_cr3, "project-local real Canon CR3 sample; verified ftypcrx magic and prior project log")
+        ("arw", raw_arw, f"real Sony ARW copied from {raw_arw}"),
+        ("cr3", raw_cr3, f"real Canon CR3 copied from {raw_cr3}"),
     ):
-        if not source.is_file():
-            raise FileNotFoundError(source)
-        magic = source.read_bytes()[:16]
+        with source.open("rb") as stream:
+            magic = stream.read(16)
         if name == "arw" and magic[:4] != b"II*\x00":
             raise RuntimeError(f"ARW sample lacks TIFF II* magic: {source}")
         if name == "cr3" and not (magic[4:12] == b"ftypcrx "):
@@ -1514,8 +1516,8 @@ def main() -> int:
     parser.add_argument("--deadline-ms", type=int, default=12000)
     parser.add_argument("--animation-view-only", action="store_true",
         help="run GIF/APNG/WebP playback, browsing and GIF Compare regressions")
-    parser.add_argument("--hdr-view", type=Path,
-        help="check toolbar reveal and static Compare with a real project-local HDR/EXR/PIC source")
+    parser.add_argument("--hdr-view", nargs="?", const=desktop_sample("_DSC3884.exr"), type=Path,
+        help="check toolbar and Compare with a real HDR/EXR/PIC input (default: Desktop/testfile/_DSC3884.exr)")
     parser.add_argument("--hdr-no-animation", action="store_true",
         help="exercise the HDR Viewer with its UI animation preference disabled")
     parser.add_argument("--hdr-gestures-only", action="store_true",
@@ -1565,9 +1567,9 @@ def main() -> int:
         raise FileNotFoundError(EXE)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     if args.hdr_view:
-        source = args.hdr_view.resolve()
-        if not source.is_relative_to(ROOT.resolve()) or source.suffix.lower() not in (".hdr", ".exr", ".pic"):
-            raise ValueError("HDR regression needs a real HDR/EXR/PIC source inside the project")
+        source = resolve_local_test_input(args.hdr_view, ROOT)
+        if source.suffix.lower() not in (".hdr", ".exr", ".pic"):
+            raise ValueError("HDR regression needs a real HDR/EXR/PIC source")
         return run_hdr_view_regression(
             OUT, source, args.deadline_ms, not args.hdr_no_animation, args.hdr_gestures_only)
     if args.animation_view_only:

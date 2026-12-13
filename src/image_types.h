@@ -2,15 +2,15 @@
 
 #include "image_surface.h"
 
+#include <cstdint>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <cstdint>
 using BYTE = std::uint8_t;
 using UINT = std::uint32_t;
 #endif
 
-#include <cstdint>
 #include <vector>
 
 namespace fasticc {

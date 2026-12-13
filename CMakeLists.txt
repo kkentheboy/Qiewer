@@ -354,7 +354,6 @@ if(WIN32)
         src/toolbar_layout.cpp
         src/ui/editor_inspector_paint.cpp
         src/ui/hsl_color_picker_popup.cpp
-        src/ui/model_optimize_panel.cpp
         src/ui/save_copy_dialog.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
@@ -2149,10 +2148,10 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerRecycleNativeProbe
     QiewerOcrTests
     QiewerPreviewPbrTests
+    QiewerModelShadingNormalsTests
     QiewerModelWorkerTests
     QiewerModelWorkerHostCrashTests
     QiewerModelWorkerSoakTests
-    QiewerModelOptimizeTests
     QiewerPsdQuickEditTests
     QiewerPsdBackendBoundaryTests
     QiewerAiElementEditTests

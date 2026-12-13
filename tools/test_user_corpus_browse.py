@@ -31,13 +31,15 @@ import struct
 import threading
 import time
 
+from local_test_corpus import desktop_sample, desktop_test_corpus
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_VERSION = 6
 PROFILE_B_FORMAL = "b-formal"
 PROFILE_INSTALLED_FULL = "installed-full"
 REQUIRED_CORPORA = (
-    ("desktop_testfile", Path(r"C:\Users\Ken\Desktop\testfile")),
+    ("desktop_testfile", desktop_test_corpus()),
     ("wannan_20260327", Path(r"H:\照片\20260327皖南")),
 )
 SUPPORTED_EXTENSIONS = {
@@ -66,12 +68,12 @@ CORPUS_POLICIES = {
 # a failed acceptance precondition, not permission to silently test another.
 TASK_CASES = {
     "desktop_testfile": (
-        ("large_megapixel_zoom", Path(r"C:\Users\Ken\Desktop\testfile\115x75cm 拷贝.jpg")),
-        ("large_layered_psd", Path(r"C:\Users\Ken\Desktop\testfile\312x83mm.psd")),
-        ("cmyk_tiff", Path(r"C:\Users\Ken\Desktop\testfile\blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif")),
-        ("hdr_render", Path(r"C:\Users\Ken\Desktop\testfile\HDRI_Haven-Studio_Small_0004_4k - 副本 - 副本.hdr")),
-        ("pdf_reading", Path(r"C:\Users\Ken\Desktop\testfile\Qiewer_PDF_50页纯文字测试.pdf")),
-        ("model_toolbar_orbit", Path(r"C:\Users\Ken\Desktop\testfile\Untitled.glb")),
+        ("large_megapixel_zoom", desktop_sample("115x75cm 拷贝.jpg")),
+        ("large_layered_psd", desktop_sample("312x83mm.psd")),
+        ("cmyk_tiff", desktop_sample("zzz.tif")),
+        ("hdr_render", desktop_sample("HDRI_Haven-Studio_Small_0004_4k - 副本 - 副本.hdr")),
+        ("pdf_reading", desktop_sample("Qiewer_PDF_50页纯文字测试.pdf")),
+        ("model_toolbar_orbit", desktop_sample("Untitled.glb")),
     ),
     "wannan_20260327": (
         ("raw_20_image_fast_browse", Path(r"H:\照片\20260327皖南\_DSC0403.ARW")),
@@ -2132,9 +2134,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def self_test() -> int:
-    assert tuple(path for _, path in REQUIRED_CORPORA) == (
-        Path(r"C:\Users\Ken\Desktop\testfile"), Path(r"H:\照片\20260327皖南"),
-    )
+    assert REQUIRED_CORPORA[0][1] == (Path.home() / "Desktop" / "testfile").resolve()
+    assert REQUIRED_CORPORA[1][1] == Path(r"H:\照片\20260327皖南")
+    assert all(path.parent == REQUIRED_CORPORA[0][1] for _, path in TASK_CASES["desktop_testfile"])
     values = [Path(f"sample_{index:02d}.jpg") for index in range(10)]
     assert sample_evenly(values, 4) == [values[0], values[3], values[6], values[9]]
     assert classify_navigation_latency(80.0) == "PASS"

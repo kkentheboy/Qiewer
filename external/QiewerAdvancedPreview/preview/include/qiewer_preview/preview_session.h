@@ -1,7 +1,6 @@
 #pragma once
 
 #include <qiewer_preview/asset_loaders.h>
-#include <qiewer_preview/optimize/model_optimize_types.h>
 #include <qiewer_preview/preview_probe.h>
 #include <qiewer_preview/preview_renderer.h>
 #include <qiewer_preview/pbr/pbr_generator.h>
@@ -10,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace qiewer::preview {
@@ -37,11 +37,11 @@ struct PreparedPreview {
     // intentionally deferring GPU allocation.  The parsed CPU model is moved
     // into the first realtime request and realized on the preview worker.
     std::shared_ptr<ModelData> deferredModel;
+    std::shared_ptr<const ModelData> shadingSourceModel;
     D3D11PreviewRenderer::PreparedImage image;
     std::shared_ptr<pbr::Result> resolvedPbr;
     std::wstring pbrProjectName;
     PreviewShape pbrShape = PreviewShape::Sphere;
-    optimize::ModelTextureSummary textureSummary{};
 
     PreparedPreview() = default;
     PreparedPreview(PreparedPreview&&) noexcept = default;
@@ -95,11 +95,6 @@ public:
                          bool deferModelGpuUpload = false) const;
     bool RealizeDeferredModel(PreparedPreview& prepared, std::wstring& error,
                               const pbr::CancelFn& cancelled = {}) const;
-    bool PrepareModelFromData(const ModelData& model, std::uint64_t generation,
-                              const std::wstring& sourcePath, PreparedPreview& out,
-                              std::wstring& error) const;
-    bool ReplaceModelPreservingView(PreparedPreview&& prepared, std::uint64_t currentGeneration,
-                                    const std::wstring& currentPath);
     bool PrepareEnvironment(const std::wstring& sourcePath, std::uint64_t generation,
                             PreparedPreview& out, std::wstring& error,
                             const pbr::CancelFn& cancelled = {}) const;
@@ -187,6 +182,15 @@ public:
     bool HasOriginalModelTexture() const noexcept {
         return activeMode_ == AdvancedPreviewMode::Model3D && renderer_.HasOriginalModelTexture();
     }
+    ModelShadingMode ShadingMode() const noexcept { return renderer_.ShadingMode(); }
+    std::uint16_t ShadingAngleDeg() const noexcept { return renderer_.ShadingAngleDeg(); }
+    bool HasShadingTopology() const noexcept {
+        return activeMode_ == AdvancedPreviewMode::Model3D &&
+               activeShadingModel_ && activeShadingModel_->shadingTopology;
+    }
+    bool SetModelShadingMode(ModelShadingMode mode, std::uint16_t angleDeg,
+                             std::wstring& error,
+                             const shading::Cancel& cancelled = {});
     pbr::Params PbrGeneratorParams() const;
     void SetPbrGeneratorParams(const pbr::Params& params);
     const std::shared_ptr<pbr::Result>& ResolvedPbr() const noexcept { return resolvedPbr_; }
@@ -237,6 +241,8 @@ private:
     pbr::PreviewState pbrPreviewState_ = pbr::DefaultPreviewState();
     std::shared_ptr<pbr::Result> resolvedPbr_;
     std::wstring pbrProjectName_;
+    std::shared_ptr<const ModelData> activeShadingModel_;
+    std::optional<shading::Cache> activeShadingCache_;
 };
 
 } // namespace qiewer::preview

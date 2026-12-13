@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
+#include <objbase.h>
 #include <string>
 #include <vector>
 
@@ -138,7 +140,7 @@ static void AppendGlbFixtureU32(std::vector<std::uint8_t>& bytes, std::uint32_t 
 }
 
 static GltfFixtureFiles WriteGltfCornerFixture(
-    const std::string& stem, bool binaryContainer, bool includeNormals) {
+    const std::string& stem, bool binaryContainer, bool includeNormals, bool splitSeam=false) {
     const std::array<float, 12> positions{{
         0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f,
@@ -187,6 +189,21 @@ static GltfFixtureFiles WriteGltfCornerFixture(
     const std::uint32_t indexAccessor = addAccessor(
         AppendGltfFixtureArray(binary, indices), sizeof(indices), 34963u, 5123u, 6u, "SCALAR", "");
 
+    // Optional second primitive uses its own POSITION accessor and different
+    // UVs for the two shared edge endpoints. This exercises inferred adjacency
+    // across actual loader/material seams, not just indexed shared corners.
+    uint32_t seamPosition=0,seamUV0=0,seamUV1=0,firstIndices=0;
+    if (splitSeam) {
+        assert(!includeNormals);
+        const std::array<float,9> p2{{0,0,0,0,0,1,1,0,0}};
+        const std::array<float,6> t0{{0.1f,0.9f,0.1f,0.1f,0.9f,0.9f}},t1{{0,0,0,1,1,0}};
+        const std::array<uint16_t,3> i2{{0,1,2}};
+        seamPosition=addAccessor(AppendGltfFixtureArray(binary,p2),sizeof(p2),34962u,5126u,3u,"VEC3",",\"min\":[0,0,0],\"max\":[1,0,1]");
+        seamUV0=addAccessor(AppendGltfFixtureArray(binary,t0),sizeof(t0),34962u,5126u,3u,"VEC2","");
+        seamUV1=addAccessor(AppendGltfFixtureArray(binary,t1),sizeof(t1),34962u,5126u,3u,"VEC2","");
+        firstIndices=addAccessor(AppendGltfFixtureArray(binary,i2),sizeof(i2),34963u,5123u,3u,"SCALAR","");
+    }
+
     std::string json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":" +
         std::to_string(binary.size());
     if (!binaryContainer) json += ",\"uri\":\"" + stem + ".bin\"";
@@ -212,8 +229,19 @@ static GltfFixtureFiles WriteGltfCornerFixture(
     attributes += ",\"TEXCOORD_0\":" + std::to_string(uv0Accessor) +
         ",\"TEXCOORD_1\":" + std::to_string(uv1Accessor);
     json += "],\"meshes\":[{\"primitives\":[{\"attributes\":{" + attributes +
-        "},\"indices\":" + std::to_string(indexAccessor) +
-        "}]}],\"nodes\":[{\"mesh\":0,\"scale\":[-2,3,4]}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+        "},\"indices\":" + std::to_string(splitSeam ? firstIndices : indexAccessor);
+    if (splitSeam) {
+        json += ",\"material\":0},{\"attributes\":{\"POSITION\":"+std::to_string(seamPosition)+
+            ",\"TEXCOORD_0\":"+std::to_string(seamUV0)+",\"TEXCOORD_1\":"+std::to_string(seamUV1)+
+            "},\"indices\":"+std::to_string(firstIndices)+",\"material\":1";
+    }
+    json += "}]}]";
+    if (splitSeam) {
+        // A tiny embedded normal texture allows the two materials to select
+        // different UV sets. The second material also uses alpha blending.
+        json += R"(,"images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaPgPAAODAgAApfuJAAAAAElFTkSuQmCC"}],"textures":[{"source":0}],"materials":[{"normalTexture":{"index":0,"texCoord":0}},{"alphaMode":"BLEND","normalTexture":{"index":0,"texCoord":1},"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,0.5]}}])";
+    }
+    json += ",\"nodes\":[{\"mesh\":0,\"scale\":[-2,3,4]}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
 
     GltfFixtureFiles fixture;
     fixture.assetPath = stem + (binaryContainer ? ".glb" : ".gltf");
@@ -311,15 +339,217 @@ static void AssertGltfNegativeNonUniformScale(const qiewer::preview::ModelData& 
     assert(Near(model.boundsMin.z, -4.0f) && Near(model.boundsMax.z, 0.0f));
 }
 
+// Run both loader paths against the same real file. Capturing source
+// topology must not affect Original geometry, imported normals or tangents.
+static qiewer::preview::ModelData LoadWithShadingTopology(const std::filesystem::path& path) {
+    using namespace qiewer::preview;
+    ModelData original, captured;
+    std::wstring error;
+    assert(LoadModelAsset(path.wstring(),original,error));
+    assert(!original.shadingTopology);
+    assert(LoadModelAsset(path.wstring(),captured,error,true));
+    assert(captured.shadingTopology);
+    assert(original.indices==captured.indices && original.wireframeEdgeIndices==captured.wireframeEdgeIndices);
+    assert(original.vertices.size()==captured.vertices.size());
+    assert(original.sourceFaces.triangles==captured.sourceFaces.triangles &&
+           original.sourceFaces.quads==captured.sourceFaces.quads && original.sourceFaces.ngons==captured.sourceFaces.ngons);
+    assert(Near3(original.boundsMin,captured.boundsMin) && Near3(original.boundsMax,captured.boundsMax));
+    assert(original.submeshes.size()==captured.submeshes.size());
+    for (size_t i=0;i<original.submeshes.size();++i) {
+        const auto& a=original.submeshes[i];const auto& b=captured.submeshes[i];
+        assert(a.indexStart==b.indexStart && a.indexCount==b.indexCount && a.materialIndex==b.materialIndex && Near3(a.center,b.center));
+    }
+    for (size_t i=0;i<original.vertices.size();++i) {
+        const auto& a=original.vertices[i];const auto& b=captured.vertices[i];
+        assert(Near3(a.position,b.position) && Near3(a.normal,b.normal));
+        assert(a.uv0.x==b.uv0.x && a.uv0.y==b.uv0.y && a.uv1.x==b.uv1.x && a.uv1.y==b.uv1.y);
+        assert(a.tangent.x==b.tangent.x && a.tangent.y==b.tangent.y && a.tangent.z==b.tangent.z && a.tangent.w==b.tangent.w);
+    }
+    const auto& topology=*captured.shadingTopology;
+    assert(topology.triangleCorners.size()==captured.indices.size());
+    for (size_t i=0;i<captured.indices.size();++i) {
+        assert(topology.triangleCorners[i]<topology.corners.size());
+        assert(topology.corners[topology.triangleCorners[i]].renderIndex==captured.indices[i]);
+    }
+    return captured;
+}
+
+static std::vector<qiewer::preview::shading::CornerNormal> SolveImportedModel(
+    const qiewer::preview::ModelData& model, qiewer::preview::shading::Mode mode,
+    unsigned angle=30u) {
+    using namespace qiewer::preview::shading;
+    constexpr size_t budget=32u*1024u*1024u;
+    const auto& source=*model.shadingTopology;
+    Cache cache;
+    const auto positions=[&](uint32_t i) { const auto& p=model.vertices[i].position;return Position{p.x,p.y,p.z}; };
+    const auto normals=[&](uint32_t i) { const auto& p=model.vertices[i].normal;return Position{p.x,p.y,p.z}; };
+    assert(BuildCache(source,model.vertices.size(),positions,budget,cache)==Status::Ok);
+    std::vector<CornerNormal> result;
+    assert(Solve(source,cache,mode,angle,normals,budget,result)==Status::Ok);
+    assert(result.size()==source.corners.size());
+    return result;
+}
+
+static void AssertShadingGeometryVariants(const qiewer::preview::ModelData& model) {
+    using namespace qiewer::preview;
+    using namespace qiewer::preview::shading;
+    constexpr size_t budget=32u*1024u*1024u;
+    Cache cache;
+    assert(BuildCache(*model.shadingTopology,model.vertices.size(),[&](uint32_t i){
+        const auto& p=model.vertices[i].position;return Position{p.x,p.y,p.z};
+    },budget,cache)==Status::Ok);
+    ModelShadingGeometry geometry;
+    for (Mode mode:{Mode::Flat,Mode::Smooth,Mode::Angle,Mode::Original}) {
+        assert(BuildModelShadingGeometry(model,cache,mode,30u,budget,geometry)==Status::Ok);
+        assert(geometry.indices.size()==model.indices.size());
+        assert(geometry.wireframeEdgeIndices.size()==model.wireframeEdgeIndices.size());
+        for (size_t i=0;i<model.indices.size();++i) {
+            assert(geometry.indices[i]<geometry.vertices.size());
+            const auto& a=model.vertices[model.indices[i]];
+            const auto& b=geometry.vertices[geometry.indices[i]];
+            assert(Near3(a.position,b.position));
+            assert(a.uv0.x==b.uv0.x && a.uv0.y==b.uv0.y && a.uv1.x==b.uv1.x && a.uv1.y==b.uv1.y);
+            const double d=double(b.normal.x)*b.tangent.x+double(b.normal.y)*b.tangent.y+double(b.normal.z)*b.tangent.z;
+            if(mode==Mode::Original) {
+                assert(Near3(a.normal,b.normal));
+                assert(a.tangent.x==b.tangent.x && a.tangent.y==b.tangent.y && a.tangent.z==b.tangent.z && a.tangent.w==b.tangent.w);
+            } else {
+                assert(std::abs(d)<1e-5 && std::abs(b.tangent.w)==1.0f);
+            }
+        }
+        for(size_t i=0;i<geometry.wireframeEdgeIndices.size();++i) {
+            assert(geometry.wireframeEdgeIndices[i]<geometry.vertices.size());
+            assert(Near3(geometry.vertices[geometry.wireframeEdgeIndices[i]].position,
+                         model.vertices[model.wireframeEdgeIndices[i]].position));
+        }
+    }
+    assert(geometry.indices==model.indices && geometry.wireframeEdgeIndices==model.wireframeEdgeIndices);
+    assert(BuildModelShadingGeometry(model,cache,Mode::Angle,30u,1u,geometry)==Status::Budget);
+    assert(geometry.indices==model.indices);
+}
+
+static void TestShadingStlAndObjTopology() {
+    using namespace qiewer::preview;
+    const auto ascii=std::filesystem::path("shading-topology-ascii.stl");
+    const auto binary=std::filesystem::path("shading-topology-binary.stl");
+    // A coplanar pair with a 90-degree third face. Intentionally authored
+    // facet normals differ from geometric normals; only Original keeps them.
+    const float triangles[3][12]={{0,1,0,0,0,0,1,0,0,0,1,0},
+                                 {0,1,0,1,0,0,0,0,0,0,-1,0},
+                                 {0,1,0,0,1,0,1,0,0,0,1,1}};
+    {
+        std::ofstream f(ascii);f<<"solid sample\n";
+        for (const auto& t:triangles) {
+            f<<"facet normal "<<t[0]<<' '<<t[1]<<' '<<t[2]<<"\nouter loop\n";
+            for (size_t i=3;i<12;i+=3) f<<"vertex "<<t[i]<<' '<<t[i+1]<<' '<<t[i+2]<<'\n';
+            f<<"endloop\nendfacet\n";
+        }
+        f<<"endsolid sample\n";
+    }
+    {
+        std::ofstream f(binary,std::ios::binary);const char header[80]={};const uint32_t count=3;
+        const uint16_t attributes=0;
+        f.write(header,sizeof(header));f.write(reinterpret_cast<const char*>(&count),sizeof(count));
+        for (const auto& t:triangles) {f.write(reinterpret_cast<const char*>(t),sizeof(t));f.write(reinterpret_cast<const char*>(&attributes),sizeof(attributes));}
+    }
+    const auto a=LoadWithShadingTopology(ascii), b=LoadWithShadingTopology(binary);
+    AssertShadingGeometryVariants(a);
+    assert(a.shadingTopology->identity==shading::Identity::ExactPosition);
+    const auto na=SolveImportedModel(a,shading::Mode::Angle),nb=SolveImportedModel(b,shading::Mode::Angle);
+    assert(na.size()==9u && nb.size()==na.size());
+    for(size_t i=0;i<na.size();++i) {assert(na[i].fan==nb[i].fan);assert(na[i].normal==nb[i].normal);}
+    assert(na[0].fan==na[4].fan && na[1].fan==na[3].fan);
+    assert(na[2].fan!=na[6].fan && na[1].fan!=na[7].fan);
+    assert(na[0].normal[2]>0.999 && a.vertices[0].normal.y>0.999f);
+    std::filesystem::remove(ascii);std::filesystem::remove(binary);
+    const auto obj=std::filesystem::path("shading-topology-polygons.obj");
+    {
+        std::ofstream f(obj);f<<"v 0 0 0\nv 2 0 0\nv 2 2 1\nv 0 2 0\nf 1 2 3 4\n";
+    }
+    const auto polygon=LoadWithShadingTopology(obj);
+    AssertShadingGeometryVariants(polygon);
+    assert(polygon.shadingTopology->faces.size()==1u && polygon.shadingTopology->faces[0].count==4u);
+    assert(polygon.sourceFaces.quads==1u && polygon.wireframeEdgeIndices.size()==8u);
+    const auto flat=SolveImportedModel(polygon,shading::Mode::Flat);
+    for(const auto& n:flat) assert(n.normal==flat[0].normal);
+    std::filesystem::remove(obj);
+
+    // OBJ with split vertex indices along a shared 20-degree edge must stitch
+    // via IndexedWithSeams and smooth across the seam in Angle(30).
+    const auto splitObj=std::filesystem::path("shading-topology-split-seam.obj");
+    {
+        const double angleRad=20.0*3.14159265358979323846/180.0;
+        std::ofstream f(splitObj);
+        f<<"v -1 0 0\nv 0 0 0\nv 0 1 0\nv -1 1 0\n"
+         <<"v 0 0 0\nv "<<std::cos(angleRad)<<" 0 "<<-std::sin(angleRad)<<"\n"
+         <<"v "<<std::cos(angleRad)<<" 1 "<<-std::sin(angleRad)<<"\nv 0 1 0\n"
+         <<"f 1 2 3 4\nf 5 6 7 8\n";
+    }
+    const auto splitObjModel=LoadWithShadingTopology(splitObj);
+    assert(splitObjModel.shadingTopology->identity==shading::Identity::IndexedWithSeams);
+    const auto splitObjAngle=SolveImportedModel(splitObjModel,shading::Mode::Angle,30u);
+    assert(splitObjAngle.size()==8u && splitObjAngle[1].fan==splitObjAngle[4].fan &&
+           splitObjAngle[2].fan==splitObjAngle[7].fan);
+    assert(splitObjAngle[1].normal==splitObjAngle[4].normal);
+    std::filesystem::remove(splitObj);
+
+    // Reuse the repository's deterministic ASCII FBX fixture and turn its
+    // single triangle into a non-planar quad, keeping the actual ufbx path.
+    const auto fbx=std::filesystem::path("shading-topology-quad.fbx");
+    std::ifstream input(std::filesystem::u8path(QIEWER_SHADING_FBX_FIXTURE),std::ios::binary);
+    assert(input);
+    std::string text((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    const auto replace=[&](const std::string& from,const std::string& to) {
+        const auto at=text.find(from);assert(at!=std::string::npos);text.replace(at,from.size(),to);
+    };
+    const std::string originalFbxText=text;
+    replace("Vertices: *9","Vertices: *12");
+    replace("a: -1,-1,0,1,-1,0,0,1,0","a: -1,-1,0,1,-1,0,1,1,1,-1,1,0");
+    replace("PolygonVertexIndex: *3","PolygonVertexIndex: *4");
+    replace("a: 0,1,-3","a: 0,1,2,-4");
+    replace("Normals: *9","Normals: *12");
+    replace("a: 0,0,1,0,0,1,0,0,1","a: 0,0,1,0,0,1,0,0,1,0,0,1");
+    {std::ofstream file(fbx,std::ios::binary);file<<text;}
+    const auto fbxModel=LoadWithShadingTopology(fbx);
+    assert(fbxModel.shadingTopology->faces.size()==1u && fbxModel.shadingTopology->faces[0].count==4u);
+    AssertShadingGeometryVariants(fbxModel);
+    std::filesystem::remove(fbx);
+
+    // FBX node with negative scale (-1, 1, 1) must flip winding so both
+    // triangle cross-product and Flat shading normals align with outward normal.
+    const auto mirroredFbx=std::filesystem::path("shading-topology-mirrored.fbx");
+    std::string mirroredText=originalFbxText;
+    const auto scalePos=mirroredText.find("P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",1,1,1");
+    assert(scalePos!=std::string::npos);
+    mirroredText.replace(scalePos,46u,"P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",-1,1,1");
+    {std::ofstream file(mirroredFbx,std::ios::binary);file<<mirroredText;}
+    const auto mirroredModel=LoadWithShadingTopology(mirroredFbx);
+    AssertShadingGeometryVariants(mirroredModel);
+    const auto mirroredFlat=SolveImportedModel(mirroredModel,shading::Mode::Flat);
+    assert(mirroredModel.indices.size()==3u && mirroredFlat.size()==3u);
+    {
+        const auto& p0=mirroredModel.vertices[mirroredModel.indices[0]].position;
+        const auto& p1=mirroredModel.vertices[mirroredModel.indices[1]].position;
+        const auto& p2=mirroredModel.vertices[mirroredModel.indices[2]].position;
+        const auto triNormal=GltfFaceNormal(p0,p1,p2);
+        const auto& impNormal=mirroredModel.vertices[mirroredModel.indices[0]].normal;
+        const double triDot=double(triNormal.x)*impNormal.x+double(triNormal.y)*impNormal.y+double(triNormal.z)*impNormal.z;
+        const double flatDot=mirroredFlat[0].normal[0]*impNormal.x+mirroredFlat[0].normal[1]*impNormal.y+mirroredFlat[0].normal[2]*impNormal.z;
+        assert(triDot>0.999 && flatDot>0.999);
+    }
+    std::filesystem::remove(mirroredFbx);
+}
+
 static void TestGltfMissingNormalsUseFlatCornerNormals() {
     using namespace qiewer::preview;
     for (const bool binaryContainer : {false, true}) {
         auto fixture = WriteGltfCornerFixture(
             binaryContainer ? "pbr_missing_normal_glb_fixture" : "pbr_missing_normal_gltf_fixture",
             binaryContainer, false);
-        ModelData model;
-        std::wstring error;
-        assert(LoadModelAsset(fixture.assetPath.wstring(), model, error));
+        ModelData model=LoadWithShadingTopology(fixture.assetPath);
+        AssertShadingGeometryVariants(model);
+        const auto computed=SolveImportedModel(model,shading::Mode::Smooth);
+        assert(computed.size()==6u && model.shadingTopology->faces.size()==2u);
         assert(model.vertices.size() == 6u && model.indices.size() == 6u);
         AssertGltfNegativeNonUniformScale(model);
         AssertGltfFixtureUvs(model);
@@ -347,6 +577,13 @@ static void TestGltfMissingNormalsUseFlatCornerNormals() {
                 const auto& right = model.vertices[model.indices[j]];
                 if (!Near3(left.position, right.position)) continue;
                 ++sharedCornerPairs;
+                const auto& l=computed[model.shadingTopology->triangleCorners[i]];
+                const auto& r=computed[model.shadingTopology->triangleCorners[j]];
+                assert(l.fan==r.fan && l.normal==r.normal);
+                const auto length=l.normal[0]*l.normal[0]+l.normal[1]*l.normal[1]+l.normal[2]*l.normal[2];
+                assert(std::abs(length-1.0)<1e-5);
+                assert(std::abs(l.normal[0]*left.normal.x+l.normal[1]*left.normal.y+l.normal[2]*left.normal.z)<0.999);
+                assert(std::abs(r.normal[0]*right.normal.x+r.normal[1]*right.normal.y+r.normal[2]*right.normal.z)<0.999);
                 assert(!Near3(left.normal, right.normal));
                 assert(Near(left.uv0.x, right.uv0.x) && Near(left.uv0.y, right.uv0.y));
                 assert(Near(left.uv1.x, right.uv1.x) && Near(left.uv1.y, right.uv1.y));
@@ -362,9 +599,10 @@ static void TestGltfMissingNormalsUseFlatCornerNormals() {
 static void TestGltfExplicitNormalsRemainIndexed() {
     using namespace qiewer::preview;
     auto fixture = WriteGltfCornerFixture("pbr_explicit_normal_glb_fixture", true, true);
-    ModelData model;
-    std::wstring error;
-    assert(LoadModelAsset(fixture.assetPath.wstring(), model, error));
+    ModelData model=LoadWithShadingTopology(fixture.assetPath);
+    AssertShadingGeometryVariants(model);
+    const auto flat=SolveImportedModel(model,shading::Mode::Flat);
+    assert(flat.size()==6u && model.shadingTopology->faces.size()==2u);
     assert(model.vertices.size() == 4u && model.indices.size() == 6u);
     AssertGltfNegativeNonUniformScale(model);
     AssertGltfFixtureUvs(model);
@@ -384,6 +622,41 @@ static void TestGltfExplicitNormalsRemainIndexed() {
         model.vertices[model.indices[2]].position);
     assert(!Near3(model.vertices[model.indices[0]].normal, geometricNormal));
     std::filesystem::remove(fixture.assetPath);
+}
+
+static void TestGltfActualMaterialSeam() {
+    using namespace qiewer::preview;
+    using namespace qiewer::preview::shading;
+    for (bool binary:{false,true}) {
+        const auto files=WriteGltfCornerFixture(binary ? "shading-material-seam-glb" : "shading-material-seam-gltf",binary,false,true);
+        const auto model=LoadWithShadingTopology(files.assetPath);
+        AssertShadingGeometryVariants(model);
+        assert(model.submeshes.size()==2u && model.indices.size()==6u);
+        const auto& m0=model.materials[model.submeshes[0].materialIndex];
+        const auto& m1=model.materials[model.submeshes[1].materialIndex];
+        assert(model.submeshes[0].materialIndex!=model.submeshes[1].materialIndex);
+        assert(m0.normalTexture && m1.normalTexture && m0.normalSampling.texCoord==0 && m1.normalSampling.texCoord==1);
+        assert(m0.alphaMode==AlphaMode::Opaque && m1.alphaMode==AlphaMode::Blend);
+        const auto smooth=SolveImportedModel(model,Mode::Smooth);
+        const auto angle=SolveImportedModel(model,Mode::Angle,30);
+        const auto& source=*model.shadingTopology;
+        size_t pairs=0;
+        for(size_t i=0;i<3;++i) for(size_t j=3;j<6;++j) {
+            const auto& a=model.vertices[model.indices[i]];const auto& b=model.vertices[model.indices[j]];
+            if(!Near3(a.position,b.position)) continue;
+            ++pairs;
+            assert(!Near(a.uv0.x,b.uv0.x) || !Near(a.uv0.y,b.uv0.y));
+            assert(!Near(a.uv1.x,b.uv1.x) || !Near(a.uv1.y,b.uv1.y));
+            const auto ca=source.triangleCorners[i],cb=source.triangleCorners[j];
+            assert(source.corners[ca].GeometricId()!=source.corners[cb].GeometricId());
+            assert(smooth[ca].fan==smooth[cb].fan && smooth[ca].normal==smooth[cb].normal);
+            assert(angle[ca].fan!=angle[cb].fan);
+            assert(!Near3(a.normal,b.normal));
+        }
+        assert(pairs==2u);
+        std::filesystem::remove(files.assetPath);
+        if(!files.externalBufferPath.empty()) std::filesystem::remove(files.externalBufferPath);
+    }
 }
 
 static std::vector<std::uint8_t> MakeGradient(std::uint32_t w, std::uint32_t h) {
@@ -411,6 +684,8 @@ static std::vector<std::uint8_t> MakeChecker(std::uint32_t w, std::uint32_t h) {
 }
 
 int main() {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    assert(SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE);
     {
         using namespace qiewer::preview;
         assert(DefaultModelMaterialPreset(false) == ModelMaterialPreset::Gray);
@@ -456,8 +731,10 @@ int main() {
         model.submeshes.back().materialIndex = 0u;
         assert(!AnalyzeModelMaterialAvailability(model).hasOriginalMaterial);
     }
+    TestShadingStlAndObjTopology();
     TestGltfMissingNormalsUseFlatCornerNormals();
     TestGltfExplicitNormalsRemainIndexed();
+    TestGltfActualMaterialSeam();
     TestRadianceBoundedStream();
     TestExrBoundedScanlines();
     constexpr std::uint32_t w = 64u, h = 32u;
@@ -704,5 +981,6 @@ int main() {
     assert(!completed);
 
     std::cout << "pbr_generator_tests: OK\n";
+    if (SUCCEEDED(comHr)) CoUninitialize();
     return 0;
 }

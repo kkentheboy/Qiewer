@@ -15,6 +15,21 @@ This document is the current real-machine acceptance contract for host-state, in
 - Registry / HKCR / HKLM / Program Files integration is performed only through the intended installer/application path and only with explicit authorization.
 - Record failures with source file, exact user action, visible result and whether the issue reproduces after a clean relaunch.
 
+## Local test inputs
+
+Use `%USERPROFILE%\Desktop\testfile` for reusable local samples. Keep one
+source copy there and add a new input when the corpus lacks a required case.
+The format-loading, RAW/JPEG and local user-corpus tools resolve their
+named real samples there. The manual PSD/PSB export probe uses its Desktop
+fixtures when no explicit paths are given. The in-app export probe accepts
+`--real-psd`, `--real-psb`, `--real-ai`, `--real-raw` and
+`--real-cmyk-psd` without a path to select the corresponding local sample.
+
+Tools that exercise saves or need an isolated viewer directory stage their
+inputs in the project's ignored output directories. Clean up those run
+copies after retaining any needed result. Required clean-checkout regression
+fixtures remain tracked in `tools/test_assets/` or the owning module.
+
 ## A. Core viewer
 
 - Open JPEG/PNG/WebP/TIFF and other ordinary supported raster images.

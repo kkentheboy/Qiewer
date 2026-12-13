@@ -57,10 +57,8 @@
 #include "ui/editor_inspector_paint.h"
 #include "ui/hsl_color_picker_popup.h"
 #include "ui/popup_toggle_guard.h"
-#include "ui/model_optimize_panel.h"
 #include "ui/numeric_scrub_edit.h"
 #include "ui/save_copy_dialog.h"
-#include <qiewer_preview/optimize/model_exporter.h>
 #include "editor_shell_theme.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
@@ -464,7 +462,6 @@ constexpr UINT kButtonPreviewPlane = 1083;
 constexpr UINT kButtonPreviewCube = 1084;
 constexpr UINT kButtonPreviewCylinder = 1085;
 constexpr UINT kButtonPreviewPbrControls = 1086;
-constexpr UINT kButtonPreviewOptimize = 1087;
 constexpr UINT kButtonPreviewMaterial = 1088;
 constexpr UINT kModelMaterialMenuFirst = 1580;
 constexpr UINT kModelMaterialMenuLast = 1586;
@@ -726,8 +723,11 @@ constexpr UINT kContextTemporaryGroupUnpin = 1115;
 constexpr UINT kContextTemporaryGroupCollage = 1116;
 constexpr UINT kContextPsdQuickEdit = 1117;
 constexpr UINT kContextRawJpegMember = 1818;
-constexpr UINT kContextModelSmoothShading = 1825;
+constexpr UINT kContextModelShadingOriginal = 1825;
 constexpr UINT kContextToggleViewLock = 1826;
+constexpr UINT kContextModelShadingFlat = 1827;
+constexpr UINT kContextModelShadingAngle = 1829;
+constexpr UINT kContextModelShadingAngleCustom = 1830;
 constexpr UINT kThumbnailSearchEdit = 1840;
 constexpr UINT kThumbnailCustomFilterEdit = 1844;
 constexpr UINT kThumbnailFilterDateStartEdit = 1860;
@@ -8881,7 +8881,6 @@ public:
         // otherwise a blocked running task can leave an invisible zombie process
         // during static destruction after the Viewer has declared shutdown complete.
         fasticc::GlobalThreadPool().Shutdown(true);
-        modelOptimizePanel_.Destroy();
         // PreviewCore owns D3D resources; join its Qiewer-owned worker before
         // releasing the parent rendering/COM lifetime.
         advancedPreviewHost_.Shutdown();
@@ -8939,7 +8938,7 @@ public:
         }
         for (HWND control : {openButton_, thumbnailListButton_, saveButton_, autoOptimizeButton_,
              sequenceButton_, advancedPreviewButton_, previewExitButton_, previewOpenButton_,
-             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_, previewMaterialButton_,
+             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
              previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
              sequencePlayButton_, sequenceLoopButton_, settingsButton_, chromaExitButton_,
              chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_, chromaParametersButton_,
@@ -10160,14 +10159,6 @@ private:
                 if (currentDpi_ == 0) currentDpi_ = 96;
                 RecreateTimelineTextFormat();
                 advancedPreviewHost_.Initialize(hwnd_, instance_, kMessageAdvancedPreviewReady);
-                modelOptimizePanel_.Initialize(hwnd_, instance_, {
-                    [this](const qiewer::preview::optimize::ModelOptimizeOptions& opt) { StartModelOptimize(opt); },
-                    [this]() { CancelModelOptimizeFromUi(); },
-                    [this](bool showOptimized) { SwitchModelOptimizeVariant(showOptimized); },
-                    [this]() { ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe); },
-                    [this]() { BeginModelOptimizeExport(); },
-                    [this](bool) { UpdateToolbarState(); },
-                });
                 advancedPreviewHost_.SetIdentityResolver([this](const std::wstring& path) {
                     return CachedFolderIdentity(path);
                 });
@@ -11125,7 +11116,6 @@ private:
                         // expensive DXGI ResizeBuffers + re-render until mouse-up.
                         advancedPreviewHost_.Resize(ImageCanvasRect(), false);
                     }
-                    if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
@@ -11136,7 +11126,6 @@ private:
                 // presentation gate wait for the final viewport.
                 DemoteCompareDetailToInteractiveProxiesForGesture();
                 if (wParam == SIZE_MINIMIZED) {
-                    modelOptimizePanel_.Hide();
                     toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
                         toolbarAutoHideProgress_ >= 0.5f;
                     toolbarRestoreActivationPending_ = true;
@@ -11181,7 +11170,6 @@ private:
                 if (advancedPreviewHost_.SurfaceReady()) {
                     advancedPreviewHost_.Resize(ImageCanvasRect(), true);
                 }
-                if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     for (auto& state : compareThumbnailBrowserStates_) state.prefetchPending = true;
                     RefreshUiFeedbackTicker();
@@ -11230,7 +11218,6 @@ private:
                 // Keep it attached logically and snap it once the move/size gesture ends.
                 if (!windowMoveSizeActive_) {
                     ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
-                    if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
                 }
                 break;
 
@@ -11291,8 +11278,6 @@ private:
                 if (advancedPreviewHost_.SurfaceReady()) {
                     advancedPreviewHost_.Resize(ImageCanvasRect(), true);
                 }
-                if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
-
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                 ResetOverscrollRuntime(false);
                 ClampPdfViewAfterResize();
@@ -13356,7 +13341,7 @@ private:
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
         for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
-                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_, previewMaterialButton_,
+                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareCandidateStripButton_, compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
@@ -13716,7 +13701,6 @@ private:
         AddToolbarTooltip(previewResetButton_, L"复位视角（R）");
         AddToolbarTooltip(previewEnvironmentButton_, L"单击加载或开关环境贴图；进入 3D 后可右键更换贴图");
         AddToolbarTooltip(previewWireframeButton_, L"切换线框显示");
-        AddToolbarTooltip(previewOptimizeButton_, L"模型优化与重拓扑（网格清理 / 减面 / 无光影烘焙）");
         AddToolbarTooltip(previewMaterialButton_, L"更换材质预览");
         AddToolbarTooltip(previewToggle360Button_, L"二维与 360° 环视切换");
         AddToolbarTooltip(previewSphereButton_, L"PBR 球体预览");
@@ -14023,7 +14007,6 @@ private:
         previewResetButton_ = CreateOwnerButton(L"复位视角", kButtonPreviewReset);
         previewEnvironmentButton_ = CreateOwnerButton(L"环境贴图", kButtonPreviewEnvironment);
         previewWireframeButton_ = CreateOwnerButton(L"切换线框显示", kButtonPreviewWireframe);
-        previewOptimizeButton_ = CreateOwnerButton(L"模型优化", kButtonPreviewOptimize);
         previewMaterialButton_ = CreateOwnerButton(L"材质预览", kButtonPreviewMaterial);
         previewToggle360Button_ = CreateOwnerButton(L"切换二维与 360° 环视", kButtonPreviewToggle360);
         previewSphereButton_ = CreateOwnerButton(L"球体预览", kButtonPreviewSphere);
@@ -21299,7 +21282,7 @@ void RefreshUiFeedbackTicker() {
 
         for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
                 previewExitButton_, previewOpenButton_, previewFitButton_, previewResetButton_,
-                previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_, previewMaterialButton_, previewToggle360Button_,
+                previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_, previewToggle360Button_,
                 previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
                 operationsButton_, autoOptimizeButton_,
                 compareExitButton_, compareSyncButton_, compareFollowButton_, compareCandidateStripButton_,
@@ -21686,7 +21669,7 @@ void RefreshUiFeedbackTicker() {
                 row.insert(row.end(), {previewToggle360Button_, previewResetButton_});
             } else {
                 row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
-                    previewWireframeButton_, previewMaterialButton_, previewOptimizeButton_});
+                    previewWireframeButton_, previewMaterialButton_});
             }
             const int rowWidth = static_cast<int>(row.size()) * (buttonSize + gap) - gap;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
@@ -22436,11 +22419,7 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonPreviewWireframe);
                     add(kButtonPreviewMaterial,
                         advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
-                            !modelStaticPreviewActive_ && !advancedPreviewHost_.ModelOptimizeBusy());
-                    add(kButtonPreviewOptimize,
-                        advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
-                            !modelStaticPreviewActive_,
-                        modelOptimizePanel_.IsVisible());
+                            !modelStaticPreviewActive_);
                 }
                 break;
             }
@@ -24000,9 +23979,6 @@ void RefreshUiFeedbackTicker() {
             case kButtonPreviewWireframe:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
                 return true;
-            case kButtonPreviewOptimize:
-                if (notification == BN_CLICKED) ToggleModelOptimizePanel();
-                return true;
             case kButtonPreviewMaterial:
                 if (notification == BN_CLICKED) ShowModelMaterialMenu();
                 return true;
@@ -24928,11 +24904,11 @@ void RefreshUiFeedbackTicker() {
             case kContextReveal:
                 RevealPathInExplorer(CurrentSourcePath());
                 return true;
-            case kContextModelSmoothShading:
-                if (ModelContextMenuAvailable()) {
-                    ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleSmoothShading);
-                }
-                return true;
+            case kContextModelShadingOriginal:
+            case kContextModelShadingFlat:
+            case kContextModelShadingAngle:
+            case kContextModelShadingAngleCustom:
+                return HandleModelShadingCommand(id);
             case kContextCopyPath:
                 if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
                 else ShowToast(L"复制路径失败", fasticc::UiToastKind::WarningOrError);
@@ -27560,7 +27536,6 @@ void RefreshUiFeedbackTicker() {
             case kButtonPreviewReset: icon = Icon::RotateCcw; break;
             case kButtonPreviewEnvironment: icon = Icon::Earth; break;
             case kButtonPreviewWireframe: icon = Icon::Grid3x3; break;
-            case kButtonPreviewOptimize: icon = Icon::WandSparkles; break;
             case kButtonPreviewMaterial: icon = Icon::Paintbrush; break;
             case kButtonPreviewToggle360: icon = Icon::Orbit; break;
             case kButtonPreviewSphere: icon = Icon::Globe; break;
@@ -27714,7 +27689,7 @@ void RefreshUiFeedbackTicker() {
         const UINT id = item->CtlID;
         const bool known = id == kButtonModeGuidanceHelp || id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
             id == kButtonPreviewExit || id == kButtonPreviewOpen ||
-            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe || id == kButtonPreviewOptimize || id == kButtonPreviewMaterial ||
+            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe || id == kButtonPreviewMaterial ||
             id == kButtonPreviewToggle360 || id == kButtonPreviewSphere || id == kButtonPreviewPlane || id == kButtonPreviewCube || id == kButtonPreviewCylinder || id == kButtonPreviewPbrControls ||
             id == kButtonAutoOptimize || id == kButtonPrevious || id == kButtonNext ||
             id == kButtonRotateLeft || id == kButtonRotateRight ||
@@ -41820,13 +41795,6 @@ void RefreshUiFeedbackTicker() {
             appendFaces(info.sourceFaces.triangles, L" 三角面");
             appendFaces(info.sourceFaces.quads, L" 四边面");
             appendFaces(info.sourceFaces.ngons, L" 多边面");
-            if (info.hasOptimizedVariant && info.showingOptimized && info.originalTriangleCount > 0u) {
-                const std::uint64_t curTris = info.sourceFaces.triangles + info.sourceFaces.quads * 2u;
-                const double pct = (1.0 - static_cast<double>(curTris) / static_cast<double>(info.originalTriangleCount)) * 100.0;
-                wchar_t pctBuf[32]{};
-                swprintf_s(pctBuf, L"%.1f%%", pct);
-                text += L"  ·  优化后 (-" + std::wstring(pctBuf) + L")";
-            }
             text += L"  ·  " + FormatFileSizeWithUnknown(info.sourceBytes, info.sourceBytes != 0u);
             formatLabel = DisplayFormatName(path);
         } else if (sourceMatchesImage && (currentImage_ || hdrBrowse)) {
@@ -47757,8 +47725,6 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewBrowsePending_ = false;
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
-        modelOptimizePanel_.Hide();
-        modelOptimizePanel_.SetBusy(false);
         advancedPreviewHost_.OnCurrentFileChanged(path, generation);
 
         FileIdentityRecord identity = QueryFileIdentity(
@@ -51464,7 +51430,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ShowModelMaterialMenu() {
-        if (!previewMaterialButton_ || modelStaticPreviewActive_ || advancedPreviewHost_.ModelOptimizeBusy() ||
+        if (!previewMaterialButton_ || modelStaticPreviewActive_ ||
             advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
         if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
             contextPopupOwnerButton_ == previewMaterialButton_) {
@@ -51479,7 +51445,7 @@ void RefreshUiFeedbackTicker() {
 
     bool HandleModelMaterialCommand(UINT id) {
         if (id < kModelMaterialMenuFirst || id > kModelMaterialMenuLast) return false;
-        if (modelStaticPreviewActive_ || advancedPreviewHost_.ModelOptimizeBusy() ||
+        if (modelStaticPreviewActive_ ||
             advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return true;
         if (!advancedPreviewHost_.SetModelMaterialPreview(ModelMaterialPresetForMenuId(id))) {
             ShowToast(L"暂时无法切换材质预览，请重试", fasticc::UiToastKind::WarningOrError);
@@ -52177,116 +52143,7 @@ void RefreshUiFeedbackTicker() {
             pendingModelPreviewCommand_.reset();
             ExecuteAdvancedPreviewCommand(command);
         }
-        modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), CurrentSourcePath(), true);
         InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-
-    void ToggleModelOptimizePanel() {
-        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D ||
-            modelStaticPreviewActive_) {
-            return;
-        }
-        modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), CurrentSourcePath(), false);
-        modelOptimizePanel_.Toggle();
-    }
-
-    void StartModelOptimize(const qiewer::preview::optimize::ModelOptimizeOptions& options) {
-        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
-        const std::wstring path = CurrentSourcePath();
-        const std::uint64_t generation = imageLoad_.CurrentGeneration();
-        if (path.empty()) return;
-        if (!ArmOwnerCompletionTimer() ||
-            !advancedPreviewHost_.RequestModelOptimize(path, generation, options)) {
-            ShowToast(L"已有模型优化任务正在执行或 3D 视口尚未就绪", fasticc::UiToastKind::WarningOrError);
-            return;
-        }
-        const auto info = advancedPreviewHost_.CurrentModelInfo();
-        const bool willBake = info.textureSummary.hasAnyTexture != 0u &&
-                              options.enableBake &&
-                              options.uvStrategy == qiewer::preview::optimize::OptimizeUvStrategy::RebuildAndBake;
-        modelOptimizePanel_.SetBusy(
-            true,
-            willBake ? L"正在清理、减面、展 UV 与无光影迁移贴图…" : L"正在清理网格并执行自适应减面…");
-        BeginOverlayLease(
-            fasticc::OverlayLeaseKind::ForegroundLoad, generation,
-            willBake ? L"正在优化 3D 模型并迁移贴图…" : L"正在优化 3D 模型几何…");
-        UpdateToolbarState();
-    }
-
-    void CancelModelOptimizeFromUi() {
-        advancedPreviewHost_.CancelModelOptimize();
-        modelOptimizePanel_.SetBusy(false);
-        modelOptimizePanel_.SetStatusNotice(L"已取消模型优化");
-        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
-        UpdateToolbarState();
-    }
-
-    void SwitchModelOptimizeVariant(bool showOptimized) {
-        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
-        const std::wstring path = CurrentSourcePath();
-        const std::uint64_t generation = imageLoad_.CurrentGeneration();
-        if (path.empty()) return;
-        if (!ArmOwnerCompletionTimer() ||
-            !advancedPreviewHost_.RequestSwitchModelVariant(path, generation, showOptimized)) {
-            return;
-        }
-        modelOptimizePanel_.SetBusy(true, showOptimized ? L"正在切换至优化后模型…" : L"正在切换回原始模型…");
-    }
-
-    void BeginModelOptimizeExport() {
-        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
-        const auto info = advancedPreviewHost_.CurrentModelInfo();
-        if (!info.hasOptimizedVariant) {
-            ShowToast(L"请先执行一次模型优化预览后再导出", fasticc::UiToastKind::WarningOrError);
-            return;
-        }
-        const std::wstring srcPath = CurrentSourcePath();
-        const auto defFmt = qiewer::preview::optimize::ResolveDefaultExportFormat(srcPath, info.textureSummary);
-        const std::wstring stem = std::filesystem::path(srcPath).stem().wstring();
-        const std::wstring baseName = (stem.empty() ? L"model" : stem) + L"_optimized";
-        const std::wstring suggested = baseName + qiewer::preview::optimize::ExportFormatExtension(defFmt);
-
-        wchar_t fileBuf[32768]{};
-        wcsncpy_s(fileBuf, suggested.c_str(), _TRUNCATE);
-        const std::wstring initDir = std::filesystem::path(srcPath).parent_path().wstring();
-
-        OPENFILENAMEW ofn{};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter =
-            L"glTF Binary (*.glb)\0*.glb\0"
-            L"Wavefront OBJ (*.obj)\0*.obj\0"
-            L"Binary STL (*.stl)\0*.stl\0\0";
-        ofn.nFilterIndex = defFmt == qiewer::preview::optimize::ModelExportFormat::Obj
-            ? 2u : (defFmt == qiewer::preview::optimize::ModelExportFormat::Stl ? 3u : 1u);
-        ofn.lpstrFile = fileBuf;
-        ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-        ofn.lpstrInitialDir = initDir.empty() ? nullptr : initDir.c_str();
-        ofn.lpstrTitle = L"导出优化后的 3D 模型";
-        ofn.lpstrDefExt = defFmt == qiewer::preview::optimize::ModelExportFormat::Obj
-            ? L"obj" : (defFmt == qiewer::preview::optimize::ModelExportFormat::Stl ? L"stl" : L"glb");
-        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (!GetSaveFileNameW(&ofn)) return;
-
-        const std::wstring outputPath(fileBuf);
-        auto chosenFmt = qiewer::preview::optimize::ModelExportFormat::Glb;
-        const auto ext = qiewer::preview::detail::ExtensionView(outputPath);
-        if (qiewer::preview::detail::EqualsExtension(ext, L".stl")) {
-            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Stl;
-        } else if (qiewer::preview::detail::EqualsExtension(ext, L".obj")) {
-            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Obj;
-        } else if (ofn.nFilterIndex == 2u) {
-            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Obj;
-        } else if (ofn.nFilterIndex == 3u) {
-            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Stl;
-        }
-
-        if (advancedPreviewHost_.RequestModelExport(outputPath, chosenFmt)) {
-            ShowToast(L"正在后台导出优化后的 3D 模型…");
-            modelOptimizePanel_.SetStatusNotice(L"正在导出模型…");
-        } else {
-            ShowToast(L"无法启动模型导出（已有导出任务或目标不可用）", fasticc::UiToastKind::WarningOrError);
-        }
     }
 
     bool ActivateModelRealtimeFromInteraction(
@@ -55057,8 +54914,6 @@ void RefreshUiFeedbackTicker() {
         // state is left immediately below, before any normal-toolbar layout/state
         // is committed, so ActiveWorkspaceSurface() cannot be torn between modes.
         const bool toolbarTransition = BeginToolbarContentTransition();
-        modelOptimizePanel_.Hide();
-        modelOptimizePanel_.SetBusy(false);
         advancedPreviewHost_.LeaveAdvanced(restoreHdrBrowse);
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
@@ -55138,10 +54993,6 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const auto effect = advancedPreviewHost_.Execute(command);
-        if (command == qiewer::preview::PreviewCommand::ToggleSmoothShading) {
-            if (effect.redraw) RefreshUiFeedbackTicker();
-            else ShowToast(L"暂时无法切换平滑着色，请重试");
-        }
         if (command == qiewer::preview::PreviewCommand::ToggleEnvironment) {
             fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT",
                 effect.redraw ? L"event=toggle-submitted" : L"event=toggle-unavailable");
@@ -55457,42 +55308,6 @@ void RefreshUiFeedbackTicker() {
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Export) {
             ShowToast(success && applied ? L"PBR 导出完成" : (error.empty() ? L"PBR 导出失败" : error),
                 (success && applied) ? fasticc::UiToastKind::ActionSuccess : fasticc::UiToastKind::WarningOrError);
-        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelOptimize) {
-            modelOptimizePanel_.SetBusy(false);
-            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
-            if (success && applied) {
-                const auto info = advancedPreviewHost_.CurrentModelInfo();
-                modelOptimizePanel_.SyncModelState(info, path, false);
-                const std::uint64_t curT = info.sourceFaces.triangles + info.sourceFaces.quads * 2u;
-                std::wstring msg = L"模型优化完成：" + std::to_wstring(curT) + L" 面";
-                if (info.skippedUvAndBake && info.textureSummary.hasAnyTexture == 0u) {
-                    msg += L"（无贴图已跳过 UV）";
-                }
-                modelOptimizePanel_.SetStatusNotice(msg, false);
-                ShowToast(msg, fasticc::UiToastKind::ActionSuccess);
-            } else {
-                const std::wstring msg = error.empty() ? L"模型优化失败或已取消" : error;
-                modelOptimizePanel_.SetStatusNotice(msg, true);
-                ShowToast(msg, fasticc::UiToastKind::WarningOrError);
-            }
-        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelSwitchVariant) {
-            modelOptimizePanel_.SetBusy(false);
-            if (success && applied) {
-                modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), path, false);
-            } else if (!error.empty()) {
-                ShowToast(error, fasticc::UiToastKind::WarningOrError);
-            }
-        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelExport) {
-            if (success && applied) {
-                const std::wstring fn = std::filesystem::path(completion->exportOutputPath).filename().wstring();
-                const std::wstring msg = L"模型导出完成：" + fn;
-                modelOptimizePanel_.SetStatusNotice(msg, false);
-                ShowToast(msg, fasticc::UiToastKind::ActionSuccess);
-            } else {
-                const std::wstring msg = error.empty() ? L"模型导出失败" : error;
-                modelOptimizePanel_.SetStatusNotice(msg, true);
-                ShowToast(msg, fasticc::UiToastKind::WarningOrError);
-            }
         }
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
@@ -55912,8 +55727,6 @@ void RefreshUiFeedbackTicker() {
         // or when a previous advanced presentation must be torn down.
         if (previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||
             previewHostWasActive) {
-            modelOptimizePanel_.Hide();
-            modelOptimizePanel_.SetBusy(false);
             advancedPreviewHost_.OnCurrentFileChanged(
                 requestedPath, generation,
                 deferredPreviewOwnsPresentation || preserveRasterPreviewSurface);
@@ -81075,6 +80888,236 @@ void RefreshUiFeedbackTicker() {
                 (modelStaticPreviewActive_ && !modelRealtimeActivationPending_));
     }
 
+    std::vector<ContextPopupItem> BuildModelShadingMenuItems() const {
+        const bool realtimeModel = !modelStaticPreviewActive_ &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        const bool canRecompute = realtimeModel && advancedPreviewHost_.HasModelShadingTopology();
+        const auto activeMode = realtimeModel
+            ? advancedPreviewHost_.ModelShadingMode()
+            : qiewer::preview::ModelShadingMode::Original;
+        const std::uint16_t angleDeg = realtimeModel
+            ? advancedPreviewHost_.ModelShadingAngleDeg()
+            : qiewer::preview::kDefaultModelShadingAngleDeg;
+        auto mark = [&](qiewer::preview::ModelShadingMode mode) {
+            return activeMode == mode ? std::wstring(L"✓  ") : std::wstring(L"    ");
+        };
+        std::vector<ContextPopupItem> items;
+        items.reserve(5u);
+        items.push_back({kContextModelShadingAngle,
+            mark(qiewer::preview::ModelShadingMode::Angle) + L"平滑着色（" + std::to_wstring(angleDeg) + L"°）",
+            canRecompute, false});
+        items.push_back({kContextModelShadingFlat, mark(qiewer::preview::ModelShadingMode::Flat) + L"平直着色", canRecompute, false});
+        items.push_back({kContextModelShadingOriginal, mark(qiewer::preview::ModelShadingMode::Original) + L"原始着色", true, false});
+        items.push_back({0u, L"", false, true});
+        items.push_back({kContextModelShadingAngleCustom, L"    设置平滑角度…（0–180°）", canRecompute, false});
+        return items;
+    }
+
+    std::optional<std::uint16_t> PromptModelShadingAngleDeg(std::uint16_t currentDeg) {
+        struct DialogState {
+            HWND edit = nullptr;
+            HFONT font = nullptr;
+            bool accepted = false;
+            std::uint16_t angleDeg = qiewer::preview::kDefaultModelShadingAngleDeg;
+            bool closed = false;
+        } state{};
+        state.angleDeg = std::min<std::uint16_t>(currentDeg, qiewer::preview::kMaxModelShadingAngleDeg);
+
+        static constexpr wchar_t kClassName[] = L"QiewerShadingAngleDialog";
+        const HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        if (!GetClassInfoExW(hInst, kClassName, &wc)) {
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (msg == WM_NCCREATE) {
+                    const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+                    st = reinterpret_cast<DialogState*>(cs->lpCreateParams);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                    return TRUE;
+                }
+                if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+                switch (msg) {
+                case WM_COMMAND: {
+                    const WORD id = LOWORD(wParam);
+                    if (id == IDOK) {
+                        wchar_t buf[32]{};
+                        GetWindowTextW(st->edit, buf, static_cast<int>(std::size(buf)));
+                        std::wstring text(buf);
+                        const auto first = text.find_first_not_of(L" \t\r\n");
+                        const auto last = text.find_last_not_of(L" \t\r\n");
+                        bool valid = first != std::wstring::npos;
+                        unsigned long parsed = 0;
+                        if (valid) {
+                            text = text.substr(first, last - first + 1);
+                            for (wchar_t ch : text) {
+                                if (ch < L'0' || ch > L'9') { valid = false; break; }
+                            }
+                        }
+                        if (valid) {
+                            try {
+                                std::size_t pos = 0;
+                                parsed = std::stoul(text, &pos, 10);
+                                valid = (pos == text.size() && parsed <= qiewer::preview::kMaxModelShadingAngleDeg);
+                            } catch (...) {
+                                valid = false;
+                            }
+                        }
+                        if (!valid) {
+                            MessageBoxW(hwnd, L"请输入 0 到 180 之间的整数角度。", L"平滑着色角度", MB_OK | MB_ICONWARNING);
+                            SetFocus(st->edit);
+                            SendMessageW(st->edit, EM_SETSEL, 0, -1);
+                            return 0;
+                        }
+                        st->angleDeg = static_cast<std::uint16_t>(parsed);
+                        st->accepted = true;
+                        st->closed = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if (id == IDCANCEL) {
+                        st->closed = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    break;
+                }
+                case WM_CLOSE:
+                    st->closed = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+                case WM_NCDESTROY:
+                    if (st->font) {
+                        DeleteObject(st->font);
+                        st->font = nullptr;
+                    }
+                    st->closed = true;
+                    break;
+                default:
+                    break;
+                }
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            };
+            wc.hInstance = hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.lpszClassName = kClassName;
+            RegisterClassExW(&wc);
+        }
+
+        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+        auto scale = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+        const int clientW = scale(300);
+        const int clientH = scale(122);
+        RECT winRect{0, 0, clientW, clientH};
+        const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+        AdjustWindowRectExForDpi(&winRect, style, FALSE, exStyle, dpi);
+        const int winW = winRect.right - winRect.left;
+        const int winH = winRect.bottom - winRect.top;
+
+        RECT ownerRect{};
+        GetWindowRect(hwnd_, &ownerRect);
+        const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - winW) / 2;
+        const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - winH) / 2;
+
+        HWND dlg = CreateWindowExW(exStyle, kClassName, L"平滑着色角度", style, x, y, winW, winH,
+            hwnd_, nullptr, hInst, &state);
+        if (!dlg) return std::nullopt;
+
+        state.font = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        HFONT font = state.font ? state.font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        HWND label = CreateWindowExW(0, L"STATIC", L"平滑夹角阈值（0–180°）：",
+            WS_CHILD | WS_VISIBLE, scale(16), scale(16), scale(268), scale(20),
+            dlg, nullptr, hInst, nullptr);
+        state.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(state.angleDeg).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+            scale(16), scale(40), scale(268), scale(26),
+            dlg, nullptr, hInst, nullptr);
+        HWND okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            scale(128), scale(78), scale(74), scale(28),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
+        HWND cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            scale(210), scale(78), scale(74), scale(28),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst, nullptr);
+
+        for (HWND ctrl : {label, state.edit, okBtn, cancelBtn}) {
+            if (ctrl) SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        }
+
+        const bool ownerWasEnabled = IsWindowEnabled(hwnd_) != FALSE;
+        if (ownerWasEnabled) EnableWindow(hwnd_, FALSE);
+        ShowWindow(dlg, SW_SHOWNORMAL);
+        SetFocus(state.edit);
+        SendMessageW(state.edit, EM_LIMITTEXT, 3, 0);
+        SendMessageW(state.edit, EM_SETSEL, 0, -1);
+
+        MSG msg{};
+        BOOL gm = FALSE;
+        while (!state.closed && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+            if (IsDialogMessageW(dlg, &msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+        if (IsWindow(dlg)) DestroyWindow(dlg);
+        if (ownerWasEnabled && IsWindow(hwnd_)) {
+            EnableWindow(hwnd_, TRUE);
+            SetForegroundWindow(hwnd_);
+            SetFocus(hwnd_);
+        }
+        if (!state.accepted) return std::nullopt;
+        return state.angleDeg;
+    }
+
+    bool HandleModelShadingCommand(UINT id) {
+        if (!ModelContextMenuAvailable()) return true;
+        const bool realtimeModel = !modelStaticPreviewActive_ &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        if (id == kContextModelShadingOriginal) {
+            if (realtimeModel &&
+                advancedPreviewHost_.ModelShadingMode() != qiewer::preview::ModelShadingMode::Original) {
+                if (!advancedPreviewHost_.SetModelShading(qiewer::preview::ModelShadingMode::Original)) {
+                    ShowToast(L"暂时无法恢复原始着色，请重试", fasticc::UiToastKind::WarningOrError);
+                }
+                RefreshUiFeedbackTicker();
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        if (!realtimeModel || !advancedPreviewHost_.HasModelShadingTopology()) return true;
+        std::optional<qiewer::preview::ModelShadingMode> mode;
+        std::uint16_t angleDeg = advancedPreviewHost_.ModelShadingAngleDeg();
+        switch (id) {
+        case kContextModelShadingFlat:
+            mode = qiewer::preview::ModelShadingMode::Flat;
+            break;
+        case kContextModelShadingAngle:
+            mode = qiewer::preview::ModelShadingMode::Angle;
+            break;
+        case kContextModelShadingAngleCustom: {
+            const auto chosen = PromptModelShadingAngleDeg(angleDeg);
+            if (!chosen) return true;
+            mode = qiewer::preview::ModelShadingMode::Angle;
+            angleDeg = *chosen;
+            break;
+        }
+        default:
+            return false;
+        }
+        if (!advancedPreviewHost_.SetModelShading(*mode, angleDeg)) {
+            ShowToast(L"暂时无法切换模型着色，请重试", fasticc::UiToastKind::WarningOrError);
+        }
+        RefreshUiFeedbackTicker();
+        InvalidateImageViewport();
+        return true;
+    }
+
     void ShowModelContextMenu(int x, int y) {
         const RECT canvas = ImageCanvasRect();
         if (x == -1 && y == -1) {
@@ -81087,9 +81130,7 @@ void RefreshUiFeedbackTicker() {
             ScreenToClient(hwnd_, &client);
             if (!PtInRect(&canvas, client) || ToolbarPanelContainsPoint(client.x, client.y)) return;
         }
-        const bool smooth = advancedPreviewHost_.CurrentModelInfo().smoothShading;
-        ShowRoundedContextPopup({{kContextModelSmoothShading,
-            smooth ? L"平滑着色（开）" : L"平滑着色（关）", true, false}}, x, y);
+        ShowRoundedContextPopup(BuildModelShadingMenuItems(), x, y);
     }
 
     void ShowImageContextMenu(int x, int y) {
@@ -86987,9 +87028,7 @@ private:
     HWND previewResetButton_ = nullptr;
     HWND previewEnvironmentButton_ = nullptr;
     HWND previewWireframeButton_ = nullptr;
-    HWND previewOptimizeButton_ = nullptr;
     HWND previewMaterialButton_ = nullptr;
-    fasticc::ModelOptimizePanel modelOptimizePanel_;
     HWND previewToggle360Button_ = nullptr;
     HWND previewSphereButton_ = nullptr;
     HWND previewPlaneButton_ = nullptr;

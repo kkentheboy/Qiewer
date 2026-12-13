@@ -20,6 +20,7 @@
 #include <memory>
 #include <new>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -77,6 +78,101 @@ constexpr std::uint64_t kMaxPreviewIndices = 12'000'000ull;
 constexpr std::uint64_t kMaxPreviewMaterials = 512ull;
 constexpr std::uint64_t kMaxDecodedTextureBytes = 512ull * 1024ull * 1024ull;
 constexpr std::uint32_t kMaxStlPreviewTriangles = 2'000'000u;
+
+// Optional collection only: the old load path neither allocates topology nor
+// builds adjacency. Allocation failure disables the optional payload, never
+// changes the original rendering geometry or makes a valid model fail to open.
+class ShadingTopologyCollector {
+public:
+    ShadingTopologyCollector(bool enabled, shading::Identity identity) {
+        if (!enabled) return;
+        try {
+            data_ = std::make_shared<shading::SourceTopology>();
+            data_->identity = identity;
+        } catch (const std::bad_alloc&) {}
+    }
+    bool BeginFace(size_t count, size_t triangleCorners, size_t instance) {
+        if (!data_) return false;
+        if (count < 3 || count > kMaxPreviewIndices || triangleCorners > kMaxPreviewIndices ||
+            instance > UINT32_MAX || data_->corners.size() + count > kMaxPreviewIndices ||
+            data_->triangleCorners.size() + triangleCorners > kMaxPreviewIndices) {
+            data_.reset(); return false;
+        }
+        try {
+            if (!Reserve(data_->faces,data_->faces.size()+1u) ||
+                !Reserve(data_->corners,data_->corners.size()+count) ||
+                !Reserve(data_->triangleCorners,data_->triangleCorners.size()+triangleCorners)) {
+                data_.reset(); return false;
+            }
+            firstCorner_ = static_cast<uint32_t>(data_->corners.size());
+            firstTriangle_ = data_->triangleCorners.size();
+            data_->faces.push_back({firstCorner_, static_cast<uint32_t>(count), static_cast<uint32_t>(instance)});
+            data_->corners.resize(data_->corners.size()+count,shading::SourceCorner{0,UINT32_MAX});
+            data_->triangleCorners.resize(firstTriangle_+triangleCorners,UINT32_MAX);
+            return true;
+        } catch (const std::bad_alloc&) { data_.reset(); return false; }
+    }
+    void Disable() noexcept { data_.reset(); }
+    void ReserveTriangles(uint32_t count) {
+        if (!data_) return;
+        try {
+            // Binary STL gives the exact face count before parsing. One
+            // allocation per array, without growth or unnecessary headroom.
+            if (!Reserve(data_->faces,count,true) || !Reserve(data_->corners,size_t{count}*3u,true) ||
+                !Reserve(data_->triangleCorners,size_t{count}*3u,true)) data_.reset();
+        } catch (const std::bad_alloc&) { data_.reset(); }
+    }
+    void Corner(uint32_t local, uint64_t geometricId, uint32_t renderIndex) {
+        if (!data_) return;
+        if (local>=data_->faces.back().count) { data_.reset(); return; }
+        data_->corners[firstCorner_+local] = {geometricId, renderIndex};
+    }
+    void TriangleCorner(uint32_t localTriangleCorner, uint32_t localSourceCorner) {
+        if (!data_) return;
+        if (localSourceCorner >= data_->faces.back().count ||
+            localTriangleCorner>=data_->triangleCorners.size()-firstTriangle_) { data_.reset(); return; }
+        data_->triangleCorners[firstTriangle_+localTriangleCorner] = firstCorner_+localSourceCorner;
+    }
+    void Triangle(size_t instance, uint64_t a, uint64_t b, uint64_t c, const ModelData& model) {
+        if (!BeginFace(3u,3u,instance)) return;
+        const uint64_t ids[] = {a,b,c};
+        for (uint32_t i=0;i<3u;++i) {
+            Corner(i,ids[i],model.indices[model.indices.size()-3u+i]);
+            TriangleCorner(i,i);
+        }
+    }
+    void Finish(ModelData& model) {
+        if (!data_ || data_->triangleCorners.size()!=model.indices.size()) return;
+        for (const auto& corner:data_->corners) if (corner.renderIndex>=model.vertices.size()) return;
+        for (size_t i=0;i<model.indices.size();++i) {
+            const auto corner=data_->triangleCorners[i];
+            if (corner>=data_->corners.size() || data_->corners[corner].renderIndex!=model.indices[i]) return;
+        }
+        model.shadingTopology=std::move(data_);
+    }
+private:
+    // Same 64 MiB optional cap as before, but account for actual capacities
+    // and the old+new storage during one vector growth, not an unconditional
+    // 2x multiplier on all arrays. The production owner must still charge
+    // this resident payload against its combined CPU/GPU admission budget.
+    static constexpr uint64_t cap_=64ull*1024ull*1024ull;
+    uint64_t CapacityBytes() const noexcept {
+        return uint64_t{data_->faces.capacity()}*sizeof(shading::SourceFace)+
+            uint64_t{data_->corners.capacity()}*sizeof(shading::SourceCorner)+
+            uint64_t{data_->triangleCorners.capacity()}*sizeof(uint32_t);
+    }
+    template<class T> bool Reserve(std::vector<T>& v,size_t required,bool exact=false) {
+        if (required<=v.capacity()) return true;
+        const size_t next=exact ? required : std::max(required,v.capacity()+std::max(size_t{1},v.capacity()/2u));
+        const uint64_t live=CapacityBytes();
+        if (live>cap_ || next>(cap_-live)/sizeof(T)) return false;
+        v.reserve(next);
+        return CapacityBytes()<=cap_;
+    }
+    std::shared_ptr<shading::SourceTopology> data_;
+    uint32_t firstCorner_=0;
+    size_t firstTriangle_=0;
+};
 
 static std::uint64_t TextureBudgetBytes(const TextureImagePtr& image) noexcept {
     if (!image) return 0u;
@@ -390,7 +486,8 @@ static VertexKey MakeVertexKey(const Vertex& x) {
              FloatBits(x.uv0.x),FloatBits(x.uv0.y)}};
 }
 
-static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring& error) {
+static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring& error, bool collectTopology) {
+    ShadingTopologyCollector topology(collectTopology, shading::Identity::IndexedWithSeams);
     const std::string utf8 = WideToUtf8(path);
     ufbx_load_opts opts{};
     opts.generate_missing_normals = true;
@@ -484,6 +581,7 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
         if (!mesh->vertex_position.exists) continue;
         if (mesh->max_face_triangles > kMaxPreviewIndices / 3u) { budgetExceeded = true; break; }
         ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
+        const bool reverseWinding = ufbx_matrix_determinant(&node->geometry_to_world) < 0.0;
         std::vector<uint32_t> tri(std::max<size_t>(3, mesh->max_face_triangles * 3));
         std::unordered_map<VertexKey,uint32_t,VertexKeyHash> vertexMap;
         vertexMap.reserve(256);
@@ -511,19 +609,38 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
             if (face.num_indices < 3 || budgetExceeded) return;
             uint32_t numTris = ufbx_triangulate_face(tri.data(), tri.size(), mesh, face);
             if (numTris == 0u) return;
+            if (reverseWinding) {
+                for (uint32_t t = 0u; t < numTris; ++t) {
+                    std::swap(tri[t * 3u + 1u], tri[t * 3u + 2u]);
+                }
+            }
             const std::uint64_t add = static_cast<std::uint64_t>(numTris) * 3u;
             if (add > kMaxPreviewIndices - std::min<std::uint64_t>(kMaxPreviewIndices, out.indices.size())) { budgetExceeded = true; return; }
+            const bool validBoundary = face.index_begin <= mesh->num_indices &&
+                face.num_indices <= mesh->num_indices-face.index_begin;
+            if (!validBoundary) topology.Disable();
+            const bool capture = topology.BeginFace(face.num_indices, static_cast<size_t>(add), ni);
             for (uint32_t ti = 0; ti < numTris * 3; ++ti) {
                 const uint32_t vi = getVertex(tri[ti]);
                 if (budgetExceeded) return;
                 out.indices.push_back(vi);
+                if (capture) {
+                    const uint32_t origLocal = tri[ti] - face.index_begin;
+                    const uint32_t mappedLocal = (reverseWinding && origLocal < face.num_indices)
+                        ? (face.num_indices - 1u - origLocal)
+                        : origLocal;
+                    topology.TriangleCorner(ti, mappedLocal);
+                }
             }
             if (face.num_indices >= 3 && face.index_begin + face.num_indices <= mesh->num_indices) {
                 uint32_t firstV = 0u;
                 uint32_t prevV = 0u;
                 for (uint32_t fi = 0; fi < face.num_indices; ++fi) {
-                    const uint32_t vi = getVertex(face.index_begin + fi);
+                    const uint32_t origFi = reverseWinding ? (face.num_indices - 1u - fi) : fi;
+                    const uint32_t cornerIndex = face.index_begin + origFi;
+                    const uint32_t vi = getVertex(cornerIndex);
                     if (budgetExceeded) return;
+                    if (capture) topology.Corner(fi, mesh->vertex_indices[cornerIndex], vi);
                     if (fi == 0u) {
                         firstV = vi;
                     } else {
@@ -566,7 +683,7 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
         out.wireframeEdgeIndices.clear();
         out.wireframeEdgeIndices.shrink_to_fit();
     }
-    FinalizeBounds(out); return true;
+    FinalizeBounds(out); topology.Finish(out); return true;
 }
 
 // ---- cgltf -----------------------------------------------------------------
@@ -667,7 +784,8 @@ static TextureSamplingData CgltfSampling(const cgltf_texture_view& tv) {
     return s;
 }
 
-static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring& error) {
+static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring& error, bool collectTopology) {
+    ShadingTopologyCollector topology(collectTopology, shading::Identity::IndexedWithSeams);
     std::vector<uint8_t> bytes;
     if (!ReadAll(path, bytes)) { error = L"无法读取文件。"; return false; }
     cgltf_options opts{}; opts.file.read = CgltfRead; opts.file.release = CgltfRelease;
@@ -779,6 +897,8 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
                 for (cgltf_size vi=0; vi<pos->count; ++vi) out.vertices.push_back(readVertex(vi));
             }
             uint32_t start=(uint32_t)out.indices.size();
+            const auto positionAccessorId = static_cast<uint64_t>(pos-data->accessors);
+            if (positionAccessorId > UINT32_MAX) topology.Disable();
             auto pushTri=[&](uint32_t a,uint32_t b,uint32_t c){
                 if (reverseWinding) std::swap(b, c);
                 if (nor) {
@@ -796,6 +916,10 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
                         out.vertices.push_back(corner);
                     }
                 }
+                if (collectTopology) {
+                    const uint64_t accessor = positionAccessorId << 32u;
+                    topology.Triangle(ni, accessor | a, accessor | b, accessor | c, out);
+                }
             };
             if (prim.indices) {
                 for (cgltf_size ii=0; ii+2<prim.indices->count; ii+=3) {
@@ -811,7 +935,7 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
     cgltf_free(data);
     if (budgetExceeded) { out = {}; error=L"glTF 几何/材质/纹理超过预览安全预算。"; return false; }
     if (out.empty()) { error=L"glTF 中没有可显示的三角网格。"; return false; }
-    FinalizeBounds(out); return true;
+    FinalizeBounds(out); topology.Finish(out); return true;
 }
 
 // ---- STL -------------------------------------------------------------------
@@ -820,7 +944,8 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
 struct StlTriBin { float n[3], a[3], b[3], c[3]; uint16_t attr; };
 #pragma pack(pop)
 
-static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring& error) {
+static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring& error, bool collectTopology) {
+    ShadingTopologyCollector topology(collectTopology, shading::Identity::ExactPosition);
     std::vector<uint8_t> bytes; if (!ReadAll(path,bytes) || bytes.size()<15) { error=L"STL 文件无法读取。"; return false; }
     out={}; out.sourcePath=path; out.formatLabel=L"STL"; out.materials.push_back({});
     bool binary=false; uint32_t triCount=0;
@@ -829,6 +954,7 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         const uint64_t need=84ull+(uint64_t)triCount*50ull;
         binary=(need==bytes.size());
         if (binary && triCount > kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; }
+        if (binary) topology.ReserveTriangles(triCount);
     }
     auto emit=[&](XMFLOAT3 a,XMFLOAT3 b,XMFLOAT3 c,XMFLOAT3 n){
         if (std::abs(n.x)+std::abs(n.y)+std::abs(n.z)<1e-12f) {
@@ -839,6 +965,7 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         Vertex vb=va;vb.position=b;Vertex vc=va;vc.position=c;
         out.vertices.push_back(va); out.vertices.push_back(vb); out.vertices.push_back(vc);
         out.indices.push_back(base);out.indices.push_back(base+1);out.indices.push_back(base+2);
+        if (collectTopology) topology.Triangle(0,base,base+1u,base+2u,out);
     };
     if (binary) {
         const uint8_t* p=bytes.data()+84;
@@ -847,16 +974,16 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         std::string s((const char*)bytes.data(),bytes.size()); std::istringstream in(s); std::string tok; XMFLOAT3 n{},v[3]{}; int vc=0;
         while (in>>tok) { if (tok=="facet") { in>>tok; if(tok=="normal") in>>n.x>>n.y>>n.z; } else if(tok=="vertex") { in>>v[vc].x>>v[vc].y>>v[vc].z; if(++vc==3){ if (out.indices.size()/3u >= kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; } emit(v[0],v[1],v[2],n); vc=0; } } }
     }
-    if(out.empty()){error=L"STL 中没有有效三角形。";return false;} out.submeshes.push_back({0,(uint32_t)out.indices.size(),0}); FinalizeBounds(out); return true;
+    if(out.empty()){error=L"STL 中没有有效三角形。";return false;} out.submeshes.push_back({0,(uint32_t)out.indices.size(),0}); FinalizeBounds(out); topology.Finish(out); return true;
 }
 
-bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error) {
+bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error, bool collectShadingTopology) {
     const std::wstring ext=LowerExt(path);
     bool ok=false;
     const bool hasPolygonTopology = ext == L".fbx" || ext == L".obj";
-    if(hasPolygonTopology) ok=LoadUfbxModel(path,out,error);
-    else if(ext==L".glb"||ext==L".gltf") ok=LoadGltfModel(path,out,error);
-    else if(ext==L".stl") ok=LoadStlModel(path,out,error);
+    if(hasPolygonTopology) ok=LoadUfbxModel(path,out,error,collectShadingTopology);
+    else if(ext==L".glb"||ext==L".gltf") ok=LoadGltfModel(path,out,error,collectShadingTopology);
+    else if(ext==L".stl") ok=LoadStlModel(path,out,error,collectShadingTopology);
     else { error=L"不支持的 3D 格式。"; return false; }
     if (!ok) return false;
     if (out.vertices.size() > kMaxPreviewVertices || out.indices.size() > kMaxPreviewIndices ||
@@ -865,6 +992,102 @@ bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& erro
     }
     if (!hasPolygonTopology) out.sourceFaces.triangles = out.indices.size() / 3u;
     return true;
+}
+
+shading::Status BuildModelShadingGeometry(const ModelData& original, const shading::Cache& cache,
+    shading::Mode mode, unsigned angleDeg, size_t byteBudget, ModelShadingGeometry& output,
+    const shading::Cancel& cancelled) {
+    using shading::Status;
+    if (angleDeg>180u || mode>shading::Mode::Angle || original.empty()) return Status::Invalid;
+    if (cancelled && cancelled()) return Status::Cancelled;
+    if (original.vertices.size()>kMaxPreviewVertices || original.indices.size()>kMaxPreviewIndices ||
+        original.wireframeEdgeIndices.size()>kMaxPreviewIndices*2u) return Status::Budget;
+    // The previous output remains alive until success. Charge its capacity
+    // here, even when the caller reuses the same output object.
+    const auto charge=[&](const auto& v) {
+        using T=typename std::decay_t<decltype(v)>::value_type;
+        if (v.capacity()>byteBudget/sizeof(T)) return false;
+        byteBudget-=v.capacity()*sizeof(T);return true;
+    };
+    if (!charge(output.vertices) || !charge(output.indices) || !charge(output.wireframeEdgeIndices)) return Status::Budget;
+    try {
+        ModelShadingGeometry geometry;
+        if (mode==shading::Mode::Original) {
+            const uint64_t bytes=original.vertices.size()*sizeof(Vertex)+
+                (original.indices.size()+original.wireframeEdgeIndices.size())*sizeof(uint32_t);
+            if (bytes>byteBudget) return Status::Budget;
+            const auto copy=[&](const auto& src,auto& dst) {
+                dst.reserve(src.size());
+                for (size_t i=0;i<src.size();++i) {
+                    if (i%1024u==0u && cancelled && cancelled()) return false;
+                    dst.push_back(src[i]);
+                }
+                return true;
+            };
+            if (!copy(original.vertices,geometry.vertices) || !copy(original.indices,geometry.indices) ||
+                !copy(original.wireframeEdgeIndices,geometry.wireframeEdgeIndices)) return Status::Cancelled;
+        } else {
+            if (!original.shadingTopology) return Status::Invalid;
+            const auto& source=*original.shadingTopology;
+            // Reserve room for the final vertex copy while remap buffers are
+            // still live, and for the solved corner normals retained by remap.
+            const uint64_t maxVariantVertices=std::min<uint64_t>(kMaxPreviewVertices,
+                original.indices.size()+original.wireframeEdgeIndices.size());
+            const uint64_t vertexBytes=maxVariantVertices*sizeof(Vertex);
+            const uint64_t normalBytes=source.corners.size()*sizeof(shading::CornerNormal);
+            if (vertexBytes>byteBudget || normalBytes>byteBudget-vertexBytes) return Status::Budget;
+            const size_t remapBudget=byteBudget-static_cast<size_t>(vertexBytes+normalBytes);
+            const auto positions=[&](uint32_t i) {
+                const auto& p=original.vertices[i].position;return shading::Position{p.x,p.y,p.z};
+            };
+            const auto importedNormals=[&](uint32_t i) {
+                const auto& n=original.vertices[i].normal;return shading::Position{n.x,n.y,n.z};
+            };
+            const auto uv=[&](uint32_t i,unsigned set) {
+                const auto& v=original.vertices[i];const auto& t=set==1u?v.uv1:v.uv0;
+                return shading::TexCoord{t.x,t.y};
+            };
+            // Loader ranges are contiguous in original triangle order. Reject
+            // malformed ranges instead of silently choosing another UV set.
+            size_t end=0;
+            for (const auto& submesh:original.submeshes) {
+                if (submesh.indexStart!=end || submesh.indexCount%3u ||
+                    submesh.indexCount>original.indices.size()-end || submesh.materialIndex>=original.materials.size()) return Status::Invalid;
+                end+=submesh.indexCount;
+            }
+            if (!original.submeshes.empty() && end!=original.indices.size()) return Status::Invalid;
+            size_t range=0;
+            const auto normalUVSet=[&](size_t triangle) -> unsigned {
+                if (original.submeshes.empty()) return 0u;
+                while (range<original.submeshes.size() && triangle*3u>=
+                    static_cast<size_t>(original.submeshes[range].indexStart)+original.submeshes[range].indexCount) ++range;
+                if (range==original.submeshes.size()) return 2u;
+                return original.materials[original.submeshes[range].materialIndex].normalSampling.texCoord;
+            };
+            std::vector<shading::CornerNormal> normals;
+            auto status=shading::Solve(source,cache,mode,angleDeg,importedNormals,byteBudget,normals,cancelled);
+            if (status!=Status::Ok) return status;
+            shading::Remap remap;
+            status=shading::BuildRemap(source,normals,original.vertices.size(),original.indices,original.wireframeEdgeIndices,
+                positions,uv,normalUVSet,static_cast<size_t>(kMaxPreviewVertices),remapBudget,remap,cancelled);
+            if (status!=Status::Ok) return status;
+            geometry.vertices.reserve(remap.vertices.size());
+            for (size_t i=0;i<remap.vertices.size();++i) {
+                if (i%1024u==0u && cancelled && cancelled()) return Status::Cancelled;
+                const auto& mapped=remap.vertices[i];
+                Vertex v=original.vertices[mapped.originalRenderIndex];
+                v.normal={static_cast<float>(mapped.normal[0]),static_cast<float>(mapped.normal[1]),static_cast<float>(mapped.normal[2])};
+                v.tangent={static_cast<float>(mapped.tangent[0]),static_cast<float>(mapped.tangent[1]),
+                    static_cast<float>(mapped.tangent[2]),static_cast<float>(mapped.tangent[3])};
+                geometry.vertices.push_back(v);
+            }
+            geometry.indices=std::move(remap.indices);
+            geometry.wireframeEdgeIndices=std::move(remap.wireIndices);
+        }
+        if (cancelled && cancelled()) return Status::Cancelled;
+        output=std::move(geometry);
+        return Status::Ok;
+    } catch (const std::bad_alloc&) { return Status::Budget; }
 }
 
 // ---- OpenEXR ---------------------------------------------------------------

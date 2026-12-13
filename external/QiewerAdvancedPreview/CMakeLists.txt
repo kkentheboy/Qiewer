@@ -13,7 +13,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_QIEWER_PREVIEW_HARNESS_DEFAULT ON)
 endif()
 option(QIEWER_PREVIEW_BUILD_HARNESS "Build standalone PreviewCore harness" ${_QIEWER_PREVIEW_HARNESS_DEFAULT})
-option(QIEWER_PREVIEW_ENABLE_QUADWILD "Build the optional QuadWild numerical core" OFF)
 set(QIEWER_PREVIEW_OPENEXR_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/_deps/openexr-install" CACHE PATH "Prepared OpenEXR prefix")
 
 set(_QIEWER_PREVIEW_MISSING_DEPS "")
@@ -21,10 +20,6 @@ foreach(_required_file
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx/ufbx.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx/ufbx.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf/cgltf.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer/meshoptimizer.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer/simplifier.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas/xatlas.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas/xatlas.cpp"
     "${QIEWER_PREVIEW_OPENEXR_PREFIX}/lib/cmake/OpenEXR/OpenEXRConfig.cmake"
     "${QIEWER_PREVIEW_OPENEXR_PREFIX}/lib/cmake/Imath/ImathConfig.cmake")
     if(NOT EXISTS "${_required_file}")
@@ -46,24 +41,14 @@ find_package(OpenEXR CONFIG REQUIRED)
 
 add_library(QiewerPreviewCore STATIC
     preview/src/asset_loaders.cpp
+    preview/src/model_shading_normals.cpp
     preview/src/preview_probe.cpp
     preview/src/preview_renderer.cpp
     preview/src/preview_session.cpp
     preview/src/pbr/pbr_generator.cpp
     preview/src/pbr/pbr_export.cpp
-    preview/src/optimize/mesh_cleanup.cpp
-    preview/src/optimize/instant_remesher.cpp
-    preview/src/optimize/mesh_optimize_pipeline.cpp
-    preview/src/optimize/unlit_texture_transfer.cpp
-    preview/src/optimize/model_exporter.cpp
     preview/src/third_party_impl.cpp
     third_party/ufbx/ufbx.c
-    third_party/meshoptimizer/allocator.cpp
-    third_party/meshoptimizer/indexgenerator.cpp
-    third_party/meshoptimizer/simplifier.cpp
-    third_party/meshoptimizer/vcacheoptimizer.cpp
-    third_party/meshoptimizer/vfetchoptimizer.cpp
-    third_party/xatlas/xatlas.cpp
 )
 add_library(Qiewer::PreviewCore ALIAS QiewerPreviewCore)
 
@@ -71,8 +56,6 @@ target_include_directories(QiewerPreviewCore
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/preview/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf"
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer"
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas"
 )
 target_compile_definitions(QiewerPreviewCore PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
@@ -81,19 +64,6 @@ target_link_libraries(QiewerPreviewCore PUBLIC
     OpenEXR::OpenEXR
     d3d11 dxgi d3dcompiler windowscodecs ole32
 )
-
-if(QIEWER_PREVIEW_ENABLE_QUADWILD)
-    set(_quadwild_prefix "${CMAKE_CURRENT_SOURCE_DIR}/_deps/quadwild/install")
-    find_package(Eigen3 CONFIG REQUIRED PATHS "${_quadwild_prefix}/share/eigen3/cmake" NO_DEFAULT_PATH)
-    find_package(highs CONFIG REQUIRED PATHS "${_quadwild_prefix}/lib/cmake/highs" NO_DEFAULT_PATH)
-    target_sources(QiewerPreviewCore PRIVATE
-        preview/src/optimize/quadwild/quadwild_field.cpp
-        preview/src/optimize/quadwild/quadwild_integer.cpp
-        preview/src/optimize/quadwild/quadwild_templates.cpp)
-    target_link_libraries(QiewerPreviewCore PRIVATE Eigen3::Eigen highs::highs)
-    target_compile_definitions(QiewerPreviewCore PRIVATE EIGEN_MPL2_ONLY
-        PUBLIC QIEWER_PREVIEW_ENABLE_QUADWILD=1)
-endif()
 
 add_library(QiewerPreviewBridge STATIC
     integration/qiewer/qiewer_preview_route.cpp
@@ -131,14 +101,6 @@ if(MSVC)
             $<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
     endforeach()
     set_source_files_properties(third_party/ufbx/ufbx.c PROPERTIES LANGUAGE C)
-    set_source_files_properties(
-        third_party/meshoptimizer/allocator.cpp
-        third_party/meshoptimizer/indexgenerator.cpp
-        third_party/meshoptimizer/simplifier.cpp
-        third_party/meshoptimizer/vcacheoptimizer.cpp
-        third_party/meshoptimizer/vfetchoptimizer.cpp
-        third_party/xatlas/xatlas.cpp
-        PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
 
 if(QIEWER_PREVIEW_BUILD_HARNESS)
@@ -159,6 +121,7 @@ endif()
 add_executable(QiewerPreviewPbrTests tests/pbr_generator_tests.cpp)
 target_link_libraries(QiewerPreviewPbrTests PRIVATE QiewerPreviewCore)
 target_compile_definitions(QiewerPreviewPbrTests PRIVATE
+    QIEWER_SHADING_FBX_FIXTURE="${_QIEWER_REPO_ROOT}/tools/test_assets/model_stream_fixture.fbx"
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 if(MSVC)
@@ -167,18 +130,13 @@ if(MSVC)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
 
-add_executable(QiewerModelOptimizeTests tests/model_optimize_tests.cpp)
-target_link_libraries(QiewerModelOptimizeTests PRIVATE QiewerPreviewCore)
-target_compile_definitions(QiewerModelOptimizeTests PRIVATE
-    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
-)
-set_target_properties(QiewerModelOptimizeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(QiewerModelShadingNormalsTests tests/model_shading_normals_tests.cpp)
+target_link_libraries(QiewerModelShadingNormalsTests PRIVATE QiewerPreviewCore)
 if(MSVC)
-    set_property(TARGET QiewerModelOptimizeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    target_compile_options(QiewerModelOptimizeTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
+    set_property(TARGET QiewerModelShadingNormalsTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelShadingNormalsTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8)
 endif()
-add_test(NAME QiewerModelOptimizeTests COMMAND QiewerModelOptimizeTests)
-set_tests_properties(QiewerModelOptimizeTests PROPERTIES TIMEOUT 120)
+add_test(NAME QiewerModelShadingNormalsTests COMMAND QiewerModelShadingNormalsTests)
 
 add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
 target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")

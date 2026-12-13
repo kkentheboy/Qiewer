@@ -61,6 +61,10 @@
       "tests": ["tools/tests/test_validation_changed_files.ps1"]
     },
     {
+      "paths": ["tools/tests/test_validation_ctest.ps1"],
+      "tests": ["tools/tests/test_validation_ctest.ps1"]
+    },
+    {
       "paths": ["tools/test_ai_p0_viewport_export_flicker_contract.py"],
       "tests": ["tools/test_ai_p0_viewport_export_flicker_contract.py"]
     },

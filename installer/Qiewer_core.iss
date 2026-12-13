@@ -165,6 +165,7 @@ Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}"; ValueType: string; ValueNam
 Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
 Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer OBJ 模型"
+Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}"; ValueType: string; ValueName: "TypeOverlay"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
 Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKLM; Subkey: "Software\Classes\{#StlProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer STL 模型"

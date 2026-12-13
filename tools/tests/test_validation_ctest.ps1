@@ -91,6 +91,14 @@ try {
     Invoke-TestGit $testRoot @("add", "--all") | Out-Null
     Invoke-TestGit $testRoot @("commit", "-m", "isolated soak fingerprint") | Out-Null
 
+    $hostFixture = Join-Path $testRoot "src/advanced_preview_host.cpp"
+    $withHost = Get-SoakFingerprint
+    Remove-Item -LiteralPath $hostFixture
+    $withoutHost = Get-SoakFingerprint
+    Assert-True ($withoutHost -ne $withHost) "Deleted worker input reused old soak evidence"
+    Write-TestFile $hostFixture "// isolated soak fingerprint fixture`n"
+    Assert-True ((Get-SoakFingerprint) -eq $withHost) "Restored worker input changed soak scope"
+
     $evidencePath = Join-Path $testRoot ([string]$Policy.soak.evidence_path)
     $evidencePrefix = [IO.Path]::GetFullPath($testRoot).TrimEnd(
         [IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +

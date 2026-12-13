@@ -449,7 +449,19 @@ function Get-SoakFingerprint {
 
     $lines = New-Object "System.Collections.Generic.List[string]"
     $lines.Add("policy_schema=$($Policy.schema_version)")
+    $deleted = $null
     foreach ($relative in @($selected | Sort-Object)) {
+        # ls-files still lists unstaged deletions. Include that change in the
+        # evidence, but keep failing on missing inputs Git did not delete.
+        if (-not (Test-Path -LiteralPath (Join-Path $Root $relative) -PathType Leaf)) {
+            if ($null -eq $deleted) {
+                $deleted = @(& $Git -C $Root -c core.quotePath=false ls-files --deleted --)
+                if ($LASTEXITCODE -ne 0) { throw "Cannot enumerate deleted soak inputs" }
+            }
+            if ($deleted -cnotcontains $relative) { throw "Missing soak input: $relative" }
+            $lines.Add("$relative=deleted")
+            continue
+        }
         $lines.Add("$relative=$(Get-ContentHashNormalized -RelativePath $relative)")
     }
     $payload = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
