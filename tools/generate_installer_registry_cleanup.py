@@ -52,7 +52,7 @@ def derive_dynamic_rows(source: str, definitions: dict) -> tuple[list, list]:
     def writes(procedure, variables):
         body = source.split('procedure ' + procedure, 1)[1].split('\nend;', 1)[0]
         matches = re.findall(r"RegWriteStringValue\((HKLM|HKCU),\s*(.*?),\s*(.*?),\s*(.*?)\);", body, re.S)
-        if not matches or body.count('RegWriteStringValue(') != len(matches):
+        if not matches or len(re.findall(r'\bRegWrite\w+Value\s*\(', body)) != len(matches):
             raise ValueError("Unparsed dynamic registry writes: " + procedure)
         for root, subkey, name, value in matches:
             yield {'Root': root, 'Subkey': evaluate(subkey, variables),

@@ -141,6 +141,16 @@ except ValueError as error:
     assert 'Unclassified dynamic registry write' in str(error), error
 else:
     raise AssertionError('unclassified dynamic registry write silently accepted')
+# A non-string write inside a known procedure is not silently covered.
+unsupported = raw_iss.replace('procedure RegisterCapability(const Ext: String; const ProgId: String);\nbegin',
+    "procedure RegisterCapability(const Ext: String; const ProgId: String);\nbegin\n  RegWriteDWordValue(HKCU, 'Software\\Unexpected', 'Flag', 1);", 1)
+assert unsupported != raw_iss
+try:
+    derive_plan(unsupported, version_source)
+except ValueError as error:
+    assert 'Unparsed dynamic registry writes' in str(error), error
+else:
+    raise AssertionError('unsupported dynamic registry type silently accepted')
 registry_table = ISS.split('[Registry]', 1)[1].split('[Code]', 1)[0]
 assert 'uninsdeletekey' not in registry_table
 assert 'uninsdeletevalue' not in registry_table
