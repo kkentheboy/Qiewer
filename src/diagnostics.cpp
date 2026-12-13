@@ -4,6 +4,7 @@
 #include <dbghelp.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <cwchar>
@@ -159,6 +160,39 @@ std::wstring CrashFileName(const wchar_t* extension) {
     return buffer;
 }
 
+// Only prune Qiewer dump names; never touch unrelated files or reparse points.
+void PruneCrashDumps(const std::wstring& folder) noexcept {
+    try {
+        struct Dump { std::wstring name; FILETIME time; };
+        std::vector<Dump> dumps;
+        const auto root = std::filesystem::path(folder);
+        WIN32_FIND_DATAW data{};
+        HANDLE find = FindFirstFileW((root / L"crash_*.dmp").c_str(), &data);
+        if (find == INVALID_HANDLE_VALUE) return;
+        struct FindGuard { HANDLE handle; ~FindGuard() { FindClose(handle); } } guard{find};
+        do {
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            const std::wstring name = data.cFileName;
+            // Existing crash_YYYYMMDD_HHMMSS_PID.dmp format.
+            if (name.size() < 27 || name.compare(0, 6, L"crash_") != 0 ||
+                name[14] != L'_' || name[21] != L'_' ||
+                name.compare(name.size() - 4, 4, L".dmp") != 0) continue;
+            bool valid = true;
+            for (std::size_t i = 6; i < name.size() - 4; ++i) {
+                if (i == 14 || i == 21) continue;
+                if (name[i] < L'0' || name[i] > L'9') { valid = false; break; }
+            }
+            if (valid) dumps.push_back({name, data.ftLastWriteTime});
+        } while (FindNextFileW(find, &data));
+        std::sort(dumps.begin(), dumps.end(), [](const Dump& a, const Dump& b) {
+            const auto order = CompareFileTime(&a.time, &b.time);
+            return order != 0 ? order > 0 : a.name > b.name;
+        });
+        for (std::size_t i = 5; i < dumps.size(); ++i)
+            (void)DeleteFileW((root / dumps[i].name).c_str());
+    } catch (...) { /* Best effort only. */ }
+}
+
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
     const DWORD code = pointers && pointers->ExceptionRecord
         ? pointers->ExceptionRecord->ExceptionCode : 0u;
@@ -192,6 +226,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
                 FreeLibrary(dbghelp);
             }
             CloseHandle(file);
+            PruneCrashDumps(folder);
         }
     }
     return EXCEPTION_EXECUTE_HANDLER;
@@ -251,6 +286,37 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             gLogFilePath = gLogFile != INVALID_HANDLE_VALUE ? path : std::wstring{};
+        }
+        // Rotate only at the size boundary. A second process may have rotated
+        // the mapped file already; reopen the current path before rechecking.
+        // Failure to rename (e.g. a reader denying delete) leaves the original
+        // intact and subsequent writes retry rather than disabling logging.
+        constexpr LONGLONG kLogLimit = 8ll * 1024 * 1024;
+        LARGE_INTEGER logSize{};
+        if (gLogFile != INVALID_HANDLE_VALUE && GetFileSizeEx(gLogFile, &logSize) &&
+            logSize.QuadPart >= kLogLimit) {
+            const std::wstring backup = path + L".1";
+            HANDLE rotation = CreateMutexW(nullptr, FALSE, L"Local\\Qiewer.DiagnosticLogRotation");
+            if (rotation) {
+                const DWORD wait = WaitForSingleObject(rotation, 0u);
+                if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+                    CloseHandle(gLogFile);
+                    gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (gLogFile != INVALID_HANDLE_VALUE &&
+                        GetFileSizeEx(gLogFile, &logSize) && logSize.QuadPart >= kLogLimit) {
+                        CloseHandle(gLogFile);
+                        gLogFile = INVALID_HANDLE_VALUE;
+                        (void)MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
+                        gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    }
+                    ReleaseMutex(rotation);
+                }
+                CloseHandle(rotation);
+            }
         }
         if (gLogFile != INVALID_HANDLE_VALUE) {
             while (!gPendingTimingLines.empty()) {

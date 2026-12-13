@@ -1,4 +1,4 @@
-; Qiewer Windows installer
+﻿; Qiewer Windows installer
 ; Build from the project root with Inno Setup:
 ;   ISCC.exe installer\Qiewer.iss
 
@@ -33,7 +33,7 @@
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
 #define CmykThumbnailProviderVersion "1.26.0"
 #define CmykThumbnailCacheRevision "26"
-#define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + ".dll"
+#define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + "_" + GetMD5OfFile(PackageStageDir + "\QiewerCmykThumbnail.dll") + ".dll"
 
 [Setup]
 AppId={#MyAppId}

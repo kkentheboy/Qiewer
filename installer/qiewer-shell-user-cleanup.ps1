@@ -1,4 +1,4 @@
-param(
+﻿param(
     # Formal setup/uninstall runs elevated when it needs to clean the machine
     # hive. The default remains the original-user shadow cleanup used during
     # install, so a normal invocation never broadens its registry scope.
@@ -36,6 +36,7 @@ $rasterClsids = @(
     [pscustomobject]@{ Id = '{941ABA94-C031-4E50-8A82-438105714A7A}'; Legacy = $true },
     [pscustomobject]@{ Id = '{C33C974B-EB69-45D6-974D-C3D46AFECA3F}'; Legacy = $true },
     [pscustomobject]@{ Id = '{17390796-9EF2-4EB9-A67D-664188865DFD}'; Legacy = $true },
+    [pscustomobject]@{ Id = '{D8E64B27-5C92-4B95-A4E7-31B4B7F8C6A2}'; Legacy = $true },
     [pscustomobject]@{ Id = '{9B6A81F4-1A4F-4A74-9EF9-53D9149B82C1}'; Legacy = $true },
     [pscustomobject]@{ Id = '{32EE21D9-8A61-4EE6-B5C4-A93CA1CB682F}'; Legacy = $true },
     [pscustomobject]@{ Id = '{F73C581D-C0AF-4EC2-99F1-F76AC82C340F}'; Legacy = $true },

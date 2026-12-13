@@ -34,8 +34,8 @@ $ThumbGuid = '{E357FCCD-A995-4576-B01F-234630154E96}'
 # size-independent CMYK/YCCK path. TIFF is now included because the provider
 # classifies PhotometricInterpretation first: only CMYK/Separated TIFF is handled
 # locally while ordinary TIFF is delegated to Microsoft's Photo provider.
-$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.pxr', '.iff', '.eps', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')
-$RetiredExtensions = @()
+$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')
+$RetiredExtensions = @('.pxr', '.iff', '.eps')
 $MigrationExtensions = $Extensions + $RetiredExtensions
 $ClassesRoot = 'HKLM:\Software\Classes'
 $GenericImageHandlerPath = Join-Path $ClassesRoot "Qiewer.Image\ShellEx\$ThumbGuid"
