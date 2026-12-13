@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import re
 import sys
@@ -19,13 +20,9 @@ DEFAULT_TESTING_OPTION = re.compile(
     re.IGNORECASE,
 )
 BUILD_TESTING_TESTS = {
-    "QiewerComparePdfSessionOwnershipContract",
     "QiewerReleaseValidationTargetCoverageContract",
-    "QiewerPr07QiewerDocumentContract",
-    "QiewerPr08DocumentCoreContract",
-    "QiewerSequenceEditSessionOwnershipContract",
-    "QiewerModularizationV3Phase7PrefetchSchedulerContract",
     "QiewerPackSourceContentContract",
+    "QiewerArchitectureContracts",
 }
 
 
@@ -113,6 +110,13 @@ def check_vscode_tests_route() -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Run static release/cleanup contract checks without spawning BAT cleanup subprocesses.",
+    )
+    args = parser.parse_args()
     source = CMAKE.read_text(encoding="utf-8-sig")
     check_fresh_testing_configuration(source)
     check_vscode_tests_route()
@@ -138,8 +142,19 @@ def main() -> int:
         script = path.read_text(encoding="utf-8-sig")
         assert not re.search(r"(?im)^\s*powershell\.exe[^\n]*test_release_production_smoke\.ps1", script), path
     assert '-SourceDir "!PACKAGE_STAGE!" -DestinationDir "dist"' in VSCODE_BUILD.read_text(encoding="utf-8-sig")
-    subprocess.run([sys.executable, str(ROOT / "tools/test_release_cleanup_safety_contract.py")],
-                   check=True, cwd=ROOT)
+    if args.static_only:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "test_release_cleanup_safety_contract",
+            ROOT / "tools/test_release_cleanup_safety_contract.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        mod.validate_static_cleanup_contract()
+    else:
+        subprocess.run([sys.executable, str(ROOT / "tools/test_release_cleanup_safety_contract.py")],
+                       check=True, cwd=ROOT)
     print("RELEASE VALIDATION TARGET COVERAGE: PASS")
     return 0
 

@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 m=(ROOT/'src/main.cpp').read_text(encoding='utf-8-sig')
 cm=(ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
+suite=(ROOT/'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 for token in ('enum class DeleteVisualState', 'AcceptedPulse', 'AwaitingDeleteResult', 'AwaitingReplacement',
               'NoReplacement', 'ExitAnimating', 'Completed', 'struct UiFlightMotion', 'Progress(', 'CurrentRect(',
               'CurrentScale(', 'CurrentOpacity(', 'Finished(', 'BeginDeleteAcceptedPulse(displayPath);',
@@ -30,5 +31,5 @@ assert 'deleteVisualMotion_.CurrentRect(' in draw and 'deleteVisualMotion_.Curre
 frame=m[m.index('void AdvanceUiFeedbackFrame('):m.index('FinalizeExpiredNavigationFeedback()',m.index('void AdvanceUiFeedbackFrame('))]
 assert 'deleteVisualMotion_.Finished(feedbackNow)' in frame
 assert 'DeleteVisualState::Completed' in frame
-assert 'QiewerDeleteFeedbackContract' in cm and 'test_delete_feedback_contract.py' in cm
+assert 'QiewerViewerAndUiContracts' in cm and 'test_delete_feedback_contract.py' in suite
 print('PASS: delete feedback contract')

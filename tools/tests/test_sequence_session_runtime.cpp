@@ -90,5 +90,20 @@ int main() {
     s.ClearFrameCatalog();
     assert(s.Frames().empty() && s.FrameNumbers().empty());
     assert(s.GpuReadyCount() == 0u && !s.AllFramesResident());
+
+    {
+        fasticc::SequenceRuntimeState state;
+        assert(state.playbackMode == fasticc::SequencePlaybackMode::Stopped);
+        assert(state.bufferUi.targetFrames == 0u && !state.bufferUi.latched);
+        state.playbackMode = fasticc::SequencePlaybackMode::BufferedPlayback;
+        state.bufferUi = {8u, true};
+        state.ResetBufferUi();
+        assert(state.bufferUi.targetFrames == 0u && !state.bufferUi.latched);
+        state.ResetPlayback();
+        assert(state.playbackMode == fasticc::SequencePlaybackMode::Stopped);
+        const auto transition = fasticc::ResolveSequencePlaybackMode(
+            state.playbackMode, 5u, fasticc::SequenceBufferPlan{8u, 2u, 4u, 1u}, true, false);
+        assert(transition.mode == fasticc::SequencePlaybackMode::BufferedPlayback);
+    }
     return 0;
 }

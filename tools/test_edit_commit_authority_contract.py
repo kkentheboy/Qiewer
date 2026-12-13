@@ -8,6 +8,7 @@ COORD_H = (ROOT / 'src/edit_commit_coordinator.h').read_text(encoding='utf-8-sig
 RUNTIME_H = (ROOT / 'src/edit_workspace_runtime.h').read_text(encoding='utf-8-sig')
 RECIPE_H = (ROOT / 'src/recipe_save_runtime.h').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
+SUITE = (ROOT / 'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 
 for token in (
     'enum class EditCommitWriteMode', 'enum class EditCommitExitPolicy',
@@ -58,6 +59,6 @@ assert 'EditCommitPostActionKind::CloseWindow' in MAIN
 # The authority itself and its unit/static tests must be centrally reachable.
 assert 'src/edit_commit_coordinator.cpp' in CMAKE
 assert 'QiewerEditCommitCoordinatorTests' in CMAKE
-assert 'test_edit_commit_authority_contract.py' in CMAKE
+assert 'test_edit_commit_authority_contract.py' in SUITE and 'QiewerArchitectureContracts' in CMAKE
 
 print('PASS: Edit commit authority contract')

@@ -7,6 +7,7 @@ SEQ=(ROOT/'src/sequence_session_runtime.h').read_text(encoding='utf-8')
 EDIT=(ROOT/'src/edit_workspace_runtime.h').read_text(encoding='utf-8')
 RECIPE=(ROOT/'src/recipe_save_runtime.h').read_text(encoding='utf-8')
 CMAKE=(ROOT/'CMakeLists.txt').read_text(encoding='utf-8')
+SUITE=(ROOT/'tools/run_contract_suite.py').read_text(encoding='utf-8')
 fail=[]
 def need(c,m):
     if not c: fail.append(m)
@@ -41,7 +42,7 @@ for token in ('fasticc::PlaybackTicker playbackTicker_;','LARGE_INTEGER qpcFrequ
 need('HWND aiElementEditWindow_' in MAIN and 'HWND psdQuickEditWindow_' in MAIN, 'PSD/AI editor ownership was unexpectedly merged')
 need('QiewerSequenceSessionRuntimeTests' in CMAKE, 'sequence session C++ test not registered')
 need('QiewerEditWorkspaceSessionStateTests' in CMAKE, 'edit workspace session C++ test not registered')
-need('QiewerSequenceEditSessionOwnershipContract' in CMAKE, 'phase4 ownership contract not registered')
+need('test_sequence_edit_session_ownership_contract.py' in SUITE and 'QiewerArchitectureContracts' in CMAKE, 'phase4 ownership contract not registered')
 if fail:
     print('SEQUENCE/EDIT SESSION OWNERSHIP CONTRACT FAILED')
     for x in fail: print('-',x)

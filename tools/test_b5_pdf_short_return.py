@@ -82,9 +82,11 @@ def check_cmake_test_target() -> None:
     target_idx = content.find("add_executable(QiewerPdfSessionRuntimeTests")
     if target_idx < 0:
         fail("Missing QiewerPdfSessionRuntimeTests in CMakeLists.txt")
-    target_slice = content[target_idx : target_idx + 300]
-    must_contain(target_slice, "src/file_identity.cpp", "QiewerPdfSessionRuntimeTests sources")
-    must_contain(target_slice, "src/path_utils.cpp", "QiewerPdfSessionRuntimeTests sources")
+    target_slice = content[target_idx : target_idx + 350]
+    must_contain(content, "add_library(QiewerFileIdentityObj OBJECT src/file_identity.cpp)", "QiewerFileIdentityObj")
+    must_contain(content, "add_library(QiewerPathUtilsObj OBJECT src/path_utils.cpp)", "QiewerPathUtilsObj")
+    must_contain(target_slice, "QiewerFileIdentityObj", "QiewerPdfSessionRuntimeTests link libraries")
+    must_contain(target_slice, "QiewerPathUtilsObj", "QiewerPdfSessionRuntimeTests link libraries")
 
 
 def main() -> None:

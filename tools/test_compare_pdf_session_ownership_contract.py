@@ -8,6 +8,7 @@ MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
 COMPARE = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 PDF = (ROOT / 'src/pdf_session_runtime.h').read_text(encoding='utf-8')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
+SUITE = (ROOT / 'tools/run_contract_suite.py').read_text(encoding='utf-8')
 
 fail=[]
 def need(cond,msg):
@@ -58,7 +59,7 @@ need('struct PdfPageRequestState' in PDF, 'PDF request state is not owned by PDF
 
 need('QiewerCompareSessionRuntimeTests' in CMAKE, 'Compare session C++ test is not registered')
 need('QiewerPdfSessionRuntimeTests' in CMAKE, 'PDF session C++ test is not registered')
-need('QiewerComparePdfSessionOwnershipContract' in CMAKE, 'Compare/PDF ownership contract is not registered')
+need('test_compare_pdf_session_ownership_contract.py' in SUITE and 'QiewerArchitectureContracts' in CMAKE, 'Compare/PDF ownership contract is not registered')
 
 if fail:
     print('COMPARE/PDF SESSION OWNERSHIP CONTRACT FAILED')

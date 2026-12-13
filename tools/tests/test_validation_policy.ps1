@@ -219,6 +219,7 @@ try {
         "Full mode did not build the validation aggregate"
     Assert-True ($script:ctestArgs -contains "-LE" -and $script:ctestArgs -contains "soak") `
         "Full mode did not exclude soak tests"
+    Assert-True ($script:ctestArgs -contains "--parallel") "Full mode did not pass --parallel to CTest"
     Invoke-FullFast -PreflightComplete
     Assert-True ($script:directPreflightCalls -eq 1) 'Full fallback repeated completed G0'
     Assert-True ($script:ctestArgs -contains '--no-tests=error') 'Full accepted zero tests'
@@ -244,6 +245,7 @@ try {
     Assert-True ($script:ctestArgs -contains '--no-tests=error' -and
         $script:ctestArgs -contains '-LE' -and $script:ctestArgs -contains 'soak') `
         'Targeted CTest lost empty-selection or soak protection'
+    Assert-True ($script:ctestArgs -contains '--parallel') 'Targeted CTest did not pass --parallel'
     Assert-True ($script:directPreflightCalls -eq 1) 'Targeted path repeated completed G0'
 
     $script:planJson = '{"mode":"Full","reason":"uncovered shared input","targets":[],"tests":[]}'
@@ -289,10 +291,16 @@ try {
     }
     $script:nativeNames = @()
     Invoke-ToolingValidation -Files @("tools/run_validation.ps1")
-    Assert-True (@($script:nativeNames | Where-Object { $_ -eq "Tool behavior: tools/tests/test_validation_policy.ps1" }).Count -eq 1) `
-        "Tooling behavior test mapping was not executed"
-    Assert-True (@($script:powershellCalls | Where-Object { $_ -match '(^|\|)-File(\||$)' }).Count -eq 1) `
-        "PowerShell tooling test command was not captured"
+    foreach ($expectedTool in @(
+        "tools/tests/test_validation_policy.ps1",
+        "tools/tests/test_validation_changed_files.ps1",
+        "tools/tests/test_validation_ctest.ps1"
+    )) {
+        Assert-True (@($script:nativeNames | Where-Object { $_ -eq "Tool behavior: $expectedTool" }).Count -eq 1) `
+            "Tooling behavior test mapping was not executed: $expectedTool"
+    }
+    Assert-True (@($script:powershellCalls | Where-Object { $_ -match '(^|\|)-File(\||$)' }).Count -eq 3) `
+        "PowerShell tooling test commands were not captured"
     $script:nativeNames = @()
     Invoke-ToolingValidation -Files @("tools/test_release_validation_target_coverage.py")
     Assert-True (@($script:pythonCalls | Where-Object { $_ -match '(^|\|)-m\|py_compile(\||$)' }).Count -ge 1) `

@@ -29,6 +29,18 @@
       "tools/test_release_validation_target_coverage.py": ["CMakeLists.txt", "**/CMakeLists.txt", "build_release*.bat", "tools/**"],
       "tools/test_pbr_fixture_contract.py": ["tools/test_assets/**"],
       "tools/tests/test_shell_recovery.ps1": ["installer/**", "tools/tests/test_shell_recovery.ps1"]
+    },
+    "test_check_inputs": {
+      "QiewerTestReachabilityAudit": ["CMakeLists.txt", "**/CMakeLists.txt", ".github/workflows/**", "tools/*.py", "tools/*.ps1", "tools/*.bat"],
+      "QiewerArchitectureContracts": ["src/main.cpp", "src/viewer_app_*.inc", "src/*runtime*", "src/*session*", "src/qiewer_document.h", "src/qiewer_layer*.h", "src/operation_gate.*", "src/file_commit_*", "src/edit_commit_*", "src/ui_async_gate.*", "src/image_cache_*", "src/image_load_*", "src/pdf_*", "src/compare_*", "src/sequence_*", "src/recipe_save_*", "src/browse_*", "docs/QIEWER_*.md", "tools/run_contract_suite.py"],
+      "QiewerThumbnailAndShellContracts": ["thumbnail/**", "src/thumbnail_*", "src/shell_integration/**", "src/file_associations.*", "src/image_format_policy.*", "tools/cmyk_thumbnail_fix/**", "installer/**", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h", "tools/generate_installer_registry_cleanup.py", "tools/run_contract_suite.py"],
+      "QiewerViewerAndUiContracts": ["src/main.cpp", "src/viewer_app_*.inc", "src/settings.*", "src/toolbar_layout.*", "src/context_popup_layout.*", "src/viewport_*", "src/input_route_*", "src/tooltip_catalog.*", "src/batch_conversion_ui.*", "src/ocr/**", "src/browse_*", "src/animation_*", "src/apng_*", "src/sequence_*", "src/temporary_group.*", "src/edit_control_centering.h", "src/operation_gate.*", "src/tiled_*", "tools/run_contract_suite.py"],
+      "QiewerCompareAndSplitContracts": ["src/main.cpp", "src/compare_*", "src/split_*", "src/compression_runtime.*", "src/viewer_app_chrome.inc", "tools/run_contract_suite.py"],
+      "QiewerEditAndRestoreContracts": ["src/main.cpp", "src/viewer_app_edit.inc", "src/edit_*", "src/editor_*", "src/ui/editor_*", "src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_contract_suite.py"],
+      "QiewerRawAndExrContracts": ["src/main.cpp", "src/raw_*", "src/raw_core/**", "src/image_decode.*", "src/embedded_preview_decode.*", "src/advanced_preview_host.*", "external/QiewerAdvancedPreview/preview/src/preview_probe.cpp", "external/QiewerAdvancedPreview/preview/src/preview_session.cpp", "tools/run_contract_suite.py"],
+      "QiewerPdfAiContracts": ["src/main.cpp", "src/viewer_app_pdf.inc", "src/pdf_*", "src/ipc/pdf_worker_*", "tools/pdf_*", "external/AiElementEdit/**", "tools/run_contract_suite.py"],
+      "QiewerPsdContracts": ["src/main.cpp", "src/editor_*", "external/PsdQuickEdit/**", "tools/run_contract_suite.py"],
+      "QiewerModel3DContracts": ["src/advanced_preview_host.*", "src/ipc/model_worker_*", "tools/model_preview_host.cpp", "external/QiewerAdvancedPreview/**", "tools/run_contract_suite.py"]
     }
   },
   "tooling_tests": [
@@ -41,16 +53,20 @@
       "tests": ["tools/test_source_provenance_contract.py"]
     },
     {
-      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/run_f32_interactive.ps1", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
-      "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"]
+      "paths": ["tools/run_contract_suite.py"],
+      "tests": [{"path": "tools/run_contract_suite.py", "args": ["--suite", "architecture"]}]
+    },
+    {
+      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/run_f32_interactive.ps1", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
+      "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"]
     },
     {
       "paths": ["tools/test_architecture_documentation_contract.py"],
       "tests": ["tools/test_architecture_documentation_contract.py"]
     },
     {
-      "paths": ["tools/test_file_commit_authority_contract.py", "tools/test_human_revision_016_contract.py", "tools/test_human_revision_022_contract.py"],
-      "tests": ["tools/test_file_commit_authority_contract.py", "tools/test_human_revision_016_contract.py", "tools/test_human_revision_022_contract.py"]
+      "paths": ["tools/test_file_commit_authority_contract.py"],
+      "tests": ["tools/test_file_commit_authority_contract.py"]
     },
     {
       "paths": ["_PACKAGE_METADATA/**"],
@@ -172,10 +188,6 @@
       ]
     },
     {
-      "paths": ["tools/test_dead_code_cleanup_018_contract.py"],
-      "tests": ["tools/test_dead_code_cleanup_018_contract.py"]
-    },
-    {
       "paths": ["tools/test_compare_replace_sync_contract.py"],
       "tests": ["tools/test_compare_replace_sync_contract.py"]
     },
@@ -192,24 +204,12 @@
       "tests": ["tools/test_compression_compare_inspection_contract.py"]
     },
     {
-      "paths": ["tools/test_human_revision_008_contract.py"],
-      "tests": ["tools/test_human_revision_008_contract.py"]
-    },
-    {
-      "paths": ["tools/test_human_revision_009_contract.py"],
-      "tests": ["tools/test_human_revision_009_contract.py"]
-    },
-    {
       "paths": ["tools/test_opencv_restore_v13_contract.py"],
       "tests": ["tools/test_opencv_restore_v13_contract.py"]
     },
     {
       "paths": ["tools/test_operation_gate_authority_contract.py"],
       "tests": ["tools/test_operation_gate_authority_contract.py"]
-    },
-    {
-      "paths": ["tools/test_r11_nav_chrome_feedback_contract.py"],
-      "tests": ["tools/test_r11_nav_chrome_feedback_contract.py"]
     },
     {
       "paths": ["tools/test_thumbnail_browser_ui_revision_contract.py"],
@@ -233,8 +233,8 @@
       "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
     },
     {
-      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_010_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"],
-      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_010_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"]
+      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py"],
+      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py"]
     },
     {
       "paths": ["tools/test_split_mode_contract.py"],
@@ -268,7 +268,7 @@
     },
     {
       "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/validation_scope.py", "tools/tests/test_validation_scope.py", "tools/tests/test_validation_policy.ps1"],
-      "tests": ["tools/tests/test_validation_policy.ps1"]
+      "tests": ["tools/tests/test_validation_policy.ps1", "tools/tests/test_validation_changed_files.ps1", "tools/tests/test_validation_ctest.ps1"]
     },
     {
       "paths": ["build_release.bat", "build_release_core.bat", "tools/vscode_build.bat", "tools/run_windows_validation.bat", "tools/test_release_validation_target_coverage.py", "tools/test_release_cleanup_safety_contract.py"],

@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 m=(ROOT/'src/main.cpp').read_text(encoding='utf-8-sig')
 cm=(ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
+suite=(ROOT/'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 for token in ('enum class OverscrollState', 'Locked', 'Arming', 'Unlocked', 'Rearming',
  'ComputeNormalPanBounds()', 'ComputeUnlockedPanBounds()', 'UpdateOverscrollRuntime(float dx, float dy',
  'now - overscrollArmingStartedAt_ >= 300u', 'now - overscrollRearmStartedAt_ >= 1000u',
@@ -27,5 +28,5 @@ size=m[m.index('case WM_SIZE:'):m.index('case WM_MOVE:',m.index('case WM_SIZE:')
 assert 'ResetOverscrollRuntime(false);' in size
 finish=m[m.index('case kMessageFinishWindowMoveSize:'):m.index('case kMessageQueryStartupInitialImage:',m.index('case kMessageFinishWindowMoveSize:'))]
 assert 'ResetOverscrollRuntime(false);' in finish
-assert 'QiewerOverscrollRuntimeContract' in cm and 'test_overscroll_runtime_contract.py' in cm
+assert 'QiewerViewerAndUiContracts' in cm and 'test_overscroll_runtime_contract.py' in suite
 print('PASS: overscroll runtime contract')

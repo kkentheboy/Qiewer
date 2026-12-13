@@ -53,7 +53,8 @@ def read_model(root: Path, build: Path, configuration: str) -> dict:
 
 class Dependencies:
     def __init__(self, root: Path, paths: list[str], script_inputs: dict | None = None,
-                 include_directories: set[Path] | None = None):
+                 include_directories: set[Path] | None = None,
+                 test_inputs: dict | None = None):
         self.root = root
         self.paths = set(paths)
         self.by_name: dict[str, set[str]] = {}
@@ -62,6 +63,7 @@ class Dependencies:
         self.include_cache: dict[str, set[str]] = {}
         self.text_cache: dict[str, str] = {}
         self.script_inputs = script_inputs or {}
+        self.test_inputs = test_inputs or {}
         self.include_directories = include_directories or set()
         self.global_includes: dict[str, set[str]] = {}
         self.local_includes: dict[tuple[Path, str], set[str]] = {}
@@ -250,6 +252,12 @@ class Dependencies:
             return None
         return dependencies
 
+    def test_dependencies(self, test_name: str, scripts: list[str]) -> set[str]:
+        patterns = self.test_inputs[test_name]
+        matched = {candidate for candidate in self.paths
+                   if any(matches(candidate, pattern) for pattern in patterns)}
+        return set(scripts) | matched
+
 
 def make_plan(root: Path, build: Path, files: list[str], policy: dict,
               targets: dict, inventory: dict, paths: list[str]) -> dict:
@@ -261,7 +269,7 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
                            for entry in group.get("includes", [])
                            if relative(root, Path(entry["path"])) is not None}
     dependencies = Dependencies(root, sorted(set(paths) | set(files)), policy.get("source_check_inputs"),
-                                include_directories)
+                                include_directories, policy.get("test_check_inputs"))
     changed = set(files)
     affected_by_file = {path: set() for path in files}
     affected = set()
@@ -295,7 +303,10 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
             reach.update(consumers)
         affected.update(reach)
     artifact_targets: dict[str, str] = {}
+    targets_by_name: dict[str, str] = {}
     for key, target in targets.items():
+        if target.get("artifacts"):
+            targets_by_name[target["name"]] = key
         for artifact in target.get("artifacts", []):
             artifact_targets[str((build / artifact["path"]).resolve()).lower()] = key
     selected = set()
@@ -308,23 +319,33 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
             continue
         command = test.get("command", [])
         if not command:
-            raise FullRequired(f"CTest command unavailable: {test['name']}")
-        command_targets = {artifact_targets[str((build / arg).resolve()).lower()]
-                           for arg in command
-                           if str((build / arg).resolve()).lower() in artifact_targets}
+            if test["name"] in targets_by_name:
+                command_targets = {targets_by_name[test["name"]]}
+            else:
+                raise FullRequired(f"CTest command unavailable: {test['name']}")
+        else:
+            command_targets = {artifact_targets[str((build / arg).resolve()).lower()]
+                               for arg in command
+                               if str((build / arg).resolve()).lower() in artifact_targets}
         scripts = [p for arg in command if (p := relative(root, build / arg)) is not None
                    and Path(p).suffix.lower() in {".py", ".ps1", ".cmake", ".bat"}]
         run = bool(command_targets & affected)
         if not command_targets and not scripts:
             raise FullRequired(f"Unrecognized CTest command: {test['name']}")
-        for script in scripts:
-            inputs = dependencies.script_dependencies(script)
-            if inputs is None or inputs & changed:
+        if test["name"] in dependencies.test_inputs:
+            inputs = dependencies.test_dependencies(test["name"], scripts)
+            if inputs & changed:
                 run = True
-            if inputs is None:
-                conservative.add(test["name"])
-            if inputs:
-                covered.update(inputs & changed)
+            covered.update(inputs & changed)
+        else:
+            for script in scripts:
+                inputs = dependencies.script_dependencies(script)
+                if inputs is None or inputs & changed:
+                    run = True
+                if inputs is None:
+                    conservative.add(test["name"])
+                if inputs:
+                    covered.update(inputs & changed)
         if run:
             selected.add(test["name"])
             native_selected.update(command_targets)

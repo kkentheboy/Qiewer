@@ -151,7 +151,7 @@ if(MSVC)
     target_compile_options(QiewerModelWorkerTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerModelWorkerTests COMMAND QiewerModelWorkerTests)
-set_tests_properties(QiewerModelWorkerTests PROPERTIES TIMEOUT 120)
+set_tests_properties(QiewerModelWorkerTests PROPERTIES TIMEOUT 120 RESOURCE_LOCK "model_worker")
 
 add_executable(QiewerModelWorkerHostCrashTests tests/model_worker_host_crash_tests.cpp)
 target_include_directories(QiewerModelWorkerHostCrashTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
@@ -165,7 +165,7 @@ if(MSVC)
     target_compile_options(QiewerModelWorkerHostCrashTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerModelWorkerHostCrashTests COMMAND QiewerModelWorkerHostCrashTests)
-set_tests_properties(QiewerModelWorkerHostCrashTests PROPERTIES TIMEOUT 60)
+set_tests_properties(QiewerModelWorkerHostCrashTests PROPERTIES TIMEOUT 60 RESOURCE_LOCK "model_worker")
 
 # TASK Batch 06 explicitly requires >15 minutes of repeated 3D operation with no
 # sustained handle/private-commit/dedicated-VRAM growth. This is a mandatory long

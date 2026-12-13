@@ -57,6 +57,7 @@ if(MSVC)
     target_compile_options(QiewerPsdQuickEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)
 endif()
 add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests)
+set_tests_properties(QiewerPsdQuickEditTests PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)

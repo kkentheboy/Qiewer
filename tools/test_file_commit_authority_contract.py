@@ -9,6 +9,7 @@ TX_CPP = (ROOT / 'src/file_commit_transaction.cpp').read_text(encoding='utf-8-si
 COMP_H = (ROOT / 'src/compression_runtime.h').read_text(encoding='utf-8-sig')
 RECIPE_H = (ROOT / 'src/recipe_save_runtime.h').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
+SUITE = (ROOT / 'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 
 for token in (
     'class FileCommitTransaction', 'CreateUndoCheckpoint(', 'DeleteUndoCheckpoint(',
@@ -161,7 +162,7 @@ for retired in ('ToolbarRotationAutoSaveState', 'toolbarRotationAutoSave_',
 # Permanent build/test reachability.
 assert 'src/file_commit_transaction.cpp' in CMAKE
 assert 'QiewerFileCommitTransactionTests' in CMAKE
-assert 'test_file_commit_authority_contract.py' in CMAKE
+assert 'test_file_commit_authority_contract.py' in SUITE and 'QiewerArchitectureContracts' in CMAKE
 
 
 # Shutdown may diagnose a blocked worker but must not kill the user's app.
