@@ -1,4 +1,5 @@
 #include "jpeg_fast_decoder.h"
+#include "jpeg_preview_metadata.h"
 #if defined(FASTICC_ENABLE_JPEG_TRACE)
 #include "diagnostics.h"
 #endif
@@ -1370,7 +1371,8 @@ std::vector<JpegMarkerCopy> CollectMetadataMarkers(const std::wstring& sourcePat
         if (!density.physical) density = jfifDensity;
     }
     result.erase(std::remove_if(result.begin(), result.end(), [&](JpegMarkerCopy& marker) {
-        return isExif(marker) && !ExifOutputView(marker.bytes).Normalize(width, height, density);
+        return DiscardOrSanitizeJpegPreviewMarker(marker.marker, marker.bytes.data(), marker.bytes.size()) ||
+            (isExif(marker) && !ExifOutputView(marker.bytes).Normalize(width, height, density));
     }), result.end());
     return result;
 }

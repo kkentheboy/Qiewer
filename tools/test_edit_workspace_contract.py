@@ -401,4 +401,4 @@ assert 'SendMessageW(app->hwnd_, message, wParam, lParam)' in VIEWER_APP_IMPL
 
 # 02A #8: the pencil/edit action must describe the editor, not auto-optimization.
 TOOLTIP_CATALOG = (ROOT / 'src' / 'tooltip_catalog.cpp').read_text(encoding='utf-8')
-assert '打开图片编辑器，调整曝光、颜色、裁切和批注；不会直接修改原图。' in TOOLTIP_CATALOG
+assert '打开 Qiewer 内置编辑器。' in TOOLTIP_CATALOG

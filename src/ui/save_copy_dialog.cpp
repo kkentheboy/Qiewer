@@ -3,6 +3,7 @@
 #include "numeric_scrub_edit.h"
 #include "../edit_control_centering.h"
 #include "../editor_shell_theme.h"
+#include "../image_format_policy.h"
 
 #include <commctrl.h>
 
@@ -195,7 +196,7 @@ void ValidateFileNameInput(SaveCopyDialogState& state) {
     std::wstring normalized;
     std::wstring err;
     state.fileNameValid = NormalizeSaveCopyBaseName(
-        ReadFileNameText(state), format, normalized, &err);
+        ReadFileNameText(state), format, normalized, &err, IsImageExtension);
     state.fileNameError = state.fileNameValid ? std::wstring{} : std::move(err);
     if (state.confirmButton) {
         EnableWindow(state.confirmButton, state.fileNameValid ? TRUE : FALSE);
@@ -407,7 +408,7 @@ void CommitAndClose(SaveCopyDialogState& state, bool accepted) {
         const SaveFormat format = SelectedFormat(state);
         std::wstring normalized;
         std::wstring err;
-        if (!NormalizeSaveCopyBaseName(ReadFileNameText(state), format, normalized, &err)) {
+        if (!NormalizeSaveCopyBaseName(ReadFileNameText(state), format, normalized, &err, IsImageExtension)) {
             state.fileNameValid = false;
             state.fileNameError = err;
             SyncControlsForFormat(state);

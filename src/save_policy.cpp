@@ -84,7 +84,8 @@ bool NormalizeSaveCopyBaseName(
     std::wstring_view rawInput,
     SaveFormat targetFormat,
     std::wstring& outBaseName,
-    std::wstring* outError) {
+    std::wstring* outError,
+    bool (*isKnownImage)(std::wstring_view)) {
     outBaseName.clear();
     if (outError) outError->clear();
 
@@ -111,7 +112,8 @@ bool NormalizeSaveCopyBaseName(
     if (targetFormat != SaveFormat::PreserveSource) {
         for (;;) {
             const std::wstring typedExt = LowerExtension(candidate);
-            if (typedExt.empty() || SaveFormatFromExtension(candidate) == SaveFormat::PreserveSource ||
+            if (typedExt.empty() || (SaveFormatFromExtension(candidate) == SaveFormat::PreserveSource &&
+                !(isKnownImage && isKnownImage(candidate))) ||
                 candidate.size() <= typedExt.size()) break;
             candidate.resize(candidate.size() - typedExt.size());
         }

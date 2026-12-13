@@ -1,3 +1,5 @@
+#include "../../src/editor_preview_histogram.h"
+#include "../../src/jpeg_preview_metadata.h"
 #include "chroma_key.h"
 #include "../../src/animation_runtime.h"
 #include "../../src/apng_runtime.h"
@@ -716,6 +718,28 @@ void TestApngRuntime() {
     CHECK(actlMarker != staticPng.end());
     if (actlMarker != staticPng.end()) *actlMarker = static_cast<std::uint8_t>('x');
     CHECK(!BufferHasAnimatedPngControlChunk(staticPng.data(), staticPng.size()));
+}
+
+void TestConsolidatedPreviewSafety() {
+    using namespace fasticc;
+    const std::vector<unsigned char> pixels{0,0,0,255, 0,128,255,255, 1,2,3,0};
+    const auto h = SampleEditorPreviewHistogram(pixels,3,1);
+    CHECK(h.count == 2 && h.highlights == 1 && h.shadows == 1);
+    CHECK(h.rgb[0][255] == 1 && h.rgb[1][128] == 1 && h.rgb[2][0] == 2);
+    CHECK(SampleEditorPreviewHistogram(pixels,4,1).count == 0);
+    unsigned char jfxx[]{'J','F','X','X',0,0x10,1,2};
+    CHECK(DiscardOrSanitizeJpegPreviewMarker(0xe0,jfxx,sizeof(jfxx)));
+    unsigned char exif[]{'E','x','i','f',0,0,1,2};
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xe1,exif,sizeof(exif)) && exif[6]==1);
+    unsigned char ps[]{'P','h','o','t','o','s','h','o','p',' ','3','.','0',0,
+        '8','B','I','M',4,12,0,0,0,0,0,2,8,9,
+        '8','B','I','M',4,4,0,0,0,0,0,2,5,6};
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xed,ps,sizeof(ps)));
+    CHECK(ps[18]==255 && ps[19]==255 && ps[26]==0 && ps[27]==0);
+    CHECK(ps[32]==4 && ps[33]==4 && ps[40]==5 && ps[41]==6);
+    std::wstring name;
+    const auto known = +[](std::wstring_view path) { return path.size()>=5 && path.substr(path.size()-5)==L".webp"; };
+    CHECK(NormalizeSaveCopyBaseName(L"client.v2.webp",SaveFormat::Png,name,nullptr,known) && name==L"client.v2");
 }
 
 void TestSavePolicy() {
@@ -4009,6 +4033,7 @@ int main() {
     TestAnimationRuntime();
     TestApngRuntime();
     TestSavePolicy();
+    TestConsolidatedPreviewSafety();
     TestChromaKey();
     TestAutoOptimize();
     TestImageScale();

@@ -58,6 +58,7 @@ struct SaveCopyOptions {
     SaveCopyColorSpace colorSpace = SaveCopyColorSpace::Auto;
     int jpegQuality = 95;
     std::wstring customBaseName;
+    std::wstring explicitOutputPath; // absolute, user-confirmed, never overwrite
 };
 
 struct SavePolicyInput {
@@ -95,7 +96,8 @@ bool NormalizeSaveCopyBaseName(
     std::wstring_view rawInput,
     SaveFormat targetFormat,
     std::wstring& outBaseName,
-    std::wstring* outError = nullptr);
+    std::wstring* outError = nullptr,
+    bool (*isKnownImage)(std::wstring_view) = nullptr);
 SaveFormat ResolveDefaultCopyFormat(
     SaveFormat sourceFormat,
     bool hasMeaningfulAlpha,

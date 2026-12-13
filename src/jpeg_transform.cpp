@@ -1,3 +1,4 @@
+#include "jpeg_preview_metadata.h"
 #include "jpeg_transform.h"
 #include "file_handle_stream.h"
 
@@ -179,7 +180,9 @@ bool RemoveExifThumbnailsFromJpegBuffer(BYTE* data, std::size_t length) noexcept
         if (segmentLength < 2u || segmentLength > length - position) return false;
         const std::size_t payload = position + 2u;
         const std::size_t payloadBytes = segmentLength - 2u;
-        if (marker == 0xe0u) ClearJfifThumbnail(data + payload, payloadBytes);
+        if (DiscardOrSanitizeJpegPreviewMarker(marker, data + payload, payloadBytes))
+            ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
+        else if (marker == 0xe0u) ClearJfifThumbnail(data + payload, payloadBytes);
         else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
             if (!RemoveExifThumbnailFromTiff(data + payload + 6u, payloadBytes - 6u)) return false;
         }
@@ -339,7 +342,8 @@ bool NormalizeEditedJpegMetadataBuffer(BYTE* data, std::size_t length, UINT outp
         const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
         if (segmentLength < 2u || segmentLength > length - position) return false;
         const std::size_t payload = position + 2u, payloadBytes = segmentLength - 2u;
-        if (IsJpegMultiPictureIndex(marker, data + payload, payloadBytes)) {
+        if (DiscardOrSanitizeJpegPreviewMarker(marker, data + payload, payloadBytes) ||
+            IsJpegMultiPictureIndex(marker, data + payload, payloadBytes)) {
             // Edited exports contain one frame; a copied MPO index points outside it.
             ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
         } else if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
