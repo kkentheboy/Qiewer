@@ -57,7 +57,7 @@ enum class PreviewShape : std::uint8_t {
 };
 
 // Interactive Model3D-only shading override. Presets affect presentation and
-// never rewrite ModelData, optimization results, or exported materials.
+// leave the imported model and its source materials unchanged.
 enum class ModelMaterialPreset : std::uint8_t {
     Gray = 0,
     White = 1,

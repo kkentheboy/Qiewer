@@ -35,7 +35,6 @@ using fasticc::ipc::ErrorCode;
 using fasticc::ipc::MessageHeader;
 using fasticc::ipc::model3d::MessageType;
 using fasticc::ipc::model3d::ModelWorkerClient;
-using fasticc::ipc::model3d::OptimizeModelPayload;
 using fasticc::ipc::model3d::ResizePayload;
 using fasticc::ipc::model3d::SurfaceReply;
 
@@ -714,37 +713,6 @@ bool TestModelMaterialPresetWorker(ModelWorkerClient& client, const fs::path& te
     if (!Check(MeanAbsolutePixelError(goldPixels, silverPixels) > 0.1,
                "Gold and Silver presets did not produce distinct rendered pixels")) return false;
 
-    // The presentation choice belongs to the worker renderer and survives the
-    // host-authorized optimize/original variant swap without changing the model.
-    OptimizeModelPayload optimize{};
-    error.clear();
-    if (!Check(client.OptimizeModel(materialGeneration, optimize, frame, error) &&
-               frame.activeVariant == 1u &&
-               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
-               OpenAndConsumeSharedSurface(frame),
-               "optimized variant did not retain the selected material preview")) {
-        PrintError(error);
-        return false;
-    }
-    error.clear();
-    if (!Check(client.SwitchModelVariant(materialGeneration, false, frame, error) &&
-               frame.activeVariant == 0u &&
-               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
-               OpenAndConsumeSharedSurface(frame),
-               "Original variant did not retain the selected material preview")) {
-        PrintError(error);
-        return false;
-    }
-    error.clear();
-    if (!Check(client.SwitchModelVariant(materialGeneration, true, frame, error) &&
-               frame.activeVariant == 1u &&
-               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
-               OpenAndConsumeSharedSurface(frame),
-               "returning to the optimized variant lost the selected material preview")) {
-        PrintError(error);
-        return false;
-    }
-
     const std::uint64_t plainGeneration = generation++;
     error.clear();
     if (!Check(client.LoadModel(untexturedModel.wstring(), plainGeneration, 320u, 240u, false, &frame, error) &&
@@ -1078,6 +1046,25 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::UnsupportedVersion,
                "protocol mismatch was not rejected")) return 1;
     malformed = {};
+    malformed.version.major = fasticc::ipc::model3d::kModelProtocolVersion.major;
+    malformed.version.minor = static_cast<std::uint16_t>(6u); // Protocol 1.6 predates this surface layout.
+    malformed.type = fasticc::ipc::model3d::WireType(MessageType::LoadModel);
+    malformed.generation = fasticc::GenerationTag(1u);
+    if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::UnsupportedVersion,
+               "protocol 1.6 peer was not rejected by the current worker protocol")) return 1;
+    malformed = {};
+    malformed.version = fasticc::ipc::model3d::kModelProtocolVersion;
+    malformed.generation = fasticc::GenerationTag(1u);
+    const std::array<std::uint16_t, 3> retiredTypes{
+        static_cast<std::uint16_t>(0x0109u),
+        static_cast<std::uint16_t>(0x010Au),
+        static_cast<std::uint16_t>(0x010Bu)};
+    for (const std::uint16_t retiredType : retiredTypes) {
+        malformed.type = static_cast<fasticc::ipc::MessageType>(retiredType);
+        if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
+                   "retired optimization command was not rejected by the current worker protocol")) return 1;
+    }
+    malformed = {};
     malformed.version = fasticc::ipc::model3d::kModelProtocolVersion;
     malformed.type = fasticc::ipc::model3d::WireType(MessageType::LoadModel);
     malformed.generation = fasticc::GenerationTag(1u);
@@ -1090,6 +1077,26 @@ int wmain(int argc, wchar_t** argv) {
     malformed.generation = fasticc::GenerationTag(1u);
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
                "unknown protocol message was not rejected")) return 1;
+    fasticc::ipc::model3d::SurfaceReadyPayload surfacePayload{};
+    surfacePayload.surface.width = 1u;
+    surfacePayload.surface.height = 1u;
+    surfacePayload.surface.rowStrideBytes = 4u;
+    surfacePayload.surface.byteSize = 4u;
+    surfacePayload.surface.pixelFormat = fasticc::ipc::WirePixelFormat::Rgba8Unorm;
+    surfacePayload.surface.transport = fasticc::ipc::SurfaceTransport::DxgiSharedNtHandle;
+    surfacePayload.surface.handleType = fasticc::ipc::HandleType::DxgiNtHandle;
+    surfacePayload.lease.resourceId = 1u;
+    surfacePayload.lease.leaseId = 1u;
+    surfacePayload.lease.byteSize = 4u;
+    surfacePayload.lease.handleValue = 1u;
+    surfacePayload.lease.handleType = fasticc::ipc::HandleType::DxgiNtHandle;
+    if (!Check(fasticc::ipc::model3d::ValidateSurfacePayload(
+                   surfacePayload, static_cast<std::uint32_t>(sizeof(surfacePayload))) == ErrorCode::None,
+               "valid SurfaceReady payload was rejected")) return 1;
+    surfacePayload.reserved[0] = 1u;
+    if (!Check(fasticc::ipc::model3d::ValidateSurfacePayload(
+                   surfacePayload, static_cast<std::uint32_t>(sizeof(surfacePayload))) == ErrorCode::InvalidHeader,
+               "nonzero SurfaceReady reserved byte was accepted")) return 1;
     ResizePayload invalidResize{};
     if (!Check(fasticc::ipc::model3d::ValidateResizePayload(
                    invalidResize, static_cast<std::uint32_t>(sizeof(invalidResize))) == ErrorCode::InvalidSurfaceSize,
@@ -1383,8 +1390,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(std::abs(static_cast<int>(flatFrontMedian) - static_cast<int>(flatBackMedian)) <= 4,
                "flat double-sided shading did not flip backface normals before lighting")) return 1;
 
-    // Protocol 1.5: Model3D optimization, untextured UV/bake fast-path skip,
-    // original/optimized variant toggle, and out-of-process export.
+    // Ordinary mesh loading keeps source face metadata and returns a consumable surface.
     {
         std::string gridObj = "o Grid\n";
         const int gx = 10, gy = 10;
@@ -1406,104 +1412,20 @@ int wmain(int argc, wchar_t** argv) {
                 gridObj += "f " + std::to_string(a) + " " + std::to_string(c) + " " + std::to_string(d) + "\n";
             }
         }
-        const fs::path optGridObj = temp.root / L"optimize-grid.obj";
-        if (!Check(WriteText(optGridObj, gridObj), "could not write optimize grid OBJ fixture")) return 1;
+        const fs::path gridObjPath = temp.root / L"worker-grid.obj";
+        if (!Check(WriteText(gridObjPath, gridObj), "could not write ordinary worker grid OBJ fixture")) return 1;
 
-        const std::uint64_t optGeneration = generation++;
-        SurfaceReply origFrame;
+        SurfaceReply gridFrame;
+        const std::uint64_t gridGeneration = generation++;
         error.clear();
-        if (!Check(client.LoadModel(optGridObj.wstring(), optGeneration, 320u, 240u, false, &origFrame, error) &&
-                   origFrame.triangleCount == 200u && origFrame.hasAnyTexture == 0u &&
-                   origFrame.hasOptimizedVariant == 0u && OpenAndConsumeSharedSurface(origFrame),
-                   "untextured grid must load with 200 tris and hasAnyTexture=0")) {
-            PrintError(error);
-            return 1;
-        }
-
-        fasticc::ipc::model3d::OptimizeModelPayload optPayload{};
-        optPayload.cleanupFlags = 0x3Fu; // enableCleanup + weld + cleanDegenerate + unifyNormals + fillHoles + removeIslands
-        optPayload.retopoFlags = 0x0Du;  // enableRetopo + preserveSharp + preserveBorders
-        optPayload.faceType = 1u; // QuadDominant
-        optPayload.targetTriangles = 60u;
-        optPayload.symmetryAxis = 1u; // X axis
-        optPayload.uvStrategy = 0u;
-        optPayload.bakeFlags = 0x4Fu;
-        optPayload.targetTextureSize = 1024u;
-        optPayload.edgePaddingPx = 8u;
-        optPayload.sharpAngleDeg = 45.0f;
-
-        SurfaceReply optFrame;
-        error.clear();
-        if (!Check(client.OptimizeModel(optGeneration, optPayload, optFrame, error) &&
-                   optFrame.hasOptimizedVariant == 1u && optFrame.activeVariant == 1u &&
-                   optFrame.skippedUvAndBake == 1u && optFrame.bakedTextureEdge == 0u &&
-                   optFrame.originalTriangleCount == 200u &&
-                   (optFrame.triangleCount + optFrame.quadCount * 2u) < 200u &&
-                   OpenAndConsumeSharedSurface(optFrame),
-                   "untextured OptimizeModel must skip UV/bake, reduce faces, and return a fresh surface")) {
-            PrintError(error);
-            return 1;
-        }
-
-        // Toggle back to Original and then back to Optimized without reloading
-        SurfaceReply origVariant;
-        error.clear();
-        if (!Check(client.SwitchModelVariant(optGeneration, false, origVariant, error) &&
-                   origVariant.hasOptimizedVariant == 1u && origVariant.activeVariant == 0u &&
-                   origVariant.triangleCount == 200u && OpenAndConsumeSharedSurface(origVariant),
-                   "SwitchModelVariant(false) must restore original mesh metadata and surface")) {
-            PrintError(error);
-            return 1;
-        }
-        SurfaceReply optVariant;
-        error.clear();
-        if (!Check(client.SwitchModelVariant(optGeneration, true, optVariant, error) &&
-                   optVariant.hasOptimizedVariant == 1u && optVariant.activeVariant == 1u &&
-                   OpenAndConsumeSharedSurface(optVariant),
-                   "SwitchModelVariant(true) must restore optimized mesh")) {
-            PrintError(error);
-            return 1;
-        }
-
-        // Export optimized model to OBJ (format=3) and GLB (format=1) via IPC and reload the GLB
-        const fs::path exportedObj = temp.root / L"exported-opt.obj";
-        const fs::path exportedGlb = temp.root / L"exported-opt.glb";
-        error.clear();
-        if (!Check(client.ExportOptimizedModel(optGeneration, exportedObj.wstring(), 3u, error) &&
-                   fs::is_regular_file(exportedObj) && fs::file_size(exportedObj) > 100u,
-                   "ExportOptimizedModel OBJ failed")) {
-            PrintError(error);
-            return 1;
-        }
-        error.clear();
-        if (!Check(client.ExportOptimizedModel(optGeneration, exportedGlb.wstring(), 1u, error) &&
-                   fs::is_regular_file(exportedGlb) && fs::file_size(exportedGlb) > 100u,
-                   "ExportOptimizedModel GLB failed")) {
-            PrintError(error);
-            return 1;
-        }
-
-        // Stale generation must be rejected without resetting the worker
-        SurfaceReply staleOpt;
-        error.clear();
-        if (!Check(!client.SwitchModelVariant(optGeneration - 1u, false, staleOpt, error) &&
-                   client.WorkerAlive(),
-                   "stale SwitchModelVariant must fail without killing worker")) {
-            return 1;
-        }
-
-        // Reload the exported GLB to verify round-trip integrity
-        SurfaceReply reloadedGlb;
-        error.clear();
-        if (!Check(client.LoadModel(exportedGlb.wstring(), generation++, 320u, 240u, false, &reloadedGlb, error) &&
-                   reloadedGlb.triangleCount > 0u && reloadedGlb.hasOptimizedVariant == 0u &&
-                   OpenAndConsumeSharedSurface(reloadedGlb),
-                   "exported GLB did not reload cleanly and clear optimized variant state")) {
+        if (!Check(client.LoadModel(gridObjPath.wstring(), gridGeneration, 320u, 240u, false, &gridFrame, error) &&
+                   gridFrame.triangleCount == 200u && gridFrame.quadCount == 0u && gridFrame.ngonCount == 0u &&
+                   OpenAndConsumeSharedSurface(gridFrame),
+                   "ordinary grid preview must preserve source face counts and publish a fresh surface")) {
             PrintError(error);
             return 1;
         }
     }
-
     // Generation authority remains host-owned: a staged scene cannot be activated
     // with a different generation, and the mismatch does not destroy the worker.
     const std::uint64_t stagedGeneration = generation++;

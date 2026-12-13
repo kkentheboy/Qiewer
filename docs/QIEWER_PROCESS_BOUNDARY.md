@@ -213,16 +213,18 @@ foreground request. Shutdown and a newer queued request release obsolete payload
 
 Worker side:
 
-- `QiewerModelWorker.exe` executes heavy model/scene/render/optimization/export work and 2D HDR/EXR/DDS decoding;
-- model protocol **1.6** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`; protocol 1.4 added `--browse2d-only` 2D HDR/EXR/DDS decode isolation (draining/rejecting 3D scene requests in browse-only mode) routed through `ViewerApp::DecodePreviewCoreHdrRaster` and `ModelWorkerPreviewBridge`; protocol 1.5 adds `OptimizeModel` (`0x0109`), `SwitchModelVariant` (`0x010a`), and `ExportOptimizedModel` (`0x010b`) plus texture-channel and optimization metadata fields on `SurfaceReadyPayload`;
-- model protocol supports load/stage/activate, environment, control, resize, optimize, variant-switch, export, release and shutdown;
-- protocol 1.6 adds the bounded `SetModelMaterialPreset` request (`0x010c`).
+- `QiewerModelWorker.exe` executes heavy model loading, scene preparation, rendering and 2D HDR/EXR/DDS decoding;
+- model protocol **1.7** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`; protocol 1.4 added `--browse2d-only` 2D HDR/EXR/DDS decode isolation (draining/rejecting 3D scene requests in browse-only mode) routed through `ViewerApp::DecodePreviewCoreHdrRaster` and `ModelWorkerPreviewBridge`.
+- model protocol supports load/stage/activate, environment, control, resize, material presets, release and shutdown;
+- Protocol 1.7 uses a compact `SurfaceReadyPayload` for source statistics and
+  material availability. Both peers require the exact version. Message IDs
+  `0x0109` through `0x010b` are retired and rejected.
+- `SetModelMaterialPreset` (`0x010c`) accepts a bounded preset selection.
   It returns `SurfaceReady` after rendering, including the effective preset and
-  current variant's Original-material availability in the former reserved bytes.
+  the loaded model's Original-material availability.
   The client validates the exact request/generation and surface before adopting
   the acknowledgment. Ordinary one-way controls retain their existing wire path.
 - rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease` using the **pull-handle model**: the worker retains its local DXGI shared handle and transmits only its numeric handle value; the host validates the complete response envelope/payload before pulling the handle via `DuplicateHandle(workerProcess, ...)` into local RAII ownership;
-- Model3D optimization keeps the transient `optimizedResult_` (optimized `ModelData`, optional native quad/tri lists for OBJ export, and baked unlit PBR textures when present) strictly inside `QiewerModelWorker.exe` for the active scene only, clearing it on `ReleaseScene` or any new `LoadModel`; `SwitchModelVariant` swaps between original and optimized GPU buffers via `ReplaceModelPreservingView` without resetting camera, wireframe or HDRI state; `ExportOptimizedModel` writes only to a host-created staging path and never authorizes or commits final user destinations—`AdvancedPreviewHost` captures target authorization before dialog return, rejects source-file aliases, verifies staging file identity after worker write, and publishes via `FileCommitTransaction`;
 - normal navigation (`OnCurrentFileChanged` / `LeaveAdvanced` / `ClearForNavigation`) signals `CancelPendingIo()` and sends non-blocking `ReleaseScene` when idle to keep the D3D11 device and compiled shaders warm across 3D switches (with a 200-scene bridge rotation cap and 45-second idle auto-exit when no scene is loaded); hard process reset is reserved for transport/protocol faults, timeout, crash, cancellation during an active I/O, or shutdown;
 - when `QiewerModelWorker.exe` is available, standalone/interactive 3D model browsing enters the warm worker directly instead of first cold-starting `QiewerModelPreviewHost.exe` (which remains the CPU fallback and Explorer thumbnail host).
 
@@ -240,12 +242,12 @@ for each loaded model. Flat shading uses geometric triangle normals in the
 shader, without rebuilding the mesh or modifying the source file.
 
 The Host material menu uses a separate coalesced slot on its existing worker,
-without advancing the scene generation or cancelling environment/optimization
+without advancing the scene generation or cancelling environment
 work. Repeated same-source choices drain each accepted reply before applying
 the next choice. Navigation, leaving Advanced preview and shutdown retire the
 slot and its serial. Only an acknowledged, still-current response updates the
 bridge's presentation metadata. Unavailable choices and worker failures retain
-the previous acknowledged choice; source models and exported materials are untouched.
+the previous acknowledged choice. Source models and materials remain untouched.
 Every successful same-scene material acknowledgment wakes frame consumption,
 including superseded choices, so the shared keyed mutex returns to its producer.
 If navigation retires a response after it was read, the bridge resets that

@@ -20,10 +20,6 @@ foreach(_required_file
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx/ufbx.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx/ufbx.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf/cgltf.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer/meshoptimizer.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer/simplifier.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas/xatlas.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas/xatlas.cpp"
     "${QIEWER_PREVIEW_OPENEXR_PREFIX}/lib/cmake/OpenEXR/OpenEXRConfig.cmake"
     "${QIEWER_PREVIEW_OPENEXR_PREFIX}/lib/cmake/Imath/ImathConfig.cmake")
     if(NOT EXISTS "${_required_file}")
@@ -50,19 +46,8 @@ add_library(QiewerPreviewCore STATIC
     preview/src/preview_session.cpp
     preview/src/pbr/pbr_generator.cpp
     preview/src/pbr/pbr_export.cpp
-    preview/src/optimize/mesh_cleanup.cpp
-    preview/src/optimize/instant_remesher.cpp
-    preview/src/optimize/mesh_optimize_pipeline.cpp
-    preview/src/optimize/unlit_texture_transfer.cpp
-    preview/src/optimize/model_exporter.cpp
     preview/src/third_party_impl.cpp
     third_party/ufbx/ufbx.c
-    third_party/meshoptimizer/allocator.cpp
-    third_party/meshoptimizer/indexgenerator.cpp
-    third_party/meshoptimizer/simplifier.cpp
-    third_party/meshoptimizer/vcacheoptimizer.cpp
-    third_party/meshoptimizer/vfetchoptimizer.cpp
-    third_party/xatlas/xatlas.cpp
 )
 add_library(Qiewer::PreviewCore ALIAS QiewerPreviewCore)
 
@@ -70,8 +55,6 @@ target_include_directories(QiewerPreviewCore
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/preview/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf"
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer"
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xatlas"
 )
 target_compile_definitions(QiewerPreviewCore PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
@@ -117,14 +100,6 @@ if(MSVC)
             $<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
     endforeach()
     set_source_files_properties(third_party/ufbx/ufbx.c PROPERTIES LANGUAGE C)
-    set_source_files_properties(
-        third_party/meshoptimizer/allocator.cpp
-        third_party/meshoptimizer/indexgenerator.cpp
-        third_party/meshoptimizer/simplifier.cpp
-        third_party/meshoptimizer/vcacheoptimizer.cpp
-        third_party/meshoptimizer/vfetchoptimizer.cpp
-        third_party/xatlas/xatlas.cpp
-        PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
 
 if(QIEWER_PREVIEW_BUILD_HARNESS)
@@ -152,19 +127,6 @@ if(MSVC)
     target_compile_options(QiewerPreviewPbrTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
-
-add_executable(QiewerModelOptimizeTests tests/model_optimize_tests.cpp)
-target_link_libraries(QiewerModelOptimizeTests PRIVATE QiewerPreviewCore)
-target_compile_definitions(QiewerModelOptimizeTests PRIVATE
-    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
-)
-set_target_properties(QiewerModelOptimizeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-if(MSVC)
-    set_property(TARGET QiewerModelOptimizeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    target_compile_options(QiewerModelOptimizeTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
-endif()
-add_test(NAME QiewerModelOptimizeTests COMMAND QiewerModelOptimizeTests)
-set_tests_properties(QiewerModelOptimizeTests PROPERTIES TIMEOUT 120)
 
 add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
 target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")

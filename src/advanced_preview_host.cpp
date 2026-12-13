@@ -563,7 +563,6 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
         currentPathKey_ = key;
     }
     pbrForceSelectedAsBaseColor_ = false;
-    modelOptimizeBusy_.store(false, std::memory_order_release);
     stagedAdvanced_.reset();
     if (!preserveExrStage) {
         bridge_.CancelActiveModelIo();
@@ -1062,7 +1061,7 @@ void AdvancedPreviewHost::RequestEnvironmentFile(const std::wstring& sourcePath,
 }
 
 bool AdvancedPreviewHost::SetModelMaterialPreview(qiewer::preview::ModelMaterialPreset preset) {
-    if (!initialized_ || stop_.load(std::memory_order_acquire) || ModelOptimizeBusy() ||
+    if (!initialized_ || stop_.load(std::memory_order_acquire) ||
         ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D ||
         !qiewer::preview::IsValidModelMaterialPreset(preset) ||
         (preset == qiewer::preview::ModelMaterialPreset::Original && !HasOriginalModelMaterial())) return false;
@@ -1552,39 +1551,14 @@ void AdvancedPreviewHost::WorkerMain() {
                             request.path, request.auxiliaryPath, request.generation,
                             completion->prepared, completion->error, cancelled);
                     break;
-                case WorkKind::ModelOptimize:
-                    completion->kind = CompletionKind::ModelOptimize;
-                    completion->showingOptimized = true;
-                    completion->success = bridge_.PrepareModelOptimizeFor(
-                        request.path, request.generation, request.optimizeOptions,
-                        completion->prepared, completion->error, cancelled);
-                    modelOptimizeBusy_.store(false, std::memory_order_release);
-                    break;
-                case WorkKind::ModelSwitchVariant:
-                    completion->kind = CompletionKind::ModelSwitchVariant;
-                    completion->showingOptimized = request.showOptimizedVariant;
-                    completion->success = bridge_.PrepareSwitchModelVariantFor(
-                        request.path, request.generation, request.showOptimizedVariant,
-                        completion->prepared, completion->error, cancelled);
-                    modelOptimizeBusy_.store(false, std::memory_order_release);
-                    break;
             }
         } catch (const std::bad_alloc&) {
-            if (request.kind == WorkKind::ModelOptimize || request.kind == WorkKind::ModelSwitchVariant) {
-                modelOptimizeBusy_.store(false, std::memory_order_release);
-            }
             completion->success = false;
             completion->error.clear();
         } catch (const std::exception& ex) {
-            if (request.kind == WorkKind::ModelOptimize || request.kind == WorkKind::ModelSwitchVariant) {
-                modelOptimizeBusy_.store(false, std::memory_order_release);
-            }
             completion->success = false;
             try { completion->error = L"高级预览异常：" + Utf8ErrorToWide(ex.what()); } catch (...) {}
         } catch (...) {
-            if (request.kind == WorkKind::ModelOptimize || request.kind == WorkKind::ModelSwitchVariant) {
-                modelOptimizeBusy_.store(false, std::memory_order_release);
-            }
             completion->success = false;
             try { completion->error = L"高级预览发生未知异常，已取消本次加载。"; } catch (...) {}
         }
@@ -1625,7 +1599,7 @@ bool AdvancedPreviewHost::CompletionStillCurrent(
         NormalizePath(completion.path) != NormalizePath(currentPath)) {
         return false;
     }
-    if (completion.kind == CompletionKind::Export || completion.kind == CompletionKind::ModelExport) return true;
+    if (completion.kind == CompletionKind::Export) return true;
     // A failed Browse2D completion must still reach the UI so it can clear its
     // pending/busy state. For a successful result, a valid UI snapshot that
     // disagrees with a valid worker result rejects the commit. Either side may
@@ -1644,7 +1618,7 @@ bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t 
                                            const std::wstring& currentPath,
                                            const FileIdentityRecord& currentIdentity) {
     if (!CompletionStillCurrent(completion, currentGeneration, currentPath, currentIdentity)) return false;
-    if (completion.kind == CompletionKind::Export || completion.kind == CompletionKind::ModelExport) return completion.success;
+    if (completion.kind == CompletionKind::Export) return completion.success;
     if (completion.hasProbe) {
         bridge_.ApplyProbe(std::move(completion.probe), currentGeneration, currentPath);
     }
@@ -1905,7 +1879,6 @@ void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
     // preparation still running for the same file so a late completion cannot
     // resurrect the D3D child after the user has already left realtime mode.
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
-    modelOptimizeBusy_.store(false, std::memory_order_release);
     bridge_.CancelActiveModelIo();
     {
         std::lock_guard<std::mutex> lock(workMutex_);
@@ -2106,153 +2079,6 @@ bool AdvancedPreviewHost::RequestPbrExportSingle(const std::wstring& outputPath,
             } catch (...) {
                 completion->success = false;
                 completion->error = L"PBR 导出发生未知异常。";
-            }
-            Completion* raw = completion.release();
-            if (!PostMessageW(owner, message, 0, reinterpret_cast<LPARAM>(raw))) delete raw;
-            if (SUCCEEDED(comResult)) CoUninitialize();
-            exportBusy_.store(false, std::memory_order_release);
-        });
-    } catch (...) {
-        exportBusy_.store(false, std::memory_order_release);
-        return false;
-    }
-    return true;
-}
-
-bool AdvancedPreviewHost::RequestModelOptimize(
-    const std::wstring& path,
-    std::uint64_t generation,
-    const qiewer::preview::optimize::ModelOptimizeOptions& options) {
-    if (!surfaceReady_ || path.empty() || !initialized_ || stop_.load(std::memory_order_acquire) ||
-        bridge_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D || !EnsureWorker()) {
-        return false;
-    }
-    if (modelOptimizeBusy_.exchange(true, std::memory_order_acq_rel)) return false;
-    WorkRequest request{};
-    request.kind = WorkKind::ModelOptimize;
-    request.path = path;
-    request.generation = generation;
-    request.mode = qiewer::preview::AdvancedPreviewMode::Model3D;
-    request.optimizeOptions = options;
-    if (!Queue(std::move(request))) {
-        modelOptimizeBusy_.store(false, std::memory_order_release);
-        return false;
-    }
-    return true;
-}
-
-bool AdvancedPreviewHost::RequestSwitchModelVariant(
-    const std::wstring& path,
-    std::uint64_t generation,
-    bool showOptimized) {
-    if (!surfaceReady_ || path.empty() || !initialized_ || stop_.load(std::memory_order_acquire) ||
-        bridge_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D || !EnsureWorker()) {
-        return false;
-    }
-    if (modelOptimizeBusy_.exchange(true, std::memory_order_acq_rel)) return false;
-    WorkRequest request{};
-    request.kind = WorkKind::ModelSwitchVariant;
-    request.path = path;
-    request.generation = generation;
-    request.mode = qiewer::preview::AdvancedPreviewMode::Model3D;
-    request.showOptimizedVariant = showOptimized;
-    if (!Queue(std::move(request))) {
-        modelOptimizeBusy_.store(false, std::memory_order_release);
-        return false;
-    }
-    return true;
-}
-
-void AdvancedPreviewHost::CancelModelOptimize() noexcept {
-    workSerial_.fetch_add(1u, std::memory_order_acq_rel);
-    bridge_.CancelActiveModelIo();
-    modelOptimizeBusy_.store(false, std::memory_order_release);
-}
-
-bool AdvancedPreviewHost::RequestModelExport(
-    const std::wstring& outputPath,
-    qiewer::preview::optimize::ModelExportFormat format) {
-    if (outputPath.empty() || !owner_ || completionMessage_ == 0u ||
-        bridge_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) {
-        return false;
-    }
-    const auto info = bridge_.CurrentModelInfo();
-    if (!info.hasOptimizedVariant) return false;
-
-    std::lock_guard<std::mutex> lock(exportThreadMutex_);
-    if (exportBusy_.load(std::memory_order_acquire)) return false;
-    if (exportThread_.joinable()) exportThread_.join();
-
-    const HWND owner = owner_;
-    const UINT message = completionMessage_;
-    const std::wstring sourcePath = currentPath_;
-    const std::uint64_t generation = currentGeneration_;
-
-    PbrExportAuthorization authorization;
-    std::wstring authorizationError;
-    if (!CapturePbrExportAuthorization(outputPath, sourcePath, authorization, authorizationError)) {
-        if (!authorizationError.empty()) {
-            AppendDiagnosticLog(L"MODEL_EXPORT_REJECTED", authorizationError);
-        }
-        return false;
-    }
-
-    exportBusy_.store(true, std::memory_order_release);
-    try {
-        exportThread_ = std::thread([this, authorization = std::move(authorization),
-                                     format, owner, message, sourcePath, generation]() mutable {
-            const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            std::unique_ptr<Completion> completion;
-            try { completion = std::make_unique<Completion>(); }
-            catch (...) {
-                if (SUCCEEDED(comResult)) CoUninitialize();
-                exportBusy_.store(false, std::memory_order_release);
-                return;
-            }
-            completion->kind = CompletionKind::ModelExport;
-            completion->path = sourcePath;
-            completion->generation = generation;
-            completion->exportOutputPath = authorization.targetPath;
-            try {
-                std::wstring error;
-                auto stage = CreatePbrExportStage(authorization.targetPath, error);
-                if (!stage) {
-                    completion->success = false;
-                    completion->error = std::move(error);
-                } else {
-                    // Close the creator handle so the isolated model worker can write into the owned stage path.
-                    if (stage->handle != INVALID_HANDLE_VALUE) {
-                        CloseHandle(stage->handle);
-                        stage->handle = INVALID_HANDLE_VALUE;
-                    }
-                    const auto cancelExport = [this]() {
-                        return stop_.load(std::memory_order_acquire);
-                    };
-                    if (!bridge_.ExportOptimizedModelFor(generation, stage->path, format, error, cancelExport)) {
-                        CleanupOwnedPbrStage(*stage);
-                        completion->success = false;
-                        completion->error = error.empty() ? L"优化模型导出失败。" : std::move(error);
-                    } else {
-                        const FileIdentityRecord writtenId = QueryFileIdentity(stage->path);
-                        if (!writtenId.valid || !SameStablePbrObject(stage->identity, writtenId)) {
-                            CleanupOwnedPbrStage(*stage);
-                            completion->success = false;
-                            completion->error = L"导出暂存文件身份校验失败，已中止提交。";
-                        } else {
-                            completion->success = CommitPbrStage(authorization, stage->path, writtenId, error);
-                            completion->error = std::move(error);
-                        }
-                    }
-                }
-            } catch (const std::bad_alloc&) {
-                completion->success = false;
-                completion->error = L"模型导出内存不足。";
-            } catch (const std::exception& ex) {
-                completion->success = false;
-                completion->error = L"模型导出异常：" + Utf8ErrorToWide(ex.what());
-            } catch (...) {
-                completion->success = false;
-                completion->error = L"模型导出发生未知异常。";
             }
             Completion* raw = completion.release();
             if (!PostMessageW(owner, message, 0, reinterpret_cast<LPARAM>(raw))) delete raw;

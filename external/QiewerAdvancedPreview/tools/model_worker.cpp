@@ -1,8 +1,5 @@
 #include <Windows.h>
 
-#include <qiewer_preview/asset_loaders.h>
-#include <qiewer_preview/optimize/model_exporter.h>
-#include <qiewer_preview/optimize/model_optimize_pipeline.h>
 #include <qiewer_preview/preview_session.h>
 
 #include "ipc/model_worker_protocol.h"
@@ -309,9 +306,7 @@ public:
             if (browse2dOnly_ &&
                 (type == MessageType::LoadModel || type == MessageType::Resize ||
                  type == MessageType::ActivateStagedModel || type == MessageType::Environment ||
-                 type == MessageType::Control || type == MessageType::OptimizeModel ||
-                 type == MessageType::SwitchModelVariant || type == MessageType::ExportOptimizedModel ||
-                 type == MessageType::SetModelMaterialPreset)) {
+                 type == MessageType::Control || type == MessageType::SetModelMaterialPreset)) {
                 if (header.payloadSize > 0u) {
                     std::vector<std::uint8_t> drain(header.payloadSize);
                     if (!ReadExact(pipe_.Get(), drain.data(), header.payloadSize)) {
@@ -348,18 +343,6 @@ public:
             }
             if (type == MessageType::SetModelMaterialPreset) {
                 if (!HandleModelMaterialPreset(header)) return 32;
-                continue;
-            }
-            if (type == MessageType::OptimizeModel) {
-                if (!HandleOptimizeModel(header)) return 29;
-                continue;
-            }
-            if (type == MessageType::SwitchModelVariant) {
-                if (!HandleSwitchModelVariant(header)) return 30;
-                continue;
-            }
-            if (type == MessageType::ExportOptimizedModel) {
-                if (!HandleExportOptimizedModel(header)) return 31;
                 continue;
             }
             SendError(header, Status::InvalidMessage, L"3D worker: unsupported request type.");
@@ -404,18 +387,12 @@ private:
             return SendResult(header, Status::Ok, {});
         }
 
-        const auto texSum = prepared.textureSummary;
         session_.ClearForNavigation();
         if (!session_.Commit(std::move(prepared), generation, path)) {
             return SendError(header, Status::LoadFailed, L"3D worker: model commit rejected.");
         }
         currentPath_ = path;
         currentGeneration_ = generation;
-        originalTextureSummary_ = texSum;
-        const auto sf = session_.Renderer().SourceModelFaces();
-        originalTriangleCount_ = sf.triangles + sf.quads * 2u;
-        optimizedResult_.reset();
-        activeVariant_ = 0u;
         ReadSourceSize();
         staged_.reset();
         if (!RenderAndPublish(error)) {
@@ -433,7 +410,6 @@ private:
             return SendError(header, Status::NoStagedModel, L"3D worker: staged model is unavailable or stale.");
         }
         const std::wstring path = stagedPath_;
-        const auto texSum = staged_->textureSummary;
         session_.ClearForNavigation();
         if (!session_.Commit(std::move(*staged_), generation, path)) {
             staged_.reset();
@@ -444,11 +420,6 @@ private:
         stagedGeneration_ = 0u;
         currentPath_ = path;
         currentGeneration_ = generation;
-        originalTextureSummary_ = texSum;
-        const auto sf = session_.Renderer().SourceModelFaces();
-        originalTriangleCount_ = sf.triangles + sf.quads * 2u;
-        optimizedResult_.reset();
-        activeVariant_ = 0u;
         ReadSourceSize();
         std::wstring error;
         if (!RenderAndPublish(error)) return SendError(header, Status::RenderFailed, error);
@@ -606,157 +577,6 @@ private:
         return RenderAndPublish(error);
     }
 
-    static qiewer::preview::optimize::ModelOptimizeOptions UnpackOptimizeOptions(
-        const OptimizeModelPayload& p) noexcept {
-        qiewer::preview::optimize::ModelOptimizeOptions o{};
-        o.enableCleanup = (p.cleanupFlags & (1u << 0u)) != 0u;
-        o.weldVertices = (p.cleanupFlags & (1u << 1u)) != 0u;
-        o.cleanDegenerate = (p.cleanupFlags & (1u << 2u)) != 0u;
-        o.unifyNormals = (p.cleanupFlags & (1u << 3u)) != 0u;
-        o.fillSmallHoles = (p.cleanupFlags & (1u << 4u)) != 0u;
-        o.removeTinyIslands = (p.cleanupFlags & (1u << 5u)) != 0u;
-        o.taubinSmooth = (p.cleanupFlags & (1u << 6u)) != 0u;
-        o.taubinIterations = p.taubinIterations;
-
-        o.enableRetopo = (p.retopoFlags & (1u << 0u)) != 0u;
-        o.useRatio = (p.retopoFlags & (1u << 1u)) != 0u;
-        o.preserveSharpEdges = (p.retopoFlags & (1u << 2u)) != 0u;
-        o.preserveBorders = (p.retopoFlags & (1u << 3u)) != 0u;
-        o.targetTriangles = p.targetTriangles;
-        o.targetRatio = p.targetRatio;
-        o.sharpAngleDeg = p.sharpAngleDeg;
-        o.faceType = static_cast<qiewer::preview::optimize::OptimizeFaceType>(p.faceType);
-        o.symmetryAxis = static_cast<qiewer::preview::optimize::OptimizeSymmetryAxis>(p.symmetryAxis);
-        o.symmetryCenter = static_cast<qiewer::preview::optimize::OptimizeSymmetryCenter>(p.symmetryCenter);
-
-        o.enableBake = (p.bakeFlags & (1u << 0u)) != 0u;
-        o.bakeBaseColor = (p.bakeFlags & (1u << 1u)) != 0u;
-        o.bakeMetallicRoughness = (p.bakeFlags & (1u << 2u)) != 0u;
-        o.bakeNormal = (p.bakeFlags & (1u << 3u)) != 0u;
-        o.bakeAo = (p.bakeFlags & (1u << 4u)) != 0u;
-        o.bakeOpacity = (p.bakeFlags & (1u << 5u)) != 0u;
-        o.antiBleedNormalFilter = (p.bakeFlags & (1u << 6u)) != 0u;
-        o.uvStrategy = static_cast<qiewer::preview::optimize::OptimizeUvStrategy>(p.uvStrategy);
-        o.targetTextureSize = p.targetTextureSize;
-        o.edgePaddingPx = p.edgePaddingPx;
-        return o;
-    }
-
-    bool HandleOptimizeModel(const MessageHeader& header) {
-        if (header.payloadSize != sizeof(OptimizeModelPayload)) {
-            if (!DiscardExact(header.payloadSize)) return false;
-            return SendError(header, Status::InvalidPayload, L"3D worker: invalid optimize payload.");
-        }
-        OptimizeModelPayload payload{};
-        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
-        if (ValidateOptimizePayload(payload, header.payloadSize) != ErrorCode::None) {
-            return SendError(header, Status::InvalidPayload, L"3D worker: invalid optimize options.");
-        }
-        const std::uint64_t generation = header.generation.Value();
-        if (currentPath_.empty() || generation != currentGeneration_) {
-            return SendError(header, Status::Cancelled, L"3D worker: optimize request is stale.");
-        }
-
-        qiewer::preview::ModelData sourceModel{};
-        std::wstring error;
-        if (!qiewer::preview::LoadModelAsset(currentPath_, sourceModel, error)) {
-            return SendError(header, Status::LoadFailed, error.empty() ? L"3D worker: failed to load source model." : error);
-        }
-        originalTextureSummary_ = qiewer::preview::optimize::AnalyzeModelTextures(sourceModel);
-        originalTriangleCount_ = static_cast<std::uint64_t>(sourceModel.indices.size() / 3u);
-
-        const auto opt = UnpackOptimizeOptions(payload);
-        qiewer::preview::optimize::OptimizedModelResult optResult{};
-        if (!qiewer::preview::optimize::RunModelOptimizePipeline(sourceModel, opt, optResult, error)) {
-            return SendError(header, Status::InternalError, error.empty() ? L"3D worker: optimization failed." : error);
-        }
-
-        qiewer::preview::PreparedPreview prepared;
-        if (!session_.PrepareModelFromData(*optResult.model, generation, currentPath_, prepared, error) ||
-            !session_.ReplaceModelPreservingView(std::move(prepared), generation, currentPath_)) {
-            return SendError(header, Status::RenderFailed, error.empty() ? L"3D worker: failed to upload optimized model." : error);
-        }
-
-        optimizedResult_ = std::move(optResult);
-        activeVariant_ = 1u;
-        if (!RenderAndPublish(error)) {
-            return SendError(header, Status::RenderFailed, error);
-        }
-        return SendSurface(header);
-    }
-
-    bool HandleSwitchModelVariant(const MessageHeader& header) {
-        if (header.payloadSize != sizeof(SwitchModelVariantPayload)) {
-            if (!DiscardExact(header.payloadSize)) return false;
-            return SendError(header, Status::InvalidPayload, L"3D worker: invalid variant payload.");
-        }
-        SwitchModelVariantPayload payload{};
-        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
-        if (ValidateSwitchVariantPayload(payload, header.payloadSize) != ErrorCode::None) {
-            return SendError(header, Status::InvalidPayload, L"3D worker: invalid variant selection.");
-        }
-        const std::uint64_t generation = header.generation.Value();
-        if (currentPath_.empty() || generation != currentGeneration_) {
-            return SendError(header, Status::Cancelled, L"3D worker: variant switch is stale.");
-        }
-
-        std::wstring error;
-        qiewer::preview::PreparedPreview prepared;
-        if (payload.variant == 1u) {
-            if (!optimizedResult_ || !optimizedResult_->model) {
-                return SendError(header, Status::NoStagedModel, L"3D worker: no optimized model available.");
-            }
-            if (!session_.PrepareModelFromData(*optimizedResult_->model, generation, currentPath_, prepared, error) ||
-                !session_.ReplaceModelPreservingView(std::move(prepared), generation, currentPath_)) {
-                return SendError(header, Status::RenderFailed, error);
-            }
-            activeVariant_ = 1u;
-        } else {
-            if (!session_.PrepareAdvanced(
-                    currentPath_, generation, qiewer::preview::AdvancedPreviewMode::Model3D,
-                    prepared, error, {}, false, qiewer::preview::PreviewShape::Sphere, false) ||
-                !session_.ReplaceModelPreservingView(std::move(prepared), generation, currentPath_)) {
-                return SendError(header, Status::LoadFailed, error);
-            }
-            activeVariant_ = 0u;
-        }
-        if (!RenderAndPublish(error)) {
-            return SendError(header, Status::RenderFailed, error);
-        }
-        return SendSurface(header);
-    }
-
-    bool HandleExportOptimizedModel(const MessageHeader& header) {
-        if (header.payloadSize < sizeof(ExportOptimizedModelPayload)) {
-            if (!DiscardExact(header.payloadSize)) return false;
-            return SendError(header, Status::InvalidPayload, L"3D worker: truncated export payload.");
-        }
-        ExportOptimizedModelPayload payload{};
-        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
-        if (ValidateExportOptimizedPayload(payload, header.payloadSize) != ErrorCode::None) {
-            const std::uint32_t rem = header.payloadSize - static_cast<std::uint32_t>(sizeof(payload));
-            if (rem > 0u && !DiscardExact(rem)) return false;
-            return SendError(header, Status::InvalidPayload, L"3D worker: invalid export payload.");
-        }
-        std::wstring path;
-        if (!ReadPath(payload.pathChars, path)) return false;
-        const std::uint64_t generation = header.generation.Value();
-        if (currentPath_.empty() || generation != currentGeneration_) {
-            return SendError(header, Status::Cancelled, L"3D worker: export request is stale.");
-        }
-        if (!optimizedResult_ || !optimizedResult_->model) {
-            return SendError(header, Status::NoStagedModel, L"3D worker: no optimized model to export.");
-        }
-        std::wstring error;
-        const auto fmt = static_cast<qiewer::preview::optimize::ModelExportFormat>(payload.format);
-        if (!qiewer::preview::optimize::ExportModelToFile(
-                *optimizedResult_->model, &optimizedResult_->quadFaces, &optimizedResult_->triFaces,
-                path, fmt, error)) {
-            return SendError(header, Status::InternalError, error.empty() ? L"3D worker: model export failed." : error);
-        }
-        return SendResult(header, Status::Ok, {});
-    }
-
     bool ReadPath(std::uint32_t chars, std::wstring& path) {
         if (chars == 0u || chars > kMaxPathChars) return false;
         path.assign(chars, L'\0');
@@ -829,21 +649,8 @@ private:
         payload.quadCount = sourceFaces.quads;
         payload.ngonCount = sourceFaces.ngons;
         payload.sourceBytes = sourceBytes_;
-        payload.originalTriangleCount = originalTriangleCount_;
-        payload.maxTextureEdge = originalTextureSummary_.maxTextureEdge;
-        payload.materialCount = originalTextureSummary_.materialCount;
-        payload.hasAnyTexture = originalTextureSummary_.hasAnyTexture;
-        payload.textureChannelMask = originalTextureSummary_.channelMask;
-        payload.hasAlphaMaterial = originalTextureSummary_.hasAlphaMaterial;
-        payload.activeVariant = activeVariant_;
-        payload.hasOptimizedVariant = (optimizedResult_ && optimizedResult_->model) ? 1u : 0u;
         payload.hasOriginalMaterial = session_.HasOriginalModelMaterial() ? 1u : 0u;
         payload.materialPreset = static_cast<std::uint8_t>(session_.ModelMaterialPreview());
-        if (optimizedResult_) {
-            payload.uvChartCount = optimizedResult_->stats.uvChartCount;
-            payload.bakedTextureEdge = optimizedResult_->stats.bakedTextureWidth;
-            payload.skippedUvAndBake = optimizedResult_->stats.skippedUvAndBake ? 1u : 0u;
-        }
         MessageHeader response{};
         response.version = kModelProtocolVersion;
         response.type = WireType(MessageType::SurfaceReady);
@@ -910,10 +717,6 @@ private:
         currentPath_.clear();
         currentGeneration_ = 0u;
         sourceBytes_ = 0u;
-        originalTextureSummary_ = {};
-        originalTriangleCount_ = 0u;
-        optimizedResult_.reset();
-        activeVariant_ = 0u;
         lease_.handleValue = 0u;
         browse2dSurface_.Reset();
         browse2dLease_ = {};
@@ -1062,10 +865,6 @@ private:
     std::wstring currentPath_;
     std::uint64_t currentGeneration_ = 0u;
     std::uint64_t sourceBytes_ = 0u;
-    qiewer::preview::optimize::ModelTextureSummary originalTextureSummary_{};
-    std::uint64_t originalTriangleCount_ = 0u;
-    std::optional<qiewer::preview::optimize::OptimizedModelResult> optimizedResult_{};
-    std::uint8_t activeVariant_ = 0u;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedTexture_;
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sharedMutex_;
     UniqueWinHandle sharedHandle_{};

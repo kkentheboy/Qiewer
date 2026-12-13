@@ -204,6 +204,51 @@ session_h=text('preview/include/qiewer_preview/preview_session.h')
 check('SetModelMaterialPreview(ModelMaterialPreset preset)' in session_h and
       'activeMode_ == AdvancedPreviewMode::Model3D' in session_h,
       'PreviewSession must guard material controls to Model3D')
+# Model3D is preview-only. Extend the existing source validation to catch an
+# accidental restoration of the retired UI/worker/algorithm build chain.
+# Keep the IPC retired-ID behavior tests and the independent PBR path intact.
+retired_symbols = re.compile(
+    r'ModelOptimize|modelOptimize|model_optimize|previewOptimize|PreviewOptimize|'
+    r'OptimizeModel|SwitchModelVariant|ModelSwitchVariant|ExportOptimizedModel|'
+    r'RequestModelExport|ModelExportFormat|OptimizedModelResult|'
+    r'RunModelOptimizePipeline|PackOptimizeOptions|UnpackOptimizeOptions|'
+    r'PrepareModelFromData|ReplaceModelPreservingView|meshoptimizer|xatlas|'
+    r'instant_remesher|mesh_optimize_pipeline|unlit_texture_transfer|model_exporter|'
+    r'模型优化|重拓扑', re.IGNORECASE)
+retired_paths = [
+    'preview/include/qiewer_preview/optimize', 'preview/src/optimize',
+    'tests/model_optimize_tests.cpp', 'tests/model_feature_geometry_tests.inc',
+    'third_party/meshoptimizer', 'third_party/xatlas',
+    'licenses/meshoptimizer-LICENSE.txt', 'licenses/xatlas-LICENSE.txt',
+]
+for rel in retired_paths:
+    path = ROOT / rel
+    check(not path.is_file() and not (path.is_dir() and any(p.is_file() for p in path.rglob('*'))),
+          f'Retired Model3D optimization source remains: {rel}')
+production = [ROOT / 'CMakeLists.txt', ROOT / 'tools/prepare_deps.ps1',
+              ROOT / 'tools/model_worker.cpp']
+for folder in ['preview', 'integration', 'demo']:
+    production.extend(p for p in (ROOT / folder).rglob('*')
+                      if p.is_file() and p.suffix.lower() in {'.h', '.hpp', '.cpp', '.c', '.inc'})
+host_root = ROOT.parent.parent
+if (host_root / 'src/main.cpp').is_file():
+    for rel in ['src/ui/model_optimize_panel.h', 'src/ui/model_optimize_panel.cpp']:
+        check(not (host_root / rel).exists(), f'Retired Model3D UI source remains: {rel}')
+    production.append(host_root / 'CMakeLists.txt')
+    production.extend(p for p in (host_root / 'src').rglob('*')
+                      if p.is_file() and p.suffix.lower() in {'.h', '.hpp', '.cpp', '.c', '.inc'}
+                      and p.name != 'model_worker_protocol.h')
+    # The protocol intentionally documents the retired IDs. The worker test
+    # checks their rejection; this source scan must not flag that documentation.
+    protocol = (host_root / 'src/ipc/model_worker_protocol.h').read_text(encoding='utf-8')
+    protocol_code = re.sub(r'//[^\n]*|/\*.*?\*/', '', protocol, flags=re.S)
+    check(retired_symbols.search(protocol_code) is None,
+          'Retired Model3D optimization IPC declarations have returned')
+for path in production:
+    source = path.read_text(encoding='utf-8', errors='replace')
+    match = retired_symbols.search(source)
+    check(match is None, f'Retired Model3D optimization reference in {path}: '
+          f'{match.group(0) if match else ""}')
 # No legacy EXR-only public nomenclature after refactor.
 for p in list((ROOT/'preview/include').rglob('*.h'))+list((ROOT/'integration').rglob('*.h')):
     s=p.read_text(encoding='utf-8',errors='replace')

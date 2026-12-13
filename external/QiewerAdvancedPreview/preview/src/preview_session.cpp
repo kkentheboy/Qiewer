@@ -148,7 +148,6 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         out.kind = PreparedPreviewKind::AdvancedModel;
         out.formatLabel = model.formatLabel;
-        out.textureSummary = optimize::AnalyzeModelTextures(model);
         if (deferModelGpuUpload) {
             try {
                 out.deferredModel = std::make_shared<ModelData>(std::move(model));
@@ -211,32 +210,6 @@ bool PreviewSession::RealizeDeferredModel(PreparedPreview& prepared, std::wstrin
     if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
     prepared.model = std::move(gpuModel);
     prepared.deferredModel.reset();
-    return true;
-}
-
-bool PreviewSession::PrepareModelFromData(const ModelData& model, std::uint64_t generation,
-                                          const std::wstring& sourcePath, PreparedPreview& out,
-                                          std::wstring& error) const {
-    out = {};
-    out.kind = PreparedPreviewKind::AdvancedModel;
-    out.generation = generation;
-    out.sourcePath = sourcePath;
-    out.formatLabel = model.formatLabel;
-    out.targetMode = AdvancedPreviewMode::Model3D;
-    out.textureSummary = optimize::AnalyzeModelTextures(model);
-    return renderer_.PrepareModel(model, out.model, error);
-}
-
-bool PreviewSession::ReplaceModelPreservingView(PreparedPreview&& prepared, std::uint64_t currentGeneration,
-                                                const std::wstring& currentPath) {
-    if (prepared.kind != PreparedPreviewKind::AdvancedModel || prepared.model.empty() ||
-        prepared.generation != currentGeneration || !SamePath(prepared.sourcePath, currentPath)) {
-        return false;
-    }
-    renderer_.CommitModelPreservingViewAndEnvironment(std::move(prepared.model));
-    activeMode_ = AdvancedPreviewMode::Model3D;
-    presentation_ = SessionPresentation::Advanced;
-    committedPath_ = currentPath;
     return true;
 }
 

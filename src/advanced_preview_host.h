@@ -2,7 +2,6 @@
 
 #include <windows.h>
 
-#include <qiewer_preview/optimize/model_optimize_types.h>
 #include <qiewer_preview/preview_session.h>
 #include "file_identity.h"
 #include "ipc/model_worker_preview_bridge.h"
@@ -34,9 +33,6 @@ public:
         Advanced,
         Environment,
         Export,
-        ModelOptimize,
-        ModelSwitchVariant,
-        ModelExport,
     };
 
     struct ParentOverlayOcclusion {
@@ -61,8 +57,6 @@ public:
         UINT sourceHeight = 0u;
         std::uint64_t serial = 0;
         std::wstring error;
-        std::wstring exportOutputPath;
-        bool showingOptimized = false;
         // Captured by the background owner. The UI compares this with its
         // read-only snapshot so commit never needs synchronous file I/O.
         FileIdentityRecord identity{};
@@ -219,13 +213,6 @@ public:
     bool RequestPbrExportSingle(const std::wstring& outputPath, qiewer::preview::pbr::Map map,
                                 qiewer::preview::pbr::ExportFormat format, int jpegQuality = 90);
     bool PbrExportBusy() const noexcept { return exportBusy_.load(std::memory_order_acquire); }
-    bool RequestModelOptimize(const std::wstring& path, std::uint64_t generation,
-                              const qiewer::preview::optimize::ModelOptimizeOptions& options);
-    bool RequestSwitchModelVariant(const std::wstring& path, std::uint64_t generation, bool showOptimized);
-    void CancelModelOptimize() noexcept;
-    bool ModelOptimizeBusy() const noexcept { return modelOptimizeBusy_.load(std::memory_order_acquire); }
-    bool RequestModelExport(const std::wstring& outputPath,
-                            qiewer::preview::optimize::ModelExportFormat format);
     void Orbit(float dx, float dy);
     void Roll(float dx);
     void ResetRoll();
@@ -259,8 +246,6 @@ private:
         Browse2D,
         Advanced,
         Environment,
-        ModelOptimize,
-        ModelSwitchVariant,
     };
     struct WorkRequest {
         WorkKind kind = WorkKind::Probe;
@@ -276,8 +261,6 @@ private:
         FileIdentityRecord identity{};
         std::uint32_t viewportWidth = 0u;
         std::uint32_t viewportHeight = 0u;
-        qiewer::preview::optimize::ModelOptimizeOptions optimizeOptions{};
-        bool showOptimizedVariant = true;
         qiewer::preview::ModelMaterialPreset materialPreset = qiewer::preview::ModelMaterialPreset::Gray;
         std::uint64_t materialSerial = 0u;
     };
@@ -350,7 +333,6 @@ private:
     mutable std::mutex exportThreadMutex_;
     std::thread exportThread_;
     std::atomic<bool> exportBusy_{false};
-    std::atomic<bool> modelOptimizeBusy_{false};
 
     std::function<FileIdentityRecord(const std::wstring&)> identityResolver_;
     std::function<LogicalPathKey(const std::wstring&)> keyResolver_;
