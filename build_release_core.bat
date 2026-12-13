@@ -339,6 +339,8 @@ copy /y "build\QiewerRestoreWorker.exe" "%PACKAGE_STAGE%\QiewerRestoreWorker.exe
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "%PACKAGE_STAGE%"
 if errorlevel 1 goto :failed
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_installer_encoding.ps1
+if errorlevel 1 goto :failed
 rem Compile the installer from the private release stage.
 "%PYTHON_EXE%" tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
 if errorlevel 1 goto :failed
@@ -348,6 +350,9 @@ if errorlevel 1 (
   goto :failed
 )
 
+rem Separate production smoke: never reuse controlled GUI tests in the shipping binary.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_release_production_smoke.ps1 -BuildDir "%PACKAGE_STAGE%"
+if errorlevel 1 goto :failed
 set "SETUP_EXE="
 for %%I in ("dist\Qiewer_Setup_*.exe") do if not defined SETUP_EXE set "SETUP_EXE=%%~fI"
 if not defined SETUP_EXE (

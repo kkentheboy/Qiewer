@@ -64,6 +64,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
           if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
+      - name: Validate installer script BOM and Windows PowerShell AST
+        shell: powershell
+        run: .\tools\test_installer_encoding.ps1
+
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:

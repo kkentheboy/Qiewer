@@ -159,7 +159,7 @@ exit /b 0
 echo [INFO] Incremental build ^-^> dist\
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
+for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerShellDropHost QiewerStageRestoreSdkRuntime QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
@@ -383,6 +383,8 @@ if exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Existing installer is still in use. Close Qiewer_Setup_*.exe and retry.
   exit /b 1
 )
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_installer_encoding.ps1
+if errorlevel 1 exit /b 1
 echo [INFO] Packaging Qiewer !QIEWER_VERSION! with Inno Setup...
 python tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
 if errorlevel 1 exit /b 1
