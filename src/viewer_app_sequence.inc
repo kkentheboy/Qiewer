@@ -28,6 +28,7 @@
 // Controlled production entry for N10. The harness provides a real numbered
 // image set; every quality transition below goes through the existing
 // QueuePrefetchCandidate/PrefetchWorker/StoreCpuImage and D2D upload paths.
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     int RunControlledSequenceQualityTests() {
         if (!ControlledGuiValidationMode()) return -1;
         int failures = 0;
@@ -213,3 +214,4 @@
             L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
+#endif // QIEWER_ENABLE_TEST_HOOKS

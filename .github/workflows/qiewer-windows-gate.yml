@@ -138,6 +138,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Preflight
 
       - name: Configure Release
+        id: configure_release
         shell: powershell
         run: |
           # Use the existing Ninja binary when available; never install runner software.
@@ -158,6 +159,7 @@ jobs:
           Write-Host "QIEWER_BUILD_GENERATOR=$generator"
           Write-Host "QIEWER_BUILD_PARALLEL=$jobs"
           "QIEWER_BUILD_PARALLEL=$jobs" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "QIEWER_BUILD_GENERATOR=$generator" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
 
           # Reuse only a previously successful build for this exact PR and toolchain.
           # Conservatively invalidate on changes to tracked headers, included sources,
@@ -239,12 +241,15 @@ jobs:
         run: |
           # Stream diagnostics to Actions while retaining a file for PR failure excerpts.
           $parallel = [int]$env:QIEWER_BUILD_PARALLEL
-          cmd.exe /c "cmake --build build --parallel $parallel 2>&1" | Tee-Object -FilePath build\build-output.log
+          # Ninja keeps compiling independent targets after an error, so one
+          # run exposes all available compiler diagnostics rather than one at a time.
+          $keepGoing = if ($env:QIEWER_BUILD_GENERATOR -eq 'Ninja') { ' -- -k 0' } else { '' }
+          cmd.exe /c "cmake --build build --parallel $parallel$keepGoing 2>&1" | Tee-Object -FilePath build\build-output.log
           $buildExit = $LASTEXITCODE
           if ($buildExit -eq 0) {
             # Default ALL omits some CTest executables. Build the authoritative
             # validation aggregate before running the test suite.
-            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel 2>&1" |
+            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel$keepGoing 2>&1" |
               Tee-Object -FilePath build\build-output.log -Append
             $buildExit = $LASTEXITCODE
           }
@@ -380,15 +385,22 @@ jobs:
 
       - name: Build hook-free production binaries and compile installer (no GUI)
         id: production_package
-        if: steps.build.outcome == 'success'
+        if: steps.configure_release.outcome == 'success'
         continue-on-error: true
         shell: powershell
         run: |
-          cmake -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
+          # Independent build tree: production never inherits a hook-enabled
+          # object or changes the validation build cache. Still compile it
+          # when test-only sources failed, to expose independent errors.
+          $production = 'build/production'
+          $parallel = [int]$env:QIEWER_BUILD_PARALLEL
+          $generator = $env:QIEWER_BUILD_GENERATOR
+          cmake -S . -B $production -G "$generator" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DQIEWER_ENABLE_TEST_HOOKS=OFF -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
           if ($LASTEXITCODE -ne 0) { throw 'Production configure failed' }
-          cmake --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
+          $keepGoing = if ($generator -eq 'Ninja') { ' -- -k 0' } else { '' }
+          cmd.exe /c "cmake --build $production --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd --parallel $parallel$keepGoing 2>&1" | Tee-Object -FilePath build\production-build-output.log
           if ($LASTEXITCODE -ne 0) { throw 'Production build failed' }
-          .\tools\test_release_package.ps1 -BuildDir build
+          .\tools\test_release_package.ps1 -BuildDir $production
 
       - name: Fail on validation errors
         if: always()
