@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "temporary_group.h"
 #include "file_identity.h"
 #include "atomic_file_writer.h"
@@ -38,8 +39,8 @@ constexpr char kTemporaryGroupHeader[] = "QIEWER_TEMP_GROUP_V1\n";
 constexpr char kTemporaryGroupThumbnailHeader[] = "QIEWER_TEMP_THUMB_V1\n";
 
 bool IsControlledGuiTestEnvironment() noexcept {
-    return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u &&
-        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", nullptr, 0u) > 0u;
+    return ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u &&
+        ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", nullptr, 0u) > 0u;
 }
 
 class ScopedNamedMutex final {
@@ -173,9 +174,9 @@ bool WriteSmallFileAtomically(const std::wstring& path, const std::string& bytes
 }
 
 std::wstring StateDirectoryPath() {
-    if (GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u) {
+    if (::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u) {
         wchar_t testRoot[32768]{};
-        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", testRoot,
+        const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", testRoot,
             static_cast<DWORD>(std::size(testRoot)));
         if (length > 0u && length < std::size(testRoot))
             return (std::filesystem::path(testRoot) / L"temporary-group").wstring();
@@ -189,7 +190,7 @@ std::wstring StateDirectoryPath() {
     if (localAppData) CoTaskMemFree(localAppData);
     if (path.empty()) {
         wchar_t buffer[MAX_PATH]{};
-        const DWORD count = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
+        const DWORD count = ::qiewer::test_hooks::ReadEnvironmentVariable(L"LOCALAPPDATA", buffer, MAX_PATH);
         if (count > 0u && count < MAX_PATH) {
             path = (std::filesystem::path(buffer) / L"Qiewer").wstring();
         }

@@ -1,3 +1,4 @@
+#include "../test_hooks.h"
 // DEV Shell transport: a local COM server, never an Explorer-loaded DLL.
 #include "qiewer_shell_selection.h"
 #include <shellapi.h>
@@ -336,7 +337,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // This branch never writes registration and cannot activate the real DEV class.
     wchar_t controlled[4]{};
     if (!hasInvalidArg && !hasEmbedding && hasIsolatedTest &&
-        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", controlled, 4) == 1 &&
+        ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST", controlled, 4) == 1 &&
         controlled[0] == L'1' && SUCCEEDED(CLSIDFromString(isolatedClsid.c_str(), &clsid)) &&
         clsid != kDevShellDropHostClsid && clsid != kDevExportImageDropHostClsid) {
         ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, isolatedEvent.c_str());

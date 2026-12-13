@@ -1,3 +1,4 @@
+#include "../test_hooks.h"
 #include "pdf_worker_client_win.h"
 #include "isolated_process_launch.h"
 #include "overlapped_pipe_win.h"
@@ -64,7 +65,7 @@ bool DecodeExportIdentity(
 
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
 }
@@ -72,7 +73,7 @@ bool ControlledPdfTestHooksEnabled() noexcept {
 DWORD ResponseTimeoutMilliseconds() noexcept {
     if (!ControlledPdfTestHooksEnabled()) return static_cast<DWORD>(kResponseTimeoutMilliseconds);
     wchar_t value[16]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return static_cast<DWORD>(kResponseTimeoutMilliseconds);
     wchar_t* end = nullptr;
@@ -105,7 +106,7 @@ void PreservePdfExportTemporaryDiagnostic(
 std::wstring WorkerPath() {
     if (ControlledPdfTestHooksEnabled()) {
         wchar_t missingHook[8]{};
-        const DWORD hookLength = GetEnvironmentVariableW(
+        const DWORD hookLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
             L"QIEWER_PDF_TEST_FORCE_WORKER_MISSING", missingHook,
             static_cast<DWORD>(std::size(missingHook)));
         if (hookLength == 1u && missingHook[0] == L'1') return {};
@@ -171,7 +172,7 @@ PdfWorkerClient::~PdfWorkerClient() {
 
 bool PdfWorkerClient::DisabledByEnvironment() const noexcept {
     wchar_t value[8]{};
-    const DWORD count = GetEnvironmentVariableW(L"QIEWER_PDF_WORKER", value, static_cast<DWORD>(std::size(value)));
+    const DWORD count = ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_PDF_WORKER", value, static_cast<DWORD>(std::size(value)));
     return count > 0u && count < std::size(value) && value[0] == L'0' && value[1] == L'\0';
 }
 
