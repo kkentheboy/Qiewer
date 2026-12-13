@@ -850,4 +850,14 @@ Assert-FakeValue $capabilityPath 'ThirdPartyNamedValue' ([Microsoft.Win32.Regist
 Assert-FakeValue $capabilityPath '.third-party-format' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer.Image'
 Assert-Condition $global:FakeRegistry.ContainsKey($capabilityPath + '\ThirdPartySubkey') 'capability cleanup removed shared subkey'
 
+# A later third-party ProgID thumbnail handler must never be removed.
+Reset-FakeRegistry
+$handlerGroup = $plan.Groups | Where-Object { $_.Guard.Root -eq 'HKLM' -and $_.Guard.Subkey -like '*Qiewer.PSD\ShellEx\*' } | Select-Object -First 1
+Assert-Condition ($null -ne $handlerGroup) 'missing dynamic ProgID cleanup group'
+$handlerPath = Get-FormalRegistryPath $handlerGroup.Guard
+Set-FakeValue $handlerPath '' '{00000000-1111-2222-3333-444444444444}'
+Set-FakeValue $handlerPath 'ThirdPartyValue' 'keep'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($handlerGroup) }) $installDir $shellName $rasterName
+Assert-FakeValue $handlerPath '' ([Microsoft.Win32.RegistryValueKind]::String) '{00000000-1111-2222-3333-444444444444}'
+Assert-FakeValue $handlerPath 'ThirdPartyValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep'
 Write-Output 'SHELL RESTORE BEHAVIOR PASS (fake registry; production helpers executed)'

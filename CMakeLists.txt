@@ -2192,6 +2192,18 @@ foreach(qiewer_validation_target IN LISTS QIEWER_RELEASE_VALIDATION_TARGET_CANDI
         list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS ${qiewer_validation_target})
     endif()
 endforeach()
+if(WIN32 AND BUILD_TESTING AND QIEWER_ENABLE_TEST_HOOKS)
+    add_executable(QiewerDiagnosticsRetentionTests tools/tests/test_diagnostics_retention.cpp src/diagnostics.cpp)
+    target_compile_features(QiewerDiagnosticsRetentionTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerDiagnosticsRetentionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerDiagnosticsRetentionTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(QiewerDiagnosticsRetentionTests PRIVATE shell32 ole32)
+    if(MSVC)
+        target_compile_options(QiewerDiagnosticsRetentionTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerDiagnosticsRetentionTests COMMAND QiewerDiagnosticsRetentionTests)
+    list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS QiewerDiagnosticsRetentionTests)
+endif()
 add_custom_target(QiewerReleaseValidationTargets
     DEPENDS ${QIEWER_RELEASE_VALIDATION_TARGETS})
 

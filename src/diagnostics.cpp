@@ -243,6 +243,12 @@ void TerminateHandler() noexcept {
 
 }  // namespace
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+void PruneDiagnosticDumpsForTest() {
+    PruneCrashDumps(ResolveLogFolder());
+}
+#endif
+
 std::wstring DiagnosticLogPath() {
     const std::wstring folder = ResolveLogFolder();
     return folder.empty() ? std::wstring{} :

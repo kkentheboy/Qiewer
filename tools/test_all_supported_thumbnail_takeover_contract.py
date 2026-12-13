@@ -118,6 +118,18 @@ assert '[int]$CacheRevision = 0' in PS1
 plan_output = ROOT / 'out/pr67-continuation/formal-registry-test-plan.json'
 subprocess.run([sys.executable, str(ROOT / 'tools/generate_installer_registry_cleanup.py'),
                 '--output', str(plan_output)], check=True, cwd=ROOT)
+import json
+plan = json.loads(plan_output.read_text(encoding='utf-8'))
+owned = {(row.get('Root', 'HKLM'), row['Subkey'], row['ValueName'], row['ValueData'])
+         for group in plan['Groups'] for row in group['Values']}
+for prog_id in ('PSD', 'AI', 'PDF', 'HDR', 'EXR', 'PIC'):
+    path = r'Software\Classes\Qiewer.' + prog_id + r'\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}'
+    for hive in ('HKLM', 'HKCU'):
+        assert any(root == hive and subkey == path and name == '' for root, subkey, name, data in owned), (hive, path)
+for hive in ('HKLM', 'HKCU'):
+    assert (hive, r'Software\Classes\Applications\Qiewer.exe\SupportedTypes', '.jpg', '') in owned
+    assert (hive, r'Software\Classes\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
+assert ('HKCU', r'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
 registry_table = ISS.split('[Registry]', 1)[1].split('[Code]', 1)[0]
 assert 'uninsdeletekey' not in registry_table
 assert 'uninsdeletevalue' not in registry_table
