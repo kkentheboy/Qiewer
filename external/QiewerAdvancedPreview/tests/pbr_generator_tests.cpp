@@ -386,6 +386,204 @@ static void TestGltfExplicitNormalsRemainIndexed() {
     std::filesystem::remove(fixture.assetPath);
 }
 
+static void TestStlCoordinateConventionMatchesReference() {
+    using namespace qiewer::preview;
+    // Asymmetric tetrahedron in standard right-handed coordinates (+X right, +Y up, +Z front).
+    // Distinct X/Y/Z extents and an off-axis apex make any Z-mirror or winding flip detectable.
+    const std::array<DirectX::XMFLOAT3, 4> rhVerts{{
+        {0.0f, 0.0f, 0.0f},
+        {2.0f, 0.0f, 0.0f},
+        {0.0f, 3.0f, 0.0f},
+        {0.4f, 0.5f, 4.0f}
+    }};
+    // Outward-facing RH CCW triangles for the tetrahedron.
+    const std::array<std::array<std::size_t, 3>, 4> rhFaces{{
+        {0u, 2u, 1u}, // base on z=0, RH normal (0, 0, -1)
+        {0u, 1u, 3u}, // front-bottom face
+        {1u, 2u, 3u}, // slanted outer face
+        {2u, 0u, 3u}  // left-back face
+    }};
+
+    auto rhNormal = [&](std::size_t fi) -> DirectX::XMFLOAT3 {
+        const auto& a = rhVerts[rhFaces[fi][0]];
+        const auto& b = rhVerts[rhFaces[fi][1]];
+        const auto& c = rhVerts[rhFaces[fi][2]];
+        return GltfFaceNormal(a, b, c);
+    };
+
+    const std::filesystem::path glbPath = "stl_coord_ref_fixture.glb";
+    const std::filesystem::path asciiExplicitPath = "stl_coord_ascii_explicit.stl";
+    const std::filesystem::path asciiMissingPath = "stl_coord_ascii_missing.stl";
+    const std::filesystem::path binExplicitPath = "stl_coord_bin_explicit.stl";
+    const std::filesystem::path binMissingPath = "stl_coord_bin_missing.stl";
+
+    {
+        // Write the exact same RH asymmetric tetrahedron as a reference GLB (glTF 2.0).
+        std::array<float, 36> posData{};
+        std::array<float, 36> normData{};
+        for (std::size_t fi = 0; fi < rhFaces.size(); ++fi) {
+            const auto n = rhNormal(fi);
+            for (std::size_t k = 0; k < 3u; ++k) {
+                const auto& v = rhVerts[rhFaces[fi][k]];
+                const std::size_t base = (fi * 3u + k) * 3u;
+                posData[base + 0u] = v.x; posData[base + 1u] = v.y; posData[base + 2u] = v.z;
+                normData[base + 0u] = n.x; normData[base + 1u] = n.y; normData[base + 2u] = n.z;
+            }
+        }
+        std::vector<std::uint8_t> bin;
+        const std::uint32_t posOff = AppendGltfFixtureArray(bin, posData);
+        const std::uint32_t normOff = AppendGltfFixtureArray(bin, normData);
+        std::string json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":" +
+            std::to_string(bin.size()) + "}],\"bufferViews\":[" +
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(posOff) + ",\"byteLength\":" + std::to_string(sizeof(posData)) + ",\"target\":34962}," +
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(normOff) + ",\"byteLength\":" + std::to_string(sizeof(normData)) + ",\"target\":34962}]," +
+            "\"accessors\":[" +
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":12,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[2,3,4]}," +
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":12,\"type\":\"VEC3\"}]," +
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}]," +
+            "\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+        while ((json.size() & 3u) != 0u) json.push_back(' ');
+        while ((bin.size() & 3u) != 0u) bin.push_back(0u);
+        std::vector<std::uint8_t> glb;
+        const std::uint32_t totalLen = static_cast<std::uint32_t>(12u + 8u + json.size() + 8u + bin.size());
+        AppendGlbFixtureU32(glb, 0x46546c67u);
+        AppendGlbFixtureU32(glb, 2u);
+        AppendGlbFixtureU32(glb, totalLen);
+        AppendGlbFixtureU32(glb, static_cast<std::uint32_t>(json.size()));
+        AppendGlbFixtureU32(glb, 0x4e4f534au);
+        glb.insert(glb.end(), json.begin(), json.end());
+        AppendGlbFixtureU32(glb, static_cast<std::uint32_t>(bin.size()));
+        AppendGlbFixtureU32(glb, 0x004e4942u);
+        glb.insert(glb.end(), bin.begin(), bin.end());
+        std::ofstream out(glbPath, std::ios::binary | std::ios::trunc);
+        assert(out.is_open());
+        out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+        assert(out.good());
+    }
+
+    auto writeAsciiStl = [&](const std::filesystem::path& path, bool includeNormals) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        assert(out.is_open());
+        out << "solid asymmetric_tetra\n";
+        for (std::size_t fi = 0; fi < rhFaces.size(); ++fi) {
+            const DirectX::XMFLOAT3 n = includeNormals ? rhNormal(fi) : DirectX::XMFLOAT3{0.0f, 0.0f, 0.0f};
+            out << " facet normal " << n.x << ' ' << n.y << ' ' << n.z << "\n  outer loop\n";
+            for (std::size_t vi : rhFaces[fi]) {
+                const auto& v = rhVerts[vi];
+                out << "   vertex " << v.x << ' ' << v.y << ' ' << v.z << '\n';
+            }
+            out << "  endloop\n endfacet\n";
+        }
+        out << "endsolid asymmetric_tetra\n";
+    };
+
+    auto writeBinaryStl = [&](const std::filesystem::path& path, bool includeNormals) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        assert(out.is_open());
+        char header[80]{};
+        out.write(header, sizeof(header));
+        const std::uint32_t triCount = static_cast<std::uint32_t>(rhFaces.size());
+        out.write(reinterpret_cast<const char*>(&triCount), sizeof(triCount));
+        for (std::size_t fi = 0; fi < rhFaces.size(); ++fi) {
+            const DirectX::XMFLOAT3 n = includeNormals ? rhNormal(fi) : DirectX::XMFLOAT3{0.0f, 0.0f, 0.0f};
+            const float rec[12] = {
+                n.x, n.y, n.z,
+                rhVerts[rhFaces[fi][0]].x, rhVerts[rhFaces[fi][0]].y, rhVerts[rhFaces[fi][0]].z,
+                rhVerts[rhFaces[fi][1]].x, rhVerts[rhFaces[fi][1]].y, rhVerts[rhFaces[fi][1]].z,
+                rhVerts[rhFaces[fi][2]].x, rhVerts[rhFaces[fi][2]].y, rhVerts[rhFaces[fi][2]].z
+            };
+            const std::uint16_t attr = 0u;
+            out.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+            out.write(reinterpret_cast<const char*>(&attr), sizeof(attr));
+        }
+    };
+
+    writeAsciiStl(asciiExplicitPath, true);
+    writeAsciiStl(asciiMissingPath, false);
+    writeBinaryStl(binExplicitPath, true);
+    writeBinaryStl(binMissingPath, false);
+
+    ModelData refGlb;
+    std::wstring error;
+    assert(LoadModelAsset(glbPath.wstring(), refGlb, error));
+    assert(refGlb.indices.size() == 12u);
+    assert(Near(refGlb.boundsMin.x, 0.0f) && Near(refGlb.boundsMax.x, 2.0f));
+    assert(Near(refGlb.boundsMin.y, 0.0f) && Near(refGlb.boundsMax.y, 3.0f));
+    assert(Near(refGlb.boundsMin.z, -4.0f) && Near(refGlb.boundsMax.z, 0.0f));
+
+    auto signedVolume = [](const ModelData& m) -> double {
+        double v6 = 0.0;
+        for (std::size_t i = 0; i + 2u < m.indices.size(); i += 3u) {
+            const auto& a = m.vertices[m.indices[i]].position;
+            const auto& b = m.vertices[m.indices[i + 1u]].position;
+            const auto& c = m.vertices[m.indices[i + 2u]].position;
+            const double cx = static_cast<double>(b.y) * c.z - static_cast<double>(b.z) * c.y;
+            const double cy = static_cast<double>(b.z) * c.x - static_cast<double>(b.x) * c.z;
+            const double cz = static_cast<double>(b.x) * c.y - static_cast<double>(b.y) * c.x;
+            v6 += static_cast<double>(a.x) * cx + static_cast<double>(a.y) * cy + static_cast<double>(a.z) * cz;
+        }
+        return v6 / 6.0;
+    };
+    const double refSignedVol = signedVolume(refGlb);
+    assert(std::fabs(refSignedVol) > 1.0);
+
+    const DirectX::XMFLOAT3 expectedLhApex{0.4f, 0.5f, -4.0f};
+    const DirectX::XMFLOAT3 mirroredRhApex{0.4f, 0.5f, 4.0f};
+
+    for (const auto& stlPath : {asciiExplicitPath, asciiMissingPath, binExplicitPath, binMissingPath}) {
+        ModelData stl;
+        error.clear();
+        assert(LoadModelAsset(stlPath.wstring(), stl, error));
+        assert(stl.indices.size() == 12u);
+        assert(Near3(stl.boundsMin, refGlb.boundsMin));
+        assert(Near3(stl.boundsMax, refGlb.boundsMax));
+
+        bool foundExpectedApex = false;
+        bool foundMirroredApex = false;
+        for (const auto& v : stl.vertices) {
+            if (Near3(v.position, expectedLhApex)) foundExpectedApex = true;
+            if (Near3(v.position, mirroredRhApex)) foundMirroredApex = true;
+        }
+        assert(foundExpectedApex && !foundMirroredApex);
+
+        // Winding orientation (signed volume) must match the LH reference GLB.
+        const double stlSignedVol = signedVolume(stl);
+        assert(std::fabs(stlSignedVol - refSignedVol) < 0.001);
+
+        // Every triangle's normal must agree with its LH geometric cross-product
+        // and match the corresponding face normal in the reference GLB.
+        for (std::size_t ti = 0; ti < 4u; ++ti) {
+            const std::size_t i0 = stl.indices[ti * 3u];
+            const std::size_t i1 = stl.indices[ti * 3u + 1u];
+            const std::size_t i2 = stl.indices[ti * 3u + 2u];
+            const auto geomN = GltfFaceNormal(
+                stl.vertices[i0].position, stl.vertices[i1].position, stl.vertices[i2].position);
+            const auto& authoredN = stl.vertices[i0].normal;
+            assert(Near3(authoredN, geomN));
+
+            const auto expectedRhN = rhNormal(ti);
+            const DirectX::XMFLOAT3 expectedLhN{expectedRhN.x, expectedRhN.y, -expectedRhN.z};
+            assert(Near3(authoredN, expectedLhN));
+
+            bool matchedRefFace = false;
+            for (std::size_t rti = 0; rti < 4u; ++rti) {
+                const auto& refN = refGlb.vertices[refGlb.indices[rti * 3u]].normal;
+                if (Near3(authoredN, refN)) {
+                    matchedRefFace = true;
+                    break;
+                }
+            }
+            assert(matchedRefFace);
+        }
+    }
+
+    std::filesystem::remove(glbPath);
+    std::filesystem::remove(asciiExplicitPath);
+    std::filesystem::remove(asciiMissingPath);
+    std::filesystem::remove(binExplicitPath);
+    std::filesystem::remove(binMissingPath);
+}
+
 static std::vector<std::uint8_t> MakeGradient(std::uint32_t w, std::uint32_t h) {
     std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4u, 255u);
     for (std::uint32_t y = 0; y < h; ++y) {
@@ -458,6 +656,7 @@ int main() {
     }
     TestGltfMissingNormalsUseFlatCornerNormals();
     TestGltfExplicitNormalsRemainIndexed();
+    TestStlCoordinateConventionMatchesReference();
     TestRadianceBoundedStream();
     TestExrBoundedScanlines();
     constexpr std::uint32_t w = 64u, h = 32u;

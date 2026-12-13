@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include "advanced_preview_host.h"
 #include "diagnostics.h"
@@ -6,6 +8,8 @@
 #include <qiewer_preview/pbr/pbr_export.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -475,6 +479,433 @@ bool SuccessfulZipAndSingleMatchBytes(const std::filesystem::path& runDirectory,
             "successful single-map bytes differ from encoder output");
 }
 
+struct DecodedWicImage {
+    GUID container{};
+    WICPixelFormatGUID nativeFormat{};
+    std::uint32_t width = 0u;
+    std::uint32_t height = 0u;
+    std::vector<std::uint8_t> rgba;
+    std::vector<std::uint8_t> gray;
+};
+
+bool DecodeWicBytes(const std::vector<std::uint8_t>& bytes, DecodedWicImage& out) {
+    using Microsoft::WRL::ComPtr;
+    out = {};
+    if (bytes.empty()) return false;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool ownCom = SUCCEEDED(comHr);
+    struct ComGuard {
+        bool own = false;
+        ~ComGuard() { if (own) CoUninitialize(); }
+    } guard{ownCom};
+    if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) return false;
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) return false;
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream))) return false;
+    if (FAILED(stream->InitializeFromMemory(
+            const_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())))) return false;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(
+            stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) return false;
+    if (FAILED(decoder->GetContainerFormat(&out.container))) return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0u, &frame))) return false;
+    UINT w = 0u, h = 0u;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0u || h == 0u) return false;
+    if (FAILED(frame->GetPixelFormat(&out.nativeFormat))) return false;
+    out.width = w;
+    out.height = h;
+
+    ComPtr<IWICFormatConverter> rgbaConv;
+    if (FAILED(factory->CreateFormatConverter(&rgbaConv))) return false;
+    if (FAILED(rgbaConv->Initialize(
+            frame.Get(), GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    out.rgba.resize(static_cast<std::size_t>(w) * h * 4u);
+    if (FAILED(rgbaConv->CopyPixels(
+            nullptr, w * 4u, static_cast<UINT>(out.rgba.size()), out.rgba.data()))) return false;
+
+    if (IsEqualGUID(out.nativeFormat, GUID_WICPixelFormat8bppGray)) {
+        out.gray.resize(static_cast<std::size_t>(w) * h);
+        if (FAILED(frame->CopyPixels(
+                nullptr, w, static_cast<UINT>(out.gray.size()), out.gray.data()))) return false;
+    }
+    return true;
+}
+
+struct ZipEntryView {
+    std::string path;
+    std::vector<std::uint8_t> data;
+};
+
+bool ParseStoredZip(const std::vector<std::uint8_t>& zip, std::vector<ZipEntryView>& entries) {
+    entries.clear();
+    auto u16 = [&](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(zip[off] | (static_cast<std::uint16_t>(zip[off + 1u]) << 8u));
+    };
+    auto u32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(u16(off)) |
+               (static_cast<std::uint32_t>(u16(off + 2u)) << 16u);
+    };
+    std::size_t pos = 0u;
+    while (pos + 4u <= zip.size()) {
+        const std::uint32_t sig = u32(pos);
+        if (sig == 0x02014b50u || sig == 0x06054b50u) break;
+        if (sig != 0x04034b50u || pos + 30u > zip.size()) return false;
+        const std::uint16_t method = u16(pos + 8u);
+        const std::uint32_t compSize = u32(pos + 18u);
+        const std::uint32_t uncompSize = u32(pos + 22u);
+        const std::uint16_t nameLen = u16(pos + 26u);
+        const std::uint16_t extraLen = u16(pos + 28u);
+        if (method != 0u || compSize != uncompSize) return false;
+        const std::size_t nameOff = pos + 30u;
+        const std::size_t dataOff = nameOff + nameLen + extraLen;
+        if (dataOff + compSize > zip.size()) return false;
+        ZipEntryView entry;
+        entry.path.assign(reinterpret_cast<const char*>(zip.data() + nameOff), nameLen);
+        entry.data.assign(zip.begin() + static_cast<std::ptrdiff_t>(dataOff),
+                          zip.begin() + static_cast<std::ptrdiff_t>(dataOff + compSize));
+        entries.push_back(std::move(entry));
+        pos = dataOff + compSize;
+    }
+    return !entries.empty();
+}
+
+qiewer::preview::pbr::Result MakeRichWicPbrResult(bool uniformMetallic) {
+    constexpr std::uint32_t w = 32u;
+    constexpr std::uint32_t h = 24u;
+    qiewer::preview::pbr::Result r;
+    r.diffuse.width = w; r.diffuse.height = h;
+    r.diffuse.pixels.resize(static_cast<std::size_t>(w) * h * 4u);
+    r.normal.width = w; r.normal.height = h;
+    r.normal.pixels.resize(static_cast<std::size_t>(w) * h * 4u);
+    r.height.width = w; r.height.height = h;
+    r.height.pixels.resize(static_cast<std::size_t>(w) * h);
+    r.roughness.width = w; r.roughness.height = h;
+    r.roughness.pixels.resize(static_cast<std::size_t>(w) * h);
+    r.ao.width = w; r.ao.height = h;
+    r.ao.pixels.resize(static_cast<std::size_t>(w) * h);
+    r.metallic.width = w; r.metallic.height = h;
+    r.metallic.uniform = uniformMetallic;
+    r.metallic.uniformValue = 0u;
+    if (!uniformMetallic) r.metallic.pixels.resize(static_cast<std::size_t>(w) * h);
+
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::size_t gi = static_cast<std::size_t>(y) * w + x;
+            const std::size_t pi = gi * 4u;
+            // High-frequency color + distinct alpha values (64, 128, 255) and vivid red quadrant
+            const bool redBlock = (x < w / 2u && y < h / 2u);
+            const std::uint8_t checker = ((x ^ y) & 1u) ? 30u : 0u;
+            r.diffuse.pixels[pi + 0u] = redBlock ? static_cast<std::uint8_t>(220u + checker) : static_cast<std::uint8_t>(30u + (x * 6u) % 200u);
+            r.diffuse.pixels[pi + 1u] = redBlock ? static_cast<std::uint8_t>(20u + checker) : static_cast<std::uint8_t>(40u + (y * 8u) % 180u);
+            r.diffuse.pixels[pi + 2u] = redBlock ? static_cast<std::uint8_t>(25u) : static_cast<std::uint8_t>(200u - (x * 4u) % 150u);
+            r.diffuse.pixels[pi + 3u] = (x < w / 3u) ? 64u : ((x < (2u * w) / 3u) ? 128u : 255u);
+
+            r.normal.pixels[pi + 0u] = static_cast<std::uint8_t>(110u + (x % 32u));
+            r.normal.pixels[pi + 1u] = static_cast<std::uint8_t>(120u + (y % 24u));
+            r.normal.pixels[pi + 2u] = 250u;
+            r.normal.pixels[pi + 3u] = 255u;
+
+            r.height.pixels[gi] = static_cast<std::uint8_t>((x * 7u + y * 5u) & 0xffu);
+            r.roughness.pixels[gi] = static_cast<std::uint8_t>(40u + ((x * 5u + y * 3u) % 180u));
+            r.ao.pixels[gi] = static_cast<std::uint8_t>(180u + ((x + y) % 75u));
+            if (!uniformMetallic) {
+                r.metallic.pixels[gi] = (x < w / 2u) ? 240u : 15u;
+            }
+        }
+    }
+    return r;
+}
+
+bool WindowsWicPngAndJpegOutputMatchesDecodedPixels(const std::filesystem::path& runDirectory,
+                                                    const std::filesystem::path& source) {
+    using namespace qiewer::preview::pbr;
+    const Result fullResult = MakeRichWicPbrResult(false);
+    const Result noMetalResult = MakeRichWicPbrResult(true);
+    std::wstring error;
+
+    // 1. PNG RGBA (Diffuse with alpha) + PNG Grayscale (Height) via commit pipeline.
+    {
+        const auto pngDiffusePath = runDirectory / L"wic_diffuse.png";
+        PbrExportAuthorization auth;
+        if (!CaptureAuthorization(source, pngDiffusePath, auth)) return false;
+        const bool ok = EncodeAndCommitPbrStage(
+            auth,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Diffuse, fullResult, ExportFormat::Png, 90, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        std::vector<std::uint8_t> diskBytes;
+        DecodedWicImage decoded;
+        if (!Expect(ok, "PNG RGBA commit failed") ||
+            !Expect(ReadFileBytes(pngDiffusePath, diskBytes), "read PNG RGBA failed") ||
+            !Expect(DecodeWicBytes(diskBytes, decoded), "WIC decode PNG RGBA failed") ||
+            !Expect(IsEqualGUID(decoded.container, GUID_ContainerFormatPng), "PNG RGBA container mismatch") ||
+            !Expect(decoded.width == fullResult.diffuse.width && decoded.height == fullResult.diffuse.height,
+                    "PNG RGBA dimensions mismatch") ||
+            !Expect(IsEqualGUID(decoded.nativeFormat, GUID_WICPixelFormat32bppBGRA),
+                    "PNG RGBA native pixel format should preserve 32bppBGRA alpha") ||
+            !Expect(decoded.rgba == fullResult.diffuse.pixels,
+                    "PNG RGBA decoded pixels/alpha do not match lossless source")) {
+            return false;
+        }
+    }
+    {
+        const auto pngHeightPath = runDirectory / L"wic_height.png";
+        PbrExportAuthorization auth;
+        if (!CaptureAuthorization(source, pngHeightPath, auth)) return false;
+        const bool ok = EncodeAndCommitPbrStage(
+            auth,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Height, fullResult, ExportFormat::Png, 90, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        std::vector<std::uint8_t> diskBytes;
+        DecodedWicImage decoded;
+        if (!Expect(ok, "PNG Grayscale commit failed") ||
+            !Expect(ReadFileBytes(pngHeightPath, diskBytes), "read PNG Grayscale failed") ||
+            !Expect(DecodeWicBytes(diskBytes, decoded), "WIC decode PNG Grayscale failed") ||
+            !Expect(IsEqualGUID(decoded.container, GUID_ContainerFormatPng), "PNG Gray container mismatch") ||
+            !Expect(decoded.width == fullResult.height.width && decoded.height == fullResult.height.height,
+                    "PNG Gray dimensions mismatch") ||
+            !Expect(IsEqualGUID(decoded.nativeFormat, GUID_WICPixelFormat8bppGray),
+                    "PNG Gray native format should be 8bppGray") ||
+            !Expect(decoded.gray == fullResult.height.pixels,
+                    "PNG Gray decoded pixels do not match lossless source")) {
+            return false;
+        }
+    }
+
+    // 2. JPEG Color (quality 95 vs 20, RGB channel order) + JPEG Grayscale (Height).
+    {
+        const auto jpgHighPath = runDirectory / L"wic_diffuse_q95.jpg";
+        const auto jpgLowPath = runDirectory / L"wic_diffuse_q20.jpg";
+        PbrExportAuthorization authHigh, authLow;
+        if (!CaptureAuthorization(source, jpgHighPath, authHigh) ||
+            !CaptureAuthorization(source, jpgLowPath, authLow)) return false;
+        const bool okHigh = EncodeAndCommitPbrStage(
+            authHigh,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Diffuse, fullResult, ExportFormat::Jpeg, 95, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        const bool okLow = EncodeAndCommitPbrStage(
+            authLow,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Diffuse, fullResult, ExportFormat::Jpeg, 20, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        std::vector<std::uint8_t> highBytes, lowBytes;
+        DecodedWicImage highDec, lowDec;
+        if (!Expect(okHigh && okLow, "JPEG color commit failed") ||
+            !Expect(ReadFileBytes(jpgHighPath, highBytes) && ReadFileBytes(jpgLowPath, lowBytes),
+                    "read JPEG color failed") ||
+            !Expect(DecodeWicBytes(highBytes, highDec) && DecodeWicBytes(lowBytes, lowDec),
+                    "WIC decode JPEG color failed") ||
+            !Expect(IsEqualGUID(highDec.container, GUID_ContainerFormatJpeg) &&
+                    IsEqualGUID(lowDec.container, GUID_ContainerFormatJpeg),
+                    "JPEG container mismatch") ||
+            !Expect(highDec.width == fullResult.diffuse.width && highDec.height == fullResult.diffuse.height,
+                    "JPEG color dimensions mismatch") ||
+            !Expect(highBytes.size() > lowBytes.size(),
+                    "JPEG quality 95 output should be larger than quality 20")) {
+            return false;
+        }
+        auto rgbMae = [&](const DecodedWicImage& dec) -> double {
+            double total = 0.0;
+            const std::size_t pixels = static_cast<std::size_t>(dec.width) * dec.height;
+            for (std::size_t i = 0; i < pixels; ++i) {
+                total += std::abs(static_cast<int>(dec.rgba[i * 4u + 0u]) - static_cast<int>(fullResult.diffuse.pixels[i * 4u + 0u]));
+                total += std::abs(static_cast<int>(dec.rgba[i * 4u + 1u]) - static_cast<int>(fullResult.diffuse.pixels[i * 4u + 1u]));
+                total += std::abs(static_cast<int>(dec.rgba[i * 4u + 2u]) - static_cast<int>(fullResult.diffuse.pixels[i * 4u + 2u]));
+            }
+            return total / static_cast<double>(pixels * 3u);
+        };
+        const double maeHigh = rgbMae(highDec);
+        const double maeLow = rgbMae(lowDec);
+        // Verify R vs B channel order on the vivid red quadrant pixel (4, 4).
+        const std::size_t probe = (4u * highDec.width + 4u) * 4u;
+        if (!Expect(maeHigh < maeLow && maeHigh < 12.0,
+                    "JPEG quality 95 should have lower reconstruction error than quality 20") ||
+            !Expect(highDec.rgba[probe + 0u] > 190u && highDec.rgba[probe + 2u] < 70u,
+                    "JPEG color channel order R/B appears swapped")) {
+            return false;
+        }
+    }
+    {
+        const auto jpgGrayPath = runDirectory / L"wic_height.jpg";
+        PbrExportAuthorization auth;
+        if (!CaptureAuthorization(source, jpgGrayPath, auth)) return false;
+        const bool ok = EncodeAndCommitPbrStage(
+            auth,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Height, fullResult, ExportFormat::Jpeg, 92, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        std::vector<std::uint8_t> diskBytes;
+        DecodedWicImage decoded;
+        if (!Expect(ok, "JPEG Grayscale commit failed") ||
+            !Expect(ReadFileBytes(jpgGrayPath, diskBytes), "read JPEG Grayscale failed") ||
+            !Expect(DecodeWicBytes(diskBytes, decoded), "WIC decode JPEG Grayscale failed") ||
+            !Expect(IsEqualGUID(decoded.container, GUID_ContainerFormatJpeg), "JPEG Gray container mismatch") ||
+            !Expect(decoded.width == fullResult.height.width && decoded.height == fullResult.height.height,
+                    "JPEG Gray dimensions mismatch") ||
+            !Expect(IsEqualGUID(decoded.nativeFormat, GUID_WICPixelFormat8bppGray),
+                    "JPEG Gray native format should be 8bppGray")) {
+            return false;
+        }
+        double grayMae = 0.0;
+        for (std::size_t i = 0; i < decoded.gray.size(); ++i) {
+            grayMae += std::abs(static_cast<int>(decoded.gray[i]) - static_cast<int>(fullResult.height.pixels[i]));
+        }
+        grayMae /= static_cast<double>(decoded.gray.size());
+        if (!Expect(grayMae < 8.0, "JPEG Grayscale decoded values diverged too far from source")) return false;
+    }
+
+    // 3. PNG and JPEG ZIP bundles: 6 maps when metallic enabled, 5 maps when uniform metallic disabled.
+    for (const ExportFormat fmt : {ExportFormat::Png, ExportFormat::Jpeg}) {
+        const std::string ext = (fmt == ExportFormat::Png) ? "png" : "jpg";
+        const GUID expectedContainer = (fmt == ExportFormat::Png)
+            ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
+
+        // 6-map ZIP (metallic enabled / non-uniform)
+        {
+            const auto zipPath = runDirectory / (fmt == ExportFormat::Png ? L"wic_bundle_6.png.zip" : L"wic_bundle_6.jpg.zip");
+            PbrExportAuthorization auth;
+            if (!CaptureAuthorization(source, zipPath, auth)) return false;
+            ExportOptions opts;
+            opts.projectName = "BrickMat";
+            opts.format = fmt;
+            opts.jpegQuality = 90;
+            opts.include = AllMaps();
+            opts.includeUniformMetallic = false;
+            const bool ok = EncodeAndCommitPbrStage(
+                auth,
+                [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                    std::vector<EncodedFile> files;
+                    return EncodeMapSet(fullResult, opts, files, &encErr) &&
+                           BuildZipBundle(files, opts.projectName, bytes, &encErr);
+                },
+                error);
+            std::vector<std::uint8_t> zipBytes;
+            std::vector<ZipEntryView> entries;
+            if (!Expect(ok, "6-map WIC ZIP commit failed") ||
+                !Expect(ReadFileBytes(zipPath, zipBytes), "read 6-map WIC ZIP failed") ||
+                !Expect(ParseStoredZip(zipBytes, entries), "parse 6-map WIC ZIP failed") ||
+                !Expect(entries.size() == 6u, "6-map WIC ZIP should contain exactly 6 maps")) {
+                return false;
+            }
+            const std::array<std::string, 6> expectedNames{{
+                "BrickMat/BrickMat_Diffuse." + ext,
+                "BrickMat/BrickMat_Normal." + ext,
+                "BrickMat/BrickMat_Height." + ext,
+                "BrickMat/BrickMat_Roughness." + ext,
+                "BrickMat/BrickMat_AO." + ext,
+                "BrickMat/BrickMat_Metallic." + ext
+            }};
+            for (std::size_t i = 0; i < 6u; ++i) {
+                DecodedWicImage dec;
+                if (!Expect(entries[i].path == expectedNames[i], "6-map ZIP entry naming mismatch") ||
+                    !Expect(DecodeWicBytes(entries[i].data, dec), "6-map ZIP entry failed WIC decode") ||
+                    !Expect(IsEqualGUID(dec.container, expectedContainer), "6-map ZIP entry container mismatch") ||
+                    !Expect(dec.width == fullResult.diffuse.width && dec.height == fullResult.diffuse.height,
+                            "6-map ZIP entry dimensions mismatch")) {
+                    return false;
+                }
+            }
+        }
+
+        // 5-map ZIP (uniform metallic disabled -> follows existing convention)
+        {
+            const auto zipPath = runDirectory / (fmt == ExportFormat::Png ? L"wic_bundle_5.png.zip" : L"wic_bundle_5.jpg.zip");
+            PbrExportAuthorization auth;
+            if (!CaptureAuthorization(source, zipPath, auth)) return false;
+            ExportOptions opts;
+            opts.projectName = "BrickMat";
+            opts.format = fmt;
+            opts.jpegQuality = 90;
+            opts.include = AllMaps();
+            opts.includeUniformMetallic = false;
+            const bool ok = EncodeAndCommitPbrStage(
+                auth,
+                [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                    std::vector<EncodedFile> files;
+                    return EncodeMapSet(noMetalResult, opts, files, &encErr) &&
+                           BuildZipBundle(files, opts.projectName, bytes, &encErr);
+                },
+                error);
+            std::vector<std::uint8_t> zipBytes;
+            std::vector<ZipEntryView> entries;
+            if (!Expect(ok, "5-map WIC ZIP commit failed") ||
+                !Expect(ReadFileBytes(zipPath, zipBytes), "read 5-map WIC ZIP failed") ||
+                !Expect(ParseStoredZip(zipBytes, entries), "parse 5-map WIC ZIP failed") ||
+                !Expect(entries.size() == 5u, "5-map WIC ZIP should omit uniform metallic map")) {
+                return false;
+            }
+            for (const auto& entry : entries) {
+                if (!Expect(entry.path.find("Metallic") == std::string::npos,
+                            "5-map WIC ZIP unexpectedly included Metallic")) return false;
+            }
+        }
+    }
+
+    // 4. Encoder failure / cancellation must preserve existing target and leave no stage file.
+    {
+        const auto cleanDir = runDirectory / L"wic-cancel-check";
+        if (!CreateDirectoryW(cleanDir.c_str(), nullptr)) return false;
+        const auto target = cleanDir / L"wic_cancel_sentinel.png";
+        const std::vector<std::uint8_t> sentinel = {0x89u, 'P', 'N', 'G', 0x51u, 0x57u};
+        if (!WriteNewFile(target, sentinel)) return false;
+        PbrExportAuthorization auth;
+        if (!CaptureAuthorization(source, target, auth)) return false;
+        const Result emptyResult;
+        const bool committed = EncodeAndCommitPbrStage(
+            auth,
+            [&](std::vector<std::uint8_t>& bytes, std::string& encErr) {
+                EncodedFile f;
+                if (!EncodeSingle(Map::Diffuse, emptyResult, ExportFormat::Png, 90, f, &encErr)) return false;
+                bytes = std::move(f.bytes);
+                return true;
+            },
+            error);
+        std::vector<std::uint8_t> actual;
+        if (!Expect(!committed, "failed WIC encode unexpectedly committed") ||
+            !Expect(ReadFileBytes(target, actual) && actual == sentinel,
+                    "failed WIC encode modified existing sentinel")) {
+            return false;
+        }
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(cleanDir, ec)) {
+            const auto name = entry.path().filename().wstring();
+            if (!Expect(name.find(L".qiewer-pbr-stage-") == std::wstring::npos,
+                        "leftover PBR stage file remained after failed WIC encode")) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace fasticc::pbr_output_commit_test
 
 int main() {
@@ -495,6 +926,7 @@ int main() {
     using fasticc::pbr_output_commit_test::StageReplacementIsRejected;
     using fasticc::pbr_output_commit_test::SuccessfulZipAndSingleMatchBytes;
     using fasticc::pbr_output_commit_test::TargetReplacementPreservesNewObject;
+    using fasticc::pbr_output_commit_test::WindowsWicPngAndJpegOutputMatchesDecodedPixels;
     using pbr_output_commit_test_fault::Mode;
 
     bool ok = true;
@@ -506,5 +938,6 @@ int main() {
     ok = NewTargetRacePreservesClaimant(runDirectory, source) && ok;
     ok = StageReplacementIsRejected(runDirectory, source) && ok;
     ok = SuccessfulZipAndSingleMatchBytes(runDirectory, source) && ok;
+    ok = WindowsWicPngAndJpegOutputMatchesDecodedPixels(runDirectory, source) && ok;
     return ok ? 0 : 1;
 }
