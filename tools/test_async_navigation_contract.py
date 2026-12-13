@@ -1417,6 +1417,13 @@ else:
     need('MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)' in append_log and
          'log.Close();' in append_log and 'WriteFile(log.handle,' in append_log,
          'diagnostics must close the current handle before rotation and reopen the current path')
+
+prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
+prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
+if prefetch_start < 0 or prefetch_end < 0:
+    failures.append('proactive folder prefetch missing')
+else:
+    prefetch = main[prefetch_start:prefetch_end]
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
