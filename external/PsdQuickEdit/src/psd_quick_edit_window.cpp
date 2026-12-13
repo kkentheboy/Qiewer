@@ -9874,6 +9874,7 @@ std::uint64_t Generation(HWND workspace) noexcept {
     return workspace && workspace == g_hwnd && IsWindow(workspace) ? g_sessionGeneration : 0;
 }
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
 LRESULT RunControlledTextEditSequence(HWND workspace) {
     constexpr std::size_t kLongChars = 1024;
     int failures = 0;
@@ -10991,5 +10992,7 @@ LRESULT RunControlledExportFeedback(HWND workspace) {
     emitComplete(failures);
     return static_cast<LRESULT>(failures);
 }
+
+#endif // QIEWER_ENABLE_TEST_HOOKS
 
 } // namespace qiewer::psdedit
