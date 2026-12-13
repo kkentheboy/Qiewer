@@ -6,6 +6,7 @@ set "ACTION=%~1"
 if not defined ACTION set "ACTION=build"
 set "BUILD_DIR=build\vscode"
 set "CONFIG=Release"
+set "TEST_HOOKS=ON"
 
 call :find_vs
 if errorlevel 1 exit /b 1
@@ -120,7 +121,7 @@ call :prepare_advanced_preview_deps
 if errorlevel 1 exit /b 1
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%" >nul 2>&1
 echo [INFO] Configuring Qiewer for VS Code: x64 %CONFIG% / NMake Makefiles
-"%CMAKE_EXE%" -S . -B "%BUILD_DIR%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+"%CMAKE_EXE%" -S . -B "%BUILD_DIR%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DQIEWER_ENABLE_TEST_HOOKS=!TEST_HOOKS! -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 exit /b %ERRORLEVEL%
 
 
@@ -303,6 +304,7 @@ echo [OK] Clean runtime build and installer packaging completed. Tests were not 
 exit /b 0
 
 :do_package
+set "TEST_HOOKS=OFF"
 if not defined QIEWER_PACKAGE_DEPS_READY (
   call :ensure_package_deps
   if errorlevel 1 exit /b 1

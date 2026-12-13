@@ -124,7 +124,7 @@ goto :failed
 rem Use the x64 developer environment with the single-config NMake generator.
 rem This avoids the VS generator's HostX86 CompilerId/MSBuild deadlock while
 rem retaining the same MSVC compiler, linker, manifest, and release flags.
-"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DQIEWER_ENABLE_TEST_HOOKS=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 if errorlevel 1 goto :failed
 set "QIEWER_EXE=build\Qiewer.exe"
 
@@ -186,6 +186,11 @@ set "TEST_ERROR=%ERRORLEVEL%"
 popd
 if not "%TEST_ERROR%"=="0" goto :failed
 
+rem Reconfigure and rebuild shipping binaries without test hooks.
+"%CMAKE_EXE%" -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
+if errorlevel 1 goto :failed
+"%CMAKE_EXE%" --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker
+if errorlevel 1 goto :failed
 rem Only build the GUI after the portable core target is warning-clean.
 "%CMAKE_EXE%" --build build --target Qiewer
 if errorlevel 1 goto :failed

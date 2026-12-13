@@ -225,7 +225,7 @@ jobs:
           # The marker only denotes a fully completed compile. A cancelled or
           # failed build cannot authorize reuse on a subsequent attempt.
           if ($reuse) { Remove-Item -LiteralPath $marker -Force }
-          cmake -S . -B build -G "$generator" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          cmake -S . -B build -G "$generator" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DQIEWER_ENABLE_TEST_HOOKS=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build all targets

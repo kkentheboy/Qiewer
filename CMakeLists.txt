@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.20)
 project(Qiewer LANGUAGES C CXX)
 
 option(BUILD_TESTING "Build Qiewer tests" ON)
+option(QIEWER_ENABLE_TEST_HOOKS "Enable controlled test entry points and fault injection (never ship)" OFF)
+if(QIEWER_ENABLE_TEST_HOOKS)
+    add_compile_definitions(QIEWER_ENABLE_TEST_HOOKS=1)
+endif()
 enable_testing()
 
 set(QIEWER_VERSION "4.5.201")
