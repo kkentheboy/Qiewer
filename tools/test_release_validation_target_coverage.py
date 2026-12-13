@@ -136,7 +136,7 @@ def main() -> int:
     assert "DisposableWindowsProfile" in smoke and "Existing application state detected" in smoke
     for path in (ROOT / "build_release_core.bat", VSCODE_BUILD):
         script = path.read_text(encoding="utf-8-sig")
-        assert not re.search(r"(?im)^\\s*powershell\\.exe[^\\n]*test_release_production_smoke\\.ps1", script), path
+        assert not re.search(r"(?im)^\s*powershell\.exe[^\n]*test_release_production_smoke\.ps1", script), path
     assert '-SourceDir "!PACKAGE_STAGE!" -DestinationDir "dist"' in VSCODE_BUILD.read_text(encoding="utf-8-sig")
     subprocess.run([sys.executable, str(ROOT / "tools/test_release_cleanup_safety_contract.py")],
                    check=True, cwd=ROOT)
