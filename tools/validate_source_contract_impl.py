@@ -3043,8 +3043,8 @@ def _validate_shell_installer_upgrade_contract():
     assert 'UserChoice' not in user_cleanup
     assert 'SetString, ClassesKey(extension), {}, progId' not in associations
     assert 'DeleteTreeIfPresent, fileExtsRoot + L"\\\\OpenWithList"' not in associations
-    assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.pxr', '.iff', '.eps', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
-    assert "$RetiredExtensions = @()" in integrated
+    assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
+    assert "$RetiredExtensions = @('.pxr', '.iff', '.eps')" in integrated
     dll_tail = (root / "thumbnail" / "QiewerThumbnail.cpp").read_text(encoding="utf-8-sig")
     register_start = dll_tail.find('extern "C" HRESULT STDAPICALLTYPE DllRegisterServer()')
     unregister_start = dll_tail.find('extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer()')

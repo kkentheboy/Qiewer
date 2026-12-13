@@ -207,11 +207,17 @@ function Expand-FormalRegistryValue([string]$Value, [string]$InstallDir,
         Replace('{#CmykThumbnailFileName}', $RasterName)
 }
 
+function Get-FormalRegistryPath($Row) {
+    if ($Row.Root -eq 'HKCU') { return 'Registry::HKEY_CURRENT_USER\' + $Row.Subkey }
+    if (-not $Row.Root -or $Row.Root -eq 'HKLM') { return 'Registry::HKEY_LOCAL_MACHINE\' + $Row.Subkey }
+    throw "Unsupported cleanup registry root: $($Row.Root)"
+}
+
 function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
     [string]$ShellName, [string]$RasterName) {
     foreach ($group in $Plan.Groups) {
         $guard = $group.Guard
-        $guardPath = 'Registry::HKEY_LOCAL_MACHINE\' + $guard.Subkey
+        $guardPath = Get-FormalRegistryPath $guard
         if (-not (Test-Path -LiteralPath $guardPath)) { continue }
         $guardKey = Get-Item -LiteralPath $guardPath -ErrorAction Stop
         try {
@@ -223,7 +229,7 @@ function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
                     $guardKey.GetValueKind($guard.ValueName) -ne [Microsoft.Win32.RegistryValueKind]::String -or
                     [string]$guardKey.GetValue($guard.ValueName, $null,
                         [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ine $expectedGuard) { break }
-                $path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
+                $path = Get-FormalRegistryPath $row
                 $expected = Expand-FormalRegistryValue $row.ValueData $InstallDir $ShellName $RasterName
                 if (-not (Test-Path -LiteralPath $path)) { continue }
                 $key = Open-QiewerWritableRegistryKey $path

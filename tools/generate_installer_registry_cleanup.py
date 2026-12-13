@@ -11,6 +11,66 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def derive_provider_version_defines(header: str) -> str:
+    raster = re.search(r'kRasterProvider\[\]\s*=\s*L"(\d+\.\d+\.\d+)"', header)
+    revision = re.search(r'kRasterCacheRevision\s*=\s*(\d+)u', header)
+    shell = re.search(r'kShellProvider\[\]\s*=\s*L"(\d+)"', header)
+    if not raster or not revision or not shell:
+        raise ValueError("Invalid thumbnail provider version authority")
+    return (
+        f'#define CmykThumbnailProviderVersion "{raster[1]}"\n'
+        f'#define CmykThumbnailCacheRevision "{revision[1]}"\n'
+        f'#define ShellThumbnailProviderVersion "{shell[1]}"\n'
+    )
+
+
+def derive_dynamic_rows(source: str, definitions: dict) -> tuple[list, list]:
+    """Evaluate the narrowly scoped production Inno registration procedures.
+
+    Fail closed if a new expression cannot be understood; do not silently
+    omit a dynamic value from the package ownership plan.
+    """
+    constants = dict(re.findall(r"^\s*(\w+)\s*=\s*'([^']*)';", source, re.M))
+    for name, value in constants.items():
+        if name.endswith('ProgIdName') or name in ('ThumbnailHandlerGuid', 'ShellThumbnailClsidName', 'CmykThumbnailClsidName'):
+            definitions[name] = re.sub(r'\{#(\w+)\}', lambda m: definitions[m[1]], value)
+    def evaluate(expression, variables):
+        parts = re.findall(r"'[^']*'|\w+|\+", expression)
+        if ''.join(parts) != re.sub(r'\s+', '', expression):
+            # Quoted paths contain no whitespace in these procedures.
+            raise ValueError("Unsupported Inno registry expression: " + expression)
+        values = []
+        for part in parts:
+            if part == '+':
+                continue
+            if part.startswith("'"):
+                values.append(re.sub(r'\{#(\w+)\}', lambda m: definitions[m[1]], part[1:-1]))
+            elif part in variables:
+                values.append(variables[part])
+            else:
+                values.append(definitions[part])
+        return ''.join(values)
+    def writes(procedure, variables):
+        body = source.split('procedure ' + procedure, 1)[1].split('\nend;', 1)[0]
+        matches = re.findall(r"RegWriteStringValue\((HKLM|HKCU),\s*(.*?),\s*(.*?),\s*(.*?)\);", body, re.S)
+        if not matches or body.count('RegWriteStringValue(') != len(matches):
+            raise ValueError("Unparsed dynamic registry writes: " + procedure)
+        for root, subkey, name, value in matches:
+            yield {'Root': root, 'Subkey': evaluate(subkey, variables),
+                   'ValueName': evaluate(name, variables), 'ValueData': evaluate(value, variables)}
+    capabilities = []
+    dynamic = list(writes('RegisterProgIdThumbnailBindings', {}))
+    for extension, constant in dict.fromkeys(re.findall(r"RegisterCapability\('([^']+)',\s*(\w+)\)", source)):
+        for row in writes('RegisterCapability', {'Ext': extension, 'ProgId': definitions[constant]}):
+            if row['Subkey'] == 'Software\\Qiewer\\Capabilities\\FileAssociations':
+                capabilities.append(row)
+            else:
+                dynamic.append(row)
+    if not capabilities:
+        raise ValueError('Installer capability declarations are missing')
+    return dynamic, capabilities
+
+
 def derive_plan(source: str, version_source: str) -> dict:
     definitions = dict(re.findall(r'^#define\s+(\w+)\s+"([^"\n]*)"\s*$',
                                   source + '\n' + version_source, re.M))
@@ -57,24 +117,12 @@ def derive_plan(source: str, version_source: str) -> dict:
             result.extend({'Guard': r, 'Values': [r]} for r in values)
         else:
             result.append({'Guard': guard, 'Values': [r for r in values if r != guard] + [guard]})
-    # Capability names and targets come from the existing production calls,
-    # rather than interpreting every value in this shared container as ours.
-    capabilities = []
-    seen = set()
-    for extension, constant in re.findall(
-            r"RegisterCapability\('([^']+)',\s*(\w+)\)", source):
-        if not constant.endswith('ProgIdName'):
-            raise ValueError('Unsupported capability target: ' + constant)
-        target = definitions[constant.removesuffix('Name')]
-        pair = (extension, target)
-        if pair in seen: continue
-        seen.add(pair)
-        row = {'Subkey': 'Software\\Qiewer\\Capabilities\\FileAssociations',
-               'ValueName': extension, 'ValueData': target}
-        capabilities.append({'Guard': row, 'Values': [row]})
-    if not capabilities:
-        raise ValueError('Installer capability declarations are missing')
-    return {'Groups': result + capabilities, 'Capabilities': capabilities}
+    dynamic_rows, capability_rows = derive_dynamic_rows(source, definitions)
+    # Dynamic rows, including ProgID handlers, each have their own value guard.
+    # Never rely on a shared ProgID's command to prove handler ownership.
+    independent = [{'Guard': row, 'Values': [row]} for row in dynamic_rows]
+    capabilities = [{'Guard': row, 'Values': [row]} for row in capability_rows]
+    return {'Groups': result + independent + capabilities, 'Capabilities': capabilities}
 
 
 if __name__ == '__main__':
@@ -87,4 +135,7 @@ if __name__ == '__main__':
                        (ROOT / 'version.iss').read_text(encoding='utf-8-sig'))
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding='utf-8')
+    (destination.parent / 'thumbnail_provider_versions.iss').write_text(
+        derive_provider_version_defines((ROOT / 'src/thumbnail_provider_versions.h').read_text(encoding='utf-8-sig')),
+        encoding='ascii')
     print('Derived installer registry cleanup:', sum(len(g['Values']) for g in plan['Groups']), 'values')

@@ -6,6 +6,18 @@ enable_testing()
 
 set(QIEWER_VERSION "4.5.201")
 
+# The C++ provider header is the version authority for all shipping consumers.
+set(_provider_version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/thumbnail_provider_versions.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_provider_version_header}")
+file(READ "${_provider_version_header}" _provider_versions)
+string(REGEX MATCH [=[kRasterProvider\[\] = L"([0-9.]+)"]=] _raster_match "${_provider_versions}")
+set(QIEWER_RASTER_PROVIDER_VERSION "${CMAKE_MATCH_1}")
+string(REGEX MATCH [=[kShellProvider\[\] = L"([0-9]+)"]=] _shell_match "${_provider_versions}")
+set(QIEWER_SHELL_PROVIDER_VERSION "${CMAKE_MATCH_1}")
+if(NOT QIEWER_RASTER_PROVIDER_VERSION OR NOT QIEWER_SHELL_PROVIDER_VERSION)
+    message(FATAL_ERROR "Invalid thumbnail provider version authority")
+endif()
+
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
 option(FASTICC_FETCH_LIBJPEG_TURBO "Deprecated: use tools/bootstrap_deps.ps1" OFF)
@@ -181,7 +193,7 @@ if(WIN32)
     )
     set_target_properties(QiewerThumbnail PROPERTIES
         OUTPUT_NAME "QiewerThumbnail"
-        VERSION "${QIEWER_VERSION}")
+        VERSION "${QIEWER_SHELL_PROVIDER_VERSION}.0.0")
     if(MSVC)
         set_property(TARGET QiewerThumbnail PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -258,7 +270,7 @@ if(WIN32)
         )
         set_target_properties(QiewerCmykThumbnail PROPERTIES
             OUTPUT_NAME "QiewerCmykThumbnail"
-            VERSION "1.20.0"
+            VERSION "${QIEWER_RASTER_PROVIDER_VERSION}"
         )
         if(MSVC)
             # TinyEXR 1.0.13 contains one intentional/unavoidable unreachable-code

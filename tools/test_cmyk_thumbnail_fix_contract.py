@@ -52,8 +52,8 @@ assert "Previous${Prefix}Kind" in manual_uninstall and "Previous${Prefix}Raw" in
 assert "Stop-Process -Name explorer" not in manual_install and "Stop-Process -Name explorer" not in manual_uninstall
 
 # The provider is part of the normal installer, independent of default-open tasks.
-assert '#define CmykThumbnailProviderVersion "1.26.0"' in installer
-assert '#define CmykThumbnailCacheRevision "26"' in installer
+assert '#define CmykThumbnailProviderVersion "1.27.0"' in installer
+assert '#define CmykThumbnailCacheRevision "27"' in installer
 assert 'Source: "{#PackageStageDir}\\QiewerCmykThumbnail.dll"' in installer
 assert 'Source: "qiewer-cmyk-thumbnail.ps1"' in installer
 assert "InstallCmykThumbnailProvider" in installer
@@ -66,8 +66,8 @@ assert "associate_jpg" not in installer[installer.index("function InstallCmykThu
 
 # 4.5.97 owns JPG aliases and TIFF; ordinary TIFF is still delegated by the provider.
 # Normal installation never restarts Explorer.
-assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.pxr', '.iff', '.eps', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
-assert "$RetiredExtensions = @()" in integrated
+assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
+assert "$RetiredExtensions = @('.pxr', '.iff', '.eps')" in integrated
 assert "Get-DirectHandlerPath" in integrated and "Get-SystemHandlerPath" in integrated
 assert '"$Ext\\ShellEx\\$ThumbGuid"' in integrated
 assert '"SystemFileAssociations\\$Ext\\ShellEx\\$ThumbGuid"' in integrated

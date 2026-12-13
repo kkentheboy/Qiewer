@@ -31,8 +31,7 @@
 #define ExportImageDropClsidInno "{{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
-#define CmykThumbnailProviderVersion "1.26.0"
-#define CmykThumbnailCacheRevision "26"
+#include "_package_stage\thumbnail_provider_versions.iss"
 #define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + "_" + GetMD5OfFile(PackageStageDir + "\QiewerCmykThumbnail.dll") + ".dll"
 
 [Setup]
