@@ -36,8 +36,7 @@ def derive_dynamic_rows(source: str, definitions: dict) -> tuple[list, list]:
             definitions[name] = re.sub(r'\{#(\w+)\}', lambda m: definitions[m[1]], value)
     def evaluate(expression, variables):
         parts = re.findall(r"'[^']*'|\w+|\+", expression)
-        if ''.join(parts) != re.sub(r'\s+', '', expression):
-            # Quoted paths contain no whitespace in these procedures.
+        if ''.join(parts) != re.sub(r"'[^']*'|\s+", lambda m: m[0] if m[0].startswith("'") else '', expression):
             raise ValueError("Unsupported Inno registry expression: " + expression)
         values = []
         for part in parts:
@@ -58,8 +57,33 @@ def derive_dynamic_rows(source: str, definitions: dict) -> tuple[list, list]:
         for root, subkey, name, value in matches:
             yield {'Root': root, 'Subkey': evaluate(subkey, variables),
                    'ValueName': evaluate(name, variables), 'ValueData': evaluate(value, variables)}
+    # Account for every write site, not just the two registration procedures.
+    # TypeOverlay below is a restoration of a captured prior value, not a
+    # Qiewer-owned registration, so never add it to the deletion plan.
+    code = source.split('[Code]', 1)[1]
+    known_sites = []
+    for procedure in ('RegisterProgIdThumbnailBindings', 'RegisterCapability'):
+        body = source.split('procedure ' + procedure, 1)[1].split('\nend;', 1)[0]
+        known_sites.extend(re.findall(r'\bRegWrite\w+Value\s*\(', body))
+    restore = re.findall(r"RegWriteStringValue\(HKLM,\s*AssociationKey,\s*'TypeOverlay',\s*Previous\)", code)
+    if len(restore) != 1:
+        raise ValueError('Unexpected TypeOverlay restoration write')
+    mui = re.findall(
+        r"RegWriteStringValue\(HKCU,\s*('Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache'),\s*ExpandConstant\(('[^']+')\),\s*('Qiewer')\);",
+        code)
+    if len(mui) != 1:
+        raise ValueError('Unparsed installer MuiCache write')
+    all_sites = re.findall(r'\bRegWrite\w+Value\s*\(', code)
+    if len(all_sites) != len(known_sites) + len(restore) + len(mui):
+        raise ValueError('Unclassified dynamic registry write in installer Code')
+
     capabilities = []
     dynamic = list(writes('RegisterProgIdThumbnailBindings', {}))
+    subkey, name, value = mui[0]
+    # The name contains {app}; expand it at uninstall against the actual
+    # install directory, just as for registry value data.
+    dynamic.append({'Root': 'HKCU', 'Subkey': evaluate(subkey, {}),
+                    'ValueName': evaluate(name, {}), 'ValueData': evaluate(value, {})})
     for extension, constant in dict.fromkeys(re.findall(r"RegisterCapability\('([^']+)',\s*(\w+)\)", source)):
         for row in writes('RegisterCapability', {'Ext': extension, 'ProgId': definitions[constant]}):
             if row['Subkey'] == 'Software\\Qiewer\\Capabilities\\FileAssociations':

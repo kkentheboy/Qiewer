@@ -221,24 +221,26 @@ function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
         if (-not (Test-Path -LiteralPath $guardPath)) { continue }
         $guardKey = Get-Item -LiteralPath $guardPath -ErrorAction Stop
         try {
+            $guardName = Expand-FormalRegistryValue $guard.ValueName $InstallDir $ShellName $RasterName
             $expectedGuard = Expand-FormalRegistryValue $guard.ValueData $InstallDir $ShellName $RasterName
             foreach ($row in $group.Values) {
                 # Keep the owner command/DropTarget until the last row. A later
                 # takeover aborts this group's cleanup, including matching icons.
-                if (@($guardKey.GetValueNames()) -notcontains $guard.ValueName -or
-                    $guardKey.GetValueKind($guard.ValueName) -ne [Microsoft.Win32.RegistryValueKind]::String -or
-                    [string]$guardKey.GetValue($guard.ValueName, $null,
+                if (@($guardKey.GetValueNames()) -notcontains $guardName -or
+                    $guardKey.GetValueKind($guardName) -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                    [string]$guardKey.GetValue($guardName, $null,
                         [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ine $expectedGuard) { break }
                 $path = Get-FormalRegistryPath $row
+                $valueName = Expand-FormalRegistryValue $row.ValueName $InstallDir $ShellName $RasterName
                 $expected = Expand-FormalRegistryValue $row.ValueData $InstallDir $ShellName $RasterName
                 if (-not (Test-Path -LiteralPath $path)) { continue }
                 $key = Open-QiewerWritableRegistryKey $path
                 try {
-                    if (@($key.GetValueNames()) -contains $row.ValueName -and
-                        $key.GetValueKind($row.ValueName) -eq [Microsoft.Win32.RegistryValueKind]::String -and
-                        [string]$key.GetValue($row.ValueName, $null,
+                    if (@($key.GetValueNames()) -contains $valueName -and
+                        $key.GetValueKind($valueName) -eq [Microsoft.Win32.RegistryValueKind]::String -and
+                        [string]$key.GetValue($valueName, $null,
                             [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ieq $expected) {
-                        $key.DeleteValue($row.ValueName, $false)
+                        $key.DeleteValue($valueName, $false)
                     }
                 } finally { $key.Close() }
             }

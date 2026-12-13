@@ -790,7 +790,8 @@ foreach ($group in $plan.Groups) {
     foreach ($row in $group.Values) {
         $path = (Get-FormalRegistryPath $row)
         $value = Expand-FormalRegistryValue $row.ValueData $installDir $shellName $rasterName
-        Set-FakeValue $path $row.ValueName $value
+        $name = Expand-FormalRegistryValue $row.ValueName $installDir $shellName $rasterName
+        Set-FakeValue $path $name $value
         Set-FakeValue $path 'ThirdPartyNamedValue' 'keep'
         Ensure-FakeKey ($path + '\ThirdPartySubkey')
     }
@@ -800,7 +801,8 @@ Remove-FormalRegistryValues $plan $installDir $shellName $rasterName
 foreach ($group in $plan.Groups) {
     foreach ($row in $group.Values) {
         $path = (Get-FormalRegistryPath $row)
-        Assert-FakeValueMissing $path $row.ValueName
+        $name = Expand-FormalRegistryValue $row.ValueName $installDir $shellName $rasterName
+        Assert-FakeValueMissing $path $name
         Assert-FakeValue $path 'ThirdPartyNamedValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep'
         Assert-Condition $global:FakeRegistry.ContainsKey($path + '\ThirdPartySubkey') 'formal cleanup removed shared subkey'
     }
@@ -860,4 +862,19 @@ Set-FakeValue $handlerPath 'ThirdPartyValue' 'keep'
 Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($handlerGroup) }) $installDir $shellName $rasterName
 Assert-FakeValue $handlerPath '' ([Microsoft.Win32.RegistryValueKind]::String) '{00000000-1111-2222-3333-444444444444}'
 Assert-FakeValue $handlerPath 'ThirdPartyValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep'
+# MuiCache ownership includes the expanded install path in the value name.
+Reset-FakeRegistry
+$muiGroup = $plan.Groups | Where-Object { $_.Guard.Subkey -like '*\MuiCache' } | Select-Object -First 1
+Assert-Condition ($null -ne $muiGroup) 'missing MuiCache cleanup group'
+$muiPath = Get-FormalRegistryPath $muiGroup.Guard
+$muiName = Expand-FormalRegistryValue $muiGroup.Guard.ValueName $installDir $shellName $rasterName
+Assert-Condition ($muiName -eq ($installDir + '\Qiewer.exe.FriendlyAppName')) 'wrong MuiCache expanded name'
+Set-FakeValue $muiPath $muiName 'ThirdParty name'
+Set-FakeValue $muiPath 'C:\Other\Qiewer.exe.FriendlyAppName' 'Qiewer'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($muiGroup) }) $installDir $shellName $rasterName
+Assert-FakeValue $muiPath $muiName ([Microsoft.Win32.RegistryValueKind]::String) 'ThirdParty name'
+Set-FakeValue $muiPath $muiName 'Qiewer'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($muiGroup) }) $installDir $shellName $rasterName
+Assert-FakeValueMissing $muiPath $muiName
+Assert-FakeValue $muiPath 'C:\Other\Qiewer.exe.FriendlyAppName' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer'
 Write-Output 'SHELL RESTORE BEHAVIOR PASS (fake registry; production helpers executed)'

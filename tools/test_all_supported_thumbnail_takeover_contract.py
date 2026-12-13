@@ -130,6 +130,17 @@ for hive in ('HKLM', 'HKCU'):
     assert (hive, r'Software\Classes\Applications\Qiewer.exe\SupportedTypes', '.jpg', '') in owned
     assert (hive, r'Software\Classes\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
 assert ('HKCU', r'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
+assert ('HKCU', r'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
+        r'{app}\Qiewer.exe.FriendlyAppName', 'Qiewer') in owned
+# A future dynamic write must be explicitly classified rather than omitted.
+raw_iss = (ROOT / 'installer/Qiewer_core.iss').read_text(encoding='utf-8-sig')
+version_source = (ROOT / 'version.iss').read_text(encoding='utf-8-sig')
+try:
+    derive_plan(raw_iss + "\nRegWriteStringValue(HKCU, 'Software\\Unexpected', '', 'Qiewer');\n", version_source)
+except ValueError as error:
+    assert 'Unclassified dynamic registry write' in str(error), error
+else:
+    raise AssertionError('unclassified dynamic registry write silently accepted')
 registry_table = ISS.split('[Registry]', 1)[1].split('[Code]', 1)[0]
 assert 'uninsdeletekey' not in registry_table
 assert 'uninsdeletevalue' not in registry_table
