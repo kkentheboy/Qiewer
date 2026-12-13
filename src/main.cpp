@@ -42361,6 +42361,10 @@ void RefreshUiFeedbackTicker() {
                 DrawNormalThumbnailBrowser();
             } else if (workspaceMode_ == WorkspaceMode::Normal && modelStaticPreviewActive_ && !bitmap_) {
                 DrawCurrentModelStaticPlaceholder();
+            } else if (advancedPreviewHost_.AdvancedActive() && !advancedPreviewHost_.Browse2DActive()) {
+                // D3D11 interactive advanced preview (Model3D/PBR/HDR360) owns the
+                // viewport; keep the parent backdrop clean behind translucent HUD
+                // cutouts instead of painting the underlying 2D bitmap or thumbnail.
             } else if (bitmap_) {
                 const bool clipToOcrImagePane = ocrOverlay_.UsesSplitWorkspace() && !normalRectVisualActive_;
                 if (clipToOcrImagePane) {
@@ -52423,7 +52427,11 @@ void RefreshUiFeedbackTicker() {
         BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, generation, L"正在进入实时 3D…");
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateImageViewport();
+        if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            InvalidateImageViewport();
+        }
         return true;
     }
 
@@ -52484,7 +52492,11 @@ void RefreshUiFeedbackTicker() {
         UpdateTitle();
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateImageViewport();
+        if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            InvalidateImageViewport();
+        }
         const RECT browseViewport = ImageCanvasRect();
         const std::uint32_t browseViewportWidth = static_cast<std::uint32_t>(
             std::max<LONG>(1, browseViewport.right - browseViewport.left));
@@ -55282,7 +55294,11 @@ void RefreshUiFeedbackTicker() {
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateImageViewport();
+        if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            InvalidateImageViewport();
+        }
     }
 
     void DrainRetainedPreviewCompletion() {
@@ -55547,7 +55563,11 @@ void RefreshUiFeedbackTicker() {
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateImageViewport();
+        if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            InvalidateImageViewport();
+        }
     }
 
     ULONGLONG NavigationInputElapsedMs() const noexcept {

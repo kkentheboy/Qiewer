@@ -831,9 +831,20 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         if (binary && triCount > kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; }
     }
     auto emit=[&](XMFLOAT3 a,XMFLOAT3 b,XMFLOAT3 c,XMFLOAT3 n){
+        // Convert right-handed STL coordinates/normals/winding to the left-handed
+        // preview coordinate convention used by ufbx (OBJ/FBX) and cgltf (glTF/GLB).
+        a.z = -a.z;
+        b.z = -b.z;
+        c.z = -c.z;
+        std::swap(b, c);
         if (std::abs(n.x)+std::abs(n.y)+std::abs(n.z)<1e-12f) {
-            XMVECTOR A=XMLoadFloat3(&a),B=XMLoadFloat3(&b),C=XMLoadFloat3(&c); XMVECTOR N=XMVector3Normalize(XMVector3Cross(B-A,C-A)); XMStoreFloat3(&n,N);
-        } else n=Normalize3(n);
+            XMVECTOR A=XMLoadFloat3(&a),B=XMLoadFloat3(&b),C=XMLoadFloat3(&c);
+            XMStoreFloat3(&n, XMVector3Cross(B-A,C-A));
+            n = Normalize3(n);
+        } else {
+            n.z = -n.z;
+            n = Normalize3(n);
+        }
         uint32_t base=(uint32_t)out.vertices.size();
         Vertex va{};va.position=a;va.normal=n;va.uv0={0,0};va.uv1=va.uv0;va.tangent={1,0,0,1};
         Vertex vb=va;vb.position=b;Vertex vc=va;vc.position=c;
@@ -845,7 +856,7 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         for (uint32_t i=0;i<triCount;i++,p+=50) { StlTriBin t{}; std::memcpy(&t,p,sizeof(t)); emit({t.a[0],t.a[1],t.a[2]},{t.b[0],t.b[1],t.b[2]},{t.c[0],t.c[1],t.c[2]},{t.n[0],t.n[1],t.n[2]}); }
     } else {
         std::string s((const char*)bytes.data(),bytes.size()); std::istringstream in(s); std::string tok; XMFLOAT3 n{},v[3]{}; int vc=0;
-        while (in>>tok) { if (tok=="facet") { in>>tok; if(tok=="normal") in>>n.x>>n.y>>n.z; } else if(tok=="vertex") { in>>v[vc].x>>v[vc].y>>v[vc].z; if(++vc==3){ if (out.indices.size()/3u >= kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; } emit(v[0],v[1],v[2],n); vc=0; } } }
+        while (in>>tok) { if (tok=="facet") { in>>tok; if(tok=="normal") in>>n.x>>n.y>>n.z; } else if(tok=="vertex") { in>>v[vc].x>>v[vc].y>>v[vc].z; if(++vc==3){ if (out.indices.size()/3u >= kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; } emit(v[0],v[1],v[2],n); n={}; vc=0; } } }
     }
     if(out.empty()){error=L"STL 中没有有效三角形。";return false;} out.submeshes.push_back({0,(uint32_t)out.indices.size(),0}); FinalizeBounds(out); return true;
 }

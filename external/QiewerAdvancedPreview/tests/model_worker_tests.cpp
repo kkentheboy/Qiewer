@@ -859,12 +859,18 @@ bool WriteGrayLightingFixture(const fs::path& path) {
     const auto vectorText = [](LightingTestVec3 value) {
         return std::to_string(value.x) + " " + std::to_string(value.y) + " " + std::to_string(value.z);
     };
+    const auto toRh = [](LightingTestVec3 value) -> LightingTestVec3 {
+        return {value.x, value.y, -value.z};
+    };
     const auto emitTriangle = [&](LightingTestVec3 normal, LightingTestVec3 a,
                                   LightingTestVec3 b, LightingTestVec3 c) {
-        stl += " facet normal " + vectorText(normal) + "\n  outer loop\n";
-        stl += "   vertex " + vectorText(a) + "\n";
-        stl += "   vertex " + vectorText(b) + "\n";
-        stl += "   vertex " + vectorText(c) + "\n";
+        // STL is loaded as right-handed and converted to LH by LoadStlModel;
+        // author the LH camera-relative test panels in RH coordinates so they
+        // land at the exact intended LH positions/normals/winding.
+        stl += " facet normal " + vectorText(toRh(normal)) + "\n  outer loop\n";
+        stl += "   vertex " + vectorText(toRh(a)) + "\n";
+        stl += "   vertex " + vectorText(toRh(c)) + "\n";
+        stl += "   vertex " + vectorText(toRh(b)) + "\n";
         stl += "  endloop\n endfacet\n";
     };
     for (std::size_t panel = 0; panel < normals.size(); ++panel) {
@@ -904,12 +910,15 @@ bool WriteOppositeWindingLightingFixture(const fs::path& path) {
     const auto vectorText = [](LightingTestVec3 value) {
         return std::to_string(value.x) + " " + std::to_string(value.y) + " " + std::to_string(value.z);
     };
+    const auto toRh = [](LightingTestVec3 value) -> LightingTestVec3 {
+        return {value.x, value.y, -value.z};
+    };
     const auto emitTriangle = [&](LightingTestVec3 normal, LightingTestVec3 a,
                                   LightingTestVec3 b, LightingTestVec3 c) {
-        stl += " facet normal " + vectorText(normal) + "\n  outer loop\n";
-        stl += "   vertex " + vectorText(a) + "\n";
-        stl += "   vertex " + vectorText(b) + "\n";
-        stl += "   vertex " + vectorText(c) + "\n";
+        stl += " facet normal " + vectorText(toRh(normal)) + "\n  outer loop\n";
+        stl += "   vertex " + vectorText(toRh(a)) + "\n";
+        stl += "   vertex " + vectorText(toRh(c)) + "\n";
+        stl += "   vertex " + vectorText(toRh(b)) + "\n";
         stl += "  endloop\n endfacet\n";
     };
     for (std::size_t panel = 0; panel < normals.size(); ++panel) {
@@ -927,6 +936,144 @@ bool WriteOppositeWindingLightingFixture(const fs::path& path) {
     }
     stl += "endsolid opposite_winding_panels\n";
     return WriteText(path, stl);
+}
+
+bool WriteAsymmetricCoordFixtures(const fs::path& glbPath,
+                                  const fs::path& asciiStlPath,
+                                  const fs::path& binaryStlPath) {
+    // Strictly asymmetric closed L-wedge in RH coordinates: a tall vertical stem
+    // on the -X/+Z side and a low horizontal arm extending to +X/-Z, plus a
+    // step so horizontal mirroring produces an unmistakable rendered diff.
+    struct Tri {
+        LightingTestVec3 a, b, c;
+    };
+    std::vector<Tri> tris;
+    auto addBox = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+        const LightingTestVec3 v000{x0, y0, z0}, v100{x1, y0, z0}, v110{x1, y1, z0}, v010{x0, y1, z0};
+        const LightingTestVec3 v001{x0, y0, z1}, v101{x1, y0, z1}, v111{x1, y1, z1}, v011{x0, y1, z1};
+        // Outward RH CCW faces
+        tris.push_back({v001, v101, v111}); tris.push_back({v001, v111, v011}); // +Z
+        tris.push_back({v100, v000, v010}); tris.push_back({v100, v010, v110}); // -Z
+        tris.push_back({v101, v100, v110}); tris.push_back({v101, v110, v111}); // +X
+        tris.push_back({v000, v001, v011}); tris.push_back({v000, v011, v010}); // -X
+        tris.push_back({v011, v111, v110}); tris.push_back({v011, v110, v010}); // +Y
+        tris.push_back({v000, v100, v101}); tris.push_back({v000, v101, v001}); // -Y
+    };
+    addBox(-1.2f, -0.8f, 0.2f, -0.3f, 1.4f, 1.2f);
+    addBox(-0.3f, -0.8f, -0.9f, 1.5f, -0.1f, 0.2f);
+    addBox(0.6f, -0.1f, -0.9f, 1.5f, 0.6f, -0.2f);
+
+    const auto faceNormal = [](const Tri& t) {
+        return Normalize(Cross(
+            {t.b.x - t.a.x, t.b.y - t.a.y, t.b.z - t.a.z},
+            {t.c.x - t.a.x, t.c.y - t.a.y, t.c.z - t.a.z}));
+    };
+
+    // Reference GLB (glTF 2.0 RH -> LH reference format)
+    {
+        std::vector<float> posData;
+        std::vector<float> normData;
+        posData.reserve(tris.size() * 9u);
+        normData.reserve(tris.size() * 9u);
+        float minP[3] = {1e9f, 1e9f, 1e9f}, maxP[3] = {-1e9f, -1e9f, -1e9f};
+        auto pushPos = [&](const LightingTestVec3& v) {
+            posData.push_back(v.x); posData.push_back(v.y); posData.push_back(v.z);
+            minP[0] = std::min(minP[0], v.x); minP[1] = std::min(minP[1], v.y); minP[2] = std::min(minP[2], v.z);
+            maxP[0] = std::max(maxP[0], v.x); maxP[1] = std::max(maxP[1], v.y); maxP[2] = std::max(maxP[2], v.z);
+        };
+        for (const auto& t : tris) {
+            const auto n = faceNormal(t);
+            pushPos(t.a); pushPos(t.b); pushPos(t.c);
+            for (int k = 0; k < 3; ++k) {
+                normData.push_back(n.x); normData.push_back(n.y); normData.push_back(n.z);
+            }
+        }
+        std::vector<std::uint8_t> bin;
+        const auto appendBytes = [&](const void* src, std::size_t n) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(src);
+            bin.insert(bin.end(), p, p + n);
+        };
+        const std::size_t posBytes = posData.size() * sizeof(float);
+        const std::size_t normBytes = normData.size() * sizeof(float);
+        appendBytes(posData.data(), posBytes);
+        appendBytes(normData.data(), normBytes);
+        const std::size_t vcount = tris.size() * 3u;
+        std::string json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":" +
+            std::to_string(bin.size()) + "}],\"bufferViews\":[" +
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" + std::to_string(posBytes) + ",\"target\":34962}," +
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(posBytes) + ",\"byteLength\":" + std::to_string(normBytes) + ",\"target\":34962}]," +
+            "\"accessors\":[" +
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":" + std::to_string(vcount) + ",\"type\":\"VEC3\",\"min\":[" +
+            std::to_string(minP[0]) + "," + std::to_string(minP[1]) + "," + std::to_string(minP[2]) + "],\"max\":[" +
+            std::to_string(maxP[0]) + "," + std::to_string(maxP[1]) + "," + std::to_string(maxP[2]) + "]}," +
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":" + std::to_string(vcount) + ",\"type\":\"VEC3\"}]," +
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}]," +
+            "\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+        while ((json.size() & 3u) != 0u) json.push_back(' ');
+        while ((bin.size() & 3u) != 0u) bin.push_back(0u);
+        std::vector<std::uint8_t> glb;
+        auto pushU32 = [&](std::uint32_t v) {
+            glb.push_back(static_cast<std::uint8_t>(v & 0xffu));
+            glb.push_back(static_cast<std::uint8_t>((v >> 8u) & 0xffu));
+            glb.push_back(static_cast<std::uint8_t>((v >> 16u) & 0xffu));
+            glb.push_back(static_cast<std::uint8_t>((v >> 24u) & 0xffu));
+        };
+        pushU32(0x46546c67u);
+        pushU32(2u);
+        pushU32(static_cast<std::uint32_t>(12u + 8u + json.size() + 8u + bin.size()));
+        pushU32(static_cast<std::uint32_t>(json.size()));
+        pushU32(0x4e4f534au);
+        glb.insert(glb.end(), json.begin(), json.end());
+        pushU32(static_cast<std::uint32_t>(bin.size()));
+        pushU32(0x004e4942u);
+        glb.insert(glb.end(), bin.begin(), bin.end());
+        std::ofstream glbOut(glbPath, std::ios::binary | std::ios::trunc);
+        if (!glbOut) return false;
+        glbOut.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+        if (!glbOut) return false;
+    }
+
+    // ASCII STL
+    std::string stl = "solid asymmetric_coord_fixture\n";
+    for (const auto& t : tris) {
+        const auto n = faceNormal(t);
+        stl += " facet normal " + std::to_string(n.x) + " " + std::to_string(n.y) + " " + std::to_string(n.z) + "\n  outer loop\n";
+        stl += "   vertex " + std::to_string(t.a.x) + " " + std::to_string(t.a.y) + " " + std::to_string(t.a.z) + "\n";
+        stl += "   vertex " + std::to_string(t.b.x) + " " + std::to_string(t.b.y) + " " + std::to_string(t.b.z) + "\n";
+        stl += "   vertex " + std::to_string(t.c.x) + " " + std::to_string(t.c.y) + " " + std::to_string(t.c.z) + "\n";
+        stl += "  endloop\n endfacet\n";
+    }
+    stl += "endsolid asymmetric_coord_fixture\n";
+    if (!WriteText(asciiStlPath, stl)) return false;
+
+    // Binary STL
+    std::ofstream bin(binaryStlPath, std::ios::binary | std::ios::trunc);
+    if (!bin) return false;
+    char header[80]{};
+    bin.write(header, sizeof(header));
+    const std::uint32_t triCount = static_cast<std::uint32_t>(tris.size());
+    bin.write(reinterpret_cast<const char*>(&triCount), sizeof(triCount));
+    for (const auto& t : tris) {
+        const auto n = faceNormal(t);
+        const float rec[12] = {n.x, n.y, n.z, t.a.x, t.a.y, t.a.z, t.b.x, t.b.y, t.b.z, t.c.x, t.c.y, t.c.z};
+        const std::uint16_t attr = 0u;
+        bin.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+        bin.write(reinterpret_cast<const char*>(&attr), sizeof(attr));
+    }
+    return static_cast<bool>(bin);
+}
+
+std::vector<std::uint8_t> MirrorHorizontal(const std::vector<std::uint8_t>& pixels,
+                                           unsigned width, unsigned height) {
+    std::vector<std::uint8_t> mirrored(pixels.size(), 0u);
+    if (pixels.size() != static_cast<std::size_t>(width) * height) return mirrored;
+    for (unsigned y = 0; y < height; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * width;
+        for (unsigned x = 0; x < width; ++x) {
+            mirrored[row + (width - 1u - x)] = pixels[row + x];
+        }
+    }
+    return mirrored;
 }
 
 bool WriteEnvironmentHdr(const fs::path& path) {
@@ -1389,6 +1536,63 @@ int wmain(int argc, wchar_t** argv) {
               << " back=" << static_cast<unsigned>(flatBackMedian) << '\n';
     if (!Check(std::abs(static_cast<int>(flatFrontMedian) - static_cast<int>(flatBackMedian)) <= 4,
                "flat double-sided shading did not flip backface normals before lighting")) return 1;
+
+    // Asymmetric STL (ASCII + Binary) must render with the same LH orientation
+    // as the reference GLB, and mirroring must produce a clearly different frame.
+    {
+        std::cerr << "PHASE asymmetric STL vs GLB coordinate parity\n";
+        const fs::path asymGlb = temp.root / L"asymmetric-coord.glb";
+        const fs::path asymAsciiStl = temp.root / L"asymmetric-coord-ascii.stl";
+        const fs::path asymBinStl = temp.root / L"asymmetric-coord-bin.stl";
+        if (!Check(WriteAsymmetricCoordFixtures(asymGlb, asymAsciiStl, asymBinStl),
+                   "could not create asymmetric STL/GLB coordinate fixtures")) return 1;
+
+        SurfaceReply glbFrame, asciiFrame, binFrame;
+        std::vector<std::uint8_t> glbPixels, asciiPixels, binPixels;
+        RECT glbBounds{}, asciiBounds{}, binBounds{};
+        error.clear();
+        if (!Check(client.LoadModel(asymGlb.wstring(), generation++, kLightingSurfaceWidth,
+                                    kLightingSurfaceHeight, false, &glbFrame, error) &&
+                   OpenAndConsumeSharedSurface(glbFrame, false, &glbBounds, &glbPixels),
+                   "worker failed to render reference asymmetric GLB")) {
+            PrintError(error);
+            return 1;
+        }
+        error.clear();
+        if (!Check(client.LoadModel(asymAsciiStl.wstring(), generation++, kLightingSurfaceWidth,
+                                    kLightingSurfaceHeight, false, &asciiFrame, error) &&
+                   OpenAndConsumeSharedSurface(asciiFrame, false, &asciiBounds, &asciiPixels),
+                   "worker failed to render asymmetric ASCII STL")) {
+            PrintError(error);
+            return 1;
+        }
+        error.clear();
+        if (!Check(client.LoadModel(asymBinStl.wstring(), generation++, kLightingSurfaceWidth,
+                                    kLightingSurfaceHeight, false, &binFrame, error) &&
+                   OpenAndConsumeSharedSurface(binFrame, false, &binBounds, &binPixels),
+                   "worker failed to render asymmetric Binary STL")) {
+            PrintError(error);
+            return 1;
+        }
+        const double maeGlbAscii = MeanAbsolutePixelError(glbPixels, asciiPixels);
+        const double maeGlbBin = MeanAbsolutePixelError(glbPixels, binPixels);
+        const double maeAsciiBin = MeanAbsolutePixelError(asciiPixels, binPixels);
+        const auto mirroredGlb = MirrorHorizontal(glbPixels, kLightingSurfaceWidth, kLightingSurfaceHeight);
+        const double maeGlbMirrored = MeanAbsolutePixelError(glbPixels, mirroredGlb);
+        std::cerr << "Asymmetric STL parity MAE: glb-ascii=" << maeGlbAscii
+                  << " glb-bin=" << maeGlbBin
+                  << " ascii-bin=" << maeAsciiBin
+                  << " glb-mirrored=" << maeGlbMirrored << '\n';
+        if (!Check(maeGlbMirrored >= 8.0,
+                   "asymmetric coordinate fixture did not distinguish mirrored preview")) return 1;
+        if (!Check(maeGlbAscii <= 2.0 && maeGlbBin <= 2.0 && maeAsciiBin <= 1.0,
+                   "ASCII/Binary STL preview diverged from reference GLB LH orientation")) return 1;
+        if (!Check(std::abs(glbBounds.left - asciiBounds.left) <= 2 &&
+                   std::abs(glbBounds.right - asciiBounds.right) <= 2 &&
+                   std::abs(glbBounds.left - binBounds.left) <= 2 &&
+                   std::abs(glbBounds.right - binBounds.right) <= 2,
+                   "STL rendered silhouette bounds diverged from reference GLB")) return 1;
+    }
 
     // Ordinary mesh loading keeps source face metadata and returns a consumable surface.
     {
