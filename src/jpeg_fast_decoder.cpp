@@ -245,6 +245,7 @@ void EmitJpegDecodeTrace(
     bool cancelled,
     const JpegDecodeTrace& trace) noexcept {
 #if defined(FASTICC_ENABLE_JPEG_TRACE)
+    if (!VerboseDiagnosticsEnabled()) return;
     try {
         std::wstring message = L"file=" + JpegTraceFileName(source) +
             L" input=" + (inputKind ? inputKind : L"unknown") +
@@ -276,7 +277,7 @@ void EmitJpegDecodeTrace(
             L" totalMs=" + std::to_wstring(trace.totalMs) +
             L" totalThreadCpuMs=" + (trace.totalThreadCpuMs >= 0.0
                 ? std::to_wstring(trace.totalThreadCpuMs) : L"n/a");
-        AppendDiagnosticLog(L"JPEG_TRACE", message);
+        AppendDiagnosticLogVerbose(L"JPEG_TRACE", message);
     } catch (...) {
     }
 #else

@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -7271,7 +7272,7 @@ std::wstring DefaultSavePath() {
 
 bool PsdControlledGuiValidationMode() noexcept {
     wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length > 0u && length < std::size(value) && value[0] != L'0';
 }
@@ -7280,7 +7281,7 @@ bool ReadPsdControlledEnvironment(const wchar_t* name, std::wstring& out) {
     out.clear();
     if (!name) return false;
     wchar_t value[32768]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         name, value, static_cast<DWORD>(std::size(value)));
     if (!length || length >= std::size(value)) return false;
     out.assign(value, length);
@@ -9873,6 +9874,7 @@ std::uint64_t Generation(HWND workspace) noexcept {
     return workspace && workspace == g_hwnd && IsWindow(workspace) ? g_sessionGeneration : 0;
 }
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
 LRESULT RunControlledTextEditSequence(HWND workspace) {
     constexpr std::size_t kLongChars = 1024;
     int failures = 0;
@@ -9900,7 +9902,7 @@ LRESULT RunControlledTextEditSequence(HWND workspace) {
     };
 
     wchar_t controlledValue[8]{};
-    const DWORD controlledLength = GetEnvironmentVariableW(
+    const DWORD controlledLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", controlledValue,
         static_cast<DWORD>(std::size(controlledValue)));
     if (controlledLength != 1 || controlledValue[0] != L'1') {
@@ -9909,7 +9911,7 @@ LRESULT RunControlledTextEditSequence(HWND workspace) {
     }
 
     wchar_t rootText[32768]{};
-    const DWORD rootLength = GetEnvironmentVariableW(
+    const DWORD rootLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
         static_cast<DWORD>(std::size(rootText)));
     if (!rootLength || rootLength >= std::size(rootText) || g_openPath.empty()) {
@@ -10209,7 +10211,7 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
         return PsdControlledGuiValidationMode();
     };
     wchar_t rootText[32768]{};
-    const DWORD rootLength = GetEnvironmentVariableW(
+    const DWORD rootLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
         static_cast<DWORD>(std::size(rootText)));
     if (!controlledEnabled() || rootLength == 0u ||
@@ -10802,7 +10804,7 @@ LRESULT RunControlledExportFeedback(HWND workspace) {
     };
 
     wchar_t rootText[32768]{};
-    const DWORD rootLength = GetEnvironmentVariableW(
+    const DWORD rootLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
         static_cast<DWORD>(std::size(rootText)));
     if (!PsdControlledGuiValidationMode() || rootLength == 0u ||
@@ -10990,5 +10992,7 @@ LRESULT RunControlledExportFeedback(HWND workspace) {
     emitComplete(failures);
     return static_cast<LRESULT>(failures);
 }
+
+#endif // QIEWER_ENABLE_TEST_HOOKS
 
 } // namespace qiewer::psdedit

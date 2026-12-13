@@ -1,4 +1,4 @@
-; Qiewer Windows installer
+﻿; Qiewer Windows installer
 ; Build from the project root with Inno Setup:
 ;   ISCC.exe installer\Qiewer.iss
 
@@ -31,9 +31,8 @@
 #define ExportImageDropClsidInno "{{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
-#define CmykThumbnailProviderVersion "1.26.0"
-#define CmykThumbnailCacheRevision "26"
-#define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + ".dll"
+#include "_package_stage\thumbnail_provider_versions.iss"
+#define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + "_" + GetMD5OfFile(PackageStageDir + "\QiewerCmykThumbnail.dll") + ".dll"
 
 [Setup]
 AppId={#MyAppId}
@@ -93,8 +92,8 @@ Source: "{#PackageStageDir}\opencv_world4130.dll"; DestDir: "{app}"; DestName: "
 #else
 #error Qiewer Auto Optimize requires installer\_package_stage\opencv_world4130.dll. Run the package/release task first.
 #endif
-Source: "{#PackageStageDir}\haarcascades\haarcascade_frontalface_alt2.xml"; DestDir: "{app}\haarcascades"; Flags: ignoreversion
-Source: "{#PackageStageDir}\haarcascades\haarcascade_eye.xml"; DestDir: "{app}\haarcascades"; Flags: ignoreversion
+Source: "{#PackageStageDir}\opencv_haarcascades\haarcascade_frontalface_alt2.xml"; DestDir: "{app}\opencv_haarcascades"; Flags: ignoreversion
+Source: "{#PackageStageDir}\opencv_haarcascades\haarcascade_eye.xml"; DestDir: "{app}\opencv_haarcascades"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerThumbnail.dll"; DestDir: "{app}"; DestName: "{#ShellProviderFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerCmykThumbnail.dll"; DestDir: "{app}"; DestName: "{#CmykThumbnailFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerAiPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -108,15 +107,12 @@ Source: "qiewer-shell-user-cleanup.ps1"; DestDir: "{app}\association"; Flags: ig
 Source: "qiewer-registry-key.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "_package_stage\qiewer-owned-registry-values.json"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
-Source: "qiewer-associations.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
-Source: "..\third_party\PS-SFTA\SFTA.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
-Source: "..\third_party\PS-SFTA\LICENSE"; DestDir: "{app}\association"; DestName: "PS-SFTA-LICENSE.txt"; Flags: ignoreversion
 
 ; No [Icons] section: the installer intentionally creates no desktop shortcut.
 
 [Messages]
 WizardSelectTasks=选择关联格式
-SelectTasksDesc=勾选的格式将把 Qiewer 设为默认打开程序；未勾选格式保持不变。
+SelectTasksDesc=勾选的格式将注册 Qiewer 的关联能力；默认打开程序请在 Windows 设置中选择。
 SelectTasksLabel2=
 FinishedHeadingLabel=安装完成
 FinishedLabelNoIcons=Qiewer 已安装到你的电脑。
@@ -1114,7 +1110,7 @@ begin
     S := S + MemoDirInfo + NewLine + NewLine;
   if MemoGroupInfo <> '' then
     S := S + MemoGroupInfo + NewLine + NewLine;
-  S := S + '关联默认打开格式：' + NewLine + FormatList;
+  S := S + '注册文件关联能力：' + NewLine + FormatList;
   Result := S;
 end;
 
@@ -1709,154 +1705,6 @@ begin
   end;
 end;
 
-procedure AppendExtension(var Extensions: String; const Extension: String);
-begin
-  if Extensions <> '' then
-    Extensions := Extensions + ',';
-  Extensions := Extensions + Extension;
-end;
-
-procedure AppendAssociationParameter(var Parameters: String;
-  const Name: String; const Extensions: String);
-begin
-  Parameters := Parameters + ' -' + Name + ' "' + Extensions + '"';
-end;
-
-function RunUserChoiceAssociationAction(const Mode: String;
-  const AssociationParameters: String): Boolean;
-var
-  ResultCode: Integer;
-  Executed: Boolean;
-  ScriptPath: String;
-  SftaPath: String;
-  Parameters: String;
-begin
-  ScriptPath := ExpandConstant('{app}\association\qiewer-associations.ps1');
-  SftaPath := ExpandConstant('{app}\association\SFTA.ps1');
-  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-    ScriptPath + '" -Mode ' + Mode + ' -SftaPath "' + SftaPath + '"' +
-    AssociationParameters;
-
-  if IsUninstaller then begin
-    // ShellExecAsOriginalUser is unavailable during uninstall. The normal
-    // per-user install/uninstall path keeps HKCU on the same Windows account.
-    Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end else begin
-    Executed := TryShellExecAsOriginalUser('open',
-      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if not Executed then begin
-      Log('[WARNING] Original-user association broker unavailable; retrying with the current setup token.');
-      Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    end;
-  end;
-
-  Result := Executed and (ResultCode = 0);
-  if not Result then
-    Log('[ERROR] UserChoice association ' + Mode + ' failed; Exec=' +
-      IntToStr(Ord(Executed)) + '; ResultCode=' + IntToStr(ResultCode));
-end;
-
-function ApplySelectedUserChoiceAssociations: Boolean;
-var
-  ImageExtensions: String;
-  PsdExtensions: String;
-  AiExtensions: String;
-  PdfExtensions: String;
-  FbxExtensions: String;
-  ObjExtensions: String;
-  StlExtensions: String;
-  GlbExtensions: String;
-  GltfExtensions: String;
-  HdrExtensions: String;
-  ExrExtensions: String;
-  PicExtensions: String;
-  Parameters: String;
-begin
-  if CommonTaskChecks[0].Checked then begin
-    AppendExtension(ImageExtensions, '.jpg');
-    AppendExtension(ImageExtensions, '.jpeg');
-    AppendExtension(ImageExtensions, '.jpe');
-    AppendExtension(ImageExtensions, '.jfif');
-  end;
-  if CommonTaskChecks[1].Checked then AppendExtension(ImageExtensions, '.png');
-  if CommonTaskChecks[2].Checked then AppendExtension(ImageExtensions, '.webp');
-  if CommonTaskChecks[3].Checked then begin
-    AppendExtension(ImageExtensions, '.bmp');
-    AppendExtension(ImageExtensions, '.dib');
-    AppendExtension(ImageExtensions, '.rle');
-  end;
-  if CommonTaskChecks[4].Checked then AppendExtension(ImageExtensions, '.gif');
-  if CommonTaskChecks[5].Checked then begin
-    AppendExtension(ImageExtensions, '.tif');
-    AppendExtension(ImageExtensions, '.tiff');
-  end;
-  if CommonTaskChecks[6].Checked then begin
-    AppendExtension(ImageExtensions, '.heic');
-    AppendExtension(ImageExtensions, '.heif');
-  end;
-  if CommonTaskChecks[7].Checked then AppendExtension(ImageExtensions, '.avif');
-  if CommonTaskChecks[8].Checked then begin
-    AppendExtension(ImageExtensions, '.jxr');
-    AppendExtension(ImageExtensions, '.wdp');
-    AppendExtension(ImageExtensions, '.hdp');
-  end;
-  if CommonTaskChecks[9].Checked then begin
-    AppendExtension(ImageExtensions, '.ico');
-    AppendExtension(ImageExtensions, '.svg');
-  end;
-
-  if ProfessionalTaskChecks[0].Checked then PsdExtensions := '.psd,.psb';
-  if ProfessionalTaskChecks[1].Checked then AiExtensions := '.ai';
-  if ProfessionalTaskChecks[2].Checked then ExrExtensions := '.exr';
-  if ProfessionalTaskChecks[3].Checked then begin
-    if ImageExtensions <> '' then
-      ImageExtensions := ImageExtensions + ',';
-    ImageExtensions := ImageExtensions +
-      '.3fr,.ari,.arw,.bay,.cr2,.cr3,.crw,.dcr,.dng,.erf,.fff,.gpr,.iiq,.k25,.kdc,.mef,.mos,.mrw,.nef,.nrw,.orf,.pef,.raf,.raw,.rw2,.rwl,.sr2,.srf,.srw,.x3f';
-  end;
-  // PDF is kernel-protected by Windows 10/11 UCPD (User Choice Protection Driver)
-  // to safeguard Microsoft Edge. Programmatic UserChoice writes for .pdf fail
-  // with Access Denied (error 5) from UCPD.sys. Qiewer registers PDF capabilities
-  // in ConfigureSelectedCapabilities, but must not pass .pdf to Set-FTA.
-  if DocumentTaskCheck.Checked then begin
-    Log('[INFO] PDF capabilities registered; skipping Set-FTA UserChoice hack for .pdf due to Windows UCPD protection.');
-  end;
-  if ModelTaskCheck.Checked then begin
-    FbxExtensions := '.fbx';
-    ObjExtensions := '.obj';
-    StlExtensions := '.stl';
-    GlbExtensions := '.glb';
-    GltfExtensions := '.gltf';
-  end;
-  if HdrTaskCheck.Checked then begin
-    HdrExtensions := '.hdr';
-    PicExtensions := '.pic';
-  end;
-
-  AppendAssociationParameter(Parameters, 'ImageExtensions', ImageExtensions);
-  AppendAssociationParameter(Parameters, 'PsdExtensions', PsdExtensions);
-  AppendAssociationParameter(Parameters, 'AiExtensions', AiExtensions);
-  AppendAssociationParameter(Parameters, 'PdfExtensions', PdfExtensions);
-  AppendAssociationParameter(Parameters, 'FbxExtensions', FbxExtensions);
-  AppendAssociationParameter(Parameters, 'ObjExtensions', ObjExtensions);
-  AppendAssociationParameter(Parameters, 'StlExtensions', StlExtensions);
-  AppendAssociationParameter(Parameters, 'GlbExtensions', GlbExtensions);
-  AppendAssociationParameter(Parameters, 'GltfExtensions', GltfExtensions);
-  AppendAssociationParameter(Parameters, 'HdrExtensions', HdrExtensions);
-  AppendAssociationParameter(Parameters, 'ExrExtensions', ExrExtensions);
-  AppendAssociationParameter(Parameters, 'PicExtensions', PicExtensions);
-  Parameters := Parameters + ' -Force';
-  Result := RunUserChoiceAssociationAction('Apply', Parameters);
-end;
-
-function RestoreUserChoiceAssociations: Boolean;
-begin
-  Result := RunUserChoiceAssociationAction('Restore', '');
-end;
-
 function RunQiewerThumbnailCommand(const Parameters: String;
   const Description: String): Boolean;
 var
@@ -2136,12 +1984,9 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
-    SetInstallProgressStatus('正在配置默认打开程序...', '请稍候，正在向系统注册所选格式关联能力', 82);
+    SetInstallProgressStatus('正在配置文件关联能力...', '请稍候，正在向系统注册所选格式关联能力', 82);
     ConfigureSelectedCapabilities;
-    SetInstallProgressStatus('正在应用文件格式关联...', '请稍候，正在将选中格式设为 Qiewer 默认打开', 86);
-    if not ApplySelectedUserChoiceAssociations then begin
-      Log('[WARNING] Could not apply all UserChoice associations automatically; continuing setup.');
-    end;
+    // Windows and the user own the default-app choice; setup never changes it.
     SetInstallProgressStatus('正在注册缩略图服务组件...', '正在向系统注册 Qiewer Shell COM 扩展组件', 90);
     if not InstallThumbnailProvider then Abort;
     if not InstallCmykThumbnailProvider then Abort;
@@ -2227,11 +2072,7 @@ end;
 procedure CurUninstallStepChanged(UninstallStep: TUninstallStep);
 begin
   if UninstallStep = usUninstall then begin
-    if not RestoreUserChoiceAssociations then begin
-      MsgBox('原默认打开程序恢复失败，卸载已停止。' + #13#10 +
-        '未删除关联备份，可重试卸载。', mbError, MB_OK);
-      Abort;
-    end;
+    // Do not change explicit Windows default-app choices during uninstall.
     if not UninstallCmykThumbnailProvider then begin
       MsgBox('扩展图片缩略图组件恢复失败，卸载已停止。',
         mbError, MB_OK);

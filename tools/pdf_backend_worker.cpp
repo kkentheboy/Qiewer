@@ -1,3 +1,4 @@
+#include "../src/test_hooks.h"
 #include "pdf_document.h"
 #include "pdf_text_search.h"
 #include "file_commit_transaction.h"
@@ -38,7 +39,7 @@ constexpr std::size_t kMaxOpenDocsLru = 4u;
 
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
 }
@@ -62,7 +63,7 @@ void SignalTestResourceOwned() noexcept {
 #if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t name[256]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_RESOURCE_OWNED_EVENT", name, static_cast<DWORD>(std::size(name)));
     if (length == 0u || length >= std::size(name)) return;
     UniqueWinHandle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name));
@@ -74,7 +75,7 @@ DWORD TestRenderDelayMilliseconds() noexcept {
 #if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
     if (!ControlledPdfTestHooksEnabled()) return 0u;
     wchar_t value[16]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_RENDER_DELAY_MS", value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return 0u;
     wchar_t* end = nullptr;
@@ -104,7 +105,7 @@ DWORD TestPublishHoldMilliseconds() noexcept {
 #if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
     if (!ControlledPdfTestHooksEnabled()) return 0u;
     wchar_t value[16]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_PUBLISH_HOLD_MS", value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return 0u;
     wchar_t* end = nullptr;
@@ -120,7 +121,7 @@ void MaybeCrashForControlledTest(MessageType type) noexcept {
 #if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t value[32]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return;
     const std::wstring mode(value, length);

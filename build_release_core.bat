@@ -124,7 +124,7 @@ goto :failed
 rem Use the x64 developer environment with the single-config NMake generator.
 rem This avoids the VS generator's HostX86 CompilerId/MSBuild deadlock while
 rem retaining the same MSVC compiler, linker, manifest, and release flags.
-"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DQIEWER_ENABLE_TEST_HOOKS=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 if errorlevel 1 goto :failed
 set "QIEWER_EXE=build\Qiewer.exe"
 
@@ -186,6 +186,11 @@ set "TEST_ERROR=%ERRORLEVEL%"
 popd
 if not "%TEST_ERROR%"=="0" goto :failed
 
+rem Reconfigure and rebuild shipping binaries without test hooks.
+"%CMAKE_EXE%" -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
+if errorlevel 1 goto :failed
+"%CMAKE_EXE%" --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
+if errorlevel 1 goto :failed
 rem Only build the GUI after the portable core target is warning-clean.
 "%CMAKE_EXE%" --build build --target Qiewer
 if errorlevel 1 goto :failed
@@ -198,9 +203,9 @@ call :require_artifact "build\libzstd.dll"
 if errorlevel 1 goto :failed
 call :require_artifact "build\opencv_world4130.dll"
 if errorlevel 1 goto :failed
-call :require_artifact "build\haarcascades\haarcascade_frontalface_alt2.xml"
+call :require_artifact "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml"
 if errorlevel 1 goto :failed
-call :require_artifact "build\haarcascades\haarcascade_eye.xml"
+call :require_artifact "build\opencv_haarcascades\haarcascade_eye.xml"
 if errorlevel 1 goto :failed
 
 rem Build the Explorer thumbnail provider as a small, independent in-process DLL.
@@ -275,9 +280,9 @@ copy /y "build\libraw.dll" "dist\libraw.dll" >nul
 copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
 copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
 copy /y "build\opencv_world4130.dll" "dist\opencv_world4130.dll" >nul
-if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul
-copy /y "build\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul
+copy /y "build\opencv_haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul
 copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
@@ -293,8 +298,8 @@ if not exist "dist\libraw.dll" goto :failed
 if not exist "dist\pdfium.dll" goto :failed
 if not exist "dist\libzstd.dll" goto :failed
 if not exist "dist\opencv_world4130.dll" goto :failed
-if not exist "dist\haarcascades\haarcascade_frontalface_alt2.xml" goto :failed
-if not exist "dist\haarcascades\haarcascade_eye.xml" goto :failed
+if not exist "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" goto :failed
+if not exist "dist\opencv_haarcascades\haarcascade_eye.xml" goto :failed
 if not exist "dist\QiewerThumbnail.dll" goto :failed
 if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
 if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
@@ -321,9 +326,9 @@ copy /y "build\libraw.dll" "%PACKAGE_STAGE%\libraw.dll" >nul || goto :failed
 copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
 copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed
 copy /y "build\opencv_world4130.dll" "%PACKAGE_STAGE%\opencv_world4130.dll" >nul || goto :failed
-mkdir "%PACKAGE_STAGE%\haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
-copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_eye.xml" >nul || goto :failed
+mkdir "%PACKAGE_STAGE%\opencv_haarcascades" >nul 2>&1
+copy /y "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
+copy /y "build\opencv_haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_eye.xml" >nul || goto :failed
 copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed
@@ -332,6 +337,10 @@ copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHo
 copy /y "build\QiewerModelWorker.exe" "%PACKAGE_STAGE%\QiewerModelWorker.exe" >nul || goto :failed
 copy /y "build\QiewerRestoreWorker.exe" "%PACKAGE_STAGE%\QiewerRestoreWorker.exe" >nul || goto :failed
 
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "%PACKAGE_STAGE%"
+if errorlevel 1 goto :failed
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_installer_encoding.ps1
+if errorlevel 1 goto :failed
 rem Compile the installer from the private release stage.
 "%PYTHON_EXE%" tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
 if errorlevel 1 goto :failed
@@ -341,6 +350,8 @@ if errorlevel 1 (
   goto :failed
 )
 
+rem GUI smoke is deliberately manual: production uses the real Windows profile.
+rem Run tools\test_release_production_smoke.ps1 only from a disposable Windows account.
 set "SETUP_EXE="
 for %%I in ("dist\Qiewer_Setup_*.exe") do if not defined SETUP_EXE set "SETUP_EXE=%%~fI"
 if not defined SETUP_EXE (

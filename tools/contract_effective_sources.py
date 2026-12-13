@@ -1,4 +1,5 @@
 from pathlib import Path
+from generate_installer_registry_cleanup import derive_provider_version_defines
 
 
 def _read(path: Path) -> str:
@@ -22,7 +23,10 @@ def read_effective_installer(root: Path) -> str:
     core_path = root / "installer" / "Qiewer_core.iss"
     if not core_path.is_file():
         raise AssertionError("Qiewer.iss wrapper references missing Qiewer_core.iss")
-    return _expand_single_reference(primary, marker, _read(core_path), "Qiewer.iss")
+    core = _read(core_path)
+    core = _expand_single_reference(core, '#include "_package_stage\\thumbnail_provider_versions.iss"',
+        derive_provider_version_defines(_read(root / "src/thumbnail_provider_versions.h")), "Qiewer_core.iss")
+    return _expand_single_reference(primary, marker, core, "Qiewer.iss")
 
 
 def read_effective_release(root: Path) -> str:

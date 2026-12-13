@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "advanced_preview_host.h"
 #include "diagnostics.h"
 #include "file_commit_transaction.h"
@@ -17,8 +18,8 @@ constexpr wchar_t kPreviewSurfaceClass[] = L"QiewerAdvancedPreviewSurface";
 
 bool ControlledPreviewFailure(const wchar_t* setting) {
     wchar_t mode[2]{};
-    return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", mode, 2u) == 1u &&
-        mode[0] == L'1' && GetEnvironmentVariableW(setting, nullptr, 0u) != 0u;
+    return ::qiewer::test_hooks::ReadEnvironmentVariable(L"QIEWER_CONTROLLED_GUI_TEST", mode, 2u) == 1u &&
+        mode[0] == L'1' && ::qiewer::test_hooks::ReadEnvironmentVariable(setting, nullptr, 0u) != 0u;
 }
 
 std::wstring NormalizePath(const std::wstring& path) {

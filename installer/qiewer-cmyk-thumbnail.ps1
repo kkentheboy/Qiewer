@@ -2,8 +2,8 @@ param(
     [ValidateSet('Install', 'Uninstall', 'ModelBind', 'ModelRestore')]
     [string]$Mode = 'Install',
     [string]$DllPath = '',
-    [string]$ProviderVersion = '1.26.0',
-    [int]$CacheRevision = 26,
+    [string]$ProviderVersion = '',
+    [int]$CacheRevision = 0,
     [string]$BackupKey = '',
     [string]$HandlerKey = '',
     [string]$ExpectedClsid = ''
@@ -34,8 +34,8 @@ $ThumbGuid = '{E357FCCD-A995-4576-B01F-234630154E96}'
 # size-independent CMYK/YCCK path. TIFF is now included because the provider
 # classifies PhotometricInterpretation first: only CMYK/Separated TIFF is handled
 # locally while ordinary TIFF is delegated to Microsoft's Photo provider.
-$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.pxr', '.iff', '.eps', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')
-$RetiredExtensions = @()
+$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')
+$RetiredExtensions = @('.pxr', '.iff', '.eps')
 $MigrationExtensions = $Extensions + $RetiredExtensions
 $ClassesRoot = 'HKLM:\Software\Classes'
 $GenericImageHandlerPath = Join-Path $ClassesRoot "Qiewer.Image\ShellEx\$ThumbGuid"
@@ -554,6 +554,7 @@ public static class QiewerShellNotifyRasterThumb {
 }
 
 function Install-Provider {
+    if ([string]::IsNullOrWhiteSpace($ProviderVersion) -or $CacheRevision -le 0) { throw 'Installer provider version and cache revision are required.' }
     if ([string]::IsNullOrWhiteSpace($DllPath)) { throw 'DllPath is required.' }
     $ExpectedDll = [IO.Path]::GetFullPath($DllPath)
     if (-not (Test-Path -LiteralPath $ExpectedDll)) { throw "Raster thumbnail DLL not found: $ExpectedDll" }
@@ -562,10 +563,7 @@ function Install-Provider {
 
     # Restore bindings retired by older provider revisions before applying the
     # complete current managed-extension set.
-    foreach ($ext in $RetiredExtensions) {
-        $retiredBackup = Join-Path $BackupRoot $ext.TrimStart('.')
-        if (Test-Path -LiteralPath $retiredBackup) { Restore-Handler $ext }
-    }
+    foreach ($ext in $RetiredExtensions) { Restore-Handler $ext }
     foreach ($ext in $Extensions) { Ensure-Backup $ext }
 
     $state = $null
@@ -573,7 +571,7 @@ function Install-Provider {
         $state = Get-ItemProperty -LiteralPath $StateRoot -ErrorAction SilentlyContinue
     }
     $installed = ($null -ne $state -and $null -ne $state.Installed -and [int]$state.Installed -eq 1)
-    $healthy = $installed -and ([string]$state.ProviderVersion -eq $ProviderVersion) -and (Test-RegistrationHealthy $ExpectedDll)
+    $healthy = $installed -and ([string]$state.ProviderVersion -eq $ProviderVersion) -and ([int]$state.CacheRevision -eq $CacheRevision) -and (Test-RegistrationHealthy $ExpectedDll)
     if ((-not $legacyMigrated) -and $healthy) {
         Write-Host "[OK] raster thumbnail provider $ProviderVersion is already active; no registry work needed."
         return
@@ -694,7 +692,7 @@ function Uninstall-Provider {
         }
     }
 
-    foreach ($ext in $Extensions) { Restore-Handler $ext }
+    foreach ($ext in $MigrationExtensions) { Restore-Handler $ext }
 
     $genericCurrent = [string](Get-DefaultValue $GenericImageHandlerPath)
     if (Is-QiewerClsid $genericCurrent) {

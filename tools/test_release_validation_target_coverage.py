@@ -125,6 +125,19 @@ def main() -> int:
         for target in missing:
             print(f"  {target}")
         return 1
+    # The two hook regressions must be registered before the candidate
+    # filtering pass, not appended to a second untracked target list.
+    for target in ("QiewerDiagnosticsRetentionTests", "QiewerProductionTestHooksTests"):
+        if target not in targets_in(candidate_block):
+            raise AssertionError(f"{target} is missing from the authoritative candidate list")
+        if source.index(f"add_executable({target}") > source.index("set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES"):
+            raise AssertionError(f"{target} must exist before filtering the candidate list")
+    smoke = (ROOT / "tools/test_release_production_smoke.ps1").read_text(encoding="utf-8-sig")
+    assert "DisposableWindowsProfile" in smoke and "Existing application state detected" in smoke
+    for path in (ROOT / "build_release_core.bat", VSCODE_BUILD):
+        script = path.read_text(encoding="utf-8-sig")
+        assert not re.search(r"(?im)^\s*powershell\.exe[^\n]*test_release_production_smoke\.ps1", script), path
+    assert '-SourceDir "!PACKAGE_STAGE!" -DestinationDir "dist"' in VSCODE_BUILD.read_text(encoding="utf-8-sig")
     subprocess.run([sys.executable, str(ROOT / "tools/test_release_cleanup_safety_contract.py")],
                    check=True, cwd=ROOT)
     print("RELEASE VALIDATION TARGET COVERAGE: PASS")

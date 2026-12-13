@@ -103,12 +103,12 @@ assert 'Remove-Item -LiteralPath $HandlerPath -Recurse' not in restore_one
 uninstall_generic = PS1[PS1.index('$genericCurrent ='):PS1.index('    Remove-QiewerRasterClassValues $classKey')]
 assert 'Remove-QiewerDefaultAndPruneEmptyHandler $GenericImageHandlerPath' in uninstall_generic
 assert 'Remove-Item -LiteralPath $GenericImageHandlerPath -Recurse' not in uninstall_generic
-assert 'kRasterProvider[] = L"1.26.0"' in VERS
-assert 'VERSION "1.20.0"' in CMAKE
-assert '#define CmykThumbnailProviderVersion "1.26.0"' in ISS
-assert '#define CmykThumbnailCacheRevision "26"' in ISS
-assert "[string]$ProviderVersion = '1.26.0'" in PS1
-assert '[int]$CacheRevision = 26' in PS1
+assert 'kRasterProvider[] = L"1.27.0"' in VERS
+assert 'VERSION "${QIEWER_RASTER_PROVIDER_VERSION}"' in CMAKE
+assert '#define CmykThumbnailProviderVersion "1.27.0"' in ISS
+assert '#define CmykThumbnailCacheRevision "27"' in ISS
+assert "[string]$ProviderVersion = ''" in PS1
+assert '[int]$CacheRevision = 0' in PS1
 
 # Execute the production PowerShell restore/class/state helpers against the
 # in-memory registry backend. The harness extracts only function definitions,
@@ -118,6 +118,39 @@ assert '[int]$CacheRevision = 26' in PS1
 plan_output = ROOT / 'out/pr67-continuation/formal-registry-test-plan.json'
 subprocess.run([sys.executable, str(ROOT / 'tools/generate_installer_registry_cleanup.py'),
                 '--output', str(plan_output)], check=True, cwd=ROOT)
+import json
+plan = json.loads(plan_output.read_text(encoding='utf-8'))
+owned = {(row.get('Root', 'HKLM'), row['Subkey'], row['ValueName'], row['ValueData'])
+         for group in plan['Groups'] for row in group['Values']}
+for prog_id in ('PSD', 'AI', 'PDF', 'HDR', 'EXR', 'PIC'):
+    path = r'Software\Classes\Qiewer.' + prog_id + r'\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}'
+    for hive in ('HKLM', 'HKCU'):
+        assert any(root == hive and subkey == path and name == '' for root, subkey, name, data in owned), (hive, path)
+for hive in ('HKLM', 'HKCU'):
+    assert (hive, r'Software\Classes\Applications\Qiewer.exe\SupportedTypes', '.jpg', '') in owned
+    assert (hive, r'Software\Classes\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
+assert ('HKCU', r'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.jpg\OpenWithProgids', 'Qiewer.Image', '') in owned
+assert ('HKCU', r'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
+        r'{app}\Qiewer.exe.FriendlyAppName', 'Qiewer') in owned
+# A future dynamic write must be explicitly classified rather than omitted.
+raw_iss = (ROOT / 'installer/Qiewer_core.iss').read_text(encoding='utf-8-sig')
+version_source = (ROOT / 'version.iss').read_text(encoding='utf-8-sig')
+try:
+    derive_plan(raw_iss + "\nRegWriteStringValue(HKCU, 'Software\\Unexpected', '', 'Qiewer');\n", version_source)
+except ValueError as error:
+    assert 'Unclassified dynamic registry write' in str(error), error
+else:
+    raise AssertionError('unclassified dynamic registry write silently accepted')
+# A non-string write inside a known procedure is not silently covered.
+unsupported = raw_iss.replace('procedure RegisterCapability(const Ext: String; const ProgId: String);\nbegin',
+    "procedure RegisterCapability(const Ext: String; const ProgId: String);\nbegin\n  RegWriteDWordValue(HKCU, 'Software\\Unexpected', 'Flag', 1);", 1)
+assert unsupported != raw_iss
+try:
+    derive_plan(unsupported, version_source)
+except ValueError as error:
+    assert 'Unparsed dynamic registry writes' in str(error), error
+else:
+    raise AssertionError('unsupported dynamic registry type silently accepted')
 registry_table = ISS.split('[Registry]', 1)[1].split('[Code]', 1)[0]
 assert 'uninsdeletekey' not in registry_table
 assert 'uninsdeletevalue' not in registry_table

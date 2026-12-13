@@ -3003,7 +3003,6 @@ def _validate_shell_installer_upgrade_contract():
     main = (root / "src" / "main.cpp").read_text(encoding="utf-8-sig")
     thumb = (root / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
     integrated = (root / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8-sig")
-    default_associations = (root / "installer" / "qiewer-associations.ps1").read_text(encoding="utf-8-sig")
     user_cleanup = (root / "installer" / "qiewer-shell-user-cleanup.ps1").read_text(encoding="utf-8-sig")
     associations = (root / "src" / "file_associations.cpp").read_text(encoding="utf-8-sig")
     assert 'GetMD5OfFile(PackageStageDir + "\\QiewerThumbnail.dll")' in installer
@@ -3015,24 +3014,11 @@ def _validate_shell_installer_upgrade_contract():
     assert 'RasterThumbnailProviderPath' in installer and 'RasterThumbnailProviderPath' in thumb
     assert "RunQiewerThumbnailCommand('--thumbnail-takeover-all --no-shell-refresh'" in installer
     assert '--thumbnail-takeover-all' in main
-    assert 'Source: "qiewer-associations.ps1"' in installer
-    assert 'Source: "..\\third_party\\PS-SFTA\\SFTA.ps1"' in installer
-    assert 'ApplySelectedUserChoiceAssociations' in installer
-    assert 'RestoreUserChoiceAssociations' in installer
-    assert "RunUserChoiceAssociationAction('Apply', Parameters)" in installer
-    assert "RunUserChoiceAssociationAction('Restore', '')" in installer
-    assert "Set-FTA -ProgId $ProgId -Extension $Extension -NoRefresh" in default_associations
-    assert "Association verification failed" in default_associations
-    assert "UserChoiceBackup" in default_associations
-    assert "StartsWith('Qiewer.'" in default_associations
-    assert "Reconcile-ManagedAssociations" in default_associations
-    assert "Capture-ReconcileState" in default_associations
-    assert "Restore-ReconcileState" in default_associations
-    assert "Set-ExactChoice" in default_associations
-    assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
-    assert "Restore-ReconcileState $changed[$index]" in default_associations
-    assert "foreach ($extension in $desired.Keys)" in default_associations
-    assert "Restore-Choice" in default_associations
+    for forbidden in ('qiewer-associations.ps1', 'SFTA.ps1',
+                      'ApplySelectedUserChoiceAssociations', 'RestoreUserChoiceAssociations',
+                      'RunUserChoiceAssociationAction', 'Set-FTA'):
+        assert forbidden not in installer, forbidden
+    assert 'ConfigureSelectedCapabilities;' in installer
     assert 'RestoreAllPreviousAssociations' not in installer
     assert "'Software\\Qiewer\\Capabilities\\FileAssociations', Ext, ProgId" in installer
     assert "'Software\\Classes\\' + Ext + '\\OpenWithProgids'" in installer
@@ -3043,8 +3029,8 @@ def _validate_shell_installer_upgrade_contract():
     assert 'UserChoice' not in user_cleanup
     assert 'SetString, ClassesKey(extension), {}, progId' not in associations
     assert 'DeleteTreeIfPresent, fileExtsRoot + L"\\\\OpenWithList"' not in associations
-    assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.pxr', '.iff', '.eps', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
-    assert "$RetiredExtensions = @()" in integrated
+    assert "$Extensions = @('.gif', '.exr', '.hdr', '.pic', '.tga', '.svg', '.jpg', '.jpeg', '.jpe', '.jfif', '.tif', '.tiff')" in integrated
+    assert "$RetiredExtensions = @('.pxr', '.iff', '.eps')" in integrated
     dll_tail = (root / "thumbnail" / "QiewerThumbnail.cpp").read_text(encoding="utf-8-sig")
     register_start = dll_tail.find('extern "C" HRESULT STDAPICALLTYPE DllRegisterServer()')
     unregister_start = dll_tail.find('extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer()')

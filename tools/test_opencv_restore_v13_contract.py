@@ -83,6 +83,10 @@ assert "f890af16dae6cee008c23e730e57a4d709ec0b2b" in stage
 assert "restore_sdk_shared" in stage
 assert "restore_runtime_manifest.txt" in stage
 assert "restore_sdk_abi=1.1" in stage
+assert "resource_sha256.$name" in stage
+assert "copy_restore_runtime.ps1" in release and "copy_restore_runtime.ps1" in release_core
+assert "opencv_haarcascades" in installer_core
+assert "Get-FileHash" in read("tools/copy_restore_runtime.ps1")
 # Exact-authority staging must use only Qiewer's bundled vendor source.
 for required in [
     'third_party\\restore_sdk',
@@ -121,7 +125,7 @@ for required in [
 for required in [
     "restore_sdk.dll",
     "restore_runtime_manifest.txt",
-    "restore-sdk-runtime",
+    "_package_stage",
     "haarcascade_frontalface_alt2.xml",
     "haarcascade_eye.xml",
     'include "Qiewer_core.iss"',
@@ -138,3 +142,9 @@ assert "[Setup]" in installer_core and "[Files]" in installer_core
 assert "QiewerPdfWorker.exe" in installer_core
 
 print("qiewer formal restore sdk auto optimize contract OK")
+
+assert '$<TARGET_FILE_DIR:Qiewer>/haarcascades' not in cmake
+assert '$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades' in cmake
+assert 'QiewerStageRestoreForViewer' in cmake
+assert 'QiewerStageRestoreForViewer' in read("tools/vscode_build.bat")
+assert '-VerifyOnly' in read("tools/dev_run.ps1")

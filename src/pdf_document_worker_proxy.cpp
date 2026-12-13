@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "pdf_document.h"
 
 #include "file_identity.h"
@@ -47,7 +48,7 @@ bool ShouldFallbackExport(CallStatus status) noexcept {
 // PDF load timing or introducing a production timeout policy.
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
 }
@@ -55,7 +56,7 @@ bool ControlledPdfTestHooksEnabled() noexcept {
 void DelayControlledFallbackOpenForTest() noexcept {
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t configured[16]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_FALLBACK_OPEN_DELAY_MS", configured,
         static_cast<DWORD>(std::size(configured)));
     if (length == 0u || length >= std::size(configured)) return;
@@ -73,7 +74,7 @@ void DelayControlledFallbackOpenForTest() noexcept {
 void SignalControlledFallbackOpenStartedForTest() noexcept {
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t eventName[512]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_FALLBACK_OPEN_STARTED_EVENT", eventName,
         static_cast<DWORD>(std::size(eventName)));
     if (length == 0u || length >= std::size(eventName)) return;

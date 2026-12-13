@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "file_commit_transaction.h"
 
 #include <windows.h>
@@ -58,7 +59,7 @@ bool ControlledGuiTestEnabled() noexcept;
 bool SimulateUnassignableSourceOwnerForControlledTest() noexcept {
     if (!ControlledGuiTestEnabled()) return false;
     wchar_t enabled[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", enabled,
         static_cast<DWORD>(std::size(enabled)));
     return length == 1u && enabled[0] == L'1';
@@ -1272,7 +1273,7 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
 
 bool ControlledGuiTestEnabled() noexcept {
     wchar_t controlled[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", controlled,
         static_cast<DWORD>(std::size(controlled)));
     return length == 1u && controlled[0] == L'1';
@@ -1281,7 +1282,7 @@ bool ControlledGuiTestEnabled() noexcept {
 bool FailPublishNewPostIdentityForControlledTest() noexcept {
     if (!ControlledGuiTestEnabled()) return false;
     wchar_t enabled[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", enabled,
         static_cast<DWORD>(std::size(enabled)));
     return length == 1u && enabled[0] == L'1';
@@ -1297,7 +1298,7 @@ void DelayAfterOriginalMovedForControlledTest() noexcept {
     if (!ControlledGuiTestEnabled()) return;
 
     wchar_t eventName[256]{};
-    const DWORD eventLength = GetEnvironmentVariableW(
+    const DWORD eventLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT", eventName,
         static_cast<DWORD>(std::size(eventName)));
     if (eventLength == 0u || eventLength >= std::size(eventName)) return;
@@ -1307,7 +1308,7 @@ void DelayAfterOriginalMovedForControlledTest() noexcept {
     CloseHandle(event);
 
     wchar_t delayText[32]{};
-    const DWORD delayLength = GetEnvironmentVariableW(
+    const DWORD delayLength = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS", delayText,
         static_cast<DWORD>(std::size(delayText)));
     if (delayLength == 0u || delayLength >= std::size(delayText)) return;

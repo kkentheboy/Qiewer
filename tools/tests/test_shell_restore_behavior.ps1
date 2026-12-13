@@ -179,7 +179,7 @@ Import-ProductionFunctions $shellCleanup @(
     'Get-DefaultValue', 'Remove-RegistryStringValueIfOwned',
     'Remove-KnownStringValue', 'Test-QiewerShellProviderPath',
     'Remove-QiewerShellClassValues', 'Remove-QiewerCompareVerbValues',
-    'Expand-FormalRegistryValue', 'Remove-FormalRegistryValues', 'Invoke-FormalRegistryCleanup',
+    'Expand-FormalRegistryValue', 'Get-FormalRegistryPath', 'Remove-FormalRegistryValues', 'Invoke-FormalRegistryCleanup',
     'Invoke-QiewerShellCleanup')
 
 # The production script declares one identity list with a Legacy flag. The
@@ -788,9 +788,10 @@ $rasterName = 'QiewerImageThumbnail_1.25.0.dll'
 Reset-FakeRegistry
 foreach ($group in $plan.Groups) {
     foreach ($row in $group.Values) {
-        $path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
+        $path = (Get-FormalRegistryPath $row)
         $value = Expand-FormalRegistryValue $row.ValueData $installDir $shellName $rasterName
-        Set-FakeValue $path $row.ValueName $value
+        $name = Expand-FormalRegistryValue $row.ValueName $installDir $shellName $rasterName
+        Set-FakeValue $path $name $value
         Set-FakeValue $path 'ThirdPartyNamedValue' 'keep'
         Ensure-FakeKey ($path + '\ThirdPartySubkey')
     }
@@ -799,8 +800,9 @@ Remove-FormalRegistryValues $plan $installDir $shellName $rasterName
 Remove-FormalRegistryValues $plan $installDir $shellName $rasterName
 foreach ($group in $plan.Groups) {
     foreach ($row in $group.Values) {
-        $path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
-        Assert-FakeValueMissing $path $row.ValueName
+        $path = (Get-FormalRegistryPath $row)
+        $name = Expand-FormalRegistryValue $row.ValueName $installDir $shellName $rasterName
+        Assert-FakeValueMissing $path $name
         Assert-FakeValue $path 'ThirdPartyNamedValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep'
         Assert-Condition $global:FakeRegistry.ContainsKey($path + '\ThirdPartySubkey') 'formal cleanup removed shared subkey'
     }
@@ -808,18 +810,18 @@ foreach ($group in $plan.Groups) {
 $group = $plan.Groups | Where-Object { $_.Guard.Subkey -like '*\command' } | Select-Object -First 1
 Reset-FakeRegistry
 foreach ($row in $group.Values) {
-    Set-FakeValue ('Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey) $row.ValueName `
+    Set-FakeValue ((Get-FormalRegistryPath $row)) $row.ValueName `
         (Expand-FormalRegistryValue $row.ValueData $installDir $shellName $rasterName)
 }
-Set-FakeValue ('Registry::HKEY_LOCAL_MACHINE\' + $group.Guard.Subkey) $group.Guard.ValueName 'ThirdParty.exe %1'
+Set-FakeValue ((Get-FormalRegistryPath $group.Guard)) $group.Guard.ValueName 'ThirdParty.exe %1'
 Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($group) }) $installDir $shellName $rasterName
 foreach ($row in $group.Values) {
-    Assert-Condition ($null -ne (Get-FakeEntry ('Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey) $row.ValueName)) `
+    Assert-Condition ($null -ne (Get-FakeEntry ((Get-FormalRegistryPath $row)) $row.ValueName)) `
         'formal cleanup erased later owner or its shared metadata'
 }
 Reset-FakeRegistry
 $row = $plan.Groups[0].Values[0]
-$path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
+$path = (Get-FormalRegistryPath $row)
 Set-FakeValue $path $row.ValueName ([byte[]](0, 1, 255)) ([Microsoft.Win32.RegistryValueKind]::Binary)
 Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @([pscustomobject]@{ Guard = $row; Values = @($row) }) }) `
     $installDir $shellName $rasterName
@@ -850,4 +852,29 @@ Assert-FakeValue $capabilityPath 'ThirdPartyNamedValue' ([Microsoft.Win32.Regist
 Assert-FakeValue $capabilityPath '.third-party-format' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer.Image'
 Assert-Condition $global:FakeRegistry.ContainsKey($capabilityPath + '\ThirdPartySubkey') 'capability cleanup removed shared subkey'
 
+# A later third-party ProgID thumbnail handler must never be removed.
+Reset-FakeRegistry
+$handlerGroup = $plan.Groups | Where-Object { $_.Guard.Root -eq 'HKLM' -and $_.Guard.Subkey -like '*Qiewer.PSD\ShellEx\*' } | Select-Object -First 1
+Assert-Condition ($null -ne $handlerGroup) 'missing dynamic ProgID cleanup group'
+$handlerPath = Get-FormalRegistryPath $handlerGroup.Guard
+Set-FakeValue $handlerPath '' '{00000000-1111-2222-3333-444444444444}'
+Set-FakeValue $handlerPath 'ThirdPartyValue' 'keep'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($handlerGroup) }) $installDir $shellName $rasterName
+Assert-FakeValue $handlerPath '' ([Microsoft.Win32.RegistryValueKind]::String) '{00000000-1111-2222-3333-444444444444}'
+Assert-FakeValue $handlerPath 'ThirdPartyValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep'
+# MuiCache ownership includes the expanded install path in the value name.
+Reset-FakeRegistry
+$muiGroup = $plan.Groups | Where-Object { $_.Guard.Subkey -like '*\MuiCache' } | Select-Object -First 1
+Assert-Condition ($null -ne $muiGroup) 'missing MuiCache cleanup group'
+$muiPath = Get-FormalRegistryPath $muiGroup.Guard
+$muiName = Expand-FormalRegistryValue $muiGroup.Guard.ValueName $installDir $shellName $rasterName
+Assert-Condition ($muiName -eq ($installDir + '\Qiewer.exe.FriendlyAppName')) 'wrong MuiCache expanded name'
+Set-FakeValue $muiPath $muiName 'ThirdParty name'
+Set-FakeValue $muiPath 'C:\Other\Qiewer.exe.FriendlyAppName' 'Qiewer'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($muiGroup) }) $installDir $shellName $rasterName
+Assert-FakeValue $muiPath $muiName ([Microsoft.Win32.RegistryValueKind]::String) 'ThirdParty name'
+Set-FakeValue $muiPath $muiName 'Qiewer'
+Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @($muiGroup) }) $installDir $shellName $rasterName
+Assert-FakeValueMissing $muiPath $muiName
+Assert-FakeValue $muiPath 'C:\Other\Qiewer.exe.FriendlyAppName' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer'
 Write-Output 'SHELL RESTORE BEHAVIOR PASS (fake registry; production helpers executed)'

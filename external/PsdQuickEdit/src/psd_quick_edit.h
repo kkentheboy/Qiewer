@@ -86,6 +86,7 @@ bool IsClosing(HWND workspace) noexcept;
 bool IsDirty(HWND workspace) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
 // Controlled GUI validation seam. Production callers must not invoke this
 // sequence; the implementation rechecks the controlled-test environment and
 // the workspace's project-local source path before touching editor state.
@@ -100,5 +101,6 @@ LRESULT RunControlledSaveSequence(HWND workspace);
 // the user-facing native commands after a production image-scale edit, so it
 // also covers documents that have no editable text layer.
 LRESULT RunControlledExportFeedback(HWND workspace);
+#endif // QIEWER_ENABLE_TEST_HOOKS
 
 } // namespace qiewer::psdedit

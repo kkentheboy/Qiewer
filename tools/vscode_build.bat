@@ -6,6 +6,7 @@ set "ACTION=%~1"
 if not defined ACTION set "ACTION=build"
 set "BUILD_DIR=build\vscode"
 set "CONFIG=Release"
+set "TEST_HOOKS=ON"
 
 call :find_vs
 if errorlevel 1 exit /b 1
@@ -99,7 +100,9 @@ echo [ERROR] Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\boot
 exit /b 1
 
 :configure_if_needed
-if exist "%BUILD_DIR%\CMakeCache.txt" exit /b 0
+if exist "%BUILD_DIR%\CMakeCache.txt" (
+  findstr /B /L /C:"QIEWER_ENABLE_TEST_HOOKS:BOOL=%TEST_HOOKS%" "%BUILD_DIR%\CMakeCache.txt" >nul && exit /b 0
+)
 call :configure
 exit /b %ERRORLEVEL%
 
@@ -120,7 +123,7 @@ call :prepare_advanced_preview_deps
 if errorlevel 1 exit /b 1
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%" >nul 2>&1
 echo [INFO] Configuring Qiewer for VS Code: x64 %CONFIG% / NMake Makefiles
-"%CMAKE_EXE%" -S . -B "%BUILD_DIR%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+"%CMAKE_EXE%" -S . -B "%BUILD_DIR%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DQIEWER_ENABLE_TEST_HOOKS=!TEST_HOOKS! -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 exit /b %ERRORLEVEL%
 
 
@@ -158,7 +161,7 @@ exit /b 0
 echo [INFO] Incremental build ^-^> dist\
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
+for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerShellDropHost QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
@@ -181,9 +184,11 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
     exit /b 1
   )
 )
-if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "%BUILD_DIR%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "%BUILD_DIR%\opencv_haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "dist"
+if errorlevel 1 exit /b 1
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
 for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWorker.exe QiewerShellDropHost.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (
   if exist "%BUILD_DIR%\%%F" del /q "%BUILD_DIR%\%%F" >nul 2>&1
@@ -303,6 +308,7 @@ echo [OK] Clean runtime build and installer packaging completed. Tests were not 
 exit /b 0
 
 :do_package
+set "TEST_HOOKS=OFF"
 if not defined QIEWER_PACKAGE_DEPS_READY (
   call :ensure_package_deps
   if errorlevel 1 exit /b 1
@@ -312,7 +318,7 @@ if errorlevel 1 exit /b 1
 rem Reconfigure even when a cache exists so Qiewer picks up a runtime installed after an earlier optional build.
 call :configure
 if errorlevel 1 exit /b 1
-for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
+for %%T in (Qiewer QiewerMediaWorker QiewerRestoreWorker QiewerPdfWorker QiewerShellDropHost QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerModelWorker) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
@@ -366,10 +372,12 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
   )
 )
 
-if not exist "!PACKAGE_STAGE!\haarcascades" mkdir "!PACKAGE_STAGE!\haarcascades" >nul 2>&1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
-copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
+if not exist "!PACKAGE_STAGE!\opencv_haarcascades" mkdir "!PACKAGE_STAGE!\opencv_haarcascades" >nul 2>&1
+copy /y "%BUILD_DIR%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "%BUILD_DIR%\opencv_haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "_deps\restore-sdk-runtime" -DestinationDir "!PACKAGE_STAGE!"
+if errorlevel 1 exit /b 1
 rem A running installer is left untouched; it is never force-closed. Stop packaging until it is closed.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "if (Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' }) { Write-Host '[ERROR] Close the running installer and retry.'; exit 23 }"
@@ -379,6 +387,8 @@ if exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Existing installer is still in use. Close Qiewer_Setup_*.exe and retry.
   exit /b 1
 )
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_installer_encoding.ps1
+if errorlevel 1 exit /b 1
 echo [INFO] Packaging Qiewer !QIEWER_VERSION! with Inno Setup...
 python tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
 if errorlevel 1 exit /b 1
@@ -387,6 +397,8 @@ if errorlevel 1 (
   echo [ERROR] Inno Setup packaging failed.
   exit /b 1
 )
+rem GUI smoke is deliberately manual: production uses the real Windows profile.
+rem Run tools\test_release_production_smoke.ps1 only from a disposable Windows account.
 if not exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Installer was not generated in dist\.
   exit /b 1
@@ -406,6 +418,15 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
   copy /y "!PACKAGE_STAGE!\%%F" "dist\%%F" >nul 2>&1
   if errorlevel 1 echo [WARN] dist\%%F is in use; installer packaging still succeeded.
 )
+rem Raw dist must receive the same resource bytes as the compiled installer.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "!PACKAGE_STAGE!" -DestinationDir "dist"
+if errorlevel 1 (
+  echo [ERROR] Installer was built, but Restore raw dist synchronization failed.
+  exit /b 1
+)
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 :package_cleanup
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
 for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWorker.exe QiewerShellDropHost.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (

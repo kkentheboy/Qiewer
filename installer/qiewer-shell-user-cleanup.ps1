@@ -1,4 +1,4 @@
-param(
+﻿param(
     # Formal setup/uninstall runs elevated when it needs to clean the machine
     # hive. The default remains the original-user shadow cleanup used during
     # install, so a normal invocation never broadens its registry scope.
@@ -36,6 +36,7 @@ $rasterClsids = @(
     [pscustomobject]@{ Id = '{941ABA94-C031-4E50-8A82-438105714A7A}'; Legacy = $true },
     [pscustomobject]@{ Id = '{C33C974B-EB69-45D6-974D-C3D46AFECA3F}'; Legacy = $true },
     [pscustomobject]@{ Id = '{17390796-9EF2-4EB9-A67D-664188865DFD}'; Legacy = $true },
+    [pscustomobject]@{ Id = '{D8E64B27-5C92-4B95-A4E7-31B4B7F8C6A2}'; Legacy = $true },
     [pscustomobject]@{ Id = '{9B6A81F4-1A4F-4A74-9EF9-53D9149B82C1}'; Legacy = $true },
     [pscustomobject]@{ Id = '{32EE21D9-8A61-4EE6-B5C4-A93CA1CB682F}'; Legacy = $true },
     [pscustomobject]@{ Id = '{F73C581D-C0AF-4EC2-99F1-F76AC82C340F}'; Legacy = $true },
@@ -206,32 +207,40 @@ function Expand-FormalRegistryValue([string]$Value, [string]$InstallDir,
         Replace('{#CmykThumbnailFileName}', $RasterName)
 }
 
+function Get-FormalRegistryPath($Row) {
+    if ($Row.Root -eq 'HKCU') { return 'Registry::HKEY_CURRENT_USER\' + $Row.Subkey }
+    if (-not $Row.Root -or $Row.Root -eq 'HKLM') { return 'Registry::HKEY_LOCAL_MACHINE\' + $Row.Subkey }
+    throw "Unsupported cleanup registry root: $($Row.Root)"
+}
+
 function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
     [string]$ShellName, [string]$RasterName) {
     foreach ($group in $Plan.Groups) {
         $guard = $group.Guard
-        $guardPath = 'Registry::HKEY_LOCAL_MACHINE\' + $guard.Subkey
+        $guardPath = Get-FormalRegistryPath $guard
         if (-not (Test-Path -LiteralPath $guardPath)) { continue }
         $guardKey = Get-Item -LiteralPath $guardPath -ErrorAction Stop
         try {
+            $guardName = Expand-FormalRegistryValue $guard.ValueName $InstallDir $ShellName $RasterName
             $expectedGuard = Expand-FormalRegistryValue $guard.ValueData $InstallDir $ShellName $RasterName
             foreach ($row in $group.Values) {
                 # Keep the owner command/DropTarget until the last row. A later
                 # takeover aborts this group's cleanup, including matching icons.
-                if (@($guardKey.GetValueNames()) -notcontains $guard.ValueName -or
-                    $guardKey.GetValueKind($guard.ValueName) -ne [Microsoft.Win32.RegistryValueKind]::String -or
-                    [string]$guardKey.GetValue($guard.ValueName, $null,
+                if (@($guardKey.GetValueNames()) -notcontains $guardName -or
+                    $guardKey.GetValueKind($guardName) -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                    [string]$guardKey.GetValue($guardName, $null,
                         [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ine $expectedGuard) { break }
-                $path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
+                $path = Get-FormalRegistryPath $row
+                $valueName = Expand-FormalRegistryValue $row.ValueName $InstallDir $ShellName $RasterName
                 $expected = Expand-FormalRegistryValue $row.ValueData $InstallDir $ShellName $RasterName
                 if (-not (Test-Path -LiteralPath $path)) { continue }
                 $key = Open-QiewerWritableRegistryKey $path
                 try {
-                    if (@($key.GetValueNames()) -contains $row.ValueName -and
-                        $key.GetValueKind($row.ValueName) -eq [Microsoft.Win32.RegistryValueKind]::String -and
-                        [string]$key.GetValue($row.ValueName, $null,
+                    if (@($key.GetValueNames()) -contains $valueName -and
+                        $key.GetValueKind($valueName) -eq [Microsoft.Win32.RegistryValueKind]::String -and
+                        [string]$key.GetValue($valueName, $null,
                             [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ieq $expected) {
-                        $key.DeleteValue($row.ValueName, $false)
+                        $key.DeleteValue($valueName, $false)
                     }
                 } finally { $key.Close() }
             }

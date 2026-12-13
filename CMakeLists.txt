@@ -2,9 +2,25 @@ cmake_minimum_required(VERSION 3.20)
 project(Qiewer LANGUAGES C CXX)
 
 option(BUILD_TESTING "Build Qiewer tests" ON)
+option(QIEWER_ENABLE_TEST_HOOKS "Enable controlled test entry points and fault injection (never ship)" OFF)
+if(QIEWER_ENABLE_TEST_HOOKS)
+    add_compile_definitions(QIEWER_ENABLE_TEST_HOOKS=1)
+endif()
 enable_testing()
 
 set(QIEWER_VERSION "4.5.201")
+
+# The C++ provider header is the version authority for all shipping consumers.
+set(_provider_version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/thumbnail_provider_versions.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_provider_version_header}")
+file(READ "${_provider_version_header}" _provider_versions)
+string(REGEX MATCH [=[kRasterProvider\[\] = L"([0-9.]+)"]=] _raster_match "${_provider_versions}")
+set(QIEWER_RASTER_PROVIDER_VERSION "${CMAKE_MATCH_1}")
+string(REGEX MATCH [=[kShellProvider\[\] = L"([0-9]+)"]=] _shell_match "${_provider_versions}")
+set(QIEWER_SHELL_PROVIDER_VERSION "${CMAKE_MATCH_1}")
+if(NOT QIEWER_RASTER_PROVIDER_VERSION OR NOT QIEWER_SHELL_PROVIDER_VERSION)
+    message(FATAL_ERROR "Invalid thumbnail provider version authority")
+endif()
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -181,7 +197,7 @@ if(WIN32)
     )
     set_target_properties(QiewerThumbnail PROPERTIES
         OUTPUT_NAME "QiewerThumbnail"
-        VERSION "${QIEWER_VERSION}")
+        VERSION "${QIEWER_SHELL_PROVIDER_VERSION}.0.0")
     if(MSVC)
         set_property(TARGET QiewerThumbnail PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -258,7 +274,7 @@ if(WIN32)
         )
         set_target_properties(QiewerCmykThumbnail PROPERTIES
             OUTPUT_NAME "QiewerCmykThumbnail"
-            VERSION "1.20.0"
+            VERSION "${QIEWER_RASTER_PROVIDER_VERSION}"
         )
         if(MSVC)
             # TinyEXR 1.0.13 contains one intentional/unavoidable unreachable-code
@@ -323,8 +339,19 @@ if(WIN32)
         src/collage_ui.inc
         PROPERTIES HEADER_FILE_ONLY TRUE)
 
+    set(QIEWER_GUI_SOURCE src/main.cpp)
+    if(NOT QIEWER_ENABLE_TEST_HOOKS)
+        set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+        set(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/main.production.cpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${INPUT}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake")
+        include("${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake")
+        set(QIEWER_GUI_SOURCE "${OUTPUT}")
+        unset(INPUT)
+        unset(OUTPUT)
+    endif()
     add_executable(Qiewer WIN32
-        src/main.cpp
+        ${QIEWER_GUI_SOURCE}
         src/viewer_app_chrome.inc
         src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc
@@ -557,24 +584,24 @@ if(WIN32)
         add_custom_command(TARGET Qiewer POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_frontalface_alt2.xml"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_eye.xml"
             COMMENT "Qiewer: staging OpenCV runtime and skin-owner cascades")
         add_custom_target(QiewerStageOpenCV
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_frontalface_alt2.xml"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_eye.xml"
             DEPENDS Qiewer "${QIEWER_OPENCV_RUNTIME}"
             COMMENT "Qiewer: ensuring OpenCV runtime is staged")
     endif()
@@ -598,6 +625,14 @@ if(WIN32)
             "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_frontalface_alt2.xml"
             "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_eye.xml"
         COMMENT "Qiewer: staging the authority-owned Restore SDK runtime"
+        VERBATIM)
+    add_custom_target(QiewerStageRestoreForViewer
+        COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/copy_restore_runtime.ps1"
+            -SourceDir "${QIEWER_RESTORE_RUNTIME_DIR}"
+            -DestinationDir "$<TARGET_FILE_DIR:Qiewer>"
+        DEPENDS QiewerStageRestoreSdkRuntime
+        COMMENT "Qiewer: copy verified Restore runtime for viewer"
         VERBATIM)
 
 
@@ -2126,7 +2161,28 @@ endforeach()
 # Single CMake authority for every executable that CTest may launch. Release
 # packaging depends on this aggregate so adding a test cannot silently leave
 # its executable unbuilt and turn into a misleading CTest "Not Run" result.
+if(WIN32 AND BUILD_TESTING AND QIEWER_ENABLE_TEST_HOOKS)
+    add_executable(QiewerProductionTestHooksTests tools/tests/test_production_test_hooks.cpp)
+    target_compile_features(QiewerProductionTestHooksTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerProductionTestHooksTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerProductionTestHooksTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(QiewerProductionTestHooksTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerProductionTestHooksTests COMMAND QiewerProductionTestHooksTests)
+    add_executable(QiewerDiagnosticsRetentionTests tools/tests/test_diagnostics_retention.cpp src/diagnostics.cpp)
+    target_compile_features(QiewerDiagnosticsRetentionTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerDiagnosticsRetentionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerDiagnosticsRetentionTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(QiewerDiagnosticsRetentionTests PRIVATE shell32 ole32)
+    if(MSVC)
+        target_compile_options(QiewerDiagnosticsRetentionTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerDiagnosticsRetentionTests COMMAND QiewerDiagnosticsRetentionTests)
+endif()
 set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
+    QiewerProductionTestHooksTests
+    QiewerDiagnosticsRetentionTests
     ${QIEWER_CPP_TEST_TARGETS}
     QiewerRawCoreTests
     QiewerRawCudaDriverTests

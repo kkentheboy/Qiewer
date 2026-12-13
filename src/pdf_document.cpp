@@ -1,3 +1,4 @@
+#include "test_hooks.h"
 #include "pdf_document.h"
 
 #include "file_commit_transaction.h"
@@ -70,7 +71,7 @@ void EmitPdfPhaseDiagnostic(const std::wstring& message) noexcept {
 
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
 }
@@ -78,7 +79,7 @@ bool ControlledPdfTestHooksEnabled() noexcept {
 DWORD TestEnvironmentMilliseconds(const wchar_t* name, DWORD maximum) noexcept {
     if (!ControlledPdfTestHooksEnabled()) return 0u;
     wchar_t value[16]{};
-    const DWORD length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(name, value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return 0u;
     wchar_t* end = nullptr;
     const unsigned long parsed = std::wcstoul(value, &end, 10);
@@ -89,7 +90,7 @@ DWORD TestEnvironmentMilliseconds(const wchar_t* name, DWORD maximum) noexcept {
 void SignalPdfTestWriteStartedAndHold() noexcept {
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t eventName[512]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_WRITE_STARTED_EVENT", eventName,
         static_cast<DWORD>(std::size(eventName)));
     if (length == 0u || length >= std::size(eventName)) return;
@@ -109,7 +110,7 @@ void SignalPdfTestWriteStartedAndHold() noexcept {
 void SignalPdfTestRenderStarted() noexcept {
     if (!ControlledPdfTestHooksEnabled()) return;
     wchar_t eventName[512]{};
-    const DWORD length = GetEnvironmentVariableW(
+    const DWORD length = ::qiewer::test_hooks::ReadEnvironmentVariable(
         L"QIEWER_PDF_TEST_RENDER_STARTED_EVENT", eventName,
         static_cast<DWORD>(std::size(eventName)));
     if (length == 0u || length >= std::size(eventName)) return;

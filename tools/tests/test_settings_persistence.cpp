@@ -12,6 +12,15 @@
 } } while (false)
 
 namespace {
+BOOL WriteUnicodeProfileFixture(const wchar_t* section, const wchar_t* key, const wchar_t* value, const wchar_t* path) {
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        std::ofstream file(path, std::ios::binary);
+        const unsigned char bom[] = {0xffu, 0xfeu};
+        file.write(reinterpret_cast<const char*>(bom), sizeof(bom));
+        if (!file) return FALSE;
+    }
+    return WritePrivateProfileStringW(section, key, value, path);
+}
 
 class ScopedEnvironmentVariable {
 public:
@@ -569,7 +578,7 @@ int main() {
     undecodableSecretOptions.windowStatePath = undecodableSecretWindowPath.wstring();
     undecodableSecretOptions.mutexName += L".undecodable-secret";
     undecodableSecretOptions.migrateLegacySettings = false;
-    CHECK(WritePrivateProfileStringW(L"OCR", L"SecretKey", L"DPAPI:00",
+    CHECK(WriteUnicodeProfileFixture(L"OCR", L"SecretKey", L"DPAPI:00",
         undecodableSecretOptions.settingsPath.c_str()) != FALSE);
     SettingsPersistenceStore undecodableSecretStore(undecodableSecretOptions);
     AppSettings undecodableLoaded = undecodableSecretStore.Load();
@@ -623,11 +632,11 @@ int main() {
     malformedOptions.windowStatePath = malformedWindowPath.wstring();
     malformedOptions.mutexName += L".malformed";
     malformedOptions.migrateLegacySettings = false;
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Open", L"27",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Open", L"27",
         malformedOptions.settingsPath.c_str()) != FALSE);
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Save", L"79",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Save", L"79",
         malformedOptions.settingsPath.c_str()) != FALSE);
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Copy", L"79",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Copy", L"79",
         malformedOptions.settingsPath.c_str()) != FALSE);
     SettingsPersistenceStore malformedStore(malformedOptions);
     const AppSettings malformedLoaded = malformedStore.Load();
@@ -676,7 +685,7 @@ int main() {
     CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", repairedRaw,
         static_cast<DWORD>(std::size(repairedRaw)), malformedOptions.settingsPath.c_str()) > 0u);
     CHECK(std::wstring(repairedRaw) == std::to_wstring(MakeShortcutBinding('H')));
-    CHECK(WritePrivateProfileStringW(L"General", L"UnknownFutureKey", L"preserve-me",
+    CHECK(WriteUnicodeProfileFixture(L"General", L"UnknownFutureKey", L"preserve-me",
         options.settingsPath.c_str()) != FALSE);
     AppSettings preserveUnknown = loaded;
     preserveUnknown.quickPngQuality = 66;
@@ -685,6 +694,49 @@ int main() {
     CHECK(GetPrivateProfileStringW(L"General", L"UnknownFutureKey", L"", preserved,
         static_cast<DWORD>(std::size(preserved)), options.settingsPath.c_str()) > 0u);
     CHECK(std::wstring(preserved) == L"preserve-me");
+    CHECK(WriteUnicodeProfileFixture(L"FutureSection", L"UnknownFutureKey", L"keep-section",
+        options.settingsPath.c_str()) != FALSE);
+    CHECK(reader.Save(preserveUnknown));
+    CHECK(GetPrivateProfileStringW(L"FutureSection", L"UnknownFutureKey", L"", preserved,
+        static_cast<DWORD>(std::size(preserved)), options.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(preserved) == L"keep-section");
+
+    // Corruption recovery preserves byte-for-byte evidence and rebuilds from
+    // the current in-memory settings, rather than merging an invalid disk file.
+    const auto utf16Bytes = [](const std::wstring& value) {
+        return std::string(reinterpret_cast<const char*>(value.data()), value.size() * sizeof(wchar_t));
+    };
+    const std::vector<std::string> damagedInputs = {
+        "[Playback]\r\nDefaultFps=31\r\n",
+        std::string("\xFE\xFF", 2) + "wrong byte order",
+        std::string("\xFF\xFE\x5B", 3),
+        utf16Bytes(L"\uFEFF[Playback\r\nDefaultFps=31\r\n"),
+        utf16Bytes(L"\uFEFF[Playback]\r\nbroken key\r\n")
+    };
+    for (std::size_t i = 0; i < damagedInputs.size(); ++i) {
+        SettingsPersistenceOptions recoverOptions = options;
+        recoverOptions.settingsPath = (root / (L"corrupt-" + std::to_wstring(i) + L".ini")).wstring();
+        recoverOptions.windowStatePath = (root / (L"corrupt-" + std::to_wstring(i) + L".bin")).wstring();
+        recoverOptions.mutexName += L".corrupt-" + std::to_wstring(i);
+        recoverOptions.migrateLegacySettings = false;
+        {
+            std::ofstream broken(recoverOptions.settingsPath.c_str(), std::ios::binary);
+            broken.write(damagedInputs[i].data(), static_cast<std::streamsize>(damagedInputs[i].size()));
+        }
+        SettingsPersistenceStore recoveryStore(recoverOptions);
+        AppSettings recoverySettings;
+        recoverySettings.lastSequenceFps = 83;
+        CHECK(recoveryStore.Save(recoverySettings));
+        CHECK(SettingsPersistenceStore(recoverOptions).Load().lastSequenceFps == 83);
+        std::ifstream backup(recoveryStore.inspectionPath().c_str(), std::ios::binary);
+        CHECK(backup.good());
+        const std::string preservedBytes((std::istreambuf_iterator<char>(backup)), std::istreambuf_iterator<char>());
+        CHECK(preservedBytes == damagedInputs[i]);
+        std::ifstream rebuilt(recoverOptions.settingsPath.c_str(), std::ios::binary);
+        char bom[2]{};
+        rebuilt.read(bom, 2);
+        CHECK(static_cast<unsigned char>(bom[0]) == 0xffu && static_cast<unsigned char>(bom[1]) == 0xfeu);
+    }
     persisted.normalWindowPlacementValid = true;
     persisted.normalWindowWidth = 1300;
     persisted.normalWindowHeight = 800;
@@ -735,7 +787,7 @@ int main() {
     missingHelpOptions.windowStatePath = (root / L"missing_show_help_window.bin").wstring();
     missingHelpOptions.mutexName += L".missing-help";
     missingHelpOptions.migrateLegacySettings = false;
-    CHECK(WritePrivateProfileStringW(L"Viewing", L"AutoFit", L"1",
+    CHECK(WriteUnicodeProfileFixture(L"Viewing", L"AutoFit", L"1",
         missingHelpOptions.settingsPath.c_str()) != FALSE);
     const AppSettings missingHelpLoaded = SettingsPersistenceStore(missingHelpOptions).Load();
     CHECK(missingHelpLoaded.showModeHelpButton);
@@ -746,7 +798,7 @@ int main() {
     invalidHelpOptions.windowStatePath = (root / L"invalid_show_help_window.bin").wstring();
     invalidHelpOptions.mutexName += L".invalid-help";
     invalidHelpOptions.migrateLegacySettings = false;
-    CHECK(WritePrivateProfileStringW(L"Viewing", L"ShowModeHelpButton", L"not-a-number",
+    CHECK(WriteUnicodeProfileFixture(L"Viewing", L"ShowModeHelpButton", L"not-a-number",
         invalidHelpOptions.settingsPath.c_str()) != FALSE);
     const AppSettings invalidHelpLoaded = SettingsPersistenceStore(invalidHelpOptions).Load();
     CHECK(invalidHelpLoaded.showModeHelpButton);
@@ -765,13 +817,18 @@ int main() {
     legacyOptions.legacySettingsPath = (root / L"legacy.ini").wstring();
     legacyOptions.windowStatePath = (root / L"migrated_window.bin").wstring();
     legacyOptions.mutexName += L".legacy";
-    CHECK(WritePrivateProfileStringW(L"OCR", L"SecretKey", L"legacy-plaintext",
+    const unsigned char legacyBom[] = {0xffu, 0xfeu};
+    {
+        std::ofstream legacyFile(legacyOptions.legacySettingsPath.c_str(), std::ios::binary);
+        legacyFile.write(reinterpret_cast<const char*>(legacyBom), sizeof(legacyBom));
+    }
+    CHECK(WriteUnicodeProfileFixture(L"OCR", L"SecretKey", L"legacy-plaintext",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Open", L"27",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Open", L"27",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Save", L"79",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Save", L"79",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
-    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Copy", L"79",
+    CHECK(WriteUnicodeProfileFixture(L"Shortcuts", L"Copy", L"79",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
     SettingsPersistenceStore legacyStore(legacyOptions);
     const AppSettings migratedSettings = legacyStore.Load();
