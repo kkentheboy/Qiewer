@@ -189,7 +189,7 @@ if not "%TEST_ERROR%"=="0" goto :failed
 rem Reconfigure and rebuild shipping binaries without test hooks.
 "%CMAKE_EXE%" -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
 if errorlevel 1 goto :failed
-"%CMAKE_EXE%" --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker
+"%CMAKE_EXE%" --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
 if errorlevel 1 goto :failed
 rem Only build the GUI after the portable core target is warning-clean.
 "%CMAKE_EXE%" --build build --target Qiewer
@@ -203,9 +203,9 @@ call :require_artifact "build\libzstd.dll"
 if errorlevel 1 goto :failed
 call :require_artifact "build\opencv_world4130.dll"
 if errorlevel 1 goto :failed
-call :require_artifact "build\haarcascades\haarcascade_frontalface_alt2.xml"
+call :require_artifact "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml"
 if errorlevel 1 goto :failed
-call :require_artifact "build\haarcascades\haarcascade_eye.xml"
+call :require_artifact "build\opencv_haarcascades\haarcascade_eye.xml"
 if errorlevel 1 goto :failed
 
 rem Build the Explorer thumbnail provider as a small, independent in-process DLL.
@@ -281,8 +281,8 @@ copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
 copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
 copy /y "build\opencv_world4130.dll" "dist\opencv_world4130.dll" >nul
 if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul
-copy /y "build\haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul
+copy /y "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul
+copy /y "build\opencv_haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul
 copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
@@ -327,8 +327,8 @@ copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
 copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed
 copy /y "build\opencv_world4130.dll" "%PACKAGE_STAGE%\opencv_world4130.dll" >nul || goto :failed
 mkdir "%PACKAGE_STAGE%\opencv_haarcascades" >nul 2>&1
-copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
-copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_eye.xml" >nul || goto :failed
+copy /y "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
+copy /y "build\opencv_haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\opencv_haarcascades\haarcascade_eye.xml" >nul || goto :failed
 copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed

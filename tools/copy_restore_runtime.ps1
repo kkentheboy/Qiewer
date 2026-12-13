@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$SourceDir,
-    [string]$DestinationDir
+    [string]$DestinationDir,
+    [switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
 $manifestPath = Join-Path $SourceDir 'restore_runtime_manifest.txt'
@@ -32,12 +33,15 @@ function Assert-Hash($Path, $Expected) {
     }
 }
 foreach ($path in $files.Keys) { Assert-Hash (Join-Path $SourceDir $path) $files[$path] }
+if ($VerifyOnly -and -not $DestinationDir) { throw 'VerifyOnly requires DestinationDir' }
 if ($DestinationDir) {
     $files['restore_runtime_manifest.txt'] = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
     foreach ($path in $files.Keys) {
         $target = Join-Path $DestinationDir $path
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $SourceDir $path) -Destination $target -Force
+        if (-not $VerifyOnly) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $SourceDir $path) -Destination $target -Force
+        }
         Assert-Hash $target $files[$path]
     }
 }

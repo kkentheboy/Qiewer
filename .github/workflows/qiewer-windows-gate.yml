@@ -387,7 +387,7 @@ jobs:
         run: |
           cmake -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF
           if ($LASTEXITCODE -ne 0) { throw 'Production configure failed' }
-          cmake --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker
+          cmake --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
           if ($LASTEXITCODE -ne 0) { throw 'Production build failed' }
           .\tools\test_release_package.ps1 -BuildDir build
 

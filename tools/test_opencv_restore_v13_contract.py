@@ -142,3 +142,9 @@ assert "[Setup]" in installer_core and "[Files]" in installer_core
 assert "QiewerPdfWorker.exe" in installer_core
 
 print("qiewer formal restore sdk auto optimize contract OK")
+
+assert '$<TARGET_FILE_DIR:Qiewer>/haarcascades' not in cmake
+assert '$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades' in cmake
+assert 'QiewerStageRestoreForViewer' in cmake
+assert 'QiewerStageRestoreForViewer' in read("tools/vscode_build.bat")
+assert '-VerifyOnly' in read("tools/dev_run.ps1")

@@ -584,24 +584,24 @@ if(WIN32)
         add_custom_command(TARGET Qiewer POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_frontalface_alt2.xml"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_eye.xml"
             COMMENT "Qiewer: staging OpenCV runtime and skin-owner cascades")
         add_custom_target(QiewerStageOpenCV
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_frontalface_alt2.xml"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
-                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/opencv_haarcascades/haarcascade_eye.xml"
             DEPENDS Qiewer "${QIEWER_OPENCV_RUNTIME}"
             COMMENT "Qiewer: ensuring OpenCV runtime is staged")
     endif()
@@ -625,6 +625,14 @@ if(WIN32)
             "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_frontalface_alt2.xml"
             "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_eye.xml"
         COMMENT "Qiewer: staging the authority-owned Restore SDK runtime"
+        VERBATIM)
+    add_custom_target(QiewerStageRestoreForViewer
+        COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/copy_restore_runtime.ps1"
+            -SourceDir "${QIEWER_RESTORE_RUNTIME_DIR}"
+            -DestinationDir "$<TARGET_FILE_DIR:Qiewer>"
+        DEPENDS QiewerStageRestoreSdkRuntime
+        COMMENT "Qiewer: copy verified Restore runtime for viewer"
         VERBATIM)
 
 

@@ -16,7 +16,7 @@ foreach ($name in $names) {
 $cv = Join-Path $stage 'opencv_haarcascades'
 New-Item -ItemType Directory -Path $cv | Out-Null
 foreach ($name in @('haarcascade_frontalface_alt2.xml','haarcascade_eye.xml')) {
-    Copy-Item -LiteralPath (Join-Path $BuildDir ('haarcascades\' + $name)) -Destination $cv
+    Copy-Item -LiteralPath (Join-Path $BuildDir ('opencv_haarcascades\' + $name)) -Destination $cv
 }
 & (Join-Path $PSScriptRoot 'copy_restore_runtime.ps1') -SourceDir (Join-Path $root '_deps\restore-sdk-runtime') -DestinationDir $stage
 & (Join-Path $PSScriptRoot 'test_installer_encoding.ps1')

@@ -21,7 +21,9 @@ $shellTransportName = 'QiewerShellDropHost.exe'
 $legacyOptionalRuntimeNames = @(
     $shellTransportName,
     'QiewerMediaWorker.exe',
-    'QiewerRestoreWorker.exe'
+    'QiewerRestoreWorker.exe',
+    'opencv_haarcascades\haarcascade_frontalface_alt2.xml',
+    'opencv_haarcascades\haarcascade_eye.xml'
 )
 $runtimeNames = @(
     $shellTransportName,
@@ -31,7 +33,9 @@ $runtimeNames = @(
     'libzstd.dll', 'opencv_world4130.dll', 'restore_sdk.dll',
     'restore_runtime_manifest.txt',
     'haarcascades\haarcascade_frontalface_alt2.xml',
-    'haarcascades\haarcascade_eye.xml'
+    'haarcascades\haarcascade_eye.xml',
+    'opencv_haarcascades\haarcascade_frontalface_alt2.xml',
+    'opencv_haarcascades\haarcascade_eye.xml'
 )
 
 function Assert-LocalPath([string]$Path, [string]$Base) {
@@ -240,7 +244,15 @@ if ($runtimeOutput.Success -and $runtimeOutput.Groups[1].Value.Trim()) {
 $exe = Join-Path $runtimeBuild 'Qiewer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Qiewer target output missing: $exe" }
 
+$restoreAuthority = Join-Path $sourceRoot '_deps\restore-sdk-runtime'
 if ($Mode -eq 'Verify') {
+    & (Join-Path $sourceRoot 'tools\copy_restore_runtime.ps1') -SourceDir $restoreAuthority -DestinationDir $run -VerifyOnly
+    foreach ($name in $runtimeNames | Where-Object { $_.StartsWith('opencv_haarcascades\') }) {
+        if ((Get-FileHash -LiteralPath (Join-Path $runtimeBuild $name) -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath (Join-Path $run $name) -Algorithm SHA256).Hash) {
+            throw "Fixed DEV OpenCV resource differs from this build: $name"
+        }
+    }
     $fixedExe = Join-Path $run 'Qiewer.exe'
     if (-not (Test-Path -LiteralPath $fixedExe -PathType Leaf)) { throw "Fixed runtime missing: $fixedExe" }
     $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
@@ -277,7 +289,6 @@ if ($Mode -eq 'Verify') {
 Remove-ControlledDirectory $incoming
 New-Item -ItemType Directory -Force -Path $incoming | Out-Null
 try {
-    $restoreAuthority = Join-Path $sourceRoot '_deps\restore-sdk-runtime'
     & (Join-Path $sourceRoot 'tools\copy_restore_runtime.ps1') -SourceDir $restoreAuthority -DestinationDir $incoming
     foreach ($name in $runtimeNames) {
         if ($name -in @('restore_sdk.dll','restore_runtime_manifest.txt') -or $name.StartsWith('haarcascades\')) { continue }
