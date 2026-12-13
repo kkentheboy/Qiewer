@@ -397,8 +397,8 @@ if errorlevel 1 (
   echo [ERROR] Inno Setup packaging failed.
   exit /b 1
 )
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_release_production_smoke.ps1 -BuildDir "!PACKAGE_STAGE!"
-if errorlevel 1 exit /b 1
+rem GUI smoke is deliberately manual: production uses the real Windows profile.
+rem Run tools\test_release_production_smoke.ps1 only from a disposable Windows account.
 if not exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Installer was not generated in dist\.
   exit /b 1
@@ -418,6 +418,15 @@ for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWo
   copy /y "!PACKAGE_STAGE!\%%F" "dist\%%F" >nul 2>&1
   if errorlevel 1 echo [WARN] dist\%%F is in use; installer packaging still succeeded.
 )
+rem Raw dist must receive the same resource bytes as the compiled installer.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\copy_restore_runtime.ps1 -SourceDir "!PACKAGE_STAGE!" -DestinationDir "dist"
+if errorlevel 1 (
+  echo [ERROR] Installer was built, but Restore raw dist synchronization failed.
+  exit /b 1
+)
+if not exist "dist\opencv_haarcascades" mkdir "dist\opencv_haarcascades" >nul 2>&1
+copy /y "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_frontalface_alt2.xml" "dist\opencv_haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
+copy /y "!PACKAGE_STAGE!\opencv_haarcascades\haarcascade_eye.xml" "dist\opencv_haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 :package_cleanup
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
 for %%F in (Qiewer.exe QiewerMediaWorker.exe QiewerRestoreWorker.exe QiewerPdfWorker.exe QiewerShellDropHost.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (

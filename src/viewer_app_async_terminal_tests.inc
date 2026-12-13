@@ -1,6 +1,7 @@
 // Controlled production transport checks. This file is included inside
 // ViewerApp and exercises the same scalar terminal WndProc handlers used when
 // a worker cannot enqueue its pointer-result message.
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     static const wchar_t* ControlledHeavyLaneName(fasticc::HeavyAdmissionLane lane) noexcept {
         switch (lane) {
             case fasticc::HeavyAdmissionLane::RecipePreview: return L"RecipePreview";
@@ -67,6 +68,8 @@
         fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_MEASURE", line);
     }
 
+#endif // QIEWER_ENABLE_TEST_HOOKS
+
     fasticc::CancellableMutex& HeavyMutexForLane(fasticc::HeavyAdmissionLane lane) noexcept {
         switch (lane) {
             case fasticc::HeavyAdmissionLane::RecipePreview:
@@ -90,6 +93,7 @@
     std::unique_lock<fasticc::CancellableMutex> AcquireHeavyOperation(
         fasticc::HeavyAdmissionLane lane, Cancelled&& cancelled) {
         auto& laneMutex = HeavyMutexForLane(lane);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         auto observation = LoadControlledHeavyObservation(lane);
         if (!observation) {
             return fasticc::AcquireCancellableLock(
@@ -125,16 +129,25 @@
                     L" lane=WebpPrepare");
         }
         return lock;
+#else
+        return fasticc::AcquireCancellableLock(laneMutex, std::forward<Cancelled>(cancelled));
+#endif
     }
 
     void MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane lane, bool comInitInBusiness) {
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         const auto observation = LoadControlledHeavyObservation(lane);
         if (!observation) return;
         observation->businessStarted.store(true, std::memory_order_release);
         if (comInitInBusiness) observation->comInitEntered.store(true, std::memory_order_release);
         LogControlledHeavyObservation(L"business", *observation);
+#else
+        (void)lane;
+        (void)comInitInBusiness;
+#endif
     }
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     int RunControlledPrefetchAliasTests() {
         if (!ControlledGuiValidationMode()) return -1;
         int failures = 0;
@@ -2681,3 +2694,5 @@
                 L" production_lanes=6 webp_phase=1");
         return failures;
     }
+
+#endif // QIEWER_ENABLE_TEST_HOOKS

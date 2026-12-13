@@ -350,9 +350,8 @@ if errorlevel 1 (
   goto :failed
 )
 
-rem Separate production smoke: never reuse controlled GUI tests in the shipping binary.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\test_release_production_smoke.ps1 -BuildDir "%PACKAGE_STAGE%"
-if errorlevel 1 goto :failed
+rem GUI smoke is deliberately manual: production uses the real Windows profile.
+rem Run tools\test_release_production_smoke.ps1 only from a disposable Windows account.
 set "SETUP_EXE="
 for %%I in ("dist\Qiewer_Setup_*.exe") do if not defined SETUP_EXE set "SETUP_EXE=%%~fI"
 if not defined SETUP_EXE (

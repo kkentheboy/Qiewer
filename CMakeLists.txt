@@ -2161,7 +2161,28 @@ endforeach()
 # Single CMake authority for every executable that CTest may launch. Release
 # packaging depends on this aggregate so adding a test cannot silently leave
 # its executable unbuilt and turn into a misleading CTest "Not Run" result.
+if(WIN32 AND BUILD_TESTING AND QIEWER_ENABLE_TEST_HOOKS)
+    add_executable(QiewerProductionTestHooksTests tools/tests/test_production_test_hooks.cpp)
+    target_compile_features(QiewerProductionTestHooksTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerProductionTestHooksTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerProductionTestHooksTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(QiewerProductionTestHooksTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerProductionTestHooksTests COMMAND QiewerProductionTestHooksTests)
+    add_executable(QiewerDiagnosticsRetentionTests tools/tests/test_diagnostics_retention.cpp src/diagnostics.cpp)
+    target_compile_features(QiewerDiagnosticsRetentionTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerDiagnosticsRetentionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerDiagnosticsRetentionTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(QiewerDiagnosticsRetentionTests PRIVATE shell32 ole32)
+    if(MSVC)
+        target_compile_options(QiewerDiagnosticsRetentionTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerDiagnosticsRetentionTests COMMAND QiewerDiagnosticsRetentionTests)
+endif()
 set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
+    QiewerProductionTestHooksTests
+    QiewerDiagnosticsRetentionTests
     ${QIEWER_CPP_TEST_TARGETS}
     QiewerRawCoreTests
     QiewerRawCudaDriverTests
@@ -2200,27 +2221,6 @@ foreach(qiewer_validation_target IN LISTS QIEWER_RELEASE_VALIDATION_TARGET_CANDI
         list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS ${qiewer_validation_target})
     endif()
 endforeach()
-if(WIN32 AND BUILD_TESTING AND QIEWER_ENABLE_TEST_HOOKS)
-    add_executable(QiewerProductionTestHooksTests tools/tests/test_production_test_hooks.cpp)
-    target_compile_features(QiewerProductionTestHooksTests PRIVATE cxx_std_17)
-    target_include_directories(QiewerProductionTestHooksTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_compile_definitions(QiewerProductionTestHooksTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    if(MSVC)
-        target_compile_options(QiewerProductionTestHooksTests PRIVATE /W4 /WX /permissive- /utf-8)
-    endif()
-    add_test(NAME QiewerProductionTestHooksTests COMMAND QiewerProductionTestHooksTests)
-    list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS QiewerProductionTestHooksTests)
-    add_executable(QiewerDiagnosticsRetentionTests tools/tests/test_diagnostics_retention.cpp src/diagnostics.cpp)
-    target_compile_features(QiewerDiagnosticsRetentionTests PRIVATE cxx_std_17)
-    target_include_directories(QiewerDiagnosticsRetentionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_compile_definitions(QiewerDiagnosticsRetentionTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(QiewerDiagnosticsRetentionTests PRIVATE shell32 ole32)
-    if(MSVC)
-        target_compile_options(QiewerDiagnosticsRetentionTests PRIVATE /W4 /WX /permissive- /utf-8)
-    endif()
-    add_test(NAME QiewerDiagnosticsRetentionTests COMMAND QiewerDiagnosticsRetentionTests)
-    list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS QiewerDiagnosticsRetentionTests)
-endif()
 add_custom_target(QiewerReleaseValidationTargets
     DEPENDS ${QIEWER_RELEASE_VALIDATION_TARGETS})
 

@@ -30,6 +30,9 @@ require_replace("return length > 0u && length < std::size(value) && value[0] != 
 require_replace("case kMessageControlledInputRoutingTest:\n" "case kMessageControlledInputRoutingTest:\n#if defined(QIEWER_ENABLE_TEST_HOOKS)\n")
 require_replace("                return -1;\n\n            case kMessageExplorerOrderReady:" "#endif\n                return -1;\n\n            case kMessageExplorerOrderReady:")
 require_replace("    #include \"viewer_app_input_tests.inc\"" "#if defined(QIEWER_ENABLE_TEST_HOOKS)\n    #include \"viewer_app_input_tests.inc\"")
+# The async-terminal include also owns production heavy-operation admission
+# and cancellation. Its controlled portions now have internal compile guards.
+require_replace("    #include \"viewer_app_async_terminal_tests.inc\"" "#endif\n    #include \"viewer_app_async_terminal_tests.inc\"\n#if defined(QIEWER_ENABLE_TEST_HOOKS)")
 require_replace("    #include \"viewer_app_stage3_tests.inc\"" "    #include \"viewer_app_stage3_tests.inc\"\n#endif")
 require_replace("GetEnvironmentVariableW(" "::qiewer::test_hooks::ReadEnvironmentVariable(")
 string(FIND "${source}" "GetEnvironmentVariableW(" raw_read)

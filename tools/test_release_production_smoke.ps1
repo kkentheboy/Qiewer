@@ -1,5 +1,23 @@
-param([Parameter(Mandatory=$true)][string]$BuildDir)
+param(
+    [Parameter(Mandatory=$true)][string]$BuildDir,
+    [switch]$DisposableWindowsProfile
+)
 $ErrorActionPreference = 'Stop'
+# A shipping binary deliberately ignores the controlled GUI root. It can
+# access the real known folders, registry and other application state.
+# Do not rename, back up, delete or overwrite an existing user's profile.
+if (-not $DisposableWindowsProfile) {
+    throw 'Run only in a disposable Windows account or VM and explicitly supply -DisposableWindowsProfile.'
+}
+$local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+if ([string]::IsNullOrWhiteSpace($local) -or -not [IO.Path]::IsPathRooted($local)) {
+    throw 'Cannot resolve the actual Windows LocalApplicationData folder.'
+}
+foreach ($name in @('Qiewer','FastICCView')) {
+    if (Test-Path -LiteralPath (Join-Path $local $name)) {
+        throw "Existing application state detected at $local\$name. Refusing production smoke; use a clean disposable profile."
+    }
+}
 $exe = Join-Path ([IO.Path]::GetFullPath($BuildDir)) 'Qiewer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing production executable: $exe" }
 if (Get-Process -Name Qiewer -ErrorAction SilentlyContinue) { throw 'Close other Qiewer instances before running production smoke.' }
