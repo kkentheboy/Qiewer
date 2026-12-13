@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+from local_test_corpus import desktop_sample, resolve_local_test_input
+
 ROOT = Path(__file__).resolve().parents[1]
 user = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -932,17 +934,19 @@ def _write_minimal_two_page_ai(path: Path):
 
 
 def psd_export_main():
-    """Explicit manual production test: <exe> <project-output> [real PSD/PSB...]."""
+    """Manual production test: <exe> <project-output> [real PSD/PSB...]."""
     from PIL import Image, ImageChops, ImageStat
     global _capture_desktop
     _capture_desktop = kernel32.GetCurrentThreadId()
     exe, output = (Path(arg).resolve() for arg in sys.argv[2:4])
     if not output.is_relative_to(ROOT):
         raise ValueError("test outputs must stay in project")
+    requested = sys.argv[4:] or (desktop_sample("zzz131211.psd"), desktop_sample("312x83mm.psb"))
+    originals = [resolve_local_test_input(arg, ROOT) for arg in requested]
     root = output / f"psd-export-{time.monotonic_ns()}"
     root.mkdir(parents=True)
     sources = []
-    # Deterministic alpha/channel tests complement the explicitly supplied real corpus.
+    # Deterministic alpha/channel tests complement the real corpus.
     for version in (1, 2):
         for alpha in (None, bytes((255, 128, 0, 255)), bytes((255,) * 4)):
             tag = "rgb" if alpha is None else ("alpha" if 0 in alpha else "opaque-alpha")
@@ -953,10 +957,7 @@ def psd_export_main():
             path.write_bytes(header + sections + b"\0\0" + bytes((180,) * 4) +
                 bytes((90,) * 4) + bytes((30,) * 4) + (alpha or b""))
             sources.append((path, ".png" if tag == "alpha" else ".jpg", (2, 2)))
-    for index, arg in enumerate(sys.argv[4:]):
-        original = Path(arg).resolve()
-        if not original.is_relative_to(ROOT):
-            raise ValueError("real fixture must be inside project")
+    for index, original in enumerate(originals):
         with original.open("rb") as stream:
             header = stream.read(26)
         assert header[:4] == b"8BPS", original
@@ -1318,23 +1319,18 @@ def in_app_export_main():
     # ------------------------------------------------------------------
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--real-psd")
+    parser.add_argument("--real-psd", nargs="?", const=desktop_sample("zzz131211.psd"))
     parser.add_argument("--real-semi-psd")
-    parser.add_argument("--real-psb")
-    parser.add_argument("--real-ai")
-    parser.add_argument("--real-raw")
-    parser.add_argument("--real-cmyk-psd")
+    parser.add_argument("--real-psb", nargs="?", const=desktop_sample("312x83mm.psb"))
+    parser.add_argument("--real-ai", nargs="?", const=desktop_sample("qiwer_logo2.ai"))
+    parser.add_argument("--real-raw", nargs="?", const=desktop_sample("sony_nex3.arw"))
+    parser.add_argument("--real-cmyk-psd", nargs="?", const=desktop_sample("312x83mm.psd"))
     opts = parser.parse_args(sys.argv[4:])
 
     def _validated_real(arg_value):
         if not arg_value:
             return None
-        candidate = Path(arg_value).resolve()
-        if not candidate.is_relative_to(ROOT):
-            raise ValueError(f"real fixture must stay in project: {candidate}")
-        if not candidate.is_file():
-            raise FileNotFoundError(candidate)
-        return candidate
+        return resolve_local_test_input(arg_value, ROOT)
 
     def _psd_dimensions(path: Path):
         with path.open("rb") as stream:

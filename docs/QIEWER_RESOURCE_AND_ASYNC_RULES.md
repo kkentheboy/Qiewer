@@ -1612,6 +1612,10 @@ EditSnapshot and DeletedAssetUndoRecord retain the checkpoint's creator identity
 Both Undo paths validate that version through the protected restore handle.
 History eviction, navigation and close retain unfulfilled recovery objects rather
 than deleting the last copy by pathname, age, process id or memory budget.
+Inactive in-place Undo steps share the current window's history count, pixel
+and backup byte limits. Disk Undo retires the superseded foreground and
+upgrade work before presenting the verified pre-edit frame or requesting a
+fresh browse load of the restored file under ImageLoadRuntime.
 Normal-close disposal of successful ordinary in-place Undo is distinct: the
 existing checkpoint map records a clean transaction-returned committed identity,
 and the current delivered owner result explicitly accepts that publication.

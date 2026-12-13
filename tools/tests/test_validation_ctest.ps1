@@ -91,6 +91,40 @@ try {
     Invoke-TestGit $testRoot @("add", "--all") | Out-Null
     Invoke-TestGit $testRoot @("commit", "-m", "isolated soak fingerprint") | Out-Null
 
+    $hostFixture = Join-Path $testRoot "src/advanced_preview_host.cpp"
+    $withHost = Get-SoakFingerprint
+    Remove-Item -LiteralPath $hostFixture
+    $withoutHost = Get-SoakFingerprint
+    Assert-True ($withoutHost -ne $withHost) "Deleted worker input reused old soak evidence"
+    Write-TestFile $hostFixture "// isolated soak fingerprint fixture`n"
+    Assert-True ((Get-SoakFingerprint) -eq $withHost) "Restored worker input changed soak scope"
+
+    # A tracked path missing outside Git's deletion view is an input-integrity
+    # error, not an intentional worktree deletion that may get fingerprinted.
+    Invoke-TestGit $testRoot @("update-index", "--skip-worktree", "--", "src/advanced_preview_host.cpp") | Out-Null
+    Remove-Item -LiteralPath $hostFixture
+    $gitDeleted = @(Invoke-TestGit $testRoot @("ls-files", "--deleted", "--"))
+    Assert-True ($gitDeleted -cnotcontains "src/advanced_preview_host.cpp") `
+        "Skip-worktree fixture was reported as a Git deletion"
+    $missingInputError = $null
+    try { Invoke-Soak 6>$null } catch { $missingInputError = $_.Exception.Message }
+    Assert-True ($missingInputError -like "Missing soak input: src/advanced_preview_host.cpp") `
+        "Missing scoped input did not fail as an unclassified missing input"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $testRoot ([string]$Policy.soak.evidence_path)))) `
+        "Unclassified missing input created soak evidence"
+    Write-TestFile $hostFixture "// isolated soak fingerprint fixture`n"
+    Invoke-TestGit $testRoot @("update-index", "--no-skip-worktree", "--", "src/advanced_preview_host.cpp") | Out-Null
+
+    # Staged and committed deletions are represented by the current index file
+    # set used above, so they change the fingerprint by removing that path.
+    Invoke-TestGit $testRoot @("rm", "--cached", "--", "src/advanced_preview_host.cpp") | Out-Null
+    $stagedDeletion = Get-SoakFingerprint
+    Assert-True ($stagedDeletion -ne $withHost) "Staged scoped deletion reused the old fingerprint"
+    Remove-Item -LiteralPath $hostFixture
+    Invoke-TestGit $testRoot @("commit", "-m", "remove scoped soak input") | Out-Null
+    Assert-True ((Get-SoakFingerprint) -eq $stagedDeletion) `
+        "Committed scoped deletion changed the index-based fingerprint unexpectedly"
+
     $evidencePath = Join-Path $testRoot ([string]$Policy.soak.evidence_path)
     $evidencePrefix = [IO.Path]::GetFullPath($testRoot).TrimEnd(
         [IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +

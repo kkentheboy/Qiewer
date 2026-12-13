@@ -13582,6 +13582,20 @@ private:
         WPARAM wParam, LPARAM lParam, UINT_PTR /*id*/, DWORD_PTR data) {
         auto* app = reinterpret_cast<ViewerApp*>(data);
         TrackEditImeComposition(control, message);
+        const UINT controlId = static_cast<UINT>(GetDlgCtrlID(control));
+        const bool quickResizeDimension = app && app->QuickResizeInspectorVisible() &&
+            (controlId == kEditTransformResizeWidth || controlId == kEditTransformResizeHeight);
+        if (quickResizeDimension && (message == WM_SETFOCUS || message == WM_LBUTTONUP)) {
+            const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
+            SendMessageW(control, EM_SETSEL, 0, -1);
+            return result;
+        }
+        if (quickResizeDimension && message == WM_CHAR && wParam == L'\r' &&
+            !EditImeComposing(control)) {
+            // TranslateMessage can still deliver WM_CHAR after this subclass
+            // consumes Enter. Keep it away from EDIT and the owner window.
+            return 0;
+        }
         if (message == WM_GETDLGCODE) return DefSubclassProc(control, message, wParam, lParam) | DLGC_WANTALLKEYS;
         if (message == WM_KEYDOWN && !EditImeComposing(control)) {
             if (wParam == VK_UP || wParam == VK_DOWN) {
@@ -13595,8 +13609,17 @@ private:
             }
             if (wParam == VK_RETURN) {
                 if (app) {
+                    if (quickResizeDimension) {
+                        // Flush before the preview cancels its armed debounce;
+                        // otherwise an EN_CHANGE value can be staged but never
+                        // submitted to the Quick S preview renderer.
+                        app->FlushTransformEditControl(controlId, true);
+                        // In Quick S, Enter applies the typed dimensions to
+                        // the existing Session preview. Save stays explicit.
+                        return 0;
+                    }
                     app->CancelTransformInstantApply();
-                    app->FlushTransformEditControl(static_cast<UINT>(GetDlgCtrlID(control)), true);
+                    app->FlushTransformEditControl(controlId, true);
                     SetFocus(app->hwnd_);
                     if (app->IsEditorCanvasTransformDraftMode()) app->ConfirmEditorCanvasTransform();
                     else if (app->editWorkspaceRuntime_.Active() &&
@@ -45654,7 +45677,7 @@ void RefreshUiFeedbackTicker() {
             std::wstring help;
             if (editorPresentation_ == EditorPresentation::QuickOverlay) {
                 if (QuickResizeInspectorVisible()) {
-                    help = L"快速缩放变换\n调整宽高或选择预设，Enter 确认并保存，Esc 取消并返回浏览。";
+                    help = L"快速缩放变换\n调整宽高或选择预设；聚焦宽高输入框时按 Enter 应用预览，未聚焦输入框时按 Enter 确认并保存，Esc 取消并返回浏览。";
                 } else help = L"轻量编辑\n拖动创建裁剪选框，使用选框边角调整。Enter 确认当前工具，Esc 取消工具或按保存/放弃/取消流程退出。\n已有编辑与撤销历史由同一编辑会话保留；可切换完整编辑继续操作。";
             } else if (ocrOverlay_.UsesSplitWorkspace()) {
                 help = L"文字识别\n在识别结果区域选择、搜索或复制文本。搜索框与文本输入优先处理自己的按键。\n使用关闭按钮返回图片；正在识别时取消由现有识别任务处理。";
@@ -63394,6 +63417,14 @@ void RefreshUiFeedbackTicker() {
         cb.onScrubValue = [this, edit, cid](double val, fasticc::numeric_scrub::ScrubModifier) {
             UpdateTransformEditScrub(edit, cid, val);
         };
+        cb.onEnterInsertEdit = [this, cid](HWND editControl) {
+            if (QuickResizeInspectorVisible() && editControl &&
+                (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight)) {
+                // NumericScrub owns the first click and places the caret after
+                // its default point selection; Quick S replaces that with all.
+                SendMessageW(editControl, EM_SETSEL, 0, -1);
+            }
+        };
         cb.onEndScrub = [this, cid](bool commit, bool changed, double) {
             EndTransformEditScrub(cid, commit, changed);
         };
@@ -69671,7 +69702,7 @@ void RefreshUiFeedbackTicker() {
             if (!originalDiskPath.empty()) DeleteUndoBackupFile(originalDiskPath);
             editCommitCoordinator_.Reset();
         }
-        ClearEditHistory();
+        RetainDiskUndoOnSourceChange();
         // These are owner-drawn child windows. Resetting the edit state changes
         // their active appearance, but invalidating the main client does not
         // repaint the child toolbar button. Hover used to be the accidental
@@ -70637,6 +70668,49 @@ void RefreshUiFeedbackTicker() {
         DisarmFlipToggle();
         ClearSnapshotDeque(undoStack_);
         ClearSnapshotDeque(redoStack_);
+        ClearSnapshotDeque(inactiveDiskUndo_);
+    }
+
+    void RetainDiskUndoOnSourceChange() {
+        DisarmFlipToggle();
+        ClearSnapshotDeque(redoStack_);
+        // Move only confirmed in-place saves. A preview, a conversion or an
+        // unacknowledged publication must never follow a different document.
+        for (auto& step : undoStack_) {
+            if (step.imageMatchesSource && !step.dirty && step.recipe.Empty() &&
+                !step.originalPath.empty() && step.replacementPath.empty() &&
+                !step.removeReplacementOnUndo && !step.originalRemovedByCommit &&
+                step.committedIdentity.hasStableFileId && step.backupIdentity.hasStableFileId &&
+                IsUndoCheckpointAcceptedForClose(step.backupPath)) {
+                inactiveDiskUndo_.push_back(std::move(step));
+            } else {
+                DeleteSnapshotBackup(step);
+            }
+        }
+        undoStack_.clear();
+    }
+
+    bool ResumeDiskUndoForDisplayedSource(std::uint64_t deleteSequence) {
+        if (inactiveDiskUndo_.empty() || !undoStack_.empty() ||
+            workspaceMode_ != WorkspaceMode::Normal || editWorkspaceRuntime_.Active() ||
+            dirty_ || !CurrentRasterMatchesNavigationTarget()) return true;
+        const auto& path = displayedSourceIdentityPath_;
+        const auto step = std::find_if(inactiveDiskUndo_.rbegin(), inactiveDiskUndo_.rend(),
+            [&](const EditSnapshot& candidate) {
+                return SamePath(candidate.originalPath, path) &&
+                    fasticc::MatchesStableFileIdentity(candidate.committedIdentity, displayedSourceIdentity_);
+            });
+        if (step == inactiveDiskUndo_.rend() || deleteSequence > step->actionSequence) return true;
+        // Cached frames can predate a replacement while away. Revalidate on
+        // explicit Undo, never with a synchronous file probe on every tap.
+        if (!fasticc::MatchesStableFileIdentity(step->committedIdentity,
+                QueryFileIdentity(path, fasticc::FileIdentityQuerySite::WriteBoundary))) {
+            ShowToast(L"文件版本已变化或暂时无法读取，未执行撤销", fasticc::UiToastKind::WarningOrError);
+            return false;
+        }
+        undoStack_.push_back(std::move(*step));
+        inactiveDiskUndo_.erase(std::prev(step.base()));
+        return true;
     }
 
     static size_t SnapshotImageBytes(const EditSnapshot& snapshot) {
@@ -70667,6 +70741,7 @@ void RefreshUiFeedbackTicker() {
     size_t EditHistoryByteSize() const {
         size_t total = 0;
         for (const EditSnapshot& snapshot : undoStack_) total += SnapshotImageBytes(snapshot);
+        for (const EditSnapshot& snapshot : inactiveDiskUndo_) total += SnapshotImageBytes(snapshot);
         for (const EditSnapshot& snapshot : redoStack_) total += SnapshotImageBytes(snapshot);
         return total;
     }
@@ -70683,6 +70758,7 @@ void RefreshUiFeedbackTicker() {
             }
         };
         for (const EditSnapshot& snapshot : undoStack_) add(snapshot);
+        for (const EditSnapshot& snapshot : inactiveDiskUndo_) add(snapshot);
         for (const EditSnapshot& snapshot : redoStack_) add(snapshot);
         return total;
     }
@@ -70714,9 +70790,16 @@ void RefreshUiFeedbackTicker() {
     void TrimEditHistoryToBudget() {
         const size_t byteLimit = EditHistoryByteLimit();
         const std::uint64_t backupLimit = EditBackupByteLimit();
-        while ((EditHistoryByteSize() > byteLimit ||
-                EditHistoryBackupByteSize() > backupLimit) &&
-               undoStack_.size() + redoStack_.size() > 1u) {
+        const auto count = [&] { return undoStack_.size() + inactiveDiskUndo_.size() + redoStack_.size(); };
+        while (count() > 1u && (count() > static_cast<size_t>(fasticc::runtime::kUndoSteps) ||
+                EditHistoryByteSize() > byteLimit || EditHistoryBackupByteSize() > backupLimit)) {
+            if (!inactiveDiskUndo_.empty()) {
+                const auto oldest = std::min_element(inactiveDiskUndo_.begin(), inactiveDiskUndo_.end(),
+                    [](const auto& a, const auto& b) { return a.actionSequence < b.actionSequence; });
+                DeleteSnapshotBackup(*oldest);
+                inactiveDiskUndo_.erase(oldest);
+                continue;
+            }
             // A disk checkpoint is the only thing that can restore a file after a
             // destructive save. Drop ordinary in-memory steps first. If every
             // remaining step is a disk checkpoint, discard only the oldest one and
@@ -70905,11 +70988,16 @@ void RefreshUiFeedbackTicker() {
 
     void UndoLastEdit() {
         if (CaptureControlledInputAction(L"Undo")) return;
-        if (editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.Active()) {
-            if (editWorkspaceRuntime_.Session().CanUndo()) {
-                UndoEditSessionState();
-                return;
-            }
+        const bool quickSessionActive =
+            editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.Active();
+        if (quickSessionActive && editWorkspaceRuntime_.Session().CanUndo()) {
+            UndoEditSessionState();
+            return;
+        }
+        const std::uint64_t deleteSequence = deletedAssetUndoStack_.empty()
+            ? 0u : deletedAssetUndoStack_.back().actionSequence;
+        if (!ResumeDiskUndoForDisplayedSource(deleteSequence)) return;
+        if (quickSessionActive) {
             // A clean quick Session at its first node no longer owns Undo. Hand
             // control back to an older disk/delete boundary instead of swallowing
             // Ctrl+Z forever. Retiring the exhausted Session prevents its redo
@@ -70920,8 +71008,6 @@ void RefreshUiFeedbackTicker() {
         DisarmInvertToggle();
         DisarmFlipToggle();
         const std::uint64_t editSequence = undoStack_.empty() ? 0u : undoStack_.back().actionSequence;
-        const std::uint64_t deleteSequence = deletedAssetUndoStack_.empty()
-            ? 0u : deletedAssetUndoStack_.back().actionSequence;
         if (deleteSequence > editSequence) {
             UndoLastDeletedAsset();
             return;
@@ -71088,6 +71174,22 @@ void RefreshUiFeedbackTicker() {
         TrimEditHistoryToBudget();
         if (hasBackup || hasReplacement) {
             InvalidateForegroundCommitAuthorityForDiskUndo();
+            CancelForegroundLoadOverlays();
+            normalRectVisualActive_ = false;
+            // A very early edit may have started before any adequate browse
+            // frame existed, or the viewport may have grown while away. Keep
+            // the last presentation until the restored source can replace it.
+            if (snapshot.imageMatchesSource && !snapshot.dirty && snapshot.recipe.Empty() &&
+                SamePath(restoredDiskPath, CurrentSourcePath()) && !RasterReadyForViewport(snapshot.image)) {
+                InvalidateSourceReplacementCommitAuthority(L"DiskUndoReload");
+                currentImageMatchesSource_ = false;
+                dirty_ = false;
+                editOutputKind_ = snapshot.outputKind;
+                editWorkspaceRuntime_.ClearRecipeSourceImage();
+                editWorkspaceRuntime_.ClearRecipe();
+                LoadCurrent();
+                return;
+            }
         }
         RestoreSnapshot(snapshot);
         if (!restoredDiskPath.empty()) {
@@ -73070,6 +73172,16 @@ void RefreshUiFeedbackTicker() {
         result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();
         result->recipeSource = editWorkspaceRuntime_.OriginalPreview();
         result->undoPreview = CurrentDiskBaselineImage();
+        // A completed Fit/Native upgrade may deliberately leave the small
+        // first frame in diskBaselineImage_. Keep the verified pre-edit frame
+        // for Undo instead of freezing that thumbnail as the restored canvas.
+        if (safeOverwrite && request.undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
+            editBrowseCurrentImageMatchesSource_ && !RasterReadyForViewport(result->undoPreview) &&
+            RasterReadyForViewport(editBrowseImageBeforeWorkspace_) &&
+            SamePath(editBrowseDisplayedSourceIdentityPath_, result->sourcePath) &&
+            fasticc::MatchesStableFileIdentity(identity, editBrowseDisplayedSourceIdentity_)) {
+            result->undoPreview = editBrowseImageBeforeWorkspace_;
+        }
         fasticc::EditSessionRenderOptions previewOptions{};
         previewOptions.produceDisplayPixels = true;
         previewOptions.applyCropTransform = true;
@@ -87972,6 +88084,7 @@ private:
     float modeGuidanceScrollMaximum_ = 0.0f;
     EditOutputKind editOutputKind_ = EditOutputKind::General;
     std::deque<EditSnapshot> undoStack_;
+    std::deque<EditSnapshot> inactiveDiskUndo_;
     std::deque<EditSnapshot> redoStack_;
     std::deque<DeletedAssetUndoRecord> deletedAssetUndoStack_;
     std::atomic<std::uint64_t> deletePhotoGeneration_{0u};

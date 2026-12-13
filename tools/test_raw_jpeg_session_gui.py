@@ -11,6 +11,7 @@ import sys
 import time
 
 from PIL import ImageGrab
+from local_test_corpus import desktop_sample
 import test_gui_stress as gui
 import test_pr66_settings_gui as settings_gui
 from test_progressive_draft_delivery import viewer
@@ -63,13 +64,20 @@ def press_key(hwnd: int, key: int) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 5:
-        print("usage: test_raw_jpeg_session_gui.py <exe> <new project output dir> <real RAW> <real JPEG>")
+    if len(sys.argv) not in (3, 5):
+        print("usage: test_raw_jpeg_session_gui.py <exe> <new project output dir> [<real RAW> <real JPEG>]")
         return 2
-    exe, root, raw, jpeg = (Path(value).resolve() for value in sys.argv[1:])
+    exe, root = (Path(value).resolve() for value in sys.argv[1:3])
+    if len(sys.argv) == 5:
+        raw, jpeg = (Path(value).resolve() for value in sys.argv[3:])
+    else:
+        raw, jpeg = desktop_sample("_DSC4131.ARW"), desktop_sample("_DSC3885.JPG")
     project = Path(__file__).resolve().parents[1]
-    if not root.is_relative_to(project) or not raw.is_file() or not jpeg.is_file():
-        raise ValueError("output must be project-local and both real input samples must exist")
+    if not root.is_relative_to(project):
+        raise ValueError("output must be project-local")
+    for sample in (raw, jpeg):
+        if not sample.is_file():
+            raise FileNotFoundError(sample)
     root.mkdir(parents=True, exist_ok=False)
     gui.user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     gui.user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p

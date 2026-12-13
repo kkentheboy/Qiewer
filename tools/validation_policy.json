@@ -41,7 +41,7 @@
       "tests": ["tools/test_source_provenance_contract.py"]
     },
     {
-      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
+      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/run_f32_interactive.ps1", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
       "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"]
     },
     {
@@ -59,6 +59,10 @@
     {
       "paths": ["tools/tests/test_validation_changed_files.ps1"],
       "tests": ["tools/tests/test_validation_changed_files.ps1"]
+    },
+    {
+      "paths": ["tools/tests/test_validation_ctest.ps1"],
+      "tests": ["tools/tests/test_validation_ctest.ps1"]
     },
     {
       "paths": ["tools/test_ai_p0_viewport_export_flicker_contract.py"],
@@ -93,9 +97,9 @@
       "tests": ["tools/test_pdf_zoom_sync_contract.py"]
     },
     {
-      "paths": ["tools/test_user_corpus_browse.py"],
-      "reason": "Controlled browsing measurements require an interactive desktop and an explicit user corpus; Auto checks syntax only.",
-      "tests": []
+      "paths": ["tools/local_test_corpus.py", "tools/test_user_corpus_browse.py"],
+      "reason": "Auto checks corpus path selection without opening windows. Controlled browsing requires an interactive desktop and the real corpus.",
+      "tests": [{"path": "tools/test_user_corpus_browse.py", "args": ["--self-test"]}]
     },
     {
       "paths": ["tools/test_all_format_loading.py", "tools/test_stage3_resource_routes.py"],

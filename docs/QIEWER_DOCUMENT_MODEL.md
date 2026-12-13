@@ -496,7 +496,11 @@ confirmation commits crop and flips together. Escape, history navigation, and
 tool exit discard the unconfirmed draft. Native GUI verification remains pending.
 **Quick resize:** the Normal-scope configurable S shortcut enters the existing
 QuickOverlay and selects FixedSize. Its Inspector uses the same controls and
-draft/confirm transaction without Full Editor rail, history or mode tabs. Entry
+draft/confirm transaction without Full Editor rail, history or mode tabs.
+A click in either dimension field selects its entire value. Enter in that field
+applies the value to the draft preview and keeps input focus there. It neither
+advances history nor requests a save. Confirmation from outside those fields
+still uses the one-shot action. Entry
 requires a clean baseline; unchanged confirmation exits without saving, and a
 changed confirmation queues the existing one-shot safe save/exit transaction.
 Save failure retains the marker and confirmed parameters for retry; Escape
@@ -555,6 +559,15 @@ edits. OneShot admission or completion failure retains the same dirty Session
 and Quick presentation, with explicit Full/save/copy/exit recovery commands.
 The transaction-owned Ctrl+Z intent still outranks the mutation gate and may
 install disk Undo after successful publication or fall back once on failure.
+
+Ordinary navigation retains acknowledged in-place save boundaries within the
+window's existing Undo budget. When a source is presented again, only its
+matching path and stable committed version can resume that boundary. In-memory
+steps, Redo and conversion actions do not transfer between pictures. A disk
+Undo still checks the current file, fingerprint and owned checkpoint before
+restoring. When the disk baseline is a small first frame, OneShot Undo prefers
+the verified viewport-ready browse frame captured before editing. With no
+adequate frame, the existing browse loader reads the restored original.
 
 ## 4. Raster adapter
 Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Session-backed quick edits render from the immutable `OriginalPreview` through `RenderEditSession`; a save submits one immutable Session snapshot to the existing full-quality save worker. Do not force ordinary browsing through Document just because edit mode can adapt it.

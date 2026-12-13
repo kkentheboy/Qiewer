@@ -2656,6 +2656,63 @@
                 editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBefore &&
                 editWorkspaceRuntime_.Session().Revision() == revisionBefore,
                 L"Quick S preview is isolated from the confirmed Session");
+
+            const auto clickSelectsAllQuickResizeValue = [this](HWND edit) {
+                if (!edit || !IsWindow(edit)) return false;
+                SetFocus(hwnd_);
+                const LPARAM clickPoint = MAKELPARAM(Ui(8), Ui(12));
+                SendMessageW(edit, WM_LBUTTONDOWN, MK_LBUTTON, clickPoint);
+                SendMessageW(edit, WM_LBUTTONUP, 0, clickPoint);
+                DWORD selectionStart = 1u;
+                DWORD selectionEnd = 0u;
+                SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart),
+                    reinterpret_cast<LPARAM>(&selectionEnd));
+                return GetFocus() == edit && selectionStart == 0u &&
+                    selectionEnd == static_cast<DWORD>(GetWindowTextLengthW(edit));
+            };
+            check(clickSelectsAllQuickResizeValue(transformResizeWidthEdit_) &&
+                clickSelectsAllQuickResizeValue(transformResizeHeightEdit_),
+                L"Quick S real width/height clicks select the entire numeric value");
+
+            const bool resizeLockBeforeEnterTest = editorTransformResizeLocked_;
+            editorTransformResizeLocked_ = false;
+            const UINT enterWidth = editorTransformResizeWidthPx_ > 20u
+                ? editorTransformResizeWidthPx_ - 20u : editorTransformResizeWidthPx_ + 20u;
+            const UINT enterHeight = editorTransformResizeHeightPx_ > 20u
+                ? editorTransformResizeHeightPx_ - 20u : editorTransformResizeHeightPx_ + 20u;
+            const auto enterQuickResizeValue = [this, &clickSelectsAllQuickResizeValue,
+                    revisionBefore, historyBefore](HWND edit, UINT controlId, UINT targetPx) {
+                if (!clickSelectsAllQuickResizeValue(edit)) return false;
+                const std::wstring value = FormatTransformValue(
+                    targetPx, editorTransformUnit_, EffectiveEditDpi());
+                SetWindowTextW(edit, value.c_str());
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(controlId, EN_CHANGE),
+                    reinterpret_cast<LPARAM>(edit));
+                SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+                SendMessageW(edit, WM_CHAR, L'\r', 0);
+                SendMessageW(edit, WM_KEYDOWN, VK_RETURN,
+                    static_cast<LPARAM>((std::uintptr_t{1} << 30u) | 1u));
+                const auto& draft = editorCanvasTransformDraft_;
+                const UINT actualDraftValue = controlId == kEditTransformResizeWidth
+                    ? (draft ? draft->crop.resizeWidthPx : 0u)
+                    : (draft ? draft->crop.resizeHeightPx : 0u);
+                return GetFocus() == edit && QuickResizeInspectorVisible() &&
+                    !editWorkspaceRuntime_.SaveBusy() && editorTransformPreviewActive_ &&
+                    draft && draft->crop.HasResize() && actualDraftValue == targetPx &&
+                    editWorkspaceRuntime_.Session().Revision() == revisionBefore &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBefore &&
+                    !editWorkspaceRuntime_.Session().HasUnsavedChanges();
+            };
+            const bool widthEnterAppliedPreview = enterQuickResizeValue(
+                transformResizeWidthEdit_, kEditTransformResizeWidth, enterWidth);
+            const bool heightEnterAppliedPreview = enterQuickResizeValue(
+                transformResizeHeightEdit_, kEditTransformResizeHeight, enterHeight);
+            editorTransformResizeLocked_ = resizeLockBeforeEnterTest;
+            UpdateToolbarState();
+            check(widthEnterAppliedPreview && heightEnterAppliedPreview,
+                L"Quick S width/height Enter submits the preview, consumes WM_CHAR and repeats, and never saves");
+
+            SetFocus(hwnd_);
             editWorkspaceRuntime_.MarkSaveQueued();
             HandleKey(VK_RETURN);
             HandleKey(VK_ESCAPE);
@@ -9485,6 +9542,97 @@
                     currentImage_ && bitmap_ && currentImageMatchesSource_;
             };
             check(waitFor(isReady, 15000u), L"ordinary raster view is ready for guarded keyboard rotation");
+            // Exercise both sides of the OneShot completion race on owned copies.
+            // A settled Native frame can still have a tiny pre-upgrade disk baseline.
+            const auto cropPath = (std::filesystem::path(path).parent_path() /
+                (L"crop_return_" + CreateUniqueTempToken() + std::filesystem::path(path).extension().wstring())).wstring();
+            const auto initialFiles = files_;
+            const auto initialIndex = currentIndex_;
+            const bool copied = CopyFileW(path.c_str(), cropPath.c_str(), TRUE) != FALSE;
+            check(copied, L"create independent crop Undo fixture");
+            if (copied) {
+                files_.push_back(cropPath);
+                const auto goTo = [&](const std::wstring& target) {
+                    const auto found = std::find(files_.begin(), files_.end(), target);
+                    if (found == files_.end()) return false;
+                    const auto targetIndex = static_cast<size_t>(found - files_.begin());
+                    if (currentIndex_ == targetIndex + 1u) Navigate(-1);
+                    else NavigateTo(targetIndex, true);
+                    return waitFor([&] { return isReady() && SamePath(displayedSourceIdentityPath_, target) &&
+                        RasterReadyForViewport(currentImage_); }, 5000u);
+                };
+                std::vector<BYTE> original, edited, recovered;
+                const bool ready = goTo(cropPath) && ReadImageFileBytes(cropPath, original);
+                check(ready, L"crop Undo fixture has a settled source");
+                enum class CropUndoCase { Queued, Return, EarlyFrame, Replaced };
+                for (auto scenario : {CropUndoCase::Queued, CropUndoCase::Return,
+                        CropUndoCase::EarlyFrame, CropUndoCase::Replaced}) {
+                    if (!ready || !currentImage_) break;
+                    const auto originalFrame = currentImage_;
+                    diskBaselineImage_ = fasticc::BuildPreviewProxy(*originalFrame, 64u);
+                    if (scenario == CropUndoCase::EarlyFrame) {
+                        const auto identity = displayedSourceIdentity_;
+                        DisplayLoadedImage(diskBaselineImage_, &identity);
+                    }
+                    EnterQuickCrop();
+                    if (!editWorkspaceRuntime_.Active()) { check(false, L"enter repeat Quick crop"); break; }
+                    const float w = static_cast<float>(currentImage_->width);
+                    const float h = static_cast<float>(currentImage_->height);
+                    cropRectImage_ = D2D1::RectF(w * .1f, h * .1f, w * .9f, h * .9f);
+                    cropHasSelection_ = true;
+                    cropRotationDegrees_ = 0.0f;
+                    if (!ConfirmEditorCrop()) { check(false, L"confirm repeat Quick crop"); break; }
+                    if (scenario == CropUndoCase::Queued) HandleEditWorkspaceKeyRoute('Z', true);
+                    const bool saved = waitFor([&] { return !recipeSave_.HasPending() &&
+                        !editWorkspaceRuntime_.Active() && !editCommitCoordinator_.Active(); }, 5000u);
+                    check(saved, L"Quick crop transaction settles");
+                    if (!saved) break;
+                    if (scenario == CropUndoCase::EarlyFrame) {
+                        UndoLastEdit();
+                        check(waitFor([&] { return isReady() && RasterReadyForViewport(currentImage_) &&
+                                SourceDimensionsForImage(*currentImage_) == SourceDimensionsForImage(*originalFrame);
+                            }, 5000u) && ReadImageFileBytes(cropPath, recovered) && recovered == original,
+                            L"Undo with only an early preview loads the restored source to viewport quality");
+                        continue;
+                    }
+                    const bool returning = scenario != CropUndoCase::Queued;
+                    if (returning) {
+                        const bool cropped = waitFor(isReady, 5000u) &&
+                            ReadImageFileBytes(cropPath, edited) && edited != original;
+                        check(cropped, L"crop changes the actual image before navigation");
+                        if (!cropped || !goTo(path)) { check(false, L"visit neighbor after crop"); break; }
+                        UndoLastEdit();
+                        check(SameFileIdentity(sourceIdentity, QueryFileIdentity(path)) &&
+                            ReadImageFileBytes(cropPath, recovered) && recovered == edited,
+                            L"Undo on neighbor cannot apply the other image's crop checkpoint");
+                        if (scenario == CropUndoCase::Replaced) {
+                            const bool replaced = CopyFileW(path.c_str(), cropPath.c_str(), FALSE) != FALSE;
+                            const auto foreign = QueryFileIdentity(cropPath);
+                            const bool returned = replaced && goTo(cropPath);
+                            if (returned) UndoLastEdit();
+                            check(returned && undoStack_.empty() &&
+                                SameFileIdentity(foreign, QueryFileIdentity(cropPath)),
+                                L"external replacement while away cannot inherit a crop Undo");
+                            break;
+                        }
+                        if (!goTo(cropPath)) { check(false, L"return to cropped image"); break; }
+                        UndoLastEdit();
+                    }
+                    check(ReadImageFileBytes(cropPath, recovered) && recovered == original,
+                        returning ? L"returning to cropped image restores exact original bytes" :
+                               L"immediate crop Undo restores exact original bytes");
+                    check(isReady() && RasterReadyForViewport(currentImage_) &&
+                        currentImage_->width == originalFrame->width && currentImage_->height == originalFrame->height &&
+                        bitmap_->GetPixelSize().width == originalFrame->width &&
+                        bitmap_->GetPixelSize().height == originalFrame->height,
+                        returning ? L"returned crop Undo presents original raster and bitmap" :
+                               L"immediate crop Undo never presents the tiny disk baseline");
+                }
+                if (editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy()) LeaveEditWorkspaceNow();
+                check(goTo(path), L"return to unchanged rotation fixture after crop Undo");
+                files_ = initialFiles;
+                currentIndex_ = initialIndex;
+            }
             const auto savedBinding = settings_.shortcutRotateRight;
             settings_.shortcutRotateRight = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierCtrl);
             BYTE savedKeys[256]{};
@@ -9544,9 +9692,12 @@
                     !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
             }, 15000u);
             const GUID& fixtureContainer = jpegFixture ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng;
+            // Portrait and landscape Fit frames can have different decode
+            // scales. Check the actual file and the displayed source geometry.
+            const auto [sourceWidth, sourceHeight] = SourceDimensionsForImage(*source);
             check(detachedCommitted && waitFor(isReady, 15000u) &&
-                VerifySavedImageFile(path, 0, 0, false, &fixtureContainer, wicFactory_) &&
-                currentImage_->width == source->height && currentImage_->height == source->width,
+                VerifySavedImageFile(path, sourceHeight, sourceWidth, false, &fixtureContainer, wicFactory_, true) &&
+                ResolveDisplayedOutputDimensions() == std::make_pair(sourceHeight, sourceWidth),
                 L"detached background save publishes the rotated raster and preserves its format");
 
             // P1-7: same-target navigation while dirty in a single-image list returns before prompt.
@@ -9788,8 +9939,7 @@
 
             NavigateTo(indexA, true);
             if (waitFor([&] { return SamePath(CurrentSourcePath(), failPath) && isReady(); }, 15000u)) {
-                const UINT originalWidth = currentImage_->width;
-                const UINT originalHeight = currentImage_->height;
+                const auto [originalWidth, originalHeight] = ResolveDisplayedOutputDimensions();
                 settings_.overwriteOriginal = true;
                 for (int turn = 1; turn <= 2; ++turn) {
                     const auto before = QueryFileIdentity(failPath);
@@ -9800,9 +9950,11 @@
                         return !recipeSave_.HasPending() && isReady() &&
                             !SameFileIdentity(before, QueryFileIdentity(failPath));
                     }, 15000u);
+                    const auto expected = turn == 1 ? std::make_pair(originalHeight, originalWidth) :
+                        std::make_pair(originalWidth, originalHeight);
                     check(ready && !editWorkspaceRuntime_.Session().Active() && !dirty_ &&
-                        currentImage_->width == (turn == 1 ? originalHeight : originalWidth) &&
-                        currentImage_->height == (turn == 1 ? originalWidth : originalHeight),
+                        ResolveDisplayedOutputDimensions() == expected &&
+                        VerifySavedImageFile(failPath, expected.first, expected.second, false, &fixtureContainer, wicFactory_, true),
                         L"successive attached overwrites rotate from the last committed disk version");
                     if (!ready) break;
                 }

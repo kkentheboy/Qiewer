@@ -393,6 +393,10 @@ identity map for close-time cleanup and recovery retention.
 
 Physical file recovery clarification (PR67): ViewerApp's existing ordinary disk
 and deleted-asset histories retain checkpoint identities and recovery obligation.
+Ordinary in-place Undo moves between the current stack and inactive source
+entries in this same window. An explicit Undo reattaches only a version matching
+both the displayed source and the file on disk. Neither navigation nor history eviction authorizes
+checkpoint cleanup or writes to a different image.
 The owner-local checkpoint identity map transports creator identity from existing
 save workers into those records; it does not mint a Session or generation.
 The same map records clean in-place publication facts and explicit owner

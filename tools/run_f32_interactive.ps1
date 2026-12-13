@@ -39,31 +39,17 @@ $generatedJpeg = Join-Path $corpus "00_start.jpg"
 $generatedIcc = Join-Path $corpus "04_icc.tif"
 
 function Find-ExactFixture([string]$Name) {
-    $roots = @(
-        (Join-Path $env:USERPROFILE "Desktop"),
-        (Join-Path $env:USERPROFILE "OneDrive\Desktop"),
-        (Join-Path $env:USERPROFILE "Pictures"),
-        (Join-Path $env:USERPROFILE "Downloads"),
-        (Join-Path $env:USERPROFILE "Documents")
-    ) | Select-Object -Unique
-    foreach ($scanRoot in $roots) {
-        if (-not (Test-Path -LiteralPath $scanRoot -PathType Container)) { continue }
-        $expected = Join-Path $scanRoot ("testfile\" + $Name)
-        if (Test-Path -LiteralPath $expected -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $expected).Path
-        }
-        $match = Get-ChildItem -LiteralPath $scanRoot -Filter $Name -File -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($match) { return $match.FullName }
+    $expected = Join-Path (Join-Path $env:USERPROFILE "Desktop\testfile") $Name
+    if (Test-Path -LiteralPath $expected -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $expected).Path
     }
-    return $null
 }
 
 if (-not $JpegSample) {
     $JpegSample = Find-ExactFixture "115x75cm 拷贝.jpg"
 }
 if (-not $IccSample) {
-    $IccSample = Find-ExactFixture "blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif"
+    $IccSample = Find-ExactFixture "zzz.tif"
 }
 if (-not $JpegSample) { $JpegSample = $generatedJpeg }
 if (-not $IccSample) { $IccSample = $generatedIcc }
