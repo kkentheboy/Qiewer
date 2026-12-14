@@ -621,8 +621,8 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
         payload.insert(payload.end(), thumbnail.begin(), thumbnail.end());
         const auto source = root / (std::string("edit_metadata_source_") + suffix + ".jpg");
         const auto output = root / (std::string("edit_metadata_output_") + suffix + ".jpg");
-        WriteBytes(source, AddStaleMultiPictureIndex(
-            AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload))));
+        const auto baseNoMpf = AddJfifThumbnailApp0(AddExifApp1(ReadBytes(fixture), payload));
+        WriteBytes(source, AddStaleMultiPictureIndex(baseNoMpf));
 
         fasticc::FastJpegEncodeOptions options{};
         options.metadataSource = source.wstring();
@@ -663,10 +663,17 @@ void CheckEditedExportMetadata(const std::filesystem::path& fixture,
         const BYTE otherApp2[] = {0xffu, 0xe2u, 0u, 9u, 'Q', 'i', 'e', 'w', 'e', 'r', 0u};
         CHECK(std::search(wicBytes.begin(), wicBytes.end(), std::begin(otherApp2), std::end(otherApp2)) != wicBytes.end());
 
-        // The independent lossless-rotate path must wipe the same embedded preview.
+        // A multi-picture index must make lossless rotation refuse so callers fall back
+        // to rendering a single frame; a non-MPF source still wipes embedded previews.
+        const auto mpfLosslessOutput = root / (std::string("edit_metadata_mpf_lossless_") + suffix + ".jpg");
+        CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
+            source.wstring(), mpfLosslessOutput.wstring(), 1) != S_OK);
+        CHECK(!std::filesystem::exists(mpfLosslessOutput));
+        const auto losslessSource = root / (std::string("edit_metadata_lossless_source_") + suffix + ".jpg");
+        WriteBytes(losslessSource, baseNoMpf);
         const auto losslessOutput = root / (std::string("edit_metadata_lossless_") + suffix + ".jpg");
         CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
-            source.wstring(), losslessOutput.wstring(), 1) == S_OK);
+            losslessSource.wstring(), losslessOutput.wstring(), 1) == S_OK);
         const auto losslessBytes = ReadBytes(losslessOutput);
         const BYTE losslessExifSignature[] = {'E','x','i','f',0u,0u};
         const auto losslessExif = std::search(losslessBytes.begin(), losslessBytes.end(),
