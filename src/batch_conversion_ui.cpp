@@ -34,6 +34,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -2176,10 +2177,19 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
     const int contentLeft = margin + Scale(state, 18);
     const int contentRight = cardRight - Scale(state, 18);
     const int contentWidth = std::max(0, contentRight - contentLeft);
-    const auto place = [](HWND control, int x, int y, int width, int height) {
+    struct PendingPlacement {
+        HWND control = nullptr;
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+    };
+    std::vector<PendingPlacement> placements;
+    placements.reserve(27);
+    const auto place = [&placements](HWND control, int x, int y, int width, int height) {
         if (!control) return;
-        SetWindowPos(control, nullptr, x, y, std::max(0, width), std::max(0, height),
-            SWP_NOZORDER | SWP_NOACTIVATE);
+        placements.push_back(PendingPlacement{
+            control, x, y, std::max(0, width), std::max(0, height)});
     };
 
     const int comboFieldHeight = std::max(16, controlHeight - Scale(state, 6));
@@ -2304,9 +2314,34 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
     const int progressHeight = Scale(state, 8);
     place(state.progress, contentLeft, footerY + (buttonHeight - progressHeight) / 2,
         std::max(Scale(state, 80), closeX - contentLeft - gap * 2), progressHeight);
-    // Resizing changes every rounded card's bounds. The window class does not
-    // request CS_HREDRAW/CS_VREDRAW, so invalidate the parent chrome explicitly;
-    // repainting only newly exposed pixels leaves the previous card edges behind.
+    constexpr UINT kDeferFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+    bool deferredOk = false;
+    if (!placements.empty()) {
+        if (HDWP hdwp = BeginDeferWindowPos(static_cast<int>(placements.size()))) {
+            for (const PendingPlacement& p : placements) {
+                hdwp = DeferWindowPos(hdwp, p.control, nullptr, p.x, p.y, p.width, p.height, kDeferFlags);
+                if (!hdwp) break;
+            }
+            if (hdwp && EndDeferWindowPos(hdwp)) {
+                deferredOk = true;
+            }
+        }
+        if (!deferredOk) {
+            for (const PendingPlacement& p : placements) {
+                SetWindowPos(p.control, nullptr, p.x, p.y, p.width, p.height, kDeferFlags);
+            }
+        }
+    }
+    for (HWND control : {state.qualityEdit, state.maxLongEdgeEdit,
+                         state.sizeLimitEdit, state.outputDirectoryEdit}) {
+        if (control) {
+            SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+    // Resizing changes every rounded card's bounds; SWP_NOCOPYBITS prevents
+    // stale child bits and SWP_FRAMECHANGED refreshes custom edit borders, so
+    // only the dialog background/card area needs invalidation here.
     InvalidateRect(state.hwnd, nullptr, FALSE);
 }
 
