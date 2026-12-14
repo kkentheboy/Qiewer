@@ -697,6 +697,9 @@
         }
         AppendMenuW(file, MF_STRING | (commit && editWorkspaceRuntime_.Session().HasUnsavedChanges() ? 0 : MF_GRAYED), kEditorSave, L"保存	Ctrl+S");
         AppendMenuW(file, MF_STRING | (commit ? 0 : MF_GRAYED), kEditorSaveCopy, L"保存副本…");
+        if (!lastEditCopyOutputPath_.empty()) {
+            AppendMenuW(file, MF_STRING, kContextRevealLastEditCopy, L"打开最近保存副本所在位置");
+        }
         if (HMENU defaultFormatMenu = CreatePopupMenu()) {
             const int currentPref = std::clamp(settings_.editDefaultSaveFormat, 0, fasticc::kEditDefaultSaveFormatMax);
             AppendMenuW(defaultFormatMenu, MF_STRING | (currentPref == 0 ? MF_CHECKED : 0),
@@ -1348,8 +1351,10 @@
 
 // ViewerApp presentation only. Values, preview requests and history remain in
 // the existing DocumentSession/EditWorkspaceRuntime parameter path.
-    static float EditorParameterSliderScale(EditorParameterKind /*kind*/) noexcept {
-        return 100.0f; // Keep slider and native numeric input at the same fractional precision.
+    static float EditorParameterSliderScale(EditorParameterKind kind) noexcept {
+        if (kind == EditorParameterKind::Exposure) return 100.0f;
+        if (kind == EditorParameterKind::GrainSize) return 1.0f;
+        return 10.0f;
     }
 
     bool EditorParameterInputAllowed() const {

@@ -29079,6 +29079,7 @@ void RefreshUiFeedbackTicker() {
         for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
         SafeRelease(editDifferenceBitmap_);
         SafeRelease(editOriginalInspectBitmap_);
+        SafeRelease(editorClippingOverlayBitmap_);
         SafeRelease(chromaPreviewBitmap_);
         SafeRelease(splitLensBitmap_);
         DiscardCollageGraphicsResources();
@@ -42723,6 +42724,7 @@ void RefreshUiFeedbackTicker() {
                         DrawPdfRegionOverlay(destination);
                     }
                 }
+                DrawEditorClippingOverlay(destination);
                 if (cropCanvasRotated || std::fabs(rotationAngle) > 0.01f || flipAnimating) {
                     renderTarget_->SetTransform(previousTransform);
                 }
@@ -44738,6 +44740,43 @@ void RefreshUiFeedbackTicker() {
             }
         }
         SafeRelease(text); SafeRelease(bg);
+    }
+
+    void DrawEditorClippingOverlay(const D2D1_RECT_F& destination) {
+        if (!renderTarget_ || !FullEditorVisible() || editWorkspaceExitVisualActive_ ||
+            editEffectsHidden_ || !currentImage_ || (!editorHighlightWarning_ && !editorShadowWarning_)) {
+            return;
+        }
+        const bool dirty = !editorClippingOverlayBitmap_ ||
+            editorClippingOverlayImage_.lock() != currentImage_ ||
+            editorClippingOverlayRevision_ != currentImage_->recipeRevision ||
+            editorClippingOverlayHighlight_ != editorHighlightWarning_ ||
+            editorClippingOverlayShadow_ != editorShadowWarning_;
+        if (dirty) {
+            SafeRelease(editorClippingOverlayBitmap_);
+            editorClippingOverlayImage_ = currentImage_;
+            editorClippingOverlayRevision_ = currentImage_->recipeRevision;
+            editorClippingOverlayHighlight_ = editorHighlightWarning_;
+            editorClippingOverlayShadow_ = editorShadowWarning_;
+            std::vector<unsigned char> overlayBgra;
+            std::size_t overlayW = 0, overlayH = 0;
+            if (fasticc::BuildEditorClippingOverlayBgra(
+                    currentImage_->srgbPixels, currentImage_->width, currentImage_->height,
+                    editorHighlightWarning_, editorShadowWarning_,
+                    overlayBgra, overlayW, overlayH)) {
+                const auto properties = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                renderTarget_->CreateBitmap(
+                    D2D1::SizeU(static_cast<UINT32>(overlayW), static_cast<UINT32>(overlayH)),
+                    overlayBgra.data(), static_cast<UINT32>(overlayW * 4u),
+                    properties, &editorClippingOverlayBitmap_);
+            }
+        }
+        if (editorClippingOverlayBitmap_) {
+            DrawBitmapScaled(editorClippingOverlayBitmap_, destination, 1.0f,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        }
     }
 
     void DrawRawPreviewStatus() {
@@ -60295,6 +60334,7 @@ void RefreshUiFeedbackTicker() {
         editDifferenceImage_.reset();
         SafeRelease(editDifferenceBitmap_);
         SafeRelease(editOriginalInspectBitmap_);
+        SafeRelease(editorClippingOverlayBitmap_);
         if (clearToggleState) {
             editEffectsHidden_ = false;
             editDifferenceKeyDown_ = false;
@@ -66490,6 +66530,7 @@ void RefreshUiFeedbackTicker() {
         editorHistoryManualOverride_ = false;
         editorHistogramExpanded_ = false;
         editorHistogramImage_.reset();
+        editorClippingOverlayImage_.reset();
         editorInspectorScrollOffset_ = editorToolScrollOffsets_[static_cast<std::size_t>(fasticc::EditTool::ColorAdjustment)];
         BeginEditWorkspacePresentationBarrier();
 
@@ -74978,9 +75019,6 @@ void RefreshUiFeedbackTicker() {
                         L"Qiewer", MB_OK | MB_ICONWARNING);
                     continue;
                 }
-                const std::wstring confirmText = L"保存副本到：\n" + target + L"\n\n不会覆盖已有文件。";
-                const int choice = ShowCenteredMessageBox(hwnd_, confirmText.c_str(), L"Qiewer", MB_OKCANCEL | MB_ICONINFORMATION);
-                if (choice != IDOK) return false;
                 confirmedOutput = target;
                 settings_.lastSaveCopyDirectory = directory;
                 QueueSettingsSave();
@@ -88798,6 +88836,10 @@ private:
     fasticc::EditorPreviewHistogram editorHistogram_{};
     std::weak_ptr<DecodedImage> editorHistogramImage_;
     std::uint64_t editorHistogramRevision_ = 0;
+    ID2D1Bitmap* editorClippingOverlayBitmap_ = nullptr;
+    std::weak_ptr<DecodedImage> editorClippingOverlayImage_;
+    std::uint64_t editorClippingOverlayRevision_ = 0;
+    bool editorClippingOverlayHighlight_ = false, editorClippingOverlayShadow_ = false;
     std::wstring rawStatusPath_;
     std::uint64_t rawStatusGeneration_ = 0, rawReadyUntil_ = 0;
     bool rawStatusWasPreview_ = false;

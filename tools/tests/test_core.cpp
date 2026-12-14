@@ -732,6 +732,15 @@ void TestConsolidatedPreviewSafety() {
     const auto alpha = SampleEditorPreviewHistogram(translucent,2,1);
     CHECK(alpha.count == 1 && alpha.highlights == 1 && alpha.shadows == 0);
     CHECK(alpha.rgb[0][255] == 1 && alpha.rgb[1][128] == 1 && alpha.rgb[2][0] == 1);
+    std::vector<unsigned char> overlay;
+    std::size_t overlayW = 0, overlayH = 0;
+    CHECK(!BuildEditorClippingOverlayBgra(pixels, 3, 1, false, false, overlay, overlayW, overlayH));
+    CHECK(overlay.empty() && overlayW == 0 && overlayH == 0);
+    CHECK(BuildEditorClippingOverlayBgra(pixels, 3, 1, true, true, overlay, overlayW, overlayH));
+    CHECK(overlayW == 3 && overlayH == 1 && overlay.size() == 12u);
+    CHECK(overlay[0] == 192u && overlay[1] == 96u && overlay[2] == 36u && overlay[3] == 192u); // shadow blue
+    CHECK(overlay[4] == 36u && overlay[5] == 36u && overlay[6] == 192u && overlay[7] == 192u); // highlight red
+    CHECK(overlay[8] == 0u && overlay[9] == 0u && overlay[10] == 0u && overlay[11] == 0u); // transparent ignored
     const auto packet = [](const std::string& xml) {
         const char header[] = "http://ns.adobe.com/xap/1.0/";
         std::vector<unsigned char> data(header, header + sizeof(header));
