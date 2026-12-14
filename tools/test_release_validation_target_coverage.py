@@ -14,6 +14,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 CMAKE = ROOT / "CMakeLists.txt"
 VSCODE_BUILD = ROOT / "tools/vscode_build.bat"
+WINDOWS_GATE = ROOT / ".github/workflows/qiewer-windows-gate.yml"
+RELEASE_CORE = ROOT / "build_release_core.bat"
 
 DEFAULT_TESTING_OPTION = re.compile(
     r'\boption\s*\(\s*BUILD_TESTING\s+"[^"\r\n]*"\s+ON\s*\)',
@@ -109,6 +111,46 @@ def check_vscode_tests_route() -> None:
         )
 
 
+def check_pr_base_history() -> None:
+    workflow = WINDOWS_GATE.read_text(encoding="utf-8-sig")
+    fetch = re.search(
+        r"(?im)^\s*git\s+fetch\s+--no-tags\s+--unshallow\s+origin\s+"
+        r"main:refs/remotes/origin/main\s*$",
+        workflow,
+    )
+    auto = re.search(
+        r"(?im)^\s*powershell\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+"
+        r"-File\s+tools/run_validation\.ps1\s+-Mode\s+Auto\s+"
+        r"-BaseRef\s+origin/main\b",
+        workflow,
+    )
+    if not fetch or not auto or fetch.start() > auto.start():
+        raise AssertionError(
+            "PR Auto validation must fetch complete main history before computing the merge base"
+        )
+
+
+def check_release_core_tests_route() -> None:
+    script = RELEASE_CORE.read_text(encoding="utf-8-sig")
+    preflight = re.search(
+        r"(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+"
+        r"-File\s+tools[\\/]run_validation\.ps1\s+-Mode\s+Preflight\s*$",
+        script,
+    )
+    full = re.search(
+        r"(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+"
+        r"-File\s+tools[\\/]run_validation\.ps1\s+-Mode\s+Full\s+"
+        r"-BuildDir\s+build\s+-Configuration\s+Release\s+-PreflightComplete\s*$",
+        script,
+    )
+    if not preflight or not full or preflight.start() > full.start():
+        raise AssertionError(
+            "Release core must run Preflight once and delegate CTest to unified Full validation"
+        )
+    if "CTEST_EXE" in script or re.search(r"(?im)^\s*[^\r\n]*ctest(?:\.exe)?[^\r\n]*-LE\s+", script):
+        raise AssertionError("Release core must not run a second direct CTest selection")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -120,6 +162,8 @@ def main() -> int:
     source = CMAKE.read_text(encoding="utf-8-sig")
     check_fresh_testing_configuration(source)
     check_vscode_tests_route()
+    check_pr_base_history()
+    check_release_core_tests_route()
     cpp_targets = targets_in(cmake_set_block(source, "QIEWER_CPP_TEST_TARGETS"))
     candidate_block = cmake_set_block(source, "QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES")
     release_targets = targets_in(candidate_block.replace("${QIEWER_CPP_TEST_TARGETS}", " ")) | cpp_targets
