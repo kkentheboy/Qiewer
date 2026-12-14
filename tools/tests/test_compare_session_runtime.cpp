@@ -1,7 +1,54 @@
 #include "compare_session_runtime.h"
+#include "compare_async_runtime.h"
 #include <array>
 #include <cassert>
 #include <cmath>
+
+void TestCompareAsyncRuntime() {
+    fasticc::CompareAsyncRuntime asyncRuntime;
+    const auto aLoad = asyncRuntime.Begin(0u, fasticc::CompareAsyncLane::Load, L"a");
+    const auto bLoad = asyncRuntime.Begin(1u, fasticc::CompareAsyncLane::Load, L"b");
+    const auto aUpgrade = asyncRuntime.Begin(0u, fasticc::CompareAsyncLane::Upgrade, L"a");
+    asyncRuntime.Cancel(0u, fasticc::CompareAsyncLane::Load);
+    assert(!asyncRuntime.CanCommit(0u, fasticc::CompareAsyncLane::Load, aLoad));
+    assert(asyncRuntime.CanCommit(1u, fasticc::CompareAsyncLane::Load, bLoad));
+    assert(asyncRuntime.CanCommit(0u, fasticc::CompareAsyncLane::Upgrade, aUpgrade));
+
+    const auto load = asyncRuntime.Begin(2u, fasticc::CompareAsyncLane::Load, L"x");
+    const auto upgrade = asyncRuntime.Begin(2u, fasticc::CompareAsyncLane::Upgrade, L"x");
+    asyncRuntime.CancelAll(fasticc::CompareAsyncLane::Load);
+    assert(!asyncRuntime.CanCommit(2u, fasticc::CompareAsyncLane::Load, load));
+    assert(asyncRuntime.CanCommit(2u, fasticc::CompareAsyncLane::Upgrade, upgrade));
+
+    const auto first = asyncRuntime.Begin(0u, fasticc::CompareAsyncLane::Upgrade, L"first");
+    const auto second = asyncRuntime.Begin(1u, fasticc::CompareAsyncLane::Upgrade, L"second");
+    assert(!asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    assert(asyncRuntime.RecordDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade, first));
+    assert(asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    assert(asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    assert(!asyncRuntime.HasDeliveryFailure(1u, fasticc::CompareAsyncLane::Upgrade));
+    assert(!asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Load));
+    const auto settled = asyncRuntime.TakeDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade);
+    assert(settled && settled->generation == first.generation);
+    assert(!asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    assert(!asyncRuntime.TakeDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade));
+    assert(asyncRuntime.CanCommit(1u, fasticc::CompareAsyncLane::Upgrade, second));
+
+    const auto stale = asyncRuntime.Begin(0u, fasticc::CompareAsyncLane::Upgrade, L"new");
+    assert(!asyncRuntime.RecordDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade, first));
+    assert(!asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    assert(asyncRuntime.CanCommit(0u, fasticc::CompareAsyncLane::Upgrade, stale));
+    assert(asyncRuntime.RecordDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade, stale));
+    assert(asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+    asyncRuntime.Cancel(0u, fasticc::CompareAsyncLane::Upgrade);
+    assert(!asyncRuntime.HasDeliveryFailure(fasticc::CompareAsyncLane::Upgrade));
+
+    const auto a = asyncRuntime.Begin(0u, fasticc::CompareAsyncLane::Load, L"a");
+    const auto b = asyncRuntime.Begin(3u, fasticc::CompareAsyncLane::Upgrade, L"b");
+    asyncRuntime.SetClosing(true);
+    assert(!asyncRuntime.CanCommit(0u, fasticc::CompareAsyncLane::Load, a));
+    assert(!asyncRuntime.CanCommit(3u, fasticc::CompareAsyncLane::Upgrade, b));
+}
 
 int main(){
     fasticc::CompareSessionRuntime s;
@@ -300,5 +347,37 @@ int main(){
         assert(runtime.SetSingleFlipFrontRole(fasticc::CompareRole::Compare2));
         assert(runtime.RoleOrder()[0] == fasticc::CompareRole::Compare2);
     }
+    {
+        fasticc::CompareSessionRuntime runtime;
+        using Role=fasticc::CompareRole;
+        fasticc::ImageLoadSource b,c;
+        b.kind=c.kind=fasticc::ImageLoadSourceKind::File;
+        b.path=L"b.jpg"; c.path=L"c.jpg";
+        runtime.SetFollowNavigation(true);
+        runtime.BeginFamilyNavigationPlan(L"a.jpg",0u,{b,std::nullopt,std::nullopt});
+        auto next=runtime.BeginNextFamilyFollower();
+        assert(next && next->first==Role::Compare1 && next->second.path==b.path);
+        assert(!runtime.ReplaceInFlightFamilyFollower(Role::Compare2,c));
+        assert(runtime.ReplaceInFlightFamilyFollower(Role::Compare1,c));
+        assert(runtime.FamilyNavigationPlan().followers[0]->path==c.path);
+        assert(runtime.CompleteFamilyFollower(Role::Compare1));
+        assert(!runtime.BeginNextFamilyFollower());
+        runtime.BeginFamilyNavigationPlan(L"new/a.jpg",0u,{},fasticc::CompareLoadReason::ManualOpen,L"old/a.jpg",true);
+        assert(!runtime.BeginNextFamilyFollower() && runtime.FamilyNavigationPlan().needsCandidateScan);
+        assert(runtime.SetFamilyNavigationCandidates({b.path,c.path},{b,c,std::nullopt}));
+        assert(!runtime.SetFamilyNavigationCandidates({},{}));
+        next=runtime.BeginNextFamilyFollower(1u);
+        assert(next && next->first==Role::Compare2);
+        assert(runtime.CompleteFamilyFollower(Role::Compare2));
+        next=runtime.BeginNextFamilyFollower();
+        assert(next && next->first==Role::Compare1);
+        assert(runtime.CompleteFamilyFollower(Role::Compare1));
+        assert(!runtime.BeginNextFamilyFollower());
+        runtime.SetRoleFixed(Role::Compare2,true);
+        assert(runtime.RoleFixed(Role::Compare2) && !runtime.RoleFixed(Role::Original));
+        runtime.ResetFixedRoles();
+        assert(!runtime.RoleFixed(Role::Compare2));
+    }
+    TestCompareAsyncRuntime();
     return 0;
 }

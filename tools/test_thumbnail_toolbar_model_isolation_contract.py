@@ -43,8 +43,10 @@ need("key == VK_ESCAPE" in thumbnail_key and "HandleThumbnailSearchEscape()" in 
 
 need("ConfirmManualOriginalReplacement" not in MAIN,
      "manual Original replacement confirmation still exists")
-need("SyncComparisonRolesForReplacementOriginal" in MAIN and
-     "FindPrefixCompareCandidateForPath(\n                replacementPath, currentDescriptor, true)" in MAIN,
+need("BuildTrackedComparisonSourcesForReplacementOriginal(source.path)" in MAIN and
+     "BuildTrackedComparisonSourcesForReplacementOriginal(*nextBase)" in MAIN and
+     "PlanCompareFollowerPaths(replacementPath, current, canFollow" in MAIN and
+     "ReplaceInFlightFamilyFollower(role, source)" in MAIN,
      "matching comparison roles are not synchronized after Original replacement")
 
 need("if (CurrentFileUsesStandaloneViewer()) return;" in MAIN,

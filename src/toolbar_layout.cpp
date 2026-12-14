@@ -288,7 +288,8 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
     CropTransformSubMode cropTransformMode,
     bool cropTransformResizeNeedsFitChoice,
     bool cropTransformResizeContain,
-    bool annotationEraserActive) {
+    bool annotationEraserActive,
+    bool compactCrop) {
     using Action = EditorInspectorActionId;
     using Shape = InspectorActionRowShape;
 
@@ -336,7 +337,9 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 ActionRow(Shape::TwoColumns,
                     {Action::CropFlipHorizontal, Action::CropFlipVertical}),
                 ActionRow(Shape::TwoColumns,
-                    {Action::CropCancel, Action::CropConfirm})}};
+                    {Action::CropCancel, Action::CropConfirm}),
+                ActionRow(Shape::TwoColumns,
+                    {Action::CropReset, Action::CropClearApplied})}};
         result[2] = {modeTabsCard, imageParametersCard, cropCard};
         result[3] = {
             modeTabsCard,
@@ -393,6 +396,13 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 ActionRow(Shape::TwoColumns, {Action::MaskBackgroundTransparent, Action::MaskBackgroundColor})}}};
         return result;
     }();
+    static const auto compactCropCards = [] {
+        auto cards = definitions[2];
+        std::swap(cards[1], cards[2]); // crop controls precede informational dimensions
+        auto& rows = cards[1].rows;
+        std::swap(rows[2], rows[3]); // confirm/cancel before secondary flip controls
+        return cards;
+    }();
     static const std::vector<InspectorCardDefinition> annotation = {
         {EditorCardId::AnnotationTool, L"绘制工具", false, {
             ActionRow(Shape::FourColumns, {Action::AnnotationBrush, Action::AnnotationRect,
@@ -417,7 +427,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         case EditTool::AutoOptimize: return definitions[1];
         case EditTool::CropTransform:
             switch (cropTransformMode) {
-                case CropTransformSubMode::Crop: return definitions[2];
+                case CropTransformSubMode::Crop: return compactCrop ? compactCropCards : definitions[2];
                 case CropTransformSubMode::FixedSize:
                     if (!cropTransformResizeNeedsFitChoice) return definitions[3];
                     return cropTransformResizeContain ? definitions[4] : definitions[5];
@@ -680,7 +690,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const bool eraser = input.annotationEraserActive && !input.annotationMoveMode;
     const auto& cards = InspectorCardDefinitions(
         input.tool, input.cropTransformMode, input.cropTransformResizeNeedsFitChoice,
-        input.cropTransformResizeContain, eraser);
+        input.cropTransformResizeContain, eraser,
+        (viewportBottom - viewportTop) / uiScale < 520.0f);
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
         ((!input.annotationBrushActive && !eraser) || input.annotationMoveMode)
         ? cards.size() - 1u : cards.size();

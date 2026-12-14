@@ -673,7 +673,7 @@
         editorPresentation_ = EditorPresentation::FullEditor;
         if (editActiveTool_ == fasticc::EditTool::None) editActiveTool_ = fasticc::EditTool::ColorAdjustment;
         editorInspectorVisible_ = true;
-        editorInspectorScrollOffset_ = 0.0f;
+        editorInspectorScrollOffset_ = editorToolScrollOffsets_[static_cast<std::size_t>(editActiveTool_)];
         EnsureEditorWorkspaceControls();
         fitMode_ = true; panX_ = 0.0f; panY_ = 0.0f;
         StartNormalRectVisualAnimation(enterRect, 280u);
@@ -716,6 +716,12 @@
         if (!FullEditorVisible()) AppendMenuW(edit, MF_STRING | (mutate ? 0 : MF_GRAYED), kButtonAutoOptimize, L"打开完整编辑");
         AppendMenuW(view, MF_STRING, kEditorFit, L"适应窗口");
         AppendMenuW(view, MF_STRING, kEditorActual, L"100%");
+        AppendMenuW(view, MF_STRING | (editEffectsHidden_ ? MF_CHECKED : 0),
+            kEditorToggleOriginal, editEffectsHidden_ ? L"查看编辑结果" : L"查看原图");
+        if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+            AppendMenuW(edit, MF_STRING | (mutate && HasAppliedEditorCrop() ? 0 : MF_GRAYED),
+                kEditorClearAppliedCrop, L"清除已应用裁剪");
+        }
         if (FullEditorVisible()) {
             AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(view, MF_STRING, kEditorInspector, L"显示/收起参数");
@@ -1028,10 +1034,12 @@
         if (IsPointInsideRect(EditorRect(shell.historyHeader),static_cast<float>(x),static_cast<float>(y))) {
             ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
             editorHistoryVisible_=!editorHistoryVisible_;
+            editorHistoryManualOverride_ = true;
             LayoutToolbarButtons();InvalidateRect(hwnd_,nullptr,FALSE);return true;
         }
         if (IsPointInsideRect(EditorRect(shell.historyDivider),static_cast<float>(x),static_cast<float>(y))) {
             editorHistoryVisible_=true;
+            editorHistoryManualOverride_ = true;
             BeginPointerInteraction(fasticc::PointerInteractionOwner::EditorHistoryDivider);
             SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return true;
         }
@@ -1146,6 +1154,7 @@
             case EditorInspectorActionId::CropFlipHorizontal: return editorCropFlipHorizontalButton_;
             case EditorInspectorActionId::CropFlipVertical: return editorCropFlipVerticalButton_;
             case EditorInspectorActionId::CropReset: return editorCropResetButton_;
+            case EditorInspectorActionId::CropClearApplied: return editorCropClearAppliedButton_;
             case EditorInspectorActionId::CropCancel: return editorCropCancelButton_;
             case EditorInspectorActionId::CropConfirm: return editorCropConfirmButton_;
             case EditorInspectorActionId::MaskGlobal: return chromaGlobalButton_;
@@ -1233,7 +1242,7 @@
         if (card == EditorCardId::CropModule || card == EditorCardId::CanvasTransformModule) {
             // Draft reset must avoid the mutable Session accessor, which advances StateVersion.
             if (card == EditorCardId::CropModule) {
-                ResetEditorCropDraft();
+                ResetPendingEditorCropSelection();
                 dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
                 UpdateTitle();
             } else {
@@ -1339,8 +1348,8 @@
 
 // ViewerApp presentation only. Values, preview requests and history remain in
 // the existing DocumentSession/EditWorkspaceRuntime parameter path.
-    static float EditorParameterSliderScale(EditorParameterKind kind) noexcept {
-        return kind == EditorParameterKind::Exposure ? 100.0f : 1.0f;
+    static float EditorParameterSliderScale(EditorParameterKind /*kind*/) noexcept {
+        return 100.0f; // Keep slider and native numeric input at the same fractional precision.
     }
 
     bool EditorParameterInputAllowed() const {
@@ -1408,8 +1417,11 @@
                 static_cast<LPARAM>(std::lround(EditorClampParameter(kind, -10000.0f) * scale)));
             SendMessageW(widget.slider, TBM_SETRANGEMAX, FALSE,
                 static_cast<LPARAM>(std::lround(EditorClampParameter(kind, 10000.0f) * scale)));
-            SendMessageW(widget.slider, TBM_SETLINESIZE, 0, 1);
-            SendMessageW(widget.slider, TBM_SETPAGESIZE, 0, 10);
+            const auto steps = EditorParameterScrubSpec(kind);
+            SendMessageW(widget.slider, TBM_SETLINESIZE, 0,
+                static_cast<LPARAM>(std::max(1l, std::lround(steps.normalStep * scale))));
+            SendMessageW(widget.slider, TBM_SETPAGESIZE, 0,
+                static_cast<LPARAM>(std::max(1l, std::lround(steps.shiftStep * scale))));
             SetWindowSubclass(widget.slider, EditorParameterSliderSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
             widget.collapse = CreateOwnerButton(L"", kEditorParameterCollapseBase + static_cast<UINT>(i), 20);
             AddToolbarTooltip(widget.collapse, L"收起滑轨详情；再次点击参数名称也可收起");

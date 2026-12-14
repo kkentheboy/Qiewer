@@ -1247,7 +1247,12 @@ bool FormatLibRawShootingMetadataBytes(const std::wstring& source, std::vector<B
     const ShootingMetadata info{
         ShootingCameraName(text(raw->idata.make), text(raw->idata.model)),
         text(raw->lens.Lens), fields.focal_len, fields.aperture, fields.shutter, fields.iso_speed};
-    const auto display = FormatShootingMetadata(info);
+    auto display = FormatShootingMetadata(info);
+    // The existing isolated metadata request has already opened the RAW.
+    // Do not unpack pixels or start another decoder merely to get geometry.
+    if (api.versionNumber() == LIBRAW_VERSION)
+        qiewer::raw::AppendRawDimensionsTrailer(display,qiewer::raw::LibRawOpenedDimensions(
+            raw->sizes.width,raw->sizes.height,raw->sizes.flip));
     if (display.empty()) return false;
     const std::size_t bytes = display.size() * sizeof(wchar_t);
     outBytes.resize(bytes);
@@ -1996,7 +2001,14 @@ RawWorkerResult DecodeRawFullIsolated(
 }
 
 std::wstring ReadRawShootingMetadataIsolated(
-    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel) {
+    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel,
+    qiewer::raw::RawOrientedDimensions* dimensions) {
+    if (dimensions) *dimensions={};
+    const auto clean=[&](std::wstring text) {
+        const auto geometry=qiewer::raw::TakeRawDimensionsTrailer(text);
+        if(dimensions) *dimensions=geometry;
+        return text;
+    };
 #ifndef QIEWER_MEDIA_WORKER_SERVER
     {
         std::wstring metadata;
@@ -2006,7 +2018,7 @@ std::wstring ReadRawShootingMetadataIsolated(
             mediaStatus == ipc::mediaworker::CallStatus::Disabled ||
             (mediaStatus == ipc::mediaworker::CallStatus::WorkerUnavailable &&
              !ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
-        if (!fallbackToOneShot) return metadata;
+        if (!fallbackToOneShot) return clean(std::move(metadata));
     }
 #endif
     const auto result = DecodeRawLibRawIsolated(
@@ -2015,7 +2027,7 @@ std::wstring ReadRawShootingMetadataIsolated(
     if (FAILED(result.result) || bytes.empty() || bytes.size() % sizeof(wchar_t) != 0u) return {};
     std::wstring text(bytes.size() / sizeof(wchar_t), L'\0');
     std::memcpy(text.data(), bytes.data(), bytes.size());
-    return text;
+    return clean(std::move(text));
 }
 
 bool ClearRawPreviewCache() {

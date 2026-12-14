@@ -1,5 +1,6 @@
 #include "../../src/editor_preview_histogram.h"
 #include "../../src/jpeg_preview_metadata.h"
+#include "../../src/raw_orientation.h"
 #include "chroma_key.h"
 #include "../../src/animation_runtime.h"
 #include "../../src/apng_runtime.h"
@@ -731,6 +732,27 @@ void TestConsolidatedPreviewSafety() {
     const auto alpha = SampleEditorPreviewHistogram(translucent,2,1);
     CHECK(alpha.count == 1 && alpha.highlights == 1 && alpha.shadows == 0);
     CHECK(alpha.rgb[0][255] == 1 && alpha.rgb[1][128] == 1 && alpha.rgb[2][0] == 1);
+    const auto packet = [](const std::string& xml) {
+        const char header[] = "http://ns.adobe.com/xap/1.0/";
+        std::vector<unsigned char> data(header, header + sizeof(header));
+        data.insert(data.end(), xml.begin(), xml.end());
+        return data;
+    };
+    auto xmp = packet(R"xml(<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:a="http://ns.adobe.com/xap/1.0/" xmlns:t="http://ns.adobe.com/tiff/1.0/" xmlns:e="http://ns.adobe.com/exif/1.0/" xmlns:n="http://ns.adobe.com/xmp/note/"><rdf:Description t:Make="Camera" t:Orientation="6" n:HasExtendedXMP="digest" e:PixelXDimension="100"><a:Thumbnails><rdf:Bag><rdf:li>OLD_THUMBNAIL</rdf:li></rdf:Bag></a:Thumbnails><t:ImageLength>200</t:ImageLength><e:LensModel>Lens A</e:LensModel></rdf:Description></rdf:RDF>)xml");
+    const auto beforeSize = xmp.size();
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xe1,xmp.data(),xmp.size(),640,480));
+    const std::string xml(xmp.begin(),xmp.end());
+    CHECK(xmp.size() == beforeSize && xml.find("OLD_THUMBNAIL") == std::string::npos);
+    CHECK(xml.find("Thumbnails") == std::string::npos && xml.find("HasExtendedXMP") == std::string::npos);
+    CHECK(xml.find("t:Make=\"Camera\"") != std::string::npos && xml.find("Lens A") != std::string::npos);
+    CHECK(xml.find("t:Orientation=\"1\"") != std::string::npos && xml.find("e:PixelXDimension=\"640\"") != std::string::npos);
+    CHECK(xml.find("<t:ImageLength>480</t:ImageLength>") != std::string::npos);
+    auto clean = packet(R"xml(<x:r xmlns:x="urn:example" x:label="Thumbnails and PreviewImage are words"/>)xml");
+    const auto originalClean = clean;
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xe1,clean.data(),clean.size(),640,480) && clean == originalClean);
+    auto malformed = packet("<a><b></a>");
+    CHECK(DiscardOrSanitizeJpegPreviewMarker(0xe1,malformed.data(),malformed.size()));
+
     unsigned char jfxx[]{'J','F','X','X',0,0x10,1,2};
     CHECK(DiscardOrSanitizeJpegPreviewMarker(0xe0,jfxx,sizeof(jfxx)));
     unsigned char exif[]{'E','x','i','f',0,0,1,2};
@@ -744,6 +766,99 @@ void TestConsolidatedPreviewSafety() {
     std::wstring name;
     const auto known = +[](std::wstring_view path) { return path.size()>=5 && path.substr(path.size()-5)==L".webp"; };
     CHECK(NormalizeSaveCopyBaseName(L"client.v2.webp",SaveFormat::Png,name,nullptr,known) && name==L"client.v2");
+}
+
+void TestExtendedXmpAndLateMarkers() {
+    using namespace fasticc;
+    using namespace fasticc::jpeg_preview_detail;
+    CHECK(XmpDigest("")=="D41D8CD98F00B204E9800998ECF8427E");
+    CHECK(XmpDigest("abc")=="900150983CD24FB0D6963F7D28E17F72");
+    CHECK(XmpDigest(std::string(1000,'a'))=="CABE45DCC9AE5B66BA86600CCA6B8BA8");
+    const std::string xml=R"xml(<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:a="http://ns.adobe.com/xap/1.0/" xmlns:e="http://ns.adobe.com/exif/1.0/"><rdf:Description e:LensModel="Real Lens" e:PixelXDimension="123"><a:Thumbnails><rdf:Bag><rdf:li>ORIGINAL_PIXELS</rdf:li></rdf:Bag></a:Thumbnails></rdf:Description></rdf:RDF>)xml";
+    const auto digest=XmpDigest(xml);
+    const auto standard=[&](bool element=false) {
+        std::string text=R"xml(<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:n="http://ns.adobe.com/xmp/note/" xmlns:t="http://ns.adobe.com/tiff/1.0/"><r:Description t:Make="Camera")xml";
+        if(element) text+="><n:HasExtendedXMP>"+digest+"</n:HasExtendedXMP></r:Description></r:RDF>";
+        else text+=" n:HasExtendedXMP=\""+digest+"\"/></r:RDF>";
+        std::vector<unsigned char> bytes(kStandardXmp,kStandardXmp+sizeof(kStandardXmp));
+        bytes.insert(bytes.end(),text.begin(),text.end());return bytes;
+    };
+    const auto chunk=[&](std::size_t offset,std::size_t size) {
+        std::vector<unsigned char> bytes(kExtendedXmp,kExtendedXmp+sizeof(kExtendedXmp));
+        bytes.insert(bytes.end(),digest.begin(),digest.end());
+        for(auto n:{xml.size(),offset}) for(int shift=24;shift>=0;shift-=8) bytes.push_back(static_cast<unsigned char>((n>>shift)&255u));
+        bytes.insert(bytes.end(),xml.begin()+static_cast<std::ptrdiff_t>(offset),xml.begin()+static_cast<std::ptrdiff_t>(offset+size));return bytes;
+    };
+    const auto view=[](auto& b){return JpegXmpMarker{b.data(),b.size()};};
+    const auto midpoint=xml.size()/2u;
+    auto a=chunk(0,midpoint),b=chunk(midpoint,xml.size()-midpoint),main=standard(true);
+    std::vector<JpegXmpMarker> group{view(b),view(main),view(a)};
+    SanitizeJpegXmpGroup(group,640,480);
+    CHECK(std::none_of(group.begin(),group.end(),[](const auto& m){return m.discard;}));
+    constexpr auto prefix=sizeof(kExtendedXmp)+40u;
+    const std::string combined=std::string(a.begin()+prefix,a.end())+std::string(b.begin()+prefix,b.end());
+    const auto newDigest=XmpDigest(combined);
+    CHECK(combined.size()==xml.size() && combined.find("ORIGINAL_PIXELS")==std::string::npos);
+    CHECK(combined.find("Real Lens")!=std::string::npos && combined.find("PixelXDimension=\"640\"")!=std::string::npos);
+    CHECK(std::string(a.begin()+sizeof(kExtendedXmp),a.begin()+sizeof(kExtendedXmp)+32)==newDigest);
+    CHECK(std::string(main.begin(),main.end()).find(newDigest)!=std::string::npos);
+    const auto aBefore=a,bBefore=b,mainBefore=main;
+    SanitizeJpegXmpGroup(group,640,480);
+    CHECK(a==aBefore && b==bBefore && main==mainBefore);
+    // Missing, overlapping, corrupt, or unreferenced extension fragments must
+    // never survive; unrelated standard shooting metadata must survive.
+    for(int kind=0;kind<4;++kind) {
+        a=chunk(0,midpoint);b=chunk(midpoint,xml.size()-midpoint);main=standard();
+        if(kind==1) b=chunk(midpoint-1u,xml.size()-midpoint+1u);
+        if(kind==2) b.back()=static_cast<unsigned char>(b.back()^1u);
+        if(kind==3) main.clear();
+        group={view(a)};
+        if(kind!=0) group.push_back(view(b));
+        if(kind!=3) group.push_back(view(main));
+        SanitizeJpegXmpGroup(group,640,480);
+        CHECK(group.front().discard);
+        if(kind!=0) CHECK(group[1].discard);
+        if(kind!=3) CHECK(!group.back().discard && std::string(main.begin(),main.end()).find("Camera")!=std::string::npos && std::string(main.begin(),main.end()).find("HasExtendedXMP")==std::string::npos);
+    }
+    const auto photoshopResource=[](unsigned int id,std::string_view data) {
+        std::vector<unsigned char> ps{'P','h','o','t','o','s','h','o','p',' ','3','.','0',0,'8','B','I','M',static_cast<unsigned char>(id>>8u),static_cast<unsigned char>(id&255u),0,0};
+        for(int shift=24;shift>=0;shift-=8) ps.push_back(static_cast<unsigned char>((data.size()>>shift)&255u));
+        ps.insert(ps.end(),data.begin(),data.end());if(data.size()&1u)ps.push_back(0);return ps;
+    };
+    auto ps=photoshopResource(0x0424u,xml);
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xed,ps.data(),ps.size(),640,480));
+    CHECK(std::string(ps.begin(),ps.end()).find("ORIGINAL_PIXELS")==std::string::npos);
+    CHECK(std::string(ps.begin(),ps.end()).find("Real Lens")!=std::string::npos);
+    auto nested=photoshopResource(0x0422u,"camera + old preview");
+    bool called=false;
+    CHECK(!DiscardOrSanitizeJpegPreviewMarker(0xed,nested.data(),nested.size(),640,480,false,[&](unsigned char* data,std::size_t size){called=true;std::fill(data+9,data+size,static_cast<unsigned char>(0));return true;}));
+    CHECK(called && nested[18]==4 && nested[19]==0x22 && std::string(nested.begin(),nested.end()).find("old preview")==std::string::npos);
+    // Progressive-style segment sequence: stuffed 0xff, restart, late APP1,
+    // a second scan and trailing data must all have the correct boundaries.
+    std::vector<unsigned char> jpeg{0xff,0xd8,0xff,0xda,0,2,1,0xff,0,2,0xff,0xd0,3,0xff,0xe1,0,4,4,5,0xff,0xda,0,2,6,0xff,0xd9,7};
+    std::size_t eoi=0;int seen=0;
+    CHECK(VisitJpegSegments(jpeg.data(),jpeg.size(),[&](unsigned char& marker,unsigned char* payload,std::size_t size){if(marker==0xe1){CHECK(size==2 && payload[0]==4);++seen;}return true;},&eoi));
+    CHECK(seen==1 && eoi==jpeg.size()-1);
+    CHECK(!VisitJpegSegments(jpeg.data(),jpeg.size()-3,[](auto&,auto*,auto){return true;}));
+}
+
+void TestRawStatusMetadataAndClippingPrecision() {
+    using namespace qiewer::raw;
+    auto geometry=LibRawOpenedDimensions(6000,4000,6);
+    CHECK(geometry.width==4000 && geometry.height==6000);
+    CHECK(LibRawOpenedDimensions(6000,4000,90).width==4000);
+    CHECK(LibRawOpenedDimensions(6000,4000,3).width==6000);
+    std::wstring metadata=L"Camera";
+    AppendRawDimensionsTrailer(metadata,geometry);
+    const auto parsed=TakeRawDimensionsTrailer(metadata);
+    CHECK(metadata==L"Camera" && parsed.width==4000 && parsed.height==6000);
+    CHECK(TakeRawDimensionsTrailer(metadata).width==0);
+    metadata.push_back(L'\0');metadata+=L"QRAW1:42949672960x4000";
+    CHECK(TakeRawDimensionsTrailer(metadata).width==0 && metadata==L"Camera");
+    CHECK(fasticc::EditorClippingPercent(30,10000)==L"0.3%");
+    CHECK(fasticc::EditorClippingPercent(1,10000)==L"<0.1%");
+    CHECK(fasticc::EditorClippingPercent(0,10000)==L"0%");
+    CHECK(fasticc::EditorClippingPercent(100,100)==L"100.0%");
 }
 
 void TestSavePolicy() {
@@ -3374,6 +3489,28 @@ void TestEditSessionStateEngine() {
     CHECK(!session.CanRedo());
 }
 
+void TestCompareFollowerPlanning() {
+    using namespace fasticc;
+    const auto same = [](const auto& a,const auto& b) { return a==b; };
+    const std::array<std::wstring,3> current{L"oldB",L"newB",L"fixed"};
+    const std::array<bool,3> eligible{true,true,false};
+    const auto finder = [&](std::size_t role,const std::vector<std::wstring>& reserved)->std::optional<std::wstring> {
+        if (role != 0u) return std::nullopt;
+        for (const auto* path : {L"fixed",L"newB",L"newB-alt"})
+            if (std::find(reserved.begin(),reserved.end(),path)==reserved.end()) return std::wstring(path);
+        return std::nullopt;
+    };
+    const auto plan = PlanCompareFollowerPaths(L"newA",current,eligible,finder,same);
+    CHECK(plan[0] && *plan[0]==L"newB-alt" && !plan[1] && !plan[2]);
+    const auto finder2 = [](std::size_t role,const std::vector<std::wstring>& reserved)->std::optional<std::wstring> {
+        if (role==1u) return std::wstring(L"newC");
+        if (std::find(reserved.begin(),reserved.end(),L"newB")==reserved.end()) return std::wstring(L"newB");
+        return std::nullopt;
+    };
+    const auto plan2 = PlanCompareFollowerPaths(L"newA",current,eligible,finder2,same);
+    CHECK(plan2[0] && *plan2[0]==L"newB" && plan2[1] && *plan2[1]==L"newC" && !plan2[2]);
+}
+
 void TestCompareFamilyParsing() {
     using namespace fasticc;
 
@@ -4038,12 +4175,15 @@ int main() {
     TestThumbnailHandlerState();
     TestBrowseRuntime();
     TestCompareFamilyParsing();
+    TestCompareFollowerPlanning();
     TestSequenceRuntime();
     TestSequenceRuntimeInvariants();
     TestAnimationRuntime();
     TestApngRuntime();
     TestSavePolicy();
     TestConsolidatedPreviewSafety();
+    TestExtendedXmpAndLateMarkers();
+    TestRawStatusMetadataAndClippingPrecision();
     TestChromaKey();
     TestAutoOptimize();
     TestImageScale();

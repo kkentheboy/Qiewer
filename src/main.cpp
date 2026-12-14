@@ -83,6 +83,7 @@
 #include "jpeg_fast_decoder.h"
 #include "jpeg_structure.h"
 #include "image_types.h"
+#include "editor_preview_histogram.h"
 #include "sequence_runtime.h"
 #include "sequence_session_runtime.h"
 #include "playback_ticker.h"
@@ -337,6 +338,7 @@ constexpr UINT32 AnnotationPenSampleCount(UINT32 available, std::size_t capacity
 
 constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
 constexpr UINT_PTR kEditorTransformInstantApplyTimerId = 144;
+constexpr UINT_PTR kRawStatusExpiryTimerId = 145;
 constexpr UINT kEditorTransformInstantApplyMs = 250u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
@@ -635,6 +637,11 @@ constexpr UINT kEditorActual = 1216;
 constexpr UINT kEditorRecovery = 1217;
 constexpr UINT kEditorAutoToggle = 1218;
 constexpr UINT kEditorInspectorDown = 1219;
+constexpr UINT kEditorToggleOriginal = 1980;
+constexpr UINT kEditorClearAppliedCrop = 1981;
+constexpr UINT kContextRevealLastEditCopy = 1982;
+constexpr UINT kCompareContextToggleFixed = 1983;
+constexpr UINT kCompareContextAlignActive = 1984;
 constexpr UINT kEditorColorVibrance = 1960;
 constexpr UINT kEditorEffectsTexture = 1961;
 constexpr UINT kEditorEffectsClarity = 1962;
@@ -8817,6 +8824,8 @@ public:
         deletedAssetUndoBusy_ = false;
         externalEditWatchProbeBusy_ = false;
         CancelShootingInfoRead();
+        if (rawStatusRead_) rawStatusRead_->cancelled.store(true,std::memory_order_relaxed);
+        if (compareFamilyCandidateScan_) compareFamilyCandidateScan_->cancelled.store(true,std::memory_order_relaxed);
         ClearCompareCandidateStripState();
         CancelAllCompareShootingInfoReads();
         CaptureShutdownCancelHandlesSnapshot();
@@ -9379,6 +9388,20 @@ public:
         }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            // The main workspace owns original/result inspection, even with a
+            // native inspector child focused. Do not consume IME composition.
+            if (editWorkspaceRuntime_.Active() && message.hwnd != hwnd_ &&
+                IsChild(hwnd_, message.hwnd) && !EditImeComposing(message.hwnd)) {
+                if (message.message == WM_KEYDOWN &&
+                    ShortcutMatches(settings_.shortcutEditToggleOriginal, message.wParam)) {
+                    HandleEditWorkspaceKeyRoute(message.wParam, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+                    continue;
+                }
+                if (message.message == WM_KEYUP && editOriginalActiveKey_ == message.wParam) {
+                    HandleKeyUp(message.wParam);
+                    continue;
+                }
+            }
             // Native child controls retain text/IME handling; completed Escape
             // follows the workspace's existing dirty-close authority.
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
@@ -11113,6 +11136,16 @@ private:
             }
 
             case WM_SIZE: {
+                if (FullEditorVisible() && wParam != SIZE_MINIMIZED && !editorHistoryManualOverride_) {
+                    const bool small = HIWORD(lParam) < UiF(720.0f);
+                    if (small && editorHistoryVisible_) {
+                        editorHistoryVisible_ = false;
+                        editorHistoryAutoCollapsed_ = true;
+                    } else if (!small && editorHistoryAutoCollapsed_) {
+                        editorHistoryVisible_ = true;
+                        editorHistoryAutoCollapsed_ = false;
+                    }
+                }
                 ClearPdfScrollIndicatorInteraction();
                 ResetBrowseWheelZoomGroup();
                 const bool liveWindowGesture = windowMoveSizeActive_;
@@ -11847,6 +11880,11 @@ private:
 
             case WM_TIMER:
                 ServiceResourceBudgetObservation(GetTickCount64());
+                if (wParam == kRawStatusExpiryTimerId) {
+                    KillTimer(hwnd_, kRawStatusExpiryTimerId);
+                    InvalidateImageViewport();
+                    return 0;
+                }
                 if (wParam == kOwnerCompletionTimerId) {
                     MaintainOwnerCompletions();
                     return 0;
@@ -13087,11 +13125,21 @@ private:
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 modeGuidanceConsumedMainMouseDown_ = false;
+                if (toolbarAutoHideAnimating_ && ToolbarPanelContainsPoint(x, y)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
                 // Main-window guidance is a read-only overlay. Route its hit before
                 // the FullEditor rail, PDF selection and OCR pointer owners.
                 if (HandleModeGuidanceClick(x, y)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
                     if (GetCapture() != hwnd_) SetCapture(hwnd_); // retain the matching mouse-up
+                    return 0;
+                }
+                if (HandleEditorInspectionOverlayClick(x, y)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
                     return 0;
                 }
                 if (HandleEditHistoryClick(x, y)) return 0;
@@ -13496,7 +13544,7 @@ private:
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_,
                 editorColorInvertButton_, editorColorResetButton_,
                 editorCropFlipHorizontalButton_, editorCropFlipVerticalButton_,
-                editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
+                editorCropResetButton_, editorCropClearAppliedButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
                 pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSpreadButton_,
                 pdfSearchButton_, pdfOcrButton_, pdfExportButton_, pdfSendPhotoshopButton_, pdfSelectAllButton_, pdfSelectNoneButton_,
                 pdfSelectInvertButton_, pdfSelectionStatusButton_, pdfSelectionCancelButton_, pdfSelectionExportAllButton_,
@@ -14043,7 +14091,8 @@ private:
         editorColorResetButton_ = CreateOwnerButton(L"重置", kEditorColorReset, 54);
         editorCropFlipHorizontalButton_ = CreateOwnerButton(L"水平翻转", kEditorCropFlipHorizontal, 78);
         editorCropFlipVerticalButton_ = CreateOwnerButton(L"垂直翻转", kEditorCropFlipVertical, 78);
-        editorCropResetButton_ = CreateOwnerButton(L"重置裁剪", kEditorCropReset, 78);
+        editorCropResetButton_ = CreateOwnerButton(L"重置选框", kEditorCropReset, 78);
+        editorCropClearAppliedButton_ = CreateOwnerButton(L"清除已应用裁剪", kEditorClearAppliedCrop, 78);
         editorCropConfirmButton_ = CreateOwnerButton(L"确认", kEditorCropConfirm, 54);
         editorCropCancelButton_ = CreateOwnerButton(L"取消", kEditorCropCancel, 54);
         editorMaskResetButton_ = CreateOwnerButton(L"恢复全部", kEditorMaskReset, 78);
@@ -14090,7 +14139,7 @@ private:
         if (!FullEditorVisible()) return;
         EnsureEditorWorkspaceControls();
         const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
-        const int buttonSize = Ui(kButtonSize);
+        const int buttonSize = EditorRailButtonSize(rail);
         const int gap = Ui(static_cast<int>(kButtonGap));
         const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));
         int railY = static_cast<int>(std::lround(rail.top + UiF(5.0f)));
@@ -14111,8 +14160,8 @@ private:
                 railY += buttonSize + gap;
             }
         }
-        if (visible && ModeGuidancePopupAvailable()) {
-            const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
+        const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
+        if (visible && ModeGuidancePopupAvailable() && help.bottom > help.top) {
             MoveControlIfChanged(modeHelpButton_, static_cast<int>(std::lround(help.left)),
                 static_cast<int>(std::lround(help.top)), Ui(40), Ui(22));
             SetControlVisibleIfChanged(modeHelpButton_, true);
@@ -14642,7 +14691,12 @@ private:
             LayoutToolbarButtons();
         }
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
-        if (!controls.empty()) toolbarAnimationBitmap_ = CreateToolbarSnapshotBitmap(base, controls);
+        // Keep the pencil in the ownership list (so its HWND is hidden), but
+        // omit its glyph from the transitional bitmap until hit testing is live.
+        auto snapshotControls = controls;
+        snapshotControls.erase(std::remove(snapshotControls.begin(), snapshotControls.end(),
+            autoOptimizeButton_), snapshotControls.end());
+        if (!controls.empty()) toolbarAnimationBitmap_ = CreateToolbarSnapshotBitmap(base, snapshotControls);
 
         // Hide child HWND controls during animation to prevent any desync or tearing.
         if (!toolbarAnimationBitmap_) {
@@ -20861,7 +20915,7 @@ void RefreshUiFeedbackTicker() {
         const bool roleWasVisible = ComparePaneForRole(role) >= 0;
         if (roleWasVisible && compareDifferencePreviewActive_) ClearCompareDifferencePreview(false);
         const std::size_t index = CompareRoleIndex(role);
-        if (compareSession_.FamilyNavigationPlan().inFlightFollower == role) {
+        if (compareSession_.FamilyNavigationPlan().active) {
             CancelCompareFamilyNavigationPlan(false);
         }
         compareCmykProof_[index] = {};
@@ -21480,7 +21534,7 @@ void RefreshUiFeedbackTicker() {
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_,
                 editorColorInvertButton_, editorColorResetButton_,
                 editorCropFlipHorizontalButton_, editorCropFlipVerticalButton_,
-                editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
+                editorCropResetButton_, editorCropClearAppliedButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
                 pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSpreadButton_,
                 pdfSearchButton_, pdfOcrButton_, pdfExportButton_, pdfSendPhotoshopButton_, pdfSelectAllButton_, pdfSelectNoneButton_,
                 pdfSelectInvertButton_, pdfSelectionStatusButton_, pdfSelectionCancelButton_, pdfSelectionExportAllButton_,
@@ -21555,9 +21609,9 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
             const bool railVisible = presentationReady && !editWorkspaceExitVisualActive_ &&
                 rail.right > rail.left && rail.bottom > rail.top;
-            const bool helpVisible = railVisible && ModeGuidancePopupAvailable();
+            const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
+            const bool helpVisible = railVisible && ModeGuidancePopupAvailable() && help.bottom > help.top;
             if (helpVisible) {
-                const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
                 place(modeHelpButton_, static_cast<int>(std::lround(help.left)),
                     static_cast<int>(std::lround(help.top)), Ui(40), Ui(22));
             }
@@ -21565,7 +21619,7 @@ void RefreshUiFeedbackTicker() {
             const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));
             int railY = static_cast<int>(std::lround(rail.top + UiF(5.0f)));
             const int railWidth = std::max(Ui(24), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
-            const int toolButtonSize = Ui(qiewer::editorshell::kToolButtonHeight);
+            const int toolButtonSize = EditorRailButtonSize(rail);
             const std::array<HWND, 5> railControls = {editorToolAutoButton_, editorToolColorButton_,
                 editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_};
             // LayoutToolbarButtons can run during the exit visual.  Do not turn the
@@ -21587,7 +21641,7 @@ void RefreshUiFeedbackTicker() {
             int actionY = static_cast<int>(rail.bottom) - Ui(8) -
                 static_cast<int>(actions.size()) * (toolButtonSize + gap) + gap;
             for (HWND control : actions) {
-                const bool fits = railVisible && actionY >= railY;
+                const bool fits = railVisible && actionY >= railY - gap;
                 place(control, railX, actionY, railWidth, toolButtonSize);
                 show(control, fits);
                 actionY += toolButtonSize + gap;
@@ -21678,7 +21732,7 @@ void RefreshUiFeedbackTicker() {
                 }
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
                         cropPixelHeightEdit_, editorCropFlipHorizontalButton_, editorCropFlipVerticalButton_,
-                        editorCropResetButton_, editorCropCancelButton_, editorCropConfirmButton_,
+                        editorCropResetButton_, editorCropClearAppliedButton_, editorCropCancelButton_, editorCropConfirmButton_,
                         transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
                         transformUnitButton_, transformDpiEdit_, transformPresetButton_, transformSwapOrientationButton_,
                         transformResizeWidthEdit_, transformResizeLockButton_, transformResizeHeightEdit_,
@@ -22486,6 +22540,7 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorCropFlipHorizontal, interactive, cropState.flipHorizontal);
                     add(kEditorCropFlipVertical, interactive, cropState.flipVertical);
                     add(kEditorCropReset, interactive);
+                    add(kEditorClearAppliedCrop, interactive && HasAppliedEditorCrop());
                     add(kEditorCropCancel, interactive);
                     add(kEditorCropConfirm, interactive);
                     add(kButtonTransformUnit, interactive);
@@ -24305,6 +24360,32 @@ void RefreshUiFeedbackTicker() {
                 StartAutoImageExport({captured.path}, captured.context);
                 return true;
             }
+            case kCompareContextToggleFixed: {
+                const auto captured = std::exchange(pendingCompareContextTarget_, {});
+                compareContextPane_ = -1;
+                contextMenuTargetRole_.reset();
+                if (captured.armed && workspaceMode_ == WorkspaceMode::Compare && IsComparisonRole(captured.role) &&
+                    SamePath(compareSession_.PanePath()[CompareRoleIndex(captured.role)], captured.path)) {
+                    CancelCompareFamilyNavigationPlan(false);
+                    compareSession_.SetRoleFixed(captured.role, !compareSession_.RoleFixed(captured.role));
+                    InvalidateVisibleComparePanes();
+                }
+                return true;
+            }
+            case kCompareContextAlignActive: {
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    const auto index = CompareStorageIndexForPane(compareSession_.ActivePane());
+                    CancelCompareSmoothZoom(false);
+                    const float zoom = compareSession_.ZoomFactor()[index];
+                    const float u = compareSession_.CenterU()[index], v = compareSession_.CenterV()[index];
+                    for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                        const auto target = CompareStorageIndexForPane(pane);
+                        if (compareSession_.PaneImage()[target]) compareSession_.SetPaneView(target, zoom, u, v);
+                    }
+                    InvalidateVisibleComparePanes();
+                }
+                return true;
+            }
             case kCompareContextExternalEdit: {
                 const PendingCompareContextTarget captured = std::exchange(pendingCompareContextTarget_, {});
                 compareContextPane_ = -1;
@@ -24570,7 +24651,7 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED) RequestExitEditWorkspace();
                 return true;
             case kEditorSave:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+                if (notification == BN_CLICKED) QueueInteractiveEditorSave(fasticc::EditCommitRequest::InteractiveSave());
                 return true;
             case kEditorSaveCopy:
                 if (notification == BN_CLICKED) PromptAndQueueEditSaveCopy();
@@ -24607,9 +24688,19 @@ void RefreshUiFeedbackTicker() {
                     LayoutToolbarButtons(); UpdateToolbarState(); InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
+            case kContextRevealLastEditCopy:
+                if (!lastEditCopyOutputPath_.empty()) RevealPathInExplorer(lastEditCopyOutputPath_);
+                return true;
+            case kEditorToggleOriginal:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) ToggleEditOriginalInspection();
+                return true;
+            case kEditorClearAppliedCrop:
+                if (notification == BN_CLICKED) ClearAppliedEditorCrop();
+                return true;
             case kEditorHistory:
                 if (notification == BN_CLICKED && FullEditorVisible()) {
                     editorHistoryVisible_ = !editorHistoryVisible_;
+                    editorHistoryManualOverride_ = true;
                     LayoutToolbarButtons(); InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
@@ -24693,8 +24784,7 @@ void RefreshUiFeedbackTicker() {
             case kEditorCropReset:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
                     editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
-                    editorTransformPreviewActive_ = false;
-                    SelectWholeEditorCropImage();
+                    ResetPendingEditorCropSelection();
                 }
                 return true;
             case kEditorCropConfirm:
@@ -28056,7 +28146,7 @@ void RefreshUiFeedbackTicker() {
 
         const bool isInspectorAction = EditorInspectorSurfaceVisible() && (
             id == kEditorColorInvert || id == kEditorColorReset ||
-            id == kEditorCropReset || id == kEditorMaskReset ||
+            id == kEditorCropReset || id == kEditorClearAppliedCrop || id == kEditorMaskReset ||
             id == kEditorAnnotationDeleteLast || id == kEditorAutoReset ||
             id == kEditorAutoToggle ||
             id == kButtonCropAspectMenu ||
@@ -33928,6 +34018,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CloseThumbnailInputOwner() {
+        pendingThumbnailCompareRestore_.reset();
         if (workspaceMode_ == WorkspaceMode::Normal) ToggleViewportThumbnailBrowserAtCursor(false, true);
         else if (const int pane = ThumbnailInputComparePane(); pane >= 0) {
             if (ComparePaneExplicitThumbnailBrowser(pane)) CloseCompareThumbnailBrowser(pane);
@@ -34067,6 +34158,10 @@ void RefreshUiFeedbackTicker() {
 
     bool HandleThumbnailKey(WPARAM key) {
         if (!ThumbnailInputActive()) return false;
+        if (pendingThumbnailCompareRestore_) {
+            if (key == VK_ESCAPE) pendingThumbnailCompareRestore_.reset();
+            else { ShowToast(L"正在恢复选片状态"); return true; }
+        }
         if (key == VK_ESCAPE) { HandleThumbnailSearchEscape(); return true; }
         const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -35034,6 +35129,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ApplyThumbnailFilterMutationImpl(bool preserveSelection) {
+        pendingThumbnailCompareRestore_.reset();
         std::wstring anchorPath;
         if (preserveSelection && normalThumbnailSelectionAnchor_.has_value()) {
             const auto oldCandidates = ThumbnailInputCandidates();
@@ -38575,6 +38671,18 @@ void RefreshUiFeedbackTicker() {
         if (normalThumbnailSelection_.size() < 2u) return;
         std::vector<std::wstring> paths = normalThumbnailSelection_;
         if (workspaceMode_ == WorkspaceMode::Normal) {
+            if (!thumbnailCompareReturn_) {
+                std::wstring anchorPath;
+                if (normalThumbnailSelectionAnchor_) {
+                    const auto candidates = ThumbnailInputCandidates();
+                    if (*normalThumbnailSelectionAnchor_ < candidates.size())
+                        anchorPath = candidates[*normalThumbnailSelectionAnchor_];
+                }
+                thumbnailCompareReturn_ = ThumbnailCompareReturnState{paths, std::move(anchorPath),
+                    folderBrowse_.ThumbnailFilter(), folderBrowse_.ThumbnailSort(), ThumbnailCommittedDirectory(),
+                    folderBrowse_.ThumbnailSimilarityReferencePath(), normalThumbnailBrowserState_.scrollRow,
+                    thumbnailSearchIncludeSubfoldersApplied_};
+            }
             const std::wstring first = paths.front();
             if (!CurrentImageActuallyDisplays(first)) {
                 pendingThumbnailComparePaths_ = std::move(paths);
@@ -38586,8 +38694,10 @@ void RefreshUiFeedbackTicker() {
                     (imageLoad_.IsForegroundActive() || advancedPreviewBrowsePending_);
                 if (!firstIsLoading) {
                     if (!TryNavigateToBrowseMember(first)) OpenPath(first);
-                    else if (LogicalCacheKey(CurrentSourcePath()) != LogicalCacheKey(first))
+                    else if (LogicalCacheKey(CurrentSourcePath()) != LogicalCacheKey(first)) {
                         pendingThumbnailComparePaths_.clear();
+                        RestoreThumbnailCompareReturn();
+                    }
                 }
                 return;
             }
@@ -38595,13 +38705,17 @@ void RefreshUiFeedbackTicker() {
                 if (IsPreviewCoreTexturePath(CurrentSourcePath())) {
                     ShowToast(kPreviewCoreTextureCompareReason);
                 }
+                RestoreThumbnailCompareReturn();
                 return;
             }
             normalThumbnailBrowserState_.visible = false;
             normalThumbnailBrowserState_.closing = false;
             CloseThumbnailPopupPanels(false);
             HideThumbnailSearchEdit();
-            if (!EnterExplicitMultiFileCompare(paths, CurrentHdrBrowse2D())) return;
+            if (!EnterExplicitMultiFileCompare(paths, CurrentHdrBrowse2D())) {
+                RestoreThumbnailCompareReturn();
+                return;
+            }
             normalThumbnailSelection_.clear();
             normalThumbnailSelectionAnchor_.reset();
             return;
@@ -38616,11 +38730,73 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailSelectionAnchor_.reset();
     }
 
+    void FinishThumbnailCompareRestore() {
+        if (!pendingThumbnailCompareRestore_) return;
+        auto saved = std::move(*pendingThumbnailCompareRestore_);
+        pendingThumbnailCompareRestore_.reset();
+        if (workspaceMode_ != WorkspaceMode::Normal || !normalThumbnailBrowserState_.visible ||
+            !SamePath(saved.directory, ThumbnailCommittedDirectory())) return;
+        normalThumbnailSelection_ = std::move(saved.selection);
+        PruneThumbnailInputSelection();
+        normalThumbnailSelectionAnchor_.reset();
+        const auto candidates = ThumbnailInputCandidates();
+        const auto anchor = std::find_if(candidates.begin(),candidates.end(),
+            [&](const auto& path) { return !saved.anchorPath.empty() && SamePath(path,saved.anchorPath); });
+        if (anchor != candidates.end()) normalThumbnailSelectionAnchor_ = static_cast<std::size_t>(anchor-candidates.begin());
+        normalThumbnailBrowserState_.scrollRow = saved.scrollRow;
+        normalThumbnailBrowserState_.prefetchPending = true;
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
+    void RestoreThumbnailCompareReturn() {
+        if (!thumbnailCompareReturn_) return;
+        auto saved = std::move(*thumbnailCompareReturn_);
+        thumbnailCompareReturn_.reset();
+        const bool directoryChanged = !saved.directory.empty() && !SamePath(saved.directory, ThumbnailCommittedDirectory());
+        StopThumbnailRecursiveSearch();
+        normalThumbnailRecursiveSearchActive_ = false;
+        normalThumbnailRecursiveSearchFiles_.clear();
+        normalThumbnailRecursiveSearchSeen_.clear();
+        normalThumbnailRecursiveSearchDiscoveredCount_ = 0u;
+        folderBrowse_.ThumbnailFilter() = saved.filter;
+        folderBrowse_.SetThumbnailSimilarityReferencePath(saved.similarityReference);
+        folderBrowse_.SetThumbnailSort(saved.sort);
+        thumbnailSearchIncludeSubfoldersApplied_ = thumbnailSearchIncludeSubfoldersDraft_ = saved.includeSubfolders;
+        normalThumbnailScrollByDirectory_[ThumbnailDirectoryStateKey(saved.directory)] = saved.scrollRow;
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        normalThumbnailSelection_.clear();
+        normalThumbnailSelectionAnchor_.reset();
+        normalThumbnailBrowserState_.visible = true;
+        normalThumbnailBrowserState_.closing = false;
+        normalThumbnailBrowserState_.transitionStartedAt = 0u;
+        normalThumbnailBrowserState_.scrollRow = saved.scrollRow;
+        normalThumbnailBrowserState_.prefetchPending = true;
+        EnsureThumbnailSearchEdit();
+        thumbnailSearchDraftQuery_ = folderBrowse_.ThumbnailFilter().filenameQuery;
+        if (thumbnailSearchEdit_) SetWindowTextW(thumbnailSearchEdit_, thumbnailSearchDraftQuery_.c_str());
+        CancelThumbnailSearchDebounce();
+        // A selection belongs to the committed grid, never the old directory
+        // while the next scan is running. Restore only after its final result.
+        const bool recursive = saved.includeSubfolders && !saved.filter.filenameQuery.empty();
+        if (directoryChanged) NavigateThumbnailBrowserToFolder(saved.directory, false);
+        else if (recursive) QueueThumbnailRecursiveSearch();
+        pendingThumbnailCompareRestore_ = std::move(saved);
+        thumbnailCompareRestoreGeneration_ = folderBrowse_.CurrentScanGeneration();
+        if ((!directoryChanged && !recursive) || !folderBrowse_.FolderScanPending()) FinishThumbnailCompareRestore();
+        LayoutThumbnailSearchEdit();
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
     void TryResumePendingThumbnailCompareOpen() {
         if (pendingThumbnailComparePaths_.size() < 2u || workspaceMode_ != WorkspaceMode::Normal ||
             !currentImage_ || !bitmap_) return;
         if (LogicalCacheKey(pendingThumbnailComparePaths_.front()) != LogicalCacheKey(CurrentSourcePath())) {
-            if (!folderBrowse_.InitialPathResolvePending()) pendingThumbnailComparePaths_.clear();
+            if (!folderBrowse_.InitialPathResolvePending()) {
+                pendingThumbnailComparePaths_.clear();
+                RestoreThumbnailCompareReturn();
+            }
             return;
         }
         if (!CurrentImageActuallyDisplays(pendingThumbnailComparePaths_.front())) return;
@@ -39125,6 +39301,9 @@ void RefreshUiFeedbackTicker() {
         } else {
             if (!normalThumbnailBrowserState_.visible || normalThumbnailBrowserState_.closing ||
                 workspaceMode_ != WorkspaceMode::Normal) return false;
+        }
+        if (!compact && pendingThumbnailCompareRestore_) {
+            ShowToast(L"正在恢复选片状态"); return true;
         }
         const int previousActivePane = thumbnailChromeActiveComparePane_;
         thumbnailChromeActiveComparePane_ = compact ? comparePane : -1;
@@ -40669,10 +40848,19 @@ void RefreshUiFeedbackTicker() {
                     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), hoverBrush, UiF(1.5f));
                 }
                 if (visiblePane >= 0 && badgeBg && badgeText && imageInfoTextFormat_) {
-                    const std::wstring paneLabel = ComparePaneRoleBadge(CompareRoleAtPane(visiblePane));
+                    std::wstring paneLabel;
+                    for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                        const auto roleIndex = CompareStorageIndexForPane(pane);
+                        if (compareSession_.PaneSourceKind()[roleIndex] == ImageLoadSourceKind::File &&
+                            SamePath(compareSession_.PanePath()[roleIndex], path)) {
+                            paneLabel += ComparePaneRoleBadge(CompareRoleAtPane(pane));
+                        }
+                    }
+                    if (paneLabel.empty()) paneLabel = ComparePaneRoleBadge(CompareRoleAtPane(visiblePane));
                     const D2D1_RECT_F badgeRect = D2D1::RectF(
                         cell.left + UiF(4.0f), cell.top + UiF(4.0f),
-                        cell.left + UiF(22.0f), cell.top + UiF(20.0f));
+                        std::min(cell.right - UiF(2.0f), cell.left + UiF(12.0f + 10.0f * static_cast<float>(paneLabel.size()))),
+                        cell.top + UiF(20.0f));
                     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badgeRect, UiF(4.0f), UiF(4.0f)), badgeBg);
                     imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -41148,6 +41336,7 @@ void RefreshUiFeedbackTicker() {
         std::atomic_bool cancelled{false};
         std::atomic_bool finished{false};
         std::wstring text;
+        qiewer::raw::RawOrientedDimensions rawDimensions{};
     };
 
     static std::wstring ReadJpegShootingInfo(const std::wstring& path) {
@@ -41245,10 +41434,13 @@ void RefreshUiFeedbackTicker() {
                 try {
                     const auto cancelled = [&] { return read->cancelled.load(std::memory_order_relaxed); };
                     if (!cancelled() && SameFileIdentity(read->identity, QueryFileIdentity(read->path, false))) {
-                        auto text = raw ? fasticc::ReadRawShootingMetadataIsolated(read->path, cancelled)
+                        qiewer::raw::RawOrientedDimensions geometry{};
+                        auto text = raw ? fasticc::ReadRawShootingMetadataIsolated(read->path, cancelled, &geometry)
                                         : ReadJpegShootingInfo(read->path);
-                        if (!cancelled() && SameFileIdentity(read->identity, QueryFileIdentity(read->path, false)))
+                        if (!cancelled() && SameFileIdentity(read->identity, QueryFileIdentity(read->path, false))) {
                             read->text = std::move(text);
+                            read->rawDimensions = geometry;
+                        }
                     }
                 } catch (...) {}
                 read->finished.store(true, std::memory_order_release);
@@ -41318,6 +41510,28 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool RawStatusReadCurrent(const ShootingInfoRead& read) const {
+        return !shuttingDown_.load() && workspaceMode_==WorkspaceMode::Normal && !editWorkspaceRuntime_.Active() &&
+            currentImage_ && (currentImage_->fromRawPreview || currentImage_->displayProxy || currentImage_->firstFrameOnly || currentImage_->progressiveDraft) &&
+            read.loadGeneration==imageLoad_.CurrentGeneration() && SamePath(read.path,CurrentSourcePath()) &&
+            SamePath(read.path,displayedSourceIdentityPath_) && SameFileIdentity(read.identity,displayedSourceIdentity_);
+    }
+    void StartRawStatusRead() {
+        if (rawStatusRead_ || !displayedSourceIdentity_.valid || !currentImage_ || !IsRawExtension(CurrentSourcePath())) return;
+        QueueShootingInfoWorker(rawStatusRead_,rawStatusReadPending_,displayedSourceIdentityPath_,displayedSourceIdentity_,
+            imageLoad_.CurrentGeneration(),[this](const ShootingInfoRead& read){return RawStatusReadCurrent(read);});
+    }
+    void MaintainRawStatusRead() {
+        if (!rawStatusRead_) return;
+        const auto read=rawStatusRead_;
+        if (!RawStatusReadCurrent(*read)) read->cancelled.store(true,std::memory_order_relaxed);
+        if (rawStatusReadPending_ && !read->finished.load(std::memory_order_acquire)) return;
+        if (rawStatusReadPending_) {
+            rawStatusReadPending_=false;
+            if (!read->cancelled.load(std::memory_order_relaxed)) InvalidateImageViewport();
+        }
+        if (read->cancelled.load(std::memory_order_relaxed)) { rawStatusRead_.reset(); StartRawStatusRead(); }
+    }
     void MaintainShootingInfoRead() {
         MaintainCompareShootingInfoReads();
         if (!shootingInfoReadPending_) return;
@@ -42569,6 +42783,7 @@ void RefreshUiFeedbackTicker() {
                 if (!pdfRuntime_.PageSelectionActive()) {
                     DrawNormalViewLockPill();
                     DrawCurrentImageInfo(D2D1::RectF());
+                    DrawRawPreviewStatus();
                 }
                 DrawTemporaryGroup();
                 DrawTemporaryGroupAnimation();
@@ -42583,6 +42798,7 @@ void RefreshUiFeedbackTicker() {
                 DrawToolbarBackground();
                 DrawPdfWorkspaceChrome();
                 DrawEditorWorkspaceChrome();
+                DrawEditorInspectionOverlay();
                 DrawCenteredStatusOverlay();
                 DrawToastOverlay();
                 DrawModeGuidanceOverlay();
@@ -43559,12 +43775,21 @@ void RefreshUiFeedbackTicker() {
             (!editWorkspaceRuntime_.Active() || FullEditorVisible());
     }
 
+    int EditorRailButtonSize(const D2D1_RECT_F& rail) const {
+        const int gap = Ui(static_cast<int>(kButtonGap));
+        const int available = std::max(0, static_cast<int>(rail.bottom) -
+            static_cast<int>(std::lround(rail.top + UiF(5.0f))) - Ui(8));
+        return std::max(1, std::min(Ui(qiewer::editorshell::kToolButtonHeight), (available - 8 * gap) / 9));
+    }
+
     D2D1_RECT_F EditorModeGuidanceControlRect(const D2D1_RECT_F& rail) const {
         const float width = UiF(40.0f);
         const float left = (rail.left + rail.right - width) * 0.5f;
-        const float toolButtonH = UiF(static_cast<float>(qiewer::editorshell::kToolButtonHeight));
-        const float gap = UiF(static_cast<float>(kButtonGap));
-        const float top = rail.top + UiF(5.0f) + 5.0f * (toolButtonH + gap) + UiF(8.0f);
+        const float toolButtonH = static_cast<float>(EditorRailButtonSize(rail));
+        const float gap = static_cast<float>(Ui(static_cast<int>(kButtonGap)));
+        const float top = std::round(rail.top + UiF(5.0f)) + 5.0f * (toolButtonH + gap);
+        const float actionTop = std::floor(rail.bottom) - UiF(8.0f) - 4.0f * toolButtonH - 3.0f * gap;
+        if (top + UiF(22.0f) + gap > actionTop) return D2D1::RectF();
         return D2D1::RectF(left, top, left + width, top + UiF(22.0f));
     }
 
@@ -44047,6 +44272,10 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             modeGuidanceTriggerRect_ = EditorModeGuidanceControlRect(rail);
+            if (modeGuidanceTriggerRect_.bottom <= modeGuidanceTriggerRect_.top) {
+                modeGuidancePopupRect_ = D2D1::RectF();
+                return;
+            }
             anchor = D2D1::Point2F(rail.right + UiF(8.0f), modeGuidanceTriggerRect_.top);
             const auto canvas = CurrentEditorShellLayout().safeCanvas;
             const float canvasRight = std::max(anchor.x + UiF(1.0f),
@@ -44438,6 +44667,120 @@ void RefreshUiFeedbackTicker() {
             timelineTextFormat_->SetParagraphAlignment(oldParagraph);
         }
         SafeRelease(accent); SafeRelease(text); SafeRelease(background);
+    }
+
+    D2D1_RECT_F EditorInspectionOverlayRect() const {
+        const RECT v = OverlaySafeViewportRect();
+        const float right = static_cast<float>(v.right) - UiF(8.0f);
+        const float left = std::max(static_cast<float>(v.left) + UiF(8.0f), right - UiF(230.0f));
+        const float top = static_cast<float>(v.top) + UiF(8.0f);
+        return D2D1::RectF(left, top, right, top + UiF(editorHistogramExpanded_ ? 174.0f : 26.0f));
+    }
+
+    bool HandleEditorInspectionOverlayClick(int x, int y) {
+        if (!FullEditorVisible() || !currentImage_ || editWorkspaceExitVisualActive_) return false;
+        const auto rect = EditorInspectionOverlayRect();
+        if (!IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y))) return false;
+        const float row = static_cast<float>(y) - rect.top;
+        if (row < UiF(26.0f)) {
+            if (static_cast<float>(x) < (rect.left + rect.right) * 0.5f) ToggleEditOriginalInspection();
+            else editorHistogramExpanded_ = !editorHistogramExpanded_;
+        } else if (editorHistogramExpanded_ && row >= UiF(126.0f)) {
+            if (row < UiF(150.0f)) editorHighlightWarning_ = !editorHighlightWarning_;
+            else editorShadowWarning_ = !editorShadowWarning_;
+        }
+        InvalidateImageViewport();
+        return true;
+    }
+
+    void DrawEditorInspectionOverlay() {
+        if (!renderTarget_ || !FullEditorVisible() || !currentImage_ || editWorkspaceExitVisualActive_) return;
+        const auto rect = EditorInspectionOverlayRect();
+        auto* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.78f));
+        auto* text = GetCachedSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White));
+        if (bg && text && rect.right > rect.left) {
+            renderTarget_->FillRectangle(rect, bg);
+            const float mid = (rect.left + rect.right) * 0.5f;
+            DrawThumbnailText(editEffectsHidden_ ? L"恢复编辑结果" : L"查看原图",
+                D2D1::RectF(rect.left, rect.top, mid, rect.top + UiF(26.0f)), text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailText(editorHistogramExpanded_ ? L"RGB ▴" : L"RGB ▾",
+                D2D1::RectF(mid, rect.top, rect.right, rect.top + UiF(26.0f)), text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (editorHistogramExpanded_) {
+                if (editorHistogramImage_.lock() != currentImage_ || editorHistogramRevision_ != currentImage_->recipeRevision) {
+                    editorHistogram_ = fasticc::SampleEditorPreviewHistogram(currentImage_->srgbPixels,
+                        currentImage_->width, currentImage_->height);
+                    editorHistogramImage_ = currentImage_;
+                    editorHistogramRevision_ = currentImage_->recipeRevision;
+                }
+                const auto& h = editorHistogram_;
+                std::uint32_t peak = 1;
+                for (const auto& channel : h.rgb) for (auto n : channel) peak = std::max(peak, n);
+                const D2D1_COLOR_F colors[]{D2D1::ColorF(1.0f,0.28f,0.28f), D2D1::ColorF(0.3f,0.95f,0.4f), D2D1::ColorF(0.3f,0.55f,1.0f)};
+                const float left = rect.left + UiF(6.0f), right = rect.right - UiF(6.0f);
+                const float bottom = rect.top + UiF(119.0f), height = UiF(87.0f);
+                if (right > left) for (std::size_t channel = 0; channel < 3; ++channel) {
+                    auto* brush = GetCachedSolidColorBrush(colors[channel]);
+                    if (brush) for (std::size_t i = 1; i < 256; ++i) {
+                        const auto point = [&](std::size_t j) { return D2D1::Point2F(left + (right-left)*static_cast<float>(j)/255.0f,
+                            bottom-height*static_cast<float>(h.rgb[channel][j])/static_cast<float>(peak)); };
+                        renderTarget_->DrawLine(point(i-1), point(i), brush, UiF(1.0f));
+                    }
+                    SafeRelease(brush);
+                }
+                const auto warning = [&](bool enabled, const wchar_t* label, std::uint32_t n, float top) {
+                    std::wstring line = enabled ? L"[✓] " : L"[ ] ";
+                    line += label;
+                    if (enabled) line += h.count ? L" · " + fasticc::EditorClippingPercent(n,h.count) : L" · 无预览";
+                    DrawThumbnailText(line, D2D1::RectF(rect.left+UiF(6.0f),rect.top+UiF(top),rect.right,rect.top+UiF(top+24.0f)), text);
+                };
+                warning(editorHighlightWarning_, L"高光剪切（任一通道）", h.highlights, 126.0f);
+                warning(editorShadowWarning_, L"阴影剪切", h.shadows, 150.0f);
+            }
+        }
+        SafeRelease(text); SafeRelease(bg);
+    }
+
+    void DrawRawPreviewStatus() {
+        if (!renderTarget_ || editWorkspaceRuntime_.Active() || !currentImage_ ||
+            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) return;
+        const auto& img = *currentImage_;
+        const bool quick = img.fromRawPreview || img.displayProxy || img.firstFrameOnly || img.progressiveDraft;
+        const auto generation = imageLoad_.CurrentGeneration();
+        const auto now = GetTickCount64();
+        const auto path = CurrentSourcePath();
+        if (rawStatusPath_ != path || rawStatusGeneration_ != generation || rawStatusWasPreview_ != quick) {
+            rawStatusPath_ = path;
+            rawStatusGeneration_ = generation;
+            rawStatusWasPreview_ = quick;
+            rawReadyUntil_ = quick ? 0u : now + 1800u;
+            if (!quick) SetTimer(hwnd_, kRawStatusExpiryTimerId, 1800u, nullptr);
+        }
+        if (!quick && now >= rawReadyUntil_) return;
+        const auto dims = [](UINT w, UINT h) { return w && h ? std::to_wstring(w) + L"×" + std::to_wstring(h) : std::wstring(L"未知"); };
+        std::wstring label = quick ? L"快速预览" : L"高清图已就绪";
+        // A RAW proxy's source dimensions may describe its embedded JPEG,
+        // not the sensor/developed image. Never present them as RAW dimensions.
+        qiewer::raw::RawOrientedDimensions geometry{};
+        if (!quick) geometry={img.sourceWidth,img.sourceHeight};
+        else {
+            if (rawStatusRead_ && !RawStatusReadCurrent(*rawStatusRead_)) {
+                rawStatusRead_->cancelled.store(true,std::memory_order_relaxed);
+                if (!rawStatusReadPending_) rawStatusRead_.reset();
+            }
+            if (!rawStatusRead_) StartRawStatusRead();
+            if (rawStatusRead_ && !rawStatusReadPending_ && RawStatusReadCurrent(*rawStatusRead_) &&
+                !rawStatusRead_->cancelled.load(std::memory_order_relaxed)) geometry=rawStatusRead_->rawDimensions;
+        }
+        label += L" · 原始 " + dims(geometry.width,geometry.height) + L" · 当前 " + dims(img.width,img.height);
+        const auto v = OverlaySafeViewportRect();
+        const float cx = (static_cast<float>(v.left) + static_cast<float>(v.right)) * 0.5f;
+        const float half = std::min(UiF(215.0f), static_cast<float>(v.right-v.left)*0.5f);
+        const float bottom = static_cast<float>(v.bottom) - UiF(8.0f);
+        const auto rect = D2D1::RectF(cx-half,bottom-UiF(28.0f),cx+half,bottom);
+        auto* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.08f,0.08f,0.78f));
+        auto* text = GetCachedSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White));
+        if (bg && text) { renderTarget_->FillRectangle(rect,bg); DrawThumbnailText(label,rect,text,DWRITE_TEXT_ALIGNMENT_CENTER); }
+        SafeRelease(bg); SafeRelease(text);
     }
 
     void DrawEditorEffectsHiddenPill() {
@@ -46350,6 +46693,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DispatchResolvedDeleteAction(fasticc::DeleteActionTarget target) {
+        if (pendingThumbnailCompareRestore_ && normalThumbnailBrowserState_.visible && !IsTextEntryFocused()) {
+            ShowToast(L"正在恢复选片状态"); return;
+        }
+        if (normalThumbnailBrowserState_.visible && normalThumbnailSelection_.size() > 1u &&
+            !IsTextEntryFocused()) {
+            ShowToast(L"当前支持逐张删除");
+            return;
+        }
         switch (target) {
             case fasticc::DeleteActionTarget::None:
                 return;
@@ -46541,7 +46892,7 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) { UndoEditSessionState(); return; }
         if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) {
             if (QuickResizeInspectorVisible()) ConfirmEditorCanvasTransform();
-            else QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+            else QueueInteractiveEditorSave(fasticc::EditCommitRequest::InteractiveSave());
             return;
         }
         if (ShortcutMatchesWithControl(settings_.shortcutQuickCrop, key, control)) {
@@ -48180,6 +48531,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void QueueThumbnailDirectoryScan(const std::wstring& directory, bool refresh = false, bool keepCurrentUntilReady = false) {
+        pendingThumbnailCompareRestore_.reset();
         if (directory.empty() || shuttingDown_.load(std::memory_order_acquire)) return;
         normalThumbnailRecursiveSearchPending_ = false;
         normalThumbnailRecursiveSearchStartedAt_ = 0u;
@@ -48533,6 +48885,7 @@ void RefreshUiFeedbackTicker() {
         if (generation == 0u || generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.FolderScanPending()) return;
         folderBrowse_.SetFolderScanPending(false);
+        pendingThumbnailCompareRestore_.reset();
         if (refresh || folderBrowse_.FolderRefreshInProgress()) {
             folderBrowse_.SetFolderRefreshInProgress(false);
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
@@ -48629,6 +48982,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         folderBrowse_.SetFolderScanPending(false);
+        if (pendingThumbnailCompareRestore_ && result->generation != thumbnailCompareRestoreGeneration_)
+            pendingThumbnailCompareRestore_.reset();
         const bool folderIndexTruncated = result->snapshot.truncated;
         const bool refresh = result->refresh;
         const bool reconcile = result->reconcile;
@@ -48637,6 +48992,7 @@ void RefreshUiFeedbackTicker() {
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
         }
         if (!result->snapshot.scanSucceeded) {
+            pendingThumbnailCompareRestore_.reset();
             if (result->thumbnailRecursiveSearch) {
                 normalThumbnailRecursiveSearchPending_ = false;
                 normalThumbnailRecursiveSearchActive_ = true;
@@ -48732,6 +49088,7 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailRecursiveSearchDiscoveredCount_ = normalThumbnailRecursiveSearchFiles_.size();
             normalThumbnailRecursiveSearchActive_ = true;
             InvalidateNormalThumbnailBrowserCandidateCache();
+            FinishThumbnailCompareRestore();
             normalThumbnailBrowserState_.prefetchPending = true;
             QueueNormalThumbnailBrowserPrefetch();
             if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -48784,7 +49141,9 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             if (!folderBrowse_.ThumbnailFilter().filenameQuery.empty() && thumbnailSearchIncludeSubfoldersApplied_) {
                 QueueThumbnailRecursiveSearch();
+                if (pendingThumbnailCompareRestore_) thumbnailCompareRestoreGeneration_ = folderBrowse_.CurrentScanGeneration();
             }
+            if (!folderBrowse_.FolderScanPending()) FinishThumbnailCompareRestore();
             return;
         }
         auto newFingerprints = std::move(result->normalizedFingerprints);
@@ -63920,11 +64279,15 @@ void RefreshUiFeedbackTicker() {
             }
             return (caption && hundredths > 0 ? L"+" : L"") + std::wstring(buffer);
         }
-        const auto rounded = std::llround(value);
-        const bool signedCaption = caption && rounded > 0 &&
+        const auto hundredths = std::llround(static_cast<double>(value) * 100.0);
+        const bool signedCaption = caption && hundredths > 0 &&
             kind != EditorParameterKind::AutoStrength && kind != EditorParameterKind::AutoLuminance &&
             kind != EditorParameterKind::AutoColor && kind != EditorParameterKind::Grain;
-        return (signedCaption ? L"+" : L"") + std::to_wstring(rounded);
+        wchar_t buffer[32]{};
+        const wchar_t* format = hundredths % 100 == 0 ? L"%.0f" :
+            (hundredths % 10 == 0 ? L"%.1f" : L"%.2f");
+        std::swprintf(buffer, std::size(buffer), format, static_cast<double>(hundredths) / 100.0);
+        return (signedCaption ? L"+" : L"") + std::wstring(buffer);
     }
 
     void UpdateEditorControlTexts() {
@@ -65609,6 +65972,8 @@ void RefreshUiFeedbackTicker() {
 
     void DeactivateEditorTool(EditorToolExitReason reason) {
         if (editActiveTool_ == fasticc::EditTool::None) return;
+        editorToolScrollOffsets_[static_cast<std::size_t>(editActiveTool_)] = editorInspectorScrollOffset_;
+        if (FullEditorVisible()) editorToolInspectorVisible_[static_cast<std::size_t>(editActiveTool_)] = editorInspectorVisible_;
         CancelEditorTransientAction();
         CancelTransformInstantApply();
         editActiveTool_ = fasticc::EditTool::None;
@@ -65643,10 +66008,11 @@ void RefreshUiFeedbackTicker() {
             DeactivateEditorTool(keepQuickAction ? EditorToolExitReason::Save : EditorToolExitReason::UserSwitch);
             quickEditAction_ = quickAction;
             editActiveTool_ = tool;
-            editorInspectorScrollOffset_ = 0.0f;
+            editorInspectorScrollOffset_ = editorToolScrollOffsets_[static_cast<std::size_t>(tool)];
             if (EditorInspectorSurfaceVisible()) {
                 RECT client{}; GetClientRect(hwnd_, &client);
-                editorInspectorVisible_ = tool != fasticc::EditTool::None;
+                editorInspectorVisible_ = tool != fasticc::EditTool::None &&
+                    (!FullEditorVisible() || editorToolInspectorVisible_[static_cast<std::size_t>(tool)]);
             }
             SetHoveredButton(nullptr);
             if (tool == fasticc::EditTool::AutoOptimize) {
@@ -65856,7 +66222,7 @@ void RefreshUiFeedbackTicker() {
     bool QueueQuickEditSaveAndExit(QuickEditAction action) {
         if (!editWorkspaceRuntime_.Active() || quickEditAction_ != action ||
             !editWorkspaceRuntime_.Session().HasUnsavedChanges()) return false;
-        if (!QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())) {
+        if (!QueueInteractiveEditorSave(fasticc::EditCommitRequest::OneShotOverwrite())) {
             editCommitCoordinator_.Reset();
             if (action != QuickEditAction::Resize) quickEditAction_ = QuickEditAction::None;
             return false;
@@ -66117,8 +66483,14 @@ void RefreshUiFeedbackTicker() {
         editorCanvasTransformDraft_.reset();
         editorPresentation_ = quickOverlay ? EditorPresentation::QuickOverlay : EditorPresentation::FullEditor;
         editorInspectorVisible_ = !quickOverlay;
-        editorHistoryVisible_ = true;
-        editorInspectorScrollOffset_ = 0.0f;
+        RECT editorClient{};
+        GetClientRect(hwnd_, &editorClient);
+        editorHistoryVisible_ = editorClient.bottom - editorClient.top >= UiF(720.0f);
+        editorHistoryAutoCollapsed_ = !editorHistoryVisible_;
+        editorHistoryManualOverride_ = false;
+        editorHistogramExpanded_ = false;
+        editorHistogramImage_.reset();
+        editorInspectorScrollOffset_ = editorToolScrollOffsets_[static_cast<std::size_t>(fasticc::EditTool::ColorAdjustment)];
         BeginEditWorkspacePresentationBarrier();
 
         // Edit entry is a UI state transition, not an image reload. Preserve the
@@ -66477,7 +66849,7 @@ void RefreshUiFeedbackTicker() {
             BeginEditWorkspaceExitAnimation();
         } else if (selected == kEditSave) {
             if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Save;
-            QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+            QueueInteractiveEditorSave(fasticc::EditCommitRequest::InteractiveSave());
         }
     }
 
@@ -66954,6 +67326,43 @@ void RefreshUiFeedbackTicker() {
             default: cursor = IDC_CROSS; break;
         }
         SetCursor(LoadCursorW(nullptr, cursor));
+    }
+
+    void ResetPendingEditorCropSelection() {
+        if (!CropOverlayInteractive() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        DiscardEditorCanvasTransformDraft();
+        cropDragMode_ = CropDragMode::None;
+        editorTransformPreviewActive_ = false;
+        SelectWholeEditorCropImage();
+        preservePendingCropOverlayOnce_ = true;
+        RefreshEditSessionPreview();
+    }
+
+    bool HasAppliedEditorCrop() const noexcept {
+        if (!editWorkspaceRuntime_.Active()) return false;
+        const auto& c = CurrentEditSessionState().crop;
+        return c.enabled && (c.left != 0.0f || c.top != 0.0f || c.right != 1.0f ||
+            c.bottom != 1.0f || c.rotationDegrees != 0.0f || c.scale != 1.0);
+    }
+
+    void ClearAppliedEditorCrop() {
+        if (!HasAppliedEditorCrop() || editActiveTool_ != fasticc::EditTool::CropTransform ||
+            !CurrentOperationGate().CanMutateImage().allowed) return;
+        auto& session = editWorkspaceRuntime_.Session();
+        auto draft = session.BeginCanvasTransformDraft();
+        if (!draft) return;
+        // Only the crop operation is cleared; whole-image orientation, resize,
+        // expand, DPI and their independent settings remain intact.
+        draft->crop.ClearSelection();
+        if (!session.CommitCanvasTransformDraft(*draft, L"清除已应用裁剪")) return;
+        DiscardEditorCanvasTransformDraft();
+        dirty_ = session.HasUnsavedChanges();
+        editorTransformPreviewActive_ = false;
+        RebaseCanvasTransformView(false, false);
+        RefreshEditSessionPreview();
+        SelectWholeEditorCropImage();
+        UpdateEditorControlTexts();
+        UpdateTitle();
     }
 
     void SelectWholeEditorCropImage() {
@@ -73457,17 +73866,17 @@ void RefreshUiFeedbackTicker() {
                 RetireUncommittedRecipeCheckpoint(result);
             }
         } else {
-            std::filesystem::path folder = std::filesystem::path(source).parent_path();
+            const auto& explicitPath = result.copyOptions.explicitOutputPath;
+            const std::filesystem::path folder = std::filesystem::path(explicitPath.empty() ? source : explicitPath).parent_path();
             std::error_code error;
-            std::filesystem::create_directories(folder, error);
+            if (explicitPath.empty()) std::filesystem::create_directories(folder, error);
+            else if (!std::filesystem::is_directory(folder, error)) {
+                result.error = L"指定保存目录不可用：" + folder.wstring();
+                return false;
+            }
             if (error) {
-                folder = std::filesystem::path(source).parent_path();
-                error.clear();
-                std::filesystem::create_directories(folder, error);
-                if (error) {
-                    result.error = L"无法创建保存目录：" + folder.wstring();
-                    return false;
-                }
+                result.error = L"无法访问保存目录：" + folder.wstring();
+                return false;
             }
 
             const bool explicitCopy = result.copyOptions.explicitChoice && !result.overwriteRequested;
@@ -73497,7 +73906,9 @@ void RefreshUiFeedbackTicker() {
                     : (explicitCopy
                         ? defaultCopySuffix
                         : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str())));
-            if (explicitCopy && !result.copyOptions.customBaseName.empty()) {
+            if (explicitCopy && !result.copyOptions.explicitOutputPath.empty()) {
+                outputPath = result.copyOptions.explicitOutputPath;
+            } else if (explicitCopy && !result.copyOptions.customBaseName.empty()) {
                 outputPath = BuildUniquePathForBaseName(
                     folder.wstring(), result.copyOptions.customBaseName, extension, source);
             } else {
@@ -73969,6 +74380,7 @@ void RefreshUiFeedbackTicker() {
             PreserveCommittedRecipeCheckpoint(*result);
             HWND saveFeedback = nullptr;
             if (result->notifyUser && !output.empty()) {
+                if (!result->copyOptions.explicitOutputPath.empty()) lastEditCopyOutputPath_ = output;
                 if (result->warning.empty()) {
                     ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
                     if (sameSession && commitMatches && FullEditorVisible() && toastActive_) {
@@ -74121,6 +74533,7 @@ void RefreshUiFeedbackTicker() {
 
         PreserveCommittedRecipeCheckpoint(*result);
         if (result->notifyUser && !output.empty()) {
+            if (!result->copyOptions.explicitOutputPath.empty()) lastEditCopyOutputPath_ = output;
             if (result->warning.empty()) ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
             else ShowToast(result->warning, fasticc::UiToastKind::WarningOrError);
         }
@@ -74159,6 +74572,9 @@ void RefreshUiFeedbackTicker() {
 
     std::wstring CurrentSaveOverwriteBlockReason(const std::wstring& source) const {
         if (!currentImage_ || source.empty()) return L"当前图片尚未准备好，不能安全覆盖原文件。";
+        const DWORD attributes = GetFileAttributesW(source.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY))
+            return L"原文件不可用或为只读文件，不能覆盖。";
         if (IsRawExtension(source)) return L"RAW 源文件不会被编辑结果直接覆盖。";
         if (IsPsdExtension(source)) return L"PSD/PSB 源文件不会被普通图片保存流程直接覆盖。";
         if (currentImage_->IsAnimated()) return L"动态图片不会用当前单帧编辑结果覆盖原文件。";
@@ -74195,7 +74611,7 @@ void RefreshUiFeedbackTicker() {
             {kSavePromptCopy, L"保存为副本"},
             {kSavePromptCancel, L"取消"}
         };
-        std::wstring content = L"保存为副本会在原文件旁边创建一个新文件。";
+        std::wstring content = L"原文件：\n" + source + L"\n\n覆盖将写入上述文件；保存副本将另选输出位置。";
         if (!overwriteAllowed) {
             content += L"\n\n" + overwriteBlockReason + L" 本次只能保存为副本。";
             if (settings_.overwriteOriginal) {
@@ -74518,6 +74934,59 @@ void RefreshUiFeedbackTicker() {
             dialogResult = fasticc::ShowSaveCopyOptionsDialog(hwnd_, instance_, input);
         }
         if (!dialogResult.accepted) return false;
+        // The existing options dialog owns format and quality; the native save
+        // dialog owns the final path. Controlled tests continue to inject options.
+        std::wstring confirmedOutput;
+        if (!ControlledGuiValidationMode()) {
+            const wchar_t* extension = fasticc::SaveFormatExtension(dialogResult.format);
+            if (!extension || !*extension) return false;
+            std::wstring baseName = dialogResult.customBaseName.empty()
+                ? input.previewBaseName : dialogResult.customBaseName;
+            std::wstring directory = settings_.lastSaveCopyDirectory.empty()
+                ? sourceFs.parent_path().wstring() : settings_.lastSaveCopyDirectory;
+            for (;;) {
+                std::vector<wchar_t> buffer(32768u, L'\0');
+                const auto suggested = baseName + extension;
+                if (suggested.size() >= buffer.size()) return false;
+                std::copy(suggested.begin(), suggested.end(), buffer.begin());
+                const std::wstring filterLabel = std::wstring(L"图像 (*") + extension + L")";
+                std::wstring filter = filterLabel + L'\0' + L"*" + extension + L'\0' + L'\0';
+                OPENFILENAMEW dialog{};
+                dialog.lStructSize = sizeof(dialog);
+                dialog.hwndOwner = hwnd_;
+                dialog.lpstrFilter = filter.c_str();
+                dialog.lpstrFile = buffer.data();
+                dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+                dialog.lpstrInitialDir = directory.c_str();
+                dialog.lpstrTitle = L"选择保存副本的完整路径（不会覆盖已有文件）";
+                dialog.lpstrDefExt = extension + 1;
+                dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+                if (!GetSaveFileNameW(&dialog)) return false;
+                const std::filesystem::path selected(buffer.data());
+                std::wstring nameError;
+                if (!fasticc::NormalizeSaveCopyBaseName(selected.filename().wstring(), dialogResult.format,
+                        baseName, &nameError, fasticc::IsImageExtension) || baseName.empty()) {
+                    ShowCenteredMessageBox(hwnd_, nameError.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);
+                    continue;
+                }
+                directory = selected.parent_path().wstring();
+                const auto target = (selected.parent_path() / (baseName + extension)).wstring();
+                std::error_code ec;
+                const bool exists = std::filesystem::exists(target, ec);
+                if (ec || exists || SamePath(source, target)) {
+                    ShowCenteredMessageBox(hwnd_, L"最终目标已存在或无法确认，请更换文件名。",
+                        L"Qiewer", MB_OK | MB_ICONWARNING);
+                    continue;
+                }
+                const std::wstring confirmText = L"保存副本到：\n" + target + L"\n\n不会覆盖已有文件。";
+                const int choice = ShowCenteredMessageBox(hwnd_, confirmText.c_str(), L"Qiewer", MB_OKCANCEL | MB_ICONINFORMATION);
+                if (choice != IDOK) return false;
+                confirmedOutput = target;
+                settings_.lastSaveCopyDirectory = directory;
+                QueueSettingsSave();
+                break;
+            }
+        }
         if (dialogResult.setAsEditDefaultFormat) {
             settings_.editDefaultSaveFormat = fasticc::PreferenceFromSaveFormat(dialogResult.format);
             QueueSettingsSave();
@@ -74527,7 +74996,43 @@ void RefreshUiFeedbackTicker() {
         outOptions.colorSpace = dialogResult.colorSpace;
         outOptions.jpegQuality = std::clamp(dialogResult.jpegQuality, 60, 100);
         outOptions.customBaseName = dialogResult.customBaseName;
+        outOptions.explicitOutputPath = std::move(confirmedOutput);
         return true;
+    }
+
+    // The write destination is chosen once at the actual save boundary, not
+    // when a crop draft is accepted. Keep the existing commit authority intact.
+    bool QueueInteractiveEditorSave(const fasticc::EditCommitRequest& requested) {
+        if (!editWorkspaceRuntime_.Active()) return false;
+        const auto decision = CurrentOperationGate().CanCommit();
+        if (!decision.allowed) {
+            if (decision.block == fasticc::OperationGateBlock::EditorTransientAction)
+                ShowToast(OperationGateReason(decision.block));
+            return false;
+        }
+        const std::wstring source = editWorkspaceRuntime_.SourcePath();
+        if (source.empty()) return false;
+        const auto generation = imageLoad_.CurrentGeneration();
+        const auto revision = editWorkspaceRuntime_.Session().Revision();
+        const auto stillCurrent = [&] {
+            return editWorkspaceRuntime_.Active() &&
+                generation == imageLoad_.CurrentGeneration() &&
+                revision == editWorkspaceRuntime_.Session().Revision() &&
+                SamePath(editWorkspaceRuntime_.SourcePath(), source);
+        };
+        const auto choice = ChooseSaveWriteMode(true, source);
+        if (choice == SaveWriteChoice::Cancel || !stillCurrent()) return false;
+        auto request = requested;
+        if (choice == SaveWriteChoice::Copy) {
+            fasticc::SaveCopyOptions options{};
+            if (!PromptSaveCopyOptions(source, CurrentEditSessionState().crop.enabled, options) ||
+                !stillCurrent()) return false;
+            request.writeMode = fasticc::EditCommitWriteMode::SaveCopy;
+            request.undoPolicy = fasticc::EditCommitUndoPolicy::None;
+            request.overwriteRule = fasticc::EditCommitOverwriteRule::AllowCopyFallback;
+            request.copyOptions = std::move(options);
+        }
+        return QueueEditCommit(request);
     }
 
     bool PromptAndQueueEditSaveCopy() {
@@ -74541,11 +75046,13 @@ void RefreshUiFeedbackTicker() {
         const std::wstring source = editWorkspaceRuntime_.SourcePath();
         if (source.empty()) return false;
         const auto viewGeneration = imageLoad_.CurrentGeneration();
+        const auto revision = editWorkspaceRuntime_.Session().Revision();
         fasticc::SaveCopyOptions copyOptions{};
         if (!PromptSaveCopyOptions(source, CurrentEditSessionState().crop.enabled, copyOptions)) {
             return false;
         }
-        if (viewGeneration != imageLoad_.CurrentGeneration() ||
+        if (!editWorkspaceRuntime_.Active() || viewGeneration != imageLoad_.CurrentGeneration() ||
+            revision != editWorkspaceRuntime_.Session().Revision() ||
             !SamePath(editWorkspaceRuntime_.SourcePath(), source)) {
             return false;
         }
@@ -74756,13 +75263,13 @@ void RefreshUiFeedbackTicker() {
         } else {
             const bool cropOutput = kind == fasticc::SaveSourceKind::StaticRaster &&
                 editOutputKind_ == EditOutputKind::Crop;
-            std::filesystem::path folder = std::filesystem::path(source).parent_path();
+            const auto& explicitPath = copyOptions.explicitOutputPath;
+            const std::filesystem::path folder = std::filesystem::path(explicitPath.empty() ? source : explicitPath).parent_path();
             std::error_code error;
-            std::filesystem::create_directories(folder, error);
-            if (error) {
-                folder = std::filesystem::path(source).parent_path();
-                error.clear();
-                std::filesystem::create_directories(folder, error);
+            if (explicitPath.empty()) std::filesystem::create_directories(folder, error);
+            else if (!std::filesystem::is_directory(folder, error)) {
+                ShowCenteredMessageBox(hwnd_, L"指定保存目录不可用。", L"Qiewer", MB_OK | MB_ICONERROR);
+                return false;
             }
             if (error) {
                 ShowCenteredMessageBox(hwnd_, L"无法创建保存目录。", L"Qiewer", MB_OK | MB_ICONERROR);
@@ -74795,7 +75302,9 @@ void RefreshUiFeedbackTicker() {
                     : (explicitCopy
                         ? defaultCopySuffix
                         : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str())));
-            if (explicitCopy && !copyOptions.customBaseName.empty()) {
+            if (explicitCopy && !copyOptions.explicitOutputPath.empty()) {
+                output = copyOptions.explicitOutputPath;
+            } else if (explicitCopy && !copyOptions.customBaseName.empty()) {
                 output = BuildUniquePathForBaseName(
                     folder.wstring(), copyOptions.customBaseName, extension, source);
             } else {
@@ -74925,6 +75434,7 @@ void RefreshUiFeedbackTicker() {
             diskUndoBackup.clear();
         }
         if (notifyUser && !output.empty()) {
+            if (!copyOptions.explicitOutputPath.empty()) lastEditCopyOutputPath_ = output;
             if (saveStatusWarning_.empty()) ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
             else ShowToast(saveStatusWarning_, fasticc::UiToastKind::WarningOrError);
         }
@@ -75060,48 +75570,50 @@ void RefreshUiFeedbackTicker() {
 
     // SyncComparisonRolesForReplacementOriginal: build tracked comparison sources for replacing the Original role.
     std::array<std::optional<ImageLoadSource>, 3>
-    BuildTrackedComparisonSourcesForReplacementOriginal(const std::wstring& replacementPath) {
+    BuildTrackedComparisonSourcesForReplacementOriginal(const std::wstring& replacementPath,
+        const std::wstring& priorOriginal={},const std::vector<std::wstring>* candidates=nullptr) {
         std::array<std::optional<ImageLoadSource>, 3> followers{};
         if (workspaceMode_ != WorkspaceMode::Compare || replacementPath.empty() ||
             !compareSession_.FollowNavigation()) return followers;
 
-        const std::wstring previousOriginal =
-            compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+        const std::wstring previousOriginal = priorOriginal.empty() ?
+            compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)] : priorOriginal;
         const auto previousOriginalDescriptor =
             fasticc::DescribeCompareFamilyPath(previousOriginal);
         if (!previousOriginalDescriptor.valid()) return followers;
 
-        std::vector<std::wstring> usedPaths{replacementPath};
+        const auto replacementDescriptor = fasticc::DescribeCompareFamilyPath(replacementPath);
+        if (!replacementDescriptor.valid()) return followers;
         const std::array<CompareRole, 3> roles{
             CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
-        for (CompareRole comparisonRole : roles) {
-            const std::size_t followerIndex = CompareRoleIndex(comparisonRole);
-            const std::wstring currentPath = compareSession_.PanePath()[followerIndex];
-            std::optional<std::wstring> match;
-            if (!currentPath.empty()) {
-                const auto currentDescriptor =
-                    fasticc::DescribeCompareFamilyPath(currentPath);
-                if (fasticc::SameCompareFamily(
-                        previousOriginalDescriptor, currentDescriptor) &&
-                    SamePath(std::filesystem::path(currentPath).parent_path().wstring(),
-                             std::filesystem::path(previousOriginal).parent_path().wstring())) {
-                    match = FindPrefixCompareCandidateForPath(
-                replacementPath, currentDescriptor, true);
-                }
-            } else if (comparisonRole == CompareRole::Compare1 &&
-                       compareSession_.PrefixRuleActive()) {
-                match = FindPrefixCompareCandidateForPath(replacementPath);
+        std::array<std::wstring,3> current{};
+        std::array<bool,3> canFollow{};
+        std::array<std::optional<fasticc::CompareFamilyDescriptor>,3> variants{};
+        for (std::size_t i = 0; i < roles.size(); ++i) {
+            current[i] = compareSession_.PanePath()[CompareRoleIndex(roles[i])];
+            if (compareSession_.RoleFixed(roles[i]) || compareSession_.PendingSourceByRole()[CompareRoleIndex(roles[i])]) continue;
+            if (current[i].empty()) {
+                canFollow[i] = roles[i] == CompareRole::Compare1 && compareSession_.PrefixRuleActive();
+                continue;
             }
-            if (!match) continue;
-            const bool duplicate = std::any_of(
-                usedPaths.begin(), usedPaths.end(),
-                [&](const std::wstring& used) { return SamePath(used, *match); });
-            if (duplicate) continue;
-            usedPaths.push_back(*match);
-            if (currentPath.empty() || !SamePath(currentPath, *match)) {
-                followers[followerIndex] = FileImageLoadSource(*match);
-            }
+            const auto descriptor = fasticc::DescribeCompareFamilyPath(current[i]);
+            canFollow[i] = fasticc::SameCompareFamily(previousOriginalDescriptor, descriptor) &&
+                SamePath(std::filesystem::path(current[i]).parent_path().wstring(),
+                         std::filesystem::path(previousOriginal).parent_path().wstring());
+            if (canFollow[i]) variants[i] = descriptor;
         }
+        const auto parent = std::filesystem::path(replacementPath).parent_path();
+        const auto planned = fasticc::PlanCompareFollowerPaths(replacementPath, current, canFollow,
+            [&](std::size_t i, const std::vector<std::wstring>& reserved) {
+                auto occupied = reserved;
+                for (const auto& pending : compareSession_.PendingSourceByRole())
+                    if (pending && pending->kind == ImageLoadSourceKind::File && !pending->path.empty())
+                        occupied.push_back(pending->path);
+                return FindCompareFamilyMember(replacementDescriptor.familyKey, parent,
+                    replacementPath, variants[i], variants[i].has_value(), occupied,candidates);
+            }, [](const auto& a, const auto& b) { return SamePath(a,b); });
+        for (std::size_t i = 0; i < planned.size(); ++i)
+            if (planned[i]) followers[i] = FileImageLoadSource(*planned[i]);
         return followers;
     }
 
@@ -75138,8 +75650,12 @@ void RefreshUiFeedbackTicker() {
                         break;
                     }
                 }
-                compareSession_.BeginFamilyNavigationPlan(
-                    source.path, targetFileIndex, BuildTrackedComparisonSourcesForReplacementOriginal(source.path), reason);
+                const auto previous=compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+                const bool crossDirectory=!SamePath(
+                    std::filesystem::path(previous).parent_path().wstring(),std::filesystem::path(source.path).parent_path().wstring());
+                compareSession_.BeginFamilyNavigationPlan(source.path,targetFileIndex,
+                    crossDirectory ? std::array<std::optional<ImageLoadSource>,3>{} : BuildTrackedComparisonSourcesForReplacementOriginal(source.path),
+                    reason,previous,crossDirectory);
                 StartCompareLoadForRole(source, role, reason);
                 return true;
             }
@@ -75572,6 +76088,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ClearComparePanes() {
+        ResetCompareFamilyNavigationPlan();
+        compareFamilyDirectory_.clear();
+        compareFamilyDirectoryFiles_.clear();
+        compareSession_.ResetFixedRoles();
         CancelCompareSmoothZoom(false);
         CancelCompareNativeUpload();
         compareCurtainActive_ = false;
@@ -76434,18 +76954,27 @@ void RefreshUiFeedbackTicker() {
         return compareSession_.PanePath()[roleIndex];
     }
 
+    const std::vector<std::wstring>& CompareFamilyFilesForParent(const std::filesystem::path& parent) const {
+        return !compareFamilyDirectory_.empty() && SamePath(compareFamilyDirectory_,parent.wstring())
+            ? compareFamilyDirectoryFiles_ : files_;
+    }
+
     std::optional<std::wstring> FindCompareFamilyMember(
         const std::wstring& familyKey,
         const std::filesystem::path& parent,
         const std::wstring& excludePath,
         const std::optional<fasticc::CompareFamilyDescriptor>& desiredVariant,
-        bool requireVariantMatch) const {
+        bool requireVariantMatch,
+        const std::vector<std::wstring>& reservedPaths = {},
+        const std::vector<std::wstring>* candidates = nullptr) const {
         if (familyKey.empty()) return std::nullopt;
         std::optional<std::wstring> best;
         int bestScore = std::numeric_limits<int>::min();
-        for (const auto& candidate : files_) {
+        for (const auto& candidate : candidates ? *candidates : CompareFamilyFilesForParent(parent)) {
             if ((!excludePath.empty() && SamePath(candidate, excludePath)) ||
                 !IsCompareRasterPath(candidate)) continue;
+            if (std::any_of(reservedPaths.begin(), reservedPaths.end(),
+                    [&](const auto& reserved) { return SamePath(candidate, reserved); })) continue;
             const std::filesystem::path candidatePath(candidate);
             if (!SamePath(candidatePath.parent_path().wstring(), parent.wstring())) continue;
             const auto descriptor = fasticc::DescribeCompareFamilyPath(candidate);
@@ -76500,7 +77029,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::optional<std::wstring> FindAdjacentCompareFamilyBasePath(int direction) const {
-        if (direction == 0 || files_.empty()) return std::nullopt;
+        if (direction == 0) return std::nullopt;
         const std::wstring current = [&]() {
             const std::wstring newest = CompareRoleNewestFilePath(CompareRole::Original);
             return newest.empty() ? CurrentSourcePath() : newest;
@@ -76509,23 +77038,24 @@ void RefreshUiFeedbackTicker() {
         const auto currentDescriptor = fasticc::DescribeCompareFamilyPath(current);
         if (!currentDescriptor.valid()) return std::nullopt;
         const std::filesystem::path parent = std::filesystem::path(current).parent_path();
+        const auto& familyFiles=CompareFamilyFilesForParent(parent);
         const auto& failedPath = compareSession_.FailedNavigationPath(CompareRoleIndex(CompareRole::Original));
-        const auto failedPosition = failedPath.empty() ? files_.end() :
-            std::find_if(files_.begin(), files_.end(),
+        const auto failedPosition = failedPath.empty() ? familyFiles.end() :
+            std::find_if(familyFiles.begin(), familyFiles.end(),
                 [&](const std::wstring& path) { return SamePath(path, failedPath); });
-        const bool useFailedAnchor = failedPosition != files_.end() &&
+        const bool useFailedAnchor = failedPosition != familyFiles.end() &&
             SamePath(std::filesystem::path(failedPath).parent_path().wstring(), parent.wstring());
         const std::wstring& anchor = useFailedAnchor ? failedPath : current;
         const auto anchorDescriptor = fasticc::DescribeCompareFamilyPath(anchor);
 
         std::ptrdiff_t currentPosition = -1;
-        for (std::size_t i = 0; i < files_.size(); ++i) {
-            if (SamePath(files_[i], anchor)) {
+        for (std::size_t i = 0; i < familyFiles.size(); ++i) {
+            if (SamePath(familyFiles[i], anchor)) {
                 currentPosition = static_cast<std::ptrdiff_t>(i);
                 break;
             }
         }
-        if (currentPosition < 0 && currentIndex_ < files_.size()) {
+        if (currentPosition < 0 && &familyFiles == &files_ && currentIndex_ < familyFiles.size()) {
             currentPosition = static_cast<std::ptrdiff_t>(currentIndex_);
         }
         if (currentPosition < 0) return std::nullopt;
@@ -76533,8 +77063,8 @@ void RefreshUiFeedbackTicker() {
         const std::ptrdiff_t step = direction < 0 ? -1 : 1;
         std::ptrdiff_t cursor = currentPosition + step;
         std::wstring nextFamily;
-        while (cursor >= 0 && cursor < static_cast<std::ptrdiff_t>(files_.size())) {
-            const std::wstring& candidate = files_[static_cast<std::size_t>(cursor)];
+        while (cursor >= 0 && cursor < static_cast<std::ptrdiff_t>(familyFiles.size())) {
+            const std::wstring& candidate = familyFiles[static_cast<std::size_t>(cursor)];
             if (!IsCompareRasterPath(candidate)) {
                 cursor += step;
                 continue;
@@ -76571,7 +77101,50 @@ void RefreshUiFeedbackTicker() {
         return std::nullopt;
     }
 
+    struct CompareFamilyCandidateScan {
+        std::wstring path;
+        std::uint64_t generation=0;
+        std::atomic_bool cancelled{false},finished{false};
+        std::vector<std::wstring> files;
+    };
+    void StartCompareFamilyCandidateScan() {
+        const auto& plan=compareSession_.FamilyNavigationPlan();
+        if (!plan.active || !plan.needsCandidateScan || !ArmOwnerCompletionTimer()) {ResetCompareFamilyNavigationPlan();return;}
+        try {
+            auto scan=std::make_shared<CompareFamilyCandidateScan>();scan->path=plan.originalPath;
+            scan->generation=compareSession_.LoadGenerationValue(CompareRoleIndex(CompareRole::Original));
+            const bool preferRaster=settings_.preferRasterCompanion && !settings_.rawJpegGroupBrowse;
+            ReapAuxiliaryThreads();
+            auxiliaryThreads_.emplace_back([scan,preferRaster]{
+                fasticc::PrepareCurrentThreadCrashDiagnostics();
+                try {
+                    const auto snapshot=fasticc::ScanImageFolderNavigationList(scan->path,preferRaster,fasticc::BrowseSortMode::NameAscending,
+                        [&]{return scan->cancelled.load(std::memory_order_relaxed);});
+                    if(snapshot.scanSucceeded && !snapshot.cancelled) scan->files=snapshot.files;
+                } catch (...) {}
+                scan->finished.store(true,std::memory_order_release);
+            });
+            compareFamilyCandidateScan_=std::move(scan);
+        } catch (...) {ResetCompareFamilyNavigationPlan();}
+    }
+    void MaintainCompareFamilyCandidateScan() {
+        const auto scan=compareFamilyCandidateScan_; if(!scan) return;
+        const auto& plan=compareSession_.FamilyNavigationPlan();
+        if(workspaceMode_!=WorkspaceMode::Compare || !plan.active || !plan.needsCandidateScan || !SamePath(scan->path,plan.originalPath) ||
+            scan->generation!=compareSession_.LoadGenerationValue(CompareRoleIndex(CompareRole::Original))) {
+            scan->cancelled.store(true,std::memory_order_relaxed);compareFamilyCandidateScan_.reset();return;
+        }
+        if(!scan->finished.load(std::memory_order_acquire)) return;
+        compareFamilyCandidateScan_.reset();
+        compareFamilyDirectory_=std::filesystem::path(plan.originalPath).parent_path().wstring();
+        compareFamilyDirectoryFiles_=scan->files;
+        auto followers=BuildTrackedComparisonSourcesForReplacementOriginal(plan.originalPath,plan.previousOriginal,&scan->files);
+        if(compareSession_.SetFamilyNavigationCandidates(std::move(scan->files),std::move(followers))) StartNextCompareFamilyFollower();
+        else ResetCompareFamilyNavigationPlan();
+    }
     void ResetCompareFamilyNavigationPlan() {
+        if(compareFamilyCandidateScan_) compareFamilyCandidateScan_->cancelled.store(true,std::memory_order_relaxed);
+        compareFamilyCandidateScan_.reset();
         compareSession_.ResetFamilyNavigationPlan();
     }
 
@@ -76608,7 +77181,19 @@ void RefreshUiFeedbackTicker() {
             ResetCompareFamilyNavigationPlan();
             return;
         }
-        const auto follower = compareSession_.BeginNextFamilyFollower();
+        const auto& plan=compareSession_.FamilyNavigationPlan();
+        if(plan.needsCandidateScan) return;
+        // Allocation remains B/C/D ordered. Execute a pane whose target is
+        // currently vacant first, so later replacements can release paths.
+        std::optional<std::size_t> preferred;
+        for(std::size_t i=0;i<plan.followers.size();++i) {
+            if(plan.completed[i] || !plan.followers[i]) continue;
+            bool blocked=false;
+            for(std::size_t j=0;j<compareSession_.PanePath().size();++j)
+                if(j!=i && SamePath(plan.followers[i]->path,compareSession_.PanePath()[j])) blocked=true;
+            if(!blocked) {preferred=i;break;}
+        }
+        const auto follower = compareSession_.BeginNextFamilyFollower(preferred);
         if (!follower) {
             ResetCompareFamilyNavigationPlan();
             return;
@@ -76616,7 +77201,48 @@ void RefreshUiFeedbackTicker() {
         // Followers are automatic background synchronization even when A was
         // replaced from the F picker/drop/open path. Navigation reason keeps
         // them from stealing focus or opening their own thumbnail browser.
-        StartCompareLoadForRole(follower->second, follower->first, CompareLoadReason::Navigation);
+        const auto role = follower->first;
+        auto source = follower->second;
+        const auto roleIndex = CompareRoleIndex(role);
+        std::vector<std::wstring> reserved;
+        for (std::size_t i = 0; i < compareSession_.PanePath().size(); ++i) {
+            if (i == roleIndex) continue;
+            if (!compareSession_.PanePath()[i].empty()) reserved.push_back(compareSession_.PanePath()[i]);
+            const auto& pending = compareSession_.PendingSourceByRole()[i];
+            if (pending && pending->kind == ImageLoadSourceKind::File && !pending->path.empty())
+                reserved.push_back(pending->path);
+        }
+        if (compareSession_.RoleFixed(role)) {
+            compareSession_.CompleteFamilyFollower(role);
+            StartNextCompareFamilyFollower();
+            return;
+        }
+        if (std::any_of(reserved.begin(), reserved.end(),
+                [&](const auto& path) { return SamePath(path, source.path); })) {
+            // Another pane retained its path or its earlier load failed. Reuse
+            // the planned variant scorer against the actual committed paths.
+            const auto& original = compareSession_.FamilyNavigationPlan().originalPath;
+            const auto family = fasticc::DescribeCompareFamilyPath(original);
+            const auto variant = fasticc::DescribeCompareFamilyPath(compareSession_.PanePath()[roleIndex]);
+            // Do not steal a target already assigned to a later follower.
+            for(std::size_t i=0;i<plan.followers.size();++i)
+                if(i!=roleIndex && !plan.completed[i] && plan.followers[i]) reserved.push_back(plan.followers[i]->path);
+            const auto alternative = FindCompareFamilyMember(family.familyKey,
+                std::filesystem::path(original).parent_path(), original,
+                variant.valid() ? std::optional<fasticc::CompareFamilyDescriptor>(variant) : std::nullopt,
+                variant.valid(),reserved,plan.candidatePaths.empty() ? nullptr : &plan.candidatePaths);
+            if (!alternative || SamePath(*alternative, compareSession_.PanePath()[roleIndex])) {
+                compareSession_.CompleteFamilyFollower(role);
+                StartNextCompareFamilyFollower();
+                return;
+            }
+            source = FileImageLoadSource(*alternative);
+            if (!compareSession_.ReplaceInFlightFamilyFollower(role, source)) {
+                ResetCompareFamilyNavigationPlan();
+                return;
+            }
+        }
+        StartCompareLoadForRole(source, role, CompareLoadReason::Navigation);
     }
 
     void AdvanceCompareFamilyNavigation(
@@ -76636,7 +77262,8 @@ void RefreshUiFeedbackTicker() {
                 // current file ahead of what is actually visible in pane A.
                 currentIndex_ = compareSession_.FamilyNavigationPlan().targetFileIndex;
             }
-            StartNextCompareFamilyFollower();
+            if(compareSession_.FamilyNavigationPlan().needsCandidateScan) StartCompareFamilyCandidateScan();
+            else StartNextCompareFamilyFollower();
             return;
         }
         if (!compareSession_.FamilyNavigationPlan().inFlightFollower ||
@@ -76665,15 +77292,6 @@ void RefreshUiFeedbackTicker() {
             const std::wstring committed = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
             return committed.empty() ? CurrentSourcePath() : committed;
         }();
-        const auto currentOriginalDescriptor = fasticc::DescribeCompareFamilyPath(currentOriginal);
-        const std::wstring currentCompare = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)];
-        const auto currentCompareDescriptor = fasticc::DescribeCompareFamilyPath(currentCompare);
-        const bool partnerBelongsToCurrentFamily =
-            fasticc::SameCompareFamily(currentOriginalDescriptor, currentCompareDescriptor) &&
-            !currentCompare.empty() &&
-            SamePath(std::filesystem::path(currentOriginal).parent_path().wstring(),
-                     std::filesystem::path(currentCompare).parent_path().wstring());
-
         const auto nextBase = FindAdjacentCompareFamilyBasePath(direction);
         if (!nextBase) {
             ShowToast(direction < 0 ? L"已经是第一张原图组" : L"已经是最后一张原图组");
@@ -76684,33 +77302,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        const auto findFollowerMatch = [&](CompareRole follower) -> std::optional<std::wstring> {
-            if (!compareSession_.FollowNavigation()) return std::nullopt;
-            const std::wstring followerPath = compareSession_.PanePath()[CompareRoleIndex(follower)];
-            if (followerPath.empty()) return std::nullopt;
-            const auto followerDescriptor = fasticc::DescribeCompareFamilyPath(followerPath);
-            if (!fasticc::SameCompareFamily(currentOriginalDescriptor, followerDescriptor)) {
-                return std::nullopt;
-            }
-            // A follower from a different directory is a cross-folder comparison;
-            // do not attempt to mirror-navigate it into the new original's folder.
-            if (!SamePath(std::filesystem::path(followerPath).parent_path().wstring(),
-                          std::filesystem::path(currentOriginal).parent_path().wstring())) {
-                return std::nullopt;
-            }
-            return FindPrefixCompareCandidateForPath(*nextBase, followerDescriptor, true);
-        };
-
-        std::optional<std::wstring> match;
-        if (compareSession_.FollowNavigation() && partnerBelongsToCurrentFamily) {
-            match = FindPrefixCompareCandidateForPath(
-                *nextBase, currentCompareDescriptor, true);
-        } else if (compareSession_.FollowNavigation() && compareSession_.PrefixRuleActive()) {
-            match = FindPrefixCompareCandidateForPath(*nextBase);
-        }
-        const std::optional<std::wstring> compare2Match = findFollowerMatch(CompareRole::Compare2);
-        const std::optional<std::wstring> compare3Match = findFollowerMatch(CompareRole::Compare3);
-
         std::size_t targetIndex = std::numeric_limits<std::size_t>::max();
         for (std::size_t i = 0u; i < files_.size(); ++i) {
             if (SamePath(files_[i], *nextBase)) {
@@ -76718,12 +77309,9 @@ void RefreshUiFeedbackTicker() {
                 break;
             }
         }
-        if (targetIndex == std::numeric_limits<std::size_t>::max()) return;
-
-        std::array<std::optional<ImageLoadSource>, 3> followers{};
-        if (match) followers[0] = FileImageLoadSource(*match);
-        if (compare2Match) followers[1] = FileImageLoadSource(*compare2Match);
-        if (compare3Match) followers[2] = FileImageLoadSource(*compare3Match);
+        // A cross-directory compare owns its own candidate list; the normal
+        // browse cursor must not be moved into that unrelated list.
+        auto followers = BuildTrackedComparisonSourcesForReplacementOriginal(*nextBase);
         compareSession_.BeginFamilyNavigationPlan(*nextBase, targetIndex, std::move(followers));
 
         // Original gets the only decode slot first. Followers begin serially only
@@ -76854,6 +77442,7 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
+        RestoreThumbnailCompareReturn();
     }
 
     void ToggleCompareMode() {
@@ -77651,6 +78240,8 @@ void RefreshUiFeedbackTicker() {
         if (source.kind == ImageLoadSourceKind::File &&
             BrowseContentKindForPath(source.path) != BrowseContentKind::Image2D) return;
         const std::size_t roleIndex = CompareRoleIndex(role);
+        if (IsComparisonRole(role) && reason != CompareLoadReason::Navigation && reason != CompareLoadReason::CmykProof &&
+            compareSession_.FamilyNavigationPlan().active) CancelCompareFamilyNavigationPlan(false);
         const auto& familyPlan = compareSession_.FamilyNavigationPlan();
         if (familyPlan.inFlightFollower == role) {
             const auto& expected = familyPlan.followers[roleIndex];
@@ -79948,7 +80539,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool OwnerCompletionTransportActive() const noexcept {
-        return shootingInfoReadPending_ || advancedPreviewBrowsePending_ || advancedPreviewActivationPending_ ||
+        return shootingInfoReadPending_ || rawStatusReadPending_ || compareFamilyCandidateScan_ || advancedPreviewBrowsePending_ || advancedPreviewActivationPending_ ||
             modelRealtimeActivationPending_ || autoCompareTransferActive_ || chromaBusy_ || ocrBusy_ ||
             clipboardCopyBusy_ || clipboardMailbox_.PendingCount() != 0u ||
             clipboardTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
@@ -80041,6 +80632,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         MaintainShootingInfoRead();
+        MaintainRawStatusRead();
+        MaintainCompareFamilyCandidateScan();
         DrainRetainedPreviewCompletion();
         DrainAutoCompareCompletion();
         DrainChromaCompletion();
@@ -81439,6 +82032,10 @@ void RefreshUiFeedbackTicker() {
 
         std::vector<ContextPopupItem> items;
         if (ComparePaneCount() >= 2) {
+            items.push_back({kCompareContextAlignActive, L"对齐到活动窗", true, false});
+            if (IsComparisonRole(role)) items.push_back({kCompareContextToggleFixed,
+                compareSession_.RoleFixed(role) ? L"✓ 固定对照（点击切换为跟随原图组）" : L"✓ 跟随原图组（点击切换为固定对照）",
+                !roleReplacementPending && !compareSession_.FamilyNavigationPlan().active, false});
             items.push_back({kCompareCurtainVertical,
                 compareCurtainActive_ && compareCurtainVertical_ ? L"✓ 垂直幕帘" : L"垂直幕帘", true, false});
             items.push_back({kCompareCurtainHorizontal,
@@ -81464,11 +82061,10 @@ void RefreshUiFeedbackTicker() {
         if (hasRealFile) {
             items.push_back({0u, L"", false, true});
             const std::wstring editTarget = fasticc::EditorExecutableDisplayName(PreferredEditorForPath(capturedPanePath));
-            const std::wstring externalEditText = IsAiExtension(capturedPanePath)
-                ? (editTarget == L"未设置" ? L"用 Illustrator 打开 · 未设置" : (L"用 " + editTarget + L" 打开"))
-                : (editTarget == L"未设置" ? L"编辑 · 未设置" : (L"编辑 · " + editTarget));
-            items.push_back({kCompareContextExternalEdit, externalEditText,
-                contextOperationGate.CanStartExternalEdit().allowed, false});
+            if (editTarget != L"未设置") {
+                items.push_back({kCompareContextExternalEdit, L"用 " + editTarget + L" 打开",
+                    contextOperationGate.CanStartExternalEdit().allowed, false});
+            }
             if (canAutoExportFormat) {
                 items.push_back({kCompareExportPaneImage, L"导出图片", canAutoExportNow, false});
             }
@@ -82178,15 +82774,18 @@ void RefreshUiFeedbackTicker() {
         }
         const std::wstring editTarget = hasRealFile
             ? fasticc::EditorExecutableDisplayName(PreferredEditorForPath(path)) : L"未设置";
-        const std::wstring externalEditText = IsAiExtension(path)
-            ? (editTarget == L"未设置" ? L"用 Illustrator 打开 · 未设置" : (L"用 " + editTarget + L" 打开"))
-            : (hasRealFile ? (editTarget == L"未设置" ? L"编辑 · 未设置" : (L"编辑 · " + editTarget)) : L"编辑 · 无文件路径");
+
+        if (!lastEditCopyOutputPath_.empty()) {
+            items.push_back({kContextRevealLastEditCopy, L"打开最近保存副本所在位置", true, false});
+        }
         if (!lastSplitOutputPath_.empty()) {
             items.push_back({kContextOpenLastSplitOutput, L"打开最近导出的首张切片",
                 contextOperationGate.CanNavigate().allowed, false});
         }
-        items.push_back({kContextEdit, externalEditText,
-            hasRealFile && contextOperationGate.CanStartExternalEdit().allowed, false});
+        if (hasRealFile && editTarget != L"未设置") {
+            items.push_back({kContextEdit, L"用 " + editTarget + L" 打开",
+                contextOperationGate.CanStartExternalEdit().allowed, false});
+        }
         const bool canAutoExportFormat = hasRealFile && IsAutoExportImageExtension(path);
         if (canAutoExportFormat) {
             const bool canAutoExportNow =
@@ -87244,6 +87843,8 @@ private:
     bool imageInfoConsumedLeftDown_ = false;
     std::shared_ptr<ShootingInfoRead> shootingInfoRead_;
     bool shootingInfoReadPending_ = false;
+    std::shared_ptr<ShootingInfoRead> rawStatusRead_;
+    bool rawStatusReadPending_ = false;
     bool fileDetailsHidden_ = false;
     bool editFileDetailsVisible_ = false;
     bool fileDetailsToggleKeyDown_ = false;
@@ -87424,6 +88025,19 @@ private:
     // execution and cancellation. Retained across save-before-delete continuation.
     std::optional<ThumbnailDeletePresentation> pendingThumbnailDeletePresentation_;
     std::optional<std::size_t> normalThumbnailSelectionAnchor_;
+    struct ThumbnailCompareReturnState {
+        std::vector<std::wstring> selection;
+        std::wstring anchorPath;
+        fasticc::ThumbnailFilterState filter;
+        fasticc::ThumbnailSortMode sort;
+        std::wstring directory;
+        std::wstring similarityReference;
+        int scrollRow = 0;
+        bool includeSubfolders = false;
+    };
+    std::optional<ThumbnailCompareReturnState> thumbnailCompareReturn_;
+    std::optional<ThumbnailCompareReturnState> pendingThumbnailCompareRestore_;
+    std::uint64_t thumbnailCompareRestoreGeneration_ = 0u;
     std::optional<std::size_t> normalThumbnailFocusedItem_;
     bool normalThumbnailMarqueeActive_ = false;
     bool normalThumbnailMarqueeMoved_ = false;
@@ -87989,6 +88603,7 @@ private:
     HWND editorCropFlipHorizontalButton_ = nullptr;
     HWND editorCropFlipVerticalButton_ = nullptr;
     HWND editorCropResetButton_ = nullptr;
+    HWND editorCropClearAppliedButton_ = nullptr;
     HWND editorCropConfirmButton_ = nullptr;
     HWND editorCropCancelButton_ = nullptr;
     HWND editorMaskResetButton_ = nullptr;
@@ -88175,6 +88790,20 @@ private:
     D2D1_RECT_F editWorkspaceEnterSourceRect_{};
     int controlledEditExitChoice_ = 0;
     float editorInspectorScrollOffset_ = 0.0f;
+    std::array<float, 6> editorToolScrollOffsets_{};
+    std::array<bool, 6> editorToolInspectorVisible_{true,true,true,true,true,true};
+    bool editorHistoryAutoCollapsed_ = false;
+    bool editorHistoryManualOverride_ = false;
+    bool editorHistogramExpanded_ = false, editorHighlightWarning_ = false, editorShadowWarning_ = false;
+    fasticc::EditorPreviewHistogram editorHistogram_{};
+    std::weak_ptr<DecodedImage> editorHistogramImage_;
+    std::uint64_t editorHistogramRevision_ = 0;
+    std::wstring rawStatusPath_;
+    std::uint64_t rawStatusGeneration_ = 0, rawReadyUntil_ = 0;
+    bool rawStatusWasPreview_ = false;
+    std::shared_ptr<CompareFamilyCandidateScan> compareFamilyCandidateScan_;
+    std::wstring compareFamilyDirectory_;
+    std::vector<std::wstring> compareFamilyDirectoryFiles_;
     fasticc::EditCommitCoordinator editCommitCoordinator_{};
     bool editWorkspacePresentationReady_ = false;
     std::uint64_t editWorkspacePresentationEpoch_ = 0u;
@@ -88456,6 +89085,7 @@ private:
     std::atomic_bool controlledPrefetchAliasPause_{false};
     std::atomic_bool controlledPrefetchAliasPaused_{false};
     std::function<HRESULT(int&, BOOL&)> controlledSaveWritePrompt_;
+    std::wstring lastEditCopyOutputPath_;
     std::function<bool(const fasticc::SaveCopyDialogInput&, fasticc::SaveCopyDialogResult&)> controlledSaveCopyOptionsPrompt_;
     SessionUnsavedEditsDefault sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
     std::function<HRESULT(int&, BOOL&)> controlledUnsavedEditsPrompt_;

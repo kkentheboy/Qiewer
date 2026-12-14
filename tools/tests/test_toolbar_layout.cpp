@@ -369,6 +369,14 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.transformOriginalDpi = 72u;
     input.transformOutputDpi = 72u;
     const auto crop = fasticc::BuildEditorInspectorLayout(input);
+    auto compactInput = input;
+    compactInput.shell.inspectorViewport.bottom = compactInput.shell.inspectorViewport.top + 400.0f;
+    const auto compactCrop = fasticc::BuildEditorInspectorLayout(compactInput);
+    CHECK(compactCrop.cards.size() == 3u && compactCrop.cards[1].id == fasticc::EditorCardId::CropModule);
+    const auto* compactConfirm = FindInspectorAction(compactCrop, fasticc::EditorInspectorActionId::CropConfirm);
+    const auto* compactFlip = FindInspectorAction(compactCrop, fasticc::EditorInspectorActionId::CropFlipHorizontal);
+    CHECK(compactConfirm && compactFlip && compactConfirm->bounds.top < compactFlip->bounds.top);
+    CHECK(compactConfirm && compactConfirm->visible);
     CHECK(crop.cards.size() == 3u);
     CHECK(crop.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
     CHECK(crop.cards[1].id == fasticc::EditorCardId::TransformImageParameters);
@@ -414,7 +422,8 @@ void TestEditorInspectorGeometryAndStableIds() {
         CHECK(NearlyEqual(cropFlipH->bounds.top, cropFlipV->bounds.top));
         CHECK(cropFlipH->bounds.right < cropFlipV->bounds.left);
     }
-    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropReset) == nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropReset) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropClearApplied) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&

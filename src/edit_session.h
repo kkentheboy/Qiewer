@@ -140,6 +140,14 @@ struct CropTransformState {
         return expandEnabled &&
             (expandLeftPx > 0u || expandTopPx > 0u || expandRightPx > 0u || expandBottomPx > 0u);
     }
+    // Clear only the crop stage, never orientation, resize, expand or DPI.
+    void ClearSelection() noexcept {
+        enabled = false;
+        left = top = 0.0f;
+        right = bottom = 1.0f;
+        rotationDegrees = 0.0f;
+        scale = 1.0;
+    }
     bool IsIdentity() const noexcept;
     void RotateQuarterTurn(bool clockwise) noexcept;
     void Reset() noexcept;

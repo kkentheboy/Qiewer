@@ -215,6 +215,7 @@ enum class EditorInspectorActionId : unsigned char {
     AnnotationEraserSizeValue = 60,
     TransformImageOriginal = 61,
     TransformImageOutput = 62,
+    CropClearApplied = 63,
 };
 
 struct EditorInspectorLayoutInput {

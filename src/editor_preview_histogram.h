@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 namespace fasticc {
 struct EditorPreviewHistogram {
@@ -33,5 +34,12 @@ inline EditorPreviewHistogram SampleEditorPreviewHistogram(
         }
     }
     return result;
+}
+inline std::wstring EditorClippingPercent(std::uint32_t count,std::uint32_t total) {
+    if (!total) return L"—";
+    if (!count) return L"0%";
+    const auto tenths=static_cast<std::uint64_t>(std::min(count,total))*1000u/total;
+    if (!tenths) return L"<0.1%";
+    return std::to_wstring(tenths/10u)+L"."+std::to_wstring(tenths%10u)+L"%";
 }
 } // namespace fasticc

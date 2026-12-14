@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include "region_request.h"
+#include "raw_orientation.h"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -74,7 +75,8 @@ RawWorkerResult DecodeRawFullIsolated(
     int timeoutMs,
     const std::function<bool()>& shouldCancel = {});
 std::wstring ReadRawShootingMetadataIsolated(
-    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel = {});
+    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel = {},
+    qiewer::raw::RawOrientedDimensions* dimensions = nullptr);
 bool ClearRawPreviewCache();
 
 namespace raw_worker_ops {

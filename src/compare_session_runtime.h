@@ -72,7 +72,10 @@ struct CompareFamilyNavigationPlan {
     std::size_t targetFileIndex=std::numeric_limits<std::size_t>::max();
     CompareLoadReason reason=CompareLoadReason::Navigation;
     std::array<std::optional<ImageLoadSource>,3> followers{};
-    std::size_t nextFollower=0u;
+    std::array<bool,3> completed{};
+    std::wstring previousOriginal;
+    bool needsCandidateScan=false;
+    std::vector<std::wstring> candidatePaths;
     std::optional<CompareRole> inFlightFollower;
 };
 struct CompareDirectRecallSnapshot {
@@ -228,6 +231,15 @@ public:
     bool SyncOperations() const noexcept { return syncOperations_; }
     void SetSyncOperations(bool value) noexcept { syncOperations_=value; }
     bool FollowNavigation() const noexcept { return followNavigation_; }
+    bool RoleFixed(CompareRole role) const noexcept {
+        const auto index = static_cast<std::size_t>(role);
+        return index < fixedRoles_.size() && fixedRoles_[index];
+    }
+    void SetRoleFixed(CompareRole role, bool fixed) noexcept {
+        const auto index = static_cast<std::size_t>(role);
+        if (index < fixedRoles_.size()) fixedRoles_[index] = fixed;
+    }
+    void ResetFixedRoles() noexcept { fixedRoles_.fill(false); }
     void SetFollowNavigation(bool value) noexcept { followNavigation_=value; }
     int ActivePane() const noexcept { return activePane_; }
     void SetActivePane(int pane) noexcept { activePane_=pane; }
@@ -703,29 +715,45 @@ public:
     void ResetFamilyNavigationPlan() noexcept { familyNavigationPlan_=CompareFamilyNavigationPlan{}; }
     void BeginFamilyNavigationPlan(std::wstring originalPath,std::size_t targetFileIndex,
                                    std::array<std::optional<ImageLoadSource>,3> followers,
-                                   CompareLoadReason reason=CompareLoadReason::Navigation) {
+                                   CompareLoadReason reason=CompareLoadReason::Navigation,
+                                   std::wstring previousOriginal={},bool needsCandidateScan=false) {
         familyNavigationPlan_=CompareFamilyNavigationPlan{};
         familyNavigationPlan_.active=true;
         familyNavigationPlan_.originalPath=std::move(originalPath);
         familyNavigationPlan_.targetFileIndex=targetFileIndex;
         familyNavigationPlan_.reason=reason;
         familyNavigationPlan_.followers=std::move(followers);
+        familyNavigationPlan_.previousOriginal=std::move(previousOriginal);
+        familyNavigationPlan_.needsCandidateScan=needsCandidateScan;
     }
-    std::optional<std::pair<CompareRole,ImageLoadSource>> BeginNextFamilyFollower() {
-        if(!familyNavigationPlan_.active || familyNavigationPlan_.inFlightFollower || !followNavigation_) return std::nullopt;
-        while(familyNavigationPlan_.nextFollower<familyNavigationPlan_.followers.size()){
-            const std::size_t followerIndex=familyNavigationPlan_.nextFollower++;
-            const auto& source=familyNavigationPlan_.followers[followerIndex];
-            if(!source || !source->Valid()) continue;
-            const CompareRole role=static_cast<CompareRole>(followerIndex);
-            familyNavigationPlan_.inFlightFollower=role;
-            return std::make_pair(role,*source);
-        }
-        ResetFamilyNavigationPlan();
-        return std::nullopt;
+    bool SetFamilyNavigationCandidates(std::vector<std::wstring> candidates,
+        std::array<std::optional<ImageLoadSource>,3> followers) {
+        if(!familyNavigationPlan_.active || !familyNavigationPlan_.needsCandidateScan || familyNavigationPlan_.inFlightFollower) return false;
+        familyNavigationPlan_.candidatePaths=std::move(candidates);
+        familyNavigationPlan_.followers=std::move(followers);
+        familyNavigationPlan_.needsCandidateScan=false;
+        return true;
+    }
+    std::optional<std::pair<CompareRole,ImageLoadSource>> BeginNextFamilyFollower(std::optional<std::size_t> preferred={}) {
+        if(!familyNavigationPlan_.active || familyNavigationPlan_.inFlightFollower || !followNavigation_ || familyNavigationPlan_.needsCandidateScan) return std::nullopt;
+        const auto pending=[&](std::size_t i) {return i<familyNavigationPlan_.followers.size() && !familyNavigationPlan_.completed[i] && familyNavigationPlan_.followers[i] && familyNavigationPlan_.followers[i]->Valid();};
+        const auto begin=[&](std::size_t i) {
+            const auto role=static_cast<CompareRole>(i);familyNavigationPlan_.inFlightFollower=role;
+            return std::make_pair(role,*familyNavigationPlan_.followers[i]);
+        };
+        if(preferred && pending(*preferred)) return begin(*preferred);
+        for(std::size_t i=0;i<familyNavigationPlan_.followers.size();++i) if(pending(i)) return begin(i);
+        ResetFamilyNavigationPlan(); return std::nullopt;
+    }
+    bool ReplaceInFlightFamilyFollower(CompareRole role, const ImageLoadSource& source) {
+        if (!familyNavigationPlan_.inFlightFollower || *familyNavigationPlan_.inFlightFollower != role ||
+            !source.Valid() || static_cast<std::size_t>(role) >= familyNavigationPlan_.followers.size()) return false;
+        familyNavigationPlan_.followers[static_cast<std::size_t>(role)] = source;
+        return true;
     }
     bool CompleteFamilyFollower(CompareRole role) noexcept {
         if(!familyNavigationPlan_.inFlightFollower || *familyNavigationPlan_.inFlightFollower!=role) return false;
+        familyNavigationPlan_.completed[static_cast<std::size_t>(role)]=true;
         familyNavigationPlan_.inFlightFollower.reset();
         return true;
     }
@@ -910,6 +938,7 @@ private:
     std::array<CompareRole,3> roleMru_{CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
     std::array<CompareRole,4> roleOrder_{CompareRole::Original,CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
     bool syncOperations_=true, followNavigation_=true, panning_=false, initialPopulatePending_=false;
+    std::array<bool,3> fixedRoles_{};
     int activePane_=0;
     std::array<float,4> zoomFactor_{1,1,1,1}, centerU_{0.5f,0.5f,0.5f,0.5f}, centerV_{0.5f,0.5f,0.5f,0.5f};
     std::array<bool,4> actualSizePending_{};

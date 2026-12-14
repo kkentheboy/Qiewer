@@ -259,7 +259,7 @@ if 'void HandleEditWorkspaceKeyRoute(' in MAIN:
     keys = body('void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {', 'void HandleColorSamplerKeyRoute(')
 else:
     keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
-assert 'QueueEditCommit' in keys and ('RequestExitEditWorkspace' in keys or 'EscapeActionTarget::EditWorkspace' in MAIN)
+assert 'QueueInteractiveEditorSave' in keys and ('RequestExitEditWorkspace' in keys or 'EscapeActionTarget::EditWorkspace' in MAIN)
 assert 'if (!CurrentOperationGate().CanMutateImage().allowed) {' in keys
 assert 'state.editSaveBusy = editWorkspaceRuntime_.SaveBusy();' in MAIN
 assert 'if (state_.editSaveBusy) return Block(OperationGateBlock::EditSaveBusy);' in OP_GATE

@@ -165,30 +165,48 @@ void ClearJpegMetadataSegment(BYTE& marker, BYTE* payload, std::size_t size) noe
     std::fill(payload, payload + size, static_cast<BYTE>(0));
 }
 
-bool RemoveExifThumbnailsFromJpegBuffer(BYTE* data, std::size_t length) noexcept {
-    if (!data || length < 4u || data[0] != 0xffu || data[1] != 0xd8u) return false;
-    std::size_t position = 2u;
-    while (position + 2u <= length) {
-        if (data[position] != 0xffu) return false;
-        while (position < length && data[position] == 0xffu) ++position;
-        if (position >= length) return false;
-        const BYTE marker = data[position++];
-        if (marker == 0xdau || marker == 0xd9u) return true;
-        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
-        if (position + 2u > length) return false;
-        const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
-        if (segmentLength < 2u || segmentLength > length - position) return false;
-        const std::size_t payload = position + 2u;
-        const std::size_t payloadBytes = segmentLength - 2u;
-        if (DiscardOrSanitizeJpegPreviewMarker(marker, data + payload, payloadBytes))
-            ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
-        else if (marker == 0xe0u) ClearJfifThumbnail(data + payload, payloadBytes);
-        else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
-            if (!RemoveExifThumbnailFromTiff(data + payload + 6u, payloadBytes - 6u)) return false;
-        }
-        position += segmentLength;
-    }
-    return false;
+bool SanitizeJpegBufferXmp(BYTE* data,std::size_t length,UINT width,UINT height) noexcept {
+    try {
+        std::vector<JpegXmpMarker> packets;
+        std::vector<BYTE*> markerBytes;
+        if(!VisitJpegSegments(data,length,[&](BYTE& marker,BYTE* payload,std::size_t size) {
+            if(IsJpegXmpMarker(marker,payload,size)) {packets.push_back({payload,size});markerBytes.push_back(&marker);}
+            return true;
+        })) return false;
+        SanitizeJpegXmpGroup(packets,width,height);
+        for(std::size_t i=0;i<packets.size();++i) if(packets[i].discard)
+            ClearJpegMetadataSegment(*markerBytes[i],packets[i].data,packets[i].size);
+        return true;
+    } catch (...) {return false;}
+}
+bool SetExifScalarIfPresent(BYTE* tiff, std::size_t tiffBytes, bool littleEndian,
+    std::uint32_t ifdOffset, std::uint16_t tag, std::uint32_t value) noexcept;
+bool RemoveExifThumbnailsFromJpegBuffer(BYTE* data, std::size_t length,
+    std::uint16_t orientation = 0u) noexcept {
+    if (!SanitizeJpegBufferXmp(data,length,0u,0u)) return false;
+    try {
+        const auto nestedExif=[orientation](BYTE* payload,std::size_t size) {
+            if(size>=6u && std::memcmp(payload,"Exif\0\0",6u)==0) {payload+=6u;size-=6u;}
+            if (!RemoveExifThumbnailFromTiff(payload,size)) return false;
+            if (!orientation) return true;
+            if (size < 8u) return false;
+            const bool little = payload[0]=='I' && payload[1]=='I';
+            return SetExifScalarIfPresent(payload,size,little,Read32(payload+4u,little),0x0112u,orientation);
+        };
+        std::size_t end=0;
+        if(!VisitJpegSegments(data,length,[&](BYTE& marker,BYTE* payload,std::size_t size) {
+            if(DiscardOrSanitizeJpegPreviewMarker(marker,payload,size,0u,0u,true,nestedExif))
+                ClearJpegMetadataSegment(marker,payload,size);
+            else if(marker==0xe0u) ClearJfifThumbnail(payload,size);
+            else if(marker==0xe1u && size>=6u && std::memcmp(payload,"Exif\0\0",6u)==0 && !nestedExif(payload+6u,size-6u)) return false;
+            // A lossless copy with a multi-picture index may retain additional
+            // source frames. Refuse it and let the caller render a single frame.
+            else if(IsJpegMultiPictureIndex(marker,payload,size)) return false;
+            return true;
+        },&end)) return false;
+        // Reject non-padding trailing data rather than copying an opaque image.
+        return std::all_of(data+end,data+length,[](BYTE b){return b==0u || b==0xffu;});
+    } catch (...) {return false;}
 }
 bool RemoveExifThumbnailsFromJpegHandle(HANDLE handle) noexcept {
     if (handle == INVALID_HANDLE_VALUE) return false;
@@ -330,36 +348,31 @@ bool NormalizeEditedJpegMetadataBuffer(BYTE* data, std::size_t length, UINT outp
         ? JpegOutputDensity{std::clamp(requestedDpi, 1u, 65535u), std::clamp(requestedDpi, 1u, 65535u), true}
         : ReadJpegOutputDensity(data, length, allowJfifSourceDensity);
     if (!density.physical) density = {};
-    std::size_t position = 2u; bool sawEndMarker = false;
-    while (position + 2u <= length) {
-        if (data[position] != 0xffu) return false;
-        while (position < length && data[position] == 0xffu) ++position;
-        if (position >= length) return false;
-        const BYTE marker = data[position++];
-        if (marker == 0xdau || marker == 0xd9u) { sawEndMarker = true; break; }
-        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
-        if (position + 2u > length) return false;
-        const std::size_t segmentLength = (static_cast<std::size_t>(data[position]) << 8u) | data[position + 1u];
-        if (segmentLength < 2u || segmentLength > length - position) return false;
-        const std::size_t payload = position + 2u, payloadBytes = segmentLength - 2u;
-        if (DiscardOrSanitizeJpegPreviewMarker(marker, data + payload, payloadBytes) ||
-            IsJpegMultiPictureIndex(marker, data + payload, payloadBytes)) {
-            // Edited exports contain one frame; a copied MPO index points outside it.
-            ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
-        } else if (marker == 0xe0u && payloadBytes >= 12u && std::memcmp(data + payload, "JFIF\0", 5u) == 0) {
-            ClearJfifThumbnail(data + payload, payloadBytes);
-            data[payload + 7u] = density.physical ? 1u : 0u;
-            Write16(data + payload + 8u, static_cast<std::uint16_t>(density.x), false);
-            Write16(data + payload + 10u, static_cast<std::uint16_t>(density.y), false);
-        } else if (marker == 0xe1u && payloadBytes >= 6u && std::memcmp(data + payload, "Exif\0\0", 6u) == 0) {
-            if (!NormalizeExifTiffForEditedJpeg(data + payload + 6u, payloadBytes - 6u,
-                    outputWidth, outputHeight, density)) {
-                ClearJpegMetadataSegment(data[position - 1u], data + payload, payloadBytes);
-            }
-        }
-        position += segmentLength;
-    }
-    return sawEndMarker;
+    if (!SanitizeJpegBufferXmp(data,length,outputWidth,outputHeight)) return false;
+    try {
+        const auto nestedExif=[&](BYTE* payload,std::size_t size) {
+            if(size>=6u && std::memcmp(payload,"Exif\0\0",6u)==0) {payload+=6u;size-=6u;}
+            return NormalizeExifTiffForEditedJpeg(payload,size,outputWidth,outputHeight,density);
+        };
+        std::size_t end=0;
+        if(!VisitJpegSegments(data,length,[&](BYTE& marker,BYTE* payload,std::size_t size) {
+            if(DiscardOrSanitizeJpegPreviewMarker(marker,payload,size,outputWidth,outputHeight,true,nestedExif) ||
+                IsJpegMultiPictureIndex(marker,payload,size)) ClearJpegMetadataSegment(marker,payload,size);
+            else if(marker==0xe0u && size>=12u && std::memcmp(payload,"JFIF\0",5u)==0) {
+                ClearJfifThumbnail(payload,size);
+                payload[7u]=density.physical ? 1u : 0u;
+                Write16(payload+8u,static_cast<std::uint16_t>(density.x),false);
+                Write16(payload+10u,static_cast<std::uint16_t>(density.y),false);
+            } else if(marker==0xe1u && size>=6u && std::memcmp(payload,"Exif\0\0",6u)==0 &&
+                !NormalizeExifTiffForEditedJpeg(payload+6u,size-6u,outputWidth,outputHeight,density))
+                ClearJpegMetadataSegment(marker,payload,size);
+            return true;
+        },&end)) return false;
+        // Edited output is a single image. Zero trailing bytes in the temporary
+        // output so no secondary frame survives publication.
+        std::fill(data+end,data+length,static_cast<BYTE>(0));
+        return true;
+    } catch (...) {return false;}
 }
 
 std::uint16_t RotatedOrientation(std::uint16_t orientation, int quarterTurns) {
@@ -518,6 +531,7 @@ bool CopyAndPatchExifOrientation(
 
     const std::size_t length = static_cast<std::size_t>(size.QuadPart);
     bool patched = false;
+    std::uint16_t patchedOrientation = 0u;
     if (data[0] == 0xFF && data[1] == 0xD8) {
         std::size_t position = 2;
         while (position + 4 <= length) {
@@ -555,9 +569,10 @@ bool CopyAndPatchExifOrientation(
                                         const std::uint16_t tag = Read16(entry, little);
                                         const std::uint16_t type = Read16(entry + 2, little);
                                         const std::uint32_t itemCount = Read32(entry + 4, little);
-                                        if (tag == 0x0112 && type == 3 && itemCount >= 1) {
+                                        if (tag == 0x0112 && type == 3 && itemCount == 1u) {
                                             const std::uint16_t oldOrientation = Read16(entry + 8, little);
-                                            Write16(entry + 8, RotatedOrientation(oldOrientation, normalizedTurns), little);
+                                            patchedOrientation = RotatedOrientation(oldOrientation, normalizedTurns);
+                                            Write16(entry + 8, patchedOrientation, little);
                                             patched = true;
                                             break;
                                         }
@@ -573,7 +588,7 @@ bool CopyAndPatchExifOrientation(
         }
     }
 
-    if (patched) patched = RemoveExifThumbnailsFromJpegBuffer(data, length);
+    if (patched) patched = RemoveExifThumbnailsFromJpegBuffer(data, length, patchedOrientation);
     if (patched) patched = FlushViewOfFile(data, 0) != FALSE;
     UnmapViewOfFile(data);
     CloseHandle(mapping);

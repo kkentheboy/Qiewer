@@ -1,6 +1,11 @@
 #pragma once
 
 #include <string>
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace fasticc {
 
@@ -29,5 +34,35 @@ bool SameCompareFamily(const CompareFamilyDescriptor& a,
 // comparison keeps the same semantic version whenever that version exists.
 int CompareFamilyVariantMatchScore(const CompareFamilyDescriptor& desired,
                                    const CompareFamilyDescriptor& candidate) noexcept;
+
+// Plan the three follower roles in order. Retained panes become reservations;
+// if a later unmatched pane retains a path already allocated earlier, rebuild
+// with that reservation. At most three panes can become retained.
+template<class Find, class Same>
+std::array<std::optional<std::wstring>,3> PlanCompareFollowerPaths(
+    const std::wstring& original, const std::array<std::wstring,3>& current,
+    const std::array<bool,3>& canFollow, Find find, Same same) {
+    std::array<bool,3> retain{};
+    for (std::size_t i=0;i<retain.size();++i) retain[i]=!canFollow[i];
+    for (;;) {
+        std::vector<std::wstring> used{original};
+        for (std::size_t i=0;i<retain.size();++i)
+            if (retain[i] && !current[i].empty()) used.push_back(current[i]);
+        std::array<std::optional<std::wstring>,3> result{};
+        bool retry=false;
+        for (std::size_t i=0;i<retain.size();++i) {
+            if (retain[i]) continue;
+            auto next=find(i,used);
+            if (!next || next->empty() || same(*next,current[i]) ||
+                std::any_of(used.begin(),used.end(),[&](const auto& path){return same(path,*next);})) {
+                retain[i]=true; retry=true;
+                if (!current[i].empty()) used.push_back(current[i]);
+                continue;
+            }
+            used.push_back(*next); result[i]=std::move(next);
+        }
+        if (!retry) return result;
+    }
+}
 
 } // namespace fasticc

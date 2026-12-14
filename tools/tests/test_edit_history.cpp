@@ -998,6 +998,32 @@ static bool TestCanvasTransformCommitBoundary() {
     return true;
 }
 
+static bool TestClearAppliedCropPreservesTransforms() {
+    EditSession session;
+    session.Begin(100,80);
+    const auto& read=static_cast<const EditSession&>(session);
+    auto draft=session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    draft->crop.enabled=true; draft->crop.left=.1f; draft->crop.right=.9f;
+    draft->crop.rotationDegrees=2.0f; draft->crop.quarterTurns=1;
+    draft->crop.flipHorizontal=true; draft->crop.flipVertical=true;
+    draft->crop.resizeEnabled=true; draft->crop.resizeWidthPx=80; draft->crop.resizeHeightPx=60;
+    draft->crop.expandEnabled=true; draft->crop.expandLeftPx=4; draft->crop.outputDpi=300;
+    const auto before=draft->crop;
+    if (!session.CommitCanvasTransformDraft(*draft,L"crop + transforms")) return false;
+    auto clear=session.BeginCanvasTransformDraft();
+    if (!clear) return false;
+    clear->crop.ClearSelection();
+    const auto expected=clear->crop;
+    if (expected.enabled || expected.quarterTurns!=1 || !expected.flipHorizontal || !expected.flipVertical ||
+        !expected.HasResize() || !expected.HasExpand() || expected.outputDpi!=300) return false;
+    const auto count=session.History().size();
+    if (!session.CommitCanvasTransformDraft(*clear,L"clear selection") || session.History().size()!=count+1 ||
+        !CropStateEqual(read.State().crop,expected)) return false;
+    return session.Undo() && CropStateEqual(read.State().crop,before) &&
+        session.Redo() && CropStateEqual(read.State().crop,expected);
+}
+
 static bool TestCanvasDraftLifetime() {
     EditSession session;
     if (session.BeginCanvasTransformDraft()) return false;
@@ -1384,6 +1410,7 @@ int main(){
     if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
     if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
     if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
+    if (!TestClearAppliedCropPreservesTransforms()) { std::cerr << "clear applied crop FAILED\n"; return 1; }
     if (!TestCanvasDraftLifetime()) { std::cerr << "canvas draft lifetime FAILED\n"; return 1; }
     if (!TestCanvasDraftRenderIsolation()) { std::cerr << "canvas draft render isolation FAILED\n"; return 1; }
     if (!TestBoundedCanvasDraftPreview()) { std::cerr << "bounded canvas draft preview FAILED\n"; return 1; }

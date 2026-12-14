@@ -222,6 +222,7 @@ struct AppSettings {
     bool rawJpegPreviewNoticeShown = false;
     bool overwriteOriginal = false;
     bool saveOpaqueAsJpeg = true;
+    std::wstring lastSaveCopyDirectory;
     int editDefaultSaveFormat = 0;   // 0=Auto, 1=JPG, 2=PNG, 3=GIF, 4=TIFF, 5=BMP
     bool rotateAutoSave = false;
     bool autoFit = true;

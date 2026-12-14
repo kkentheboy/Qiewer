@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace qiewer::raw {
 
@@ -46,4 +48,36 @@ inline RawSourceCoordinate MapOrientedRawPixelToSource(
     }
 }
 
+// Geometry from LibRaw's opened RAW, never from its embedded JPEG.
+inline RawOrientedDimensions LibRawOpenedDimensions(std::uint32_t width,std::uint32_t height,int flip) noexcept {
+    if (!width || !height) return {};
+    if (flip > 89 || flip < -89) {
+        const auto degrees=((flip%360)+360)%360;
+        if (degrees==90 || degrees==270) return {height,width};
+    } else if (flip>=4 && flip<=7) return {height,width};
+    return {width,height};
+}
+inline void AppendRawDimensionsTrailer(std::wstring& text,RawOrientedDimensions dimensions) {
+    if (!dimensions.width || !dimensions.height) return;
+    text.push_back(L'\0'); text+=L"QRAW1:"+std::to_wstring(dimensions.width)+L"x"+std::to_wstring(dimensions.height);
+}
+inline RawOrientedDimensions TakeRawDimensionsTrailer(std::wstring& text) noexcept {
+    const auto separator=text.find(L'\0'); if(separator==std::wstring::npos) return {};
+    const std::wstring_view tail(text.data()+separator+1u,text.size()-separator-1u);
+    RawOrientedDimensions result{};
+    if(tail.substr(0,6)==L"QRAW1:") {
+        std::size_t at=6;
+        const auto number=[&](std::uint32_t& value) {
+            const auto start=at;
+            while(at<tail.size() && tail[at]>=L'0' && tail[at]<=L'9') {
+                const auto digit=static_cast<std::uint32_t>(tail[at++]-L'0');
+                if(value>(UINT32_MAX-digit)/10u) return false;
+                value=value*10u+digit;
+            }
+            return at>start && value!=0u;
+        };
+        if(!number(result.width) || at>=tail.size() || tail[at++]!=L'x' || !number(result.height) || at!=tail.size()) result={};
+    }
+    text.resize(separator); return result;
+}
 }  // namespace qiewer::raw

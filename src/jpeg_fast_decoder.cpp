@@ -1200,10 +1200,11 @@ struct ExifOutputView {
     std::uint32_t ifd0 = 0;
     unsigned char* nextIfd = nullptr;
 
-    explicit ExifOutputView(std::vector<unsigned char>& payload) {
-        if (payload.size() < 14u || std::memcmp(payload.data(), "Exif\0\0", 6u) != 0) return;
-        auto* data = payload.data() + 6u;
-        const auto length = payload.size() - 6u;
+    explicit ExifOutputView(std::vector<unsigned char>& payload) : ExifOutputView(payload.data(),payload.size(),false) {}
+    ExifOutputView(unsigned char* data,std::size_t length,bool allowRawTiff) {
+        if (length>=6u && std::memcmp(data,"Exif\0\0",6u)==0) {data+=6u;length-=6u;}
+        else if (!allowRawTiff) return;
+        if (length<8u) return;
         little = data[0] == 'I' && data[1] == 'I';
         if ((!little && !(data[0] == 'M' && data[1] == 'M')) ||
             Read16(data + 2u, little) != 42u) return;
@@ -1370,10 +1371,28 @@ std::vector<JpegMarkerCopy> CollectMetadataMarkers(const std::wstring& sourcePat
         }
         if (!density.physical) density = jfifDensity;
     }
-    result.erase(std::remove_if(result.begin(), result.end(), [&](JpegMarkerCopy& marker) {
-        return DiscardOrSanitizeJpegPreviewMarker(marker.marker, marker.bytes.data(), marker.bytes.size()) ||
-            (isExif(marker) && !ExifOutputView(marker.bytes).Normalize(width, height, density));
-    }), result.end());
+    std::vector<JpegXmpMarker> xmp;
+    std::vector<std::size_t> xmpIndices;
+    std::vector<bool> keep(result.size(),true),isXmp(result.size(),false);
+    for (std::size_t i=0;i<result.size();++i) {
+        auto& marker=result[i];
+        if(IsJpegXmpMarker(marker.marker,marker.bytes.data(),marker.bytes.size())) {
+            xmp.push_back({marker.bytes.data(),marker.bytes.size()});xmpIndices.push_back(i);isXmp[i]=true;
+        }
+    }
+    SanitizeJpegXmpGroup(xmp,width,height);
+    for(std::size_t i=0;i<xmp.size();++i) keep[xmpIndices[i]]=!xmp[i].discard;
+    const auto nestedExif=[&](unsigned char* data,std::size_t size) {
+        return ExifOutputView(data,size,true).Normalize(width,height,density);
+    };
+    std::size_t write=0;
+    for(std::size_t i=0;i<result.size();++i) {
+        auto& marker=result[i];
+        if(!isXmp[i]) keep[i]=!DiscardOrSanitizeJpegPreviewMarker(marker.marker,marker.bytes.data(),marker.bytes.size(),width,height,false,nestedExif) &&
+            (!isExif(marker) || ExifOutputView(marker.bytes).Normalize(width,height,density));
+        if(keep[i]) {if(write!=i)result[write]=std::move(marker);++write;}
+    }
+    result.resize(write);
     return result;
 }
 #endif
