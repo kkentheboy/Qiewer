@@ -82,6 +82,11 @@ class SelectionTests(unittest.TestCase):
         plan = self.plan("src/gui.cpp")
         self.assertEqual(plan["tests"], ["Interactive"])
 
+    def test_gui_test_is_not_selected_from_shared_executable_without_scope(self):
+        self.policy["test_check_inputs"] = {}
+        plan = self.plan("src/a.cpp")
+        self.assertEqual(plan["tests"], ["TestA"])
+
     def test_shared_transitive_header_selects_full_when_all_tests_are_affected(self):
         with self.assertRaisesRegex(SCOPE.FullRequired, "Dependency impact selects 2/2"):
             self.plan("src/shared.h")

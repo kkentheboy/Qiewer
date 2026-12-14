@@ -318,6 +318,11 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
         labels = set(properties.get("LABELS", []))
         if policy["soak_label"] in labels or "core-aggregate" in labels:
             continue
+        # Interactive GUI tests are opt-in for Auto. They must have an
+        # explicit per-test UI input scope; shared executable dependencies
+        # alone must never pull a desktop-interaction test into a fast run.
+        if "gui-interactive" in labels and test["name"] not in dependencies.test_inputs:
+            continue
         command = test.get("command", [])
         if not command:
             if test["name"] in targets_by_name:
