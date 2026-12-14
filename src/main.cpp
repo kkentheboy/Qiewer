@@ -11137,11 +11137,11 @@ private:
 
             case WM_SIZE: {
                 if (FullEditorVisible() && wParam != SIZE_MINIMIZED && !editorHistoryManualOverride_) {
-                    const bool small = HIWORD(lParam) < UiF(720.0f);
-                    if (small && editorHistoryVisible_) {
+                    const bool compactHeight = static_cast<float>(HIWORD(lParam)) < UiF(720.0f);
+                    if (compactHeight && editorHistoryVisible_) {
                         editorHistoryVisible_ = false;
                         editorHistoryAutoCollapsed_ = true;
-                    } else if (!small && editorHistoryAutoCollapsed_) {
+                    } else if (!compactHeight && editorHistoryAutoCollapsed_) {
                         editorHistoryVisible_ = true;
                         editorHistoryAutoCollapsed_ = false;
                     }
