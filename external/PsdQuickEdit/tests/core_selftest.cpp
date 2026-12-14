@@ -1086,7 +1086,9 @@ int InspectRealPsd(const std::filesystem::path& path) {
 }
 }
 
-int RunFullSelfTest(){
+int RunPsdGuiSelfTest();
+
+int RunCoreSelfTest(bool includeGui){
     auto in=std::filesystem::temp_directory_path()/"psd_text_core_in.psd";
     auto out=std::filesystem::temp_directory_path()/"psd_text_core_out.psd";
     write(in,makePsd());
@@ -1329,14 +1331,23 @@ int RunFullSelfTest(){
     std::filesystem::remove(rin); std::filesystem::remove(rout);
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
-    if (!runPsdQuickEditUiHistoryRegression()) return 1;
-    if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
-    std::cout << "psd_text_core text + image-preview-module + UI history regression self-test OK\n";
+    if (includeGui) return RunPsdGuiSelfTest();
+    std::cout << "psd_text_core core self-test OK\n";
     return 0;
 }
 
+int RunPsdGuiSelfTest() {
+    if (!runPsdQuickEditUiHistoryRegression()) return 1;
+    if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
+    std::cout << "psd_text_core UI lifecycle self-test OK\n";
+    return 0;
+}
+
+int RunFullSelfTest() { return RunCoreSelfTest(true); }
 int wmain(int argc, wchar_t** argv) {
     if (argc == 1) return RunFullSelfTest();
+    if (argc == 2 && std::wstring(argv[1]) == L"--core") return RunCoreSelfTest(false);
+    if (argc == 2 && std::wstring(argv[1]) == L"--gui") return RunPsdGuiSelfTest();
     if (argc == 3 && std::wstring(argv[1]) == L"--inspect-real") {
         try {
             return InspectRealPsd(std::filesystem::path(argv[2]));
@@ -1345,6 +1356,6 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
     }
-    std::wcerr << L"usage: QiewerPsdQuickEditTests [--inspect-real <psd-path>]\n";
+    std::wcerr << L"usage: QiewerPsdQuickEditTests [--core|--gui|--inspect-real <psd-path>]\n";
     return 2;
 }

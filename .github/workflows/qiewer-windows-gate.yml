@@ -356,12 +356,20 @@ jobs:
         shell: powershell
         run: python tools/test_final_architecture_acceptance_contract.py
 
-      - name: CTest (excluding soak)
+      - name: Scope-aware validation (targeted on PRs, full on main/manual)
         id: ctest
         if: steps.build.outcome == 'success'
         continue-on-error: true
         shell: powershell
-        run: ctest --test-dir build --output-on-failure -C Release -LE soak --parallel 4
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch PR base branch for scoped validation' }
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Auto -BaseRef origin/main -BuildDir build -Configuration Release -PreflightComplete
+          } else {
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Full -BuildDir build -Configuration Release -PreflightComplete
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Annotation editor controlled GUI validation
         id: annotation_gui_validation

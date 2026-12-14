@@ -56,8 +56,12 @@ if(MSVC)
     set_property(TARGET QiewerPsdQuickEditTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerPsdQuickEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)
 endif()
-add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests)
+add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests --core)
 set_tests_properties(QiewerPsdQuickEditTests PROPERTIES RUN_SERIAL TRUE)
+add_test(NAME QiewerPsdQuickEditGuiTests COMMAND QiewerPsdQuickEditTests --gui)
+set_tests_properties(QiewerPsdQuickEditGuiTests PROPERTIES
+    RUN_SERIAL TRUE
+    LABELS "gui-interactive;psd-gui")
 
 add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)

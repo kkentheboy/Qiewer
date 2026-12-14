@@ -217,8 +217,7 @@ try {
     Assert-True ($script:cmakeArgs -contains "Qiewer") "Full mode did not build the main Qiewer target"
     Assert-True ($script:cmakeArgs -contains "QiewerReleaseValidationTargets") `
         "Full mode did not build the validation aggregate"
-    Assert-True ($script:ctestArgs -contains "-LE" -and $script:ctestArgs -contains "soak") `
-        "Full mode did not exclude soak tests"
+    Assert-True ($script:ctestArgs -contains "-LE" -and $script:ctestArgs -contains "soak|gui-interactive|core-aggregate") "Full mode did not exclude soak, interactive GUI and aggregate harness tests"
     Assert-True ($script:ctestArgs -contains "--parallel") "Full mode did not pass --parallel to CTest"
     Invoke-FullFast -PreflightComplete
     Assert-True ($script:directPreflightCalls -eq 1) 'Full fallback repeated completed G0'
@@ -253,10 +252,11 @@ try {
     Assert-True ($script:cmakeArgs -contains 'QiewerReleaseValidationTargets') 'Full fallback did not execute Full'
     Assert-True ($script:directPreflightCalls -eq 1) 'Full fallback repeated completed G0'
 
-    $script:planJson = '{"mode":"Targeted","reason":"invalid empty selection","targets":["Qiewer"],"tests":[],"conservative_checks":[]}'
-    $emptySelectionFailed = $false
-    try { Invoke-ProductionValidation -Files @('src/shared.h') } catch { $emptySelectionFailed = $true }
-    Assert-True $emptySelectionFailed 'Empty targeted plan was accepted'
+    $script:ctestArgs = @()
+    $script:planJson = '{"mode":"Targeted","reason":"build-only fixture","targets":["Qiewer"],"tests":[],"build_only_files":["src/shared.h"],"conservative_checks":[]}'
+    Invoke-ProductionValidation -Files @('src/shared.h')
+    Assert-True ($script:cmakeArgs -contains 'Qiewer') 'Build-only targeted plan did not compile the application'
+    Assert-True ($script:ctestArgs.Count -eq 0) 'Build-only targeted plan ran unrelated CTest suites'
 
     $script:planJson = '{"mode":"Targeted","reason":"fixture dependencies","targets":["Qiewer","RelatedTests"],"tests":["RelatedTests"],"conservative_checks":[]}'
     function ctest.exe { $global:LASTEXITCODE = 8 }

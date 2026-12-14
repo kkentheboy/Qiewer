@@ -24,8 +24,8 @@ class SelectionTests(unittest.TestCase):
         self.build = self.root / "build"
         self.build.mkdir()
         self.paths = []
-        self.policy = {"application_targets": ["App"], "full_paths": ["CMakeLists.txt", "resources/**"],
-                       "soak_label": "soak"}
+        self.policy = {"application_targets": ["App"], "full_paths": ["CMakeLists.txt", "cmake/**"],
+                       "soak_label": "soak", "full_test_ratio": 0.75}
         self.write("src/a.cpp", '#include "a.h"\n')
         self.write("src/a.h", '#include "shared.h"\n')
         self.write("src/b.cpp", '#include "shared.h"\n')
@@ -38,8 +38,14 @@ class SelectionTests(unittest.TestCase):
             "app": self.target("App", [], ["a", "b"], "App.exe"),
             "soak": self.target("Soak", [], ["a"], "Soak.exe"),
         }
-        self.inventory = {"tests": [self.make_test("TestA", "TestA.exe"), self.make_test("TestB", "TestB.exe"),
-                                    self.make_test("Soak", "Soak.exe", ["soak"])]}
+        self.inventory = {"tests": [
+            self.make_test("TestA", "TestA.exe"),
+            self.make_test("TestB", "TestB.exe"),
+            self.make_test("Soak", "Soak.exe", ["soak"]),
+            self.make_test("Aggregate", "TestA.exe", ["core-aggregate"]),
+            self.make_test("Interactive", "TestA.exe", ["gui-interactive"]),
+        ]}
+        self.policy["test_check_inputs"] = {"Interactive": ["src/gui.cpp"]}
 
     def write(self, path, text):
         file = self.root / path
@@ -67,8 +73,18 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(plan["tests"], ["TestA"])
         self.assertEqual(plan["targets"], ["App", "TestA"])
 
-    def test_shared_transitive_header_selects_both_consumers(self):
-        self.assertEqual(self.plan("src/shared.h")["tests"], ["TestA", "TestB"])
+    def test_core_aggregate_is_never_selected_for_targeted_validation(self):
+        plan = self.plan("src/a.cpp")
+        self.assertNotIn("Aggregate", plan["tests"])
+
+    def test_gui_test_is_selected_only_for_declared_ui_inputs(self):
+        self.write("src/gui.cpp", "// interactive UI input\n")
+        plan = self.plan("src/gui.cpp")
+        self.assertEqual(plan["tests"], ["Interactive"])
+
+    def test_shared_transitive_header_selects_full_when_all_tests_are_affected(self):
+        with self.assertRaisesRegex(SCOPE.FullRequired, "Dependency impact selects 2/2"):
+            self.plan("src/shared.h")
 
     def test_new_include_is_seen_without_object_depfiles(self):
         self.write("src/new.h", "// new interface\n")
@@ -79,14 +95,16 @@ class SelectionTests(unittest.TestCase):
         (self.root / "src/a.h").unlink()
         self.assertEqual(self.plan("src/a.h")["tests"], ["TestA"])
 
-    def test_rename_uses_old_and_new_paths(self):
+    def test_rename_uses_old_and_new_paths_and_escalates_when_all_tests_are_affected(self):
         (self.root / "src/a.h").unlink()
         self.write("src/renamed.h", "// renamed\n")
         self.write("src/b.cpp", '#include "renamed.h"\n')
-        self.assertEqual(self.plan("src/a.h", "src/renamed.h")["tests"], ["TestA", "TestB"])
+        with self.assertRaisesRegex(SCOPE.FullRequired, "Dependency impact selects 2/2"):
+            self.plan("src/a.h", "src/renamed.h")
 
-    def test_mixed_local_changes_union_and_deduplicate(self):
-        self.assertEqual(self.plan("src/a.cpp", "src/b.cpp")["tests"], ["TestA", "TestB"])
+    def test_mixed_local_changes_escalate_when_the_union_is_the_full_suite(self):
+        with self.assertRaisesRegex(SCOPE.FullRequired, "Dependency impact selects 2/2"):
+            self.plan("src/a.cpp", "src/b.cpp")
 
     def test_unknown_production_falls_back(self):
         with self.assertRaisesRegex(SCOPE.FullRequired, "No reliable dependency"):
@@ -96,22 +114,26 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(SCOPE.FullRequired, "Shared build"):
             self.plan("CMakeLists.txt")
 
-    def test_application_only_change_is_not_source_check_pass(self):
+    def test_application_only_change_is_build_only_not_full(self):
         self.write("src/main.cpp", "int main() {}")
         self.targets["app"]["sources"] = [{"path": "src/main.cpp"}]
-        with self.assertRaisesRegex(SCOPE.FullRequired, "no identifiable native test"):
-            self.plan("src/main.cpp")
+        plan = self.plan("src/main.cpp")
+        self.assertEqual(plan["tests"], [])
+        self.assertEqual(plan["targets"], ["App"])
+        self.assertEqual(plan["build_only_files"], ["src/main.cpp"])
 
-    def test_mixed_application_change_cannot_borrow_other_files_test_coverage(self):
+    def test_mixed_application_change_reports_build_only_file_without_borrowing_coverage(self):
         self.write("src/main.cpp", "int main() {}")
         self.targets["app"]["sources"] = [{"path": "src/main.cpp"}]
-        with self.assertRaisesRegex(SCOPE.FullRequired, "src/main.cpp"):
-            self.plan("src/main.cpp", "src/a.cpp")
+        plan = self.plan("src/main.cpp", "src/a.cpp")
+        self.assertEqual(plan["tests"], ["TestA"])
+        self.assertEqual(plan["build_only_files"], ["src/main.cpp"])
 
     def test_untracked_bridge_header_still_reaches_project_interface(self):
         self.write("src/a.cpp", '#include "../build/bridge.h"\n')
         (self.build / "bridge.h").write_text('#include "../src/shared.h"\n')
-        self.assertEqual(self.plan("src/shared.h")["tests"], ["TestA", "TestB"])
+        with self.assertRaisesRegex(SCOPE.FullRequired, "Dependency impact selects 2/2"):
+            self.plan("src/shared.h")
 
     def test_optional_macro_hook_is_inactive_until_configured(self):
         self.write("src/a.cpp", '#include "a.h"\n#if defined(CUSTOM_HEADER)\n#include CUSTOM_HEADER\n#endif\n')
@@ -172,6 +194,37 @@ class SelectionTests(unittest.TestCase):
         plan = self.plan("src/a.cpp")
         self.assertEqual(plan["tests"], ["TestA"])
         self.assertEqual(plan["targets"], ["App", "TestA"])
+
+    def test_explicit_native_test_inputs_override_shared_executable_dependencies(self):
+        self.inventory = {"tests": [
+            self.make_test("SuiteA", "TestA.exe"),
+            self.make_test("SuiteB", "TestA.exe"),
+            self.make_test("Other", "TestB.exe"),
+            self.make_test("Soak", "Soak.exe", ["soak"]),
+        ]}
+        self.policy["test_check_inputs"] = {
+            "SuiteA": ["src/a.*"],
+            "SuiteB": ["src/b.*"],
+        }
+        plan = self.plan("src/a.cpp")
+        self.assertEqual(plan["tests"], ["SuiteA"])
+
+    def test_module_cmake_change_uses_declared_module_tests(self):
+        self.write("external/PsdQuickEdit/CMakeLists.txt", "add_library(Psd)")
+        self.policy["test_check_inputs"] = {
+            "TestA": ["external/PsdQuickEdit/CMakeLists.txt"],
+        }
+        plan = self.plan("external/PsdQuickEdit/CMakeLists.txt")
+        self.assertEqual(plan["tests"], ["TestA"])
+        self.assertIn("TestA", plan["targets"])
+
+    def test_resource_change_is_scoped_not_full(self):
+        self.write("resources/toolbar/icon.svg", "<svg/>")
+        self.policy["test_check_inputs"] = {
+            "TestA": ["resources/**"],
+        }
+        plan = self.plan("resources/toolbar/icon.svg")
+        self.assertEqual(plan["tests"], ["TestA"])
 
     def test_missing_test_command_is_not_silent_skip(self):
         self.inventory["tests"].append({"name": "Unavailable", "command": []})

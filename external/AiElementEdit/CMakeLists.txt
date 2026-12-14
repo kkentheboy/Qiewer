@@ -107,8 +107,12 @@ if(MSVC)
     set_property(TARGET QiewerAiElementEditTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerAiElementEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
-add_test(NAME QiewerAiElementEditTests COMMAND QiewerAiElementEditTests)
+add_test(NAME QiewerAiElementEditTests COMMAND QiewerAiElementEditTests --core)
 set_tests_properties(QiewerAiElementEditTests PROPERTIES RUN_SERIAL TRUE)
+add_test(NAME QiewerAiElementEditGuiTests COMMAND QiewerAiElementEditTests --gui)
+set_tests_properties(QiewerAiElementEditGuiTests PROPERTIES
+    RUN_SERIAL TRUE
+    LABELS "gui-interactive;ai-gui")
 if(EXISTS "${QIEWER_PR13_PDFIUM_RUNTIME}")
     add_custom_command(TARGET QiewerAiElementEditTests POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different

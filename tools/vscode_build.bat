@@ -244,8 +244,8 @@ exit /b 0
 :do_tests
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-echo [INFO] Running the unified Full validation entry...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\run_validation.ps1" -Mode Full -BuildDir "%BUILD_DIR%" -Configuration "%CONFIG%"
+echo [INFO] Running the unified scope-aware Auto validation entry...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\run_validation.ps1" -Mode Auto -BuildDir "%BUILD_DIR%" -Configuration "%CONFIG%"
 exit /b !ERRORLEVEL!
 
 :do_icon

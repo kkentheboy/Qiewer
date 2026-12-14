@@ -99,13 +99,13 @@ def check_vscode_tests_route() -> None:
     )
     validation = re.search(
         r'(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+'
-        r'-File\s+"tools[\\/]run_validation\.ps1"\s+-Mode\s+Full\s+'
+        r'-File\s+"tools[\\/]run_validation\.ps1"\s+-Mode\s+Auto\s+'
         r'-BuildDir\s+"%BUILD_DIR%"\s+-Configuration\s+"%CONFIG%"\s*$',
         body,
     )
     if not configure or not configure_failure or not validation or configure.start() > validation.start():
         raise AssertionError(
-            "VS Code tests route must configure first, stop on configure failure, and delegate to unified Full validation"
+            "VS Code tests route must configure first, stop on configure failure, and delegate to unified Auto validation"
         )
 
 
