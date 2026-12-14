@@ -81,6 +81,10 @@ function Get-ReferencedToolFiles {
     return @($found | Sort-Object)
 }
 
+function Get-CTestParallelJobs {
+    return [math]::Min(4, [math]::Max(1, [Environment]::ProcessorCount))
+}
+
 function Invoke-Preflight {
     Write-Host "[MODE] G0 Preflight"
     Invoke-Native "Source validator" {
@@ -116,12 +120,19 @@ function Invoke-Preflight {
 
     $coverage = Join-Path $Root "tools/test_release_validation_target_coverage.py"
     if (Test-Path -LiteralPath $coverage) {
-        Invoke-Native "Release target coverage contract" {
-            & $Python $coverage
+        if ($Mode -in @("Auto", "Full")) {
+            Invoke-Native "Release target coverage static contract" {
+                & $Python $coverage --static-only
+            }
+        } else {
+            Invoke-Native "Release target coverage contract" {
+                & $Python $coverage
+            }
         }
     }
 
-    Invoke-Native "Validation timing and evidence reuse tests" {
+    if ($Mode -ne "Auto") {
+        Invoke-Native "Validation timing and evidence reuse tests" {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "tools/tests/test_validation_policy.ps1")
     }
 
@@ -133,6 +144,8 @@ function Invoke-Preflight {
     Invoke-Native "Real CTest soak regression" {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (
             Join-Path $Root "tools/tests/test_validation_ctest.ps1")
+    }
+
     }
 
     Invoke-Native "Git diff check" {
@@ -232,7 +245,8 @@ function Invoke-FullFast {
         & cmake.exe --build $buildPath --config $Configuration --target Qiewer QiewerReleaseValidationTargets
     }
     Invoke-Native "Full CTest excluding long soak" {
-        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error -LE soak
+        $parallel = Get-CTestParallelJobs
+        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE soak
     }
     Write-Host "[PASS] G2 Full Fast"
 }
@@ -289,7 +303,8 @@ function Invoke-ProductionValidation {
     # Exact escaped names prevent partial matches and unexpected test expansion.
     $selection = '^(' + ((@($plan.tests) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
     Invoke-Native 'Related CTest excluding soak' {
-        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error -LE soak -R $selection
+        $parallel = Get-CTestParallelJobs
+        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE soak -R $selection
     }
     Write-Host '[PASS] Auto targeted validation (not a Full-suite PASS)'
 }

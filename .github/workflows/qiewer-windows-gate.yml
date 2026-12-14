@@ -361,7 +361,7 @@ jobs:
         if: steps.build.outcome == 'success'
         continue-on-error: true
         shell: powershell
-        run: ctest --test-dir build --output-on-failure -C Release -LE soak
+        run: ctest --test-dir build --output-on-failure -C Release -LE soak --parallel 4
 
       - name: Annotation editor controlled GUI validation
         id: annotation_gui_validation

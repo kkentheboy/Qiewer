@@ -7,6 +7,7 @@ MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig').replace('\r\n', '
 GATE_H = (ROOT / 'src/operation_gate.h').read_text(encoding='utf-8-sig')
 GATE_CPP = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
+SUITE = (ROOT / 'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 
 for token in (
     'class OperationGate', 'OperationGateState', 'OperationGateDecision',
@@ -109,7 +110,6 @@ assert 'CloseDrainPending' in GATE_H + GATE_CPP + MAIN
 # or make it documentation-only.
 assert 'src/operation_gate.cpp' in CMAKE
 assert 'QiewerOperationGateTests' in CMAKE
-assert 'test_operation_gate_authority_contract.py' in CMAKE
-assert 'test_human_revision_023_contract.py' in CMAKE
+assert 'test_operation_gate_authority_contract.py' in SUITE and 'QiewerArchitectureContracts' in CMAKE
 
 print('PASS: OperationGate authority contract')

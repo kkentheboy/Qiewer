@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT/'src/main.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
+SUITE = (ROOT/'tools/run_contract_suite.py').read_text(encoding='utf-8-sig')
 required = [
     'struct RunningImageWindowSnapshot', 'RunningImageWindowsChangedMessage()',
     'QueryRunningImageWindowStateFromWorker(', 'ScheduleRunningImagePanelRefresh()',
@@ -75,5 +76,5 @@ assert 'ShowToast(L"部分窗口未关闭")' in apply
 assert 'autoCompareReportEmpty_ = true;' in apply
 assert 'autoCompareRollbackEmptySession_ = true;' in apply
 assert 'if (!autoCompareTransferActive_)' in apply
-assert 'QiewerRunningImagePanelContract' in CMAKE and 'test_running_image_panel_contract.py' in CMAKE
+assert 'QiewerViewerAndUiContracts' in CMAKE and 'test_running_image_panel_contract.py' in SUITE
 print('PASS: running image panel contract')

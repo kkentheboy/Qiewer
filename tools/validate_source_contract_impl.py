@@ -1732,9 +1732,11 @@ def main() -> int:
         failures.append(f"resource version is not synchronized to version.iss ({expected_version})")
 
     ui_contract = ROOT / "tools" / "test_ui_interaction_contract.py"
+    contract_suite = read_text_if_present(ROOT / "tools" / "run_contract_suite.py")
     if not ui_contract.is_file():
         failures.append("UI interaction contract test is missing")
-    if "add_test(NAME QiewerUiInteractionContract" not in cmake or "test_ui_interaction_contract.py" not in cmake:
+    if ("add_test(NAME QiewerViewerAndUiContracts" not in cmake or
+            "test_ui_interaction_contract.py" not in contract_suite):
         failures.append("UI interaction contract test is not wired into CTest")
 
     # 4.5.14/current compare/compression/selection/operation-menu/editor-auto regressions.

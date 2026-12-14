@@ -1,4 +1,5 @@
 #include "pdf_session_runtime.h"
+#include "pdf_async_runtime.h"
 #include <cstdio>
 #include <memory>
 #include <thread>
@@ -668,6 +669,49 @@ void TestReadingSpreadAndPagePlacement() {
     CHECK(!runtime.Spread() && runtime.ReadingPositionCount() == 0u);
 }
 
+void TestAsyncKindsStayIndependent() {
+    fasticc::PdfAsyncRuntime runtime;
+    const auto page = runtime.Begin(fasticc::PdfAsyncKind::PagePreview, L"doc:page:1");
+    const auto search = runtime.Begin(fasticc::PdfAsyncKind::TextSearch, L"doc:search:1");
+    const auto page2 = runtime.Begin(fasticc::PdfAsyncKind::PagePreview, L"doc:page:2");
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, page));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, page2));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::TextSearch, search));
+}
+
+void TestAsyncCancelAllAndClosing() {
+    fasticc::PdfAsyncRuntime runtime;
+    const auto open = runtime.Begin(fasticc::PdfAsyncKind::OpenDocument, L"open");
+    const auto exportPages = runtime.Begin(fasticc::PdfAsyncKind::ExportPages, L"export");
+    runtime.CancelAll();
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::OpenDocument, open));
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::ExportPages, exportPages));
+    const auto thumb = runtime.Begin(fasticc::PdfAsyncKind::ThumbnailBatch, L"thumb");
+    runtime.SetClosing(true);
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::ThumbnailBatch, thumb));
+}
+
+void TestAsyncOldDocumentAndPageCannotPublish() {
+    fasticc::PdfAsyncRuntime runtime;
+    const auto oldOpen = runtime.Begin(fasticc::PdfAsyncKind::OpenDocument, L"old.pdf:open:1");
+    const auto oldPage = runtime.Begin(fasticc::PdfAsyncKind::PagePreview, L"old.pdf:page:1");
+    int delivered = 0, published = 0;
+    CHECK(runtime.DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview, oldPage, [&] { ++delivered; return true; }));
+    runtime.CancelAll();
+    const auto newOpen = runtime.Begin(fasticc::PdfAsyncKind::OpenDocument, L"new.pdf:open:2");
+    const auto newPage = runtime.Begin(fasticc::PdfAsyncKind::PagePreview, L"new.pdf:page:2");
+    if (runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, oldPage)) ++published;
+    CHECK(delivered == 1 && published == 0);
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::OpenDocument, oldOpen));
+    CHECK(!runtime.DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview, oldPage, [&] { ++delivered; return true; }));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::OpenDocument, newOpen));
+    const auto newerPage = runtime.Begin(fasticc::PdfAsyncKind::PagePreview, L"new.pdf:page:3");
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, newPage));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, newerPage));
+    runtime.SetClosing(true);
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, newerPage));
+}
+
 int main() {
     TestCancellationBeforeRetirement(); TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
@@ -679,5 +723,8 @@ int main() {
     TestPdfScrubLatestWinsLargeDocument();
     TestPdfScrollIndicatorMetricsAndScrubbing();
     TestReadingSpreadAndPagePlacement();
+    TestAsyncKindsStayIndependent();
+    TestAsyncCancelAllAndClosing();
+    TestAsyncOldDocumentAndPageCannotPublish();
     return failures==0?0:1;
 }

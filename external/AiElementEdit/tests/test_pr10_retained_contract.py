@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = ROOT.parents[1]
 errors = []
 
 def read(rel):
@@ -12,6 +13,8 @@ def check(cond, msg):
         errors.append(msg)
 
 cmake = read('CMakeLists.txt')
+root_cmake = (REPO_ROOT / 'CMakeLists.txt').read_text(encoding='utf-8', errors='replace')
+contract_suite = (REPO_ROOT / 'tools' / 'run_contract_suite.py').read_text(encoding='utf-8', errors='replace')
 doc_h = read('src/ai_element_document.h')
 scene_h = read('src/ai_retained_scene.h')
 scene = read('src/ai_retained_scene.cpp')
@@ -43,7 +46,8 @@ check('HitTestPdfiumLegacy' in renderer and 'retainedScene_->HitTest' in rendere
 check('QIEWER_AI_ELEMENT_DOCUMENT_LEGACY_IMPL' in cmake and 'RenderViewportPdfiumLegacy' in doc_h,
       'legacy implementation rename seam missing')
 check('src/ai_retained_scene.cpp' in cmake and 'src/ai_retained_renderer.cpp' in cmake and
-      'QiewerAiRetainedSceneTests' in cmake and 'QiewerAiRetainedRenderContract' in cmake,
+      'QiewerAiRetainedSceneTests' in cmake and 'test_pr10_retained_contract.py' in contract_suite and
+      'QiewerPdfAiContracts' in root_cmake,
       'PR10 sources/tests are not registered')
 check('document_->RenderViewport(pageIndex, workspaceBounds' in worker,
       'Worker render authority changed instead of reusing AiElementDocument')

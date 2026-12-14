@@ -61,16 +61,18 @@ def authority_sources() -> list[Path]:
 def main() -> int:
     tests = sorted(TOOLS.glob("test_*.py"), key=lambda p: p.name.casefold())
     sources = authority_sources()
+    source_contents = [(source, source.resolve(), str(source.relative_to(ROOT)), read_text(source)) for source in sources]
     failures: list[str] = []
     classifications: list[tuple[str, str]] = []
 
     for test in tests:
+        test_resolved = test.resolve()
         references: list[str] = []
-        for source in sources:
-            if source.resolve() == test.resolve():
+        for _, resolved, rel, content in source_contents:
+            if resolved == test_resolved:
                 continue
-            if test.name in read_text(source):
-                references.append(str(source.relative_to(ROOT)))
+            if test.name in content:
+                references.append(rel)
         if references:
             kind = "aggregate" if all(ref.startswith("tools/test_") for ref in references) else "registered"
             classifications.append((test.name, f"{kind}: {', '.join(references[:3])}"))

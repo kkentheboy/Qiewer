@@ -153,6 +153,26 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("Imported", self.plan("src/a.cpp")["tests"])
         self.assertNotIn("Imported", self.plan("src/b.cpp")["tests"])
 
+    def test_test_check_inputs_narrows_suite_without_conservative_fallback(self):
+        self.write("tools/run_contract_suite.py", "import runpy\n")
+        self.policy["test_check_inputs"] = {
+            "SuiteA": ["src/a.*"],
+            "SuiteB": ["src/b.*"],
+        }
+        self.inventory["tests"].extend([
+            {"name": "SuiteA", "command": ["python", str(self.root / "tools/run_contract_suite.py"), "--suite", "a"]},
+            {"name": "SuiteB", "command": ["python", str(self.root / "tools/run_contract_suite.py"), "--suite", "b"]},
+        ])
+        plan = self.plan("src/a.cpp")
+        self.assertEqual(plan["tests"], ["SuiteA", "TestA"])
+        self.assertEqual(plan["conservative_checks"], [])
+
+    def test_unbuilt_known_target_resolves_without_full_fallback(self):
+        self.inventory["tests"][0]["command"] = []
+        plan = self.plan("src/a.cpp")
+        self.assertEqual(plan["tests"], ["TestA"])
+        self.assertEqual(plan["targets"], ["App", "TestA"])
+
     def test_missing_test_command_is_not_silent_skip(self):
         self.inventory["tests"].append({"name": "Unavailable", "command": []})
         with self.assertRaisesRegex(SCOPE.FullRequired, "CTest command unavailable"):
