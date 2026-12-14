@@ -19,11 +19,17 @@ inline EditorPreviewHistogram SampleEditorPreviewHistogram(
     for (std::size_t y = dy / 2; y < height; y += dy) {
         for (std::size_t x = dx / 2; x < width; x += dx) {
             const auto* px = pixels.data() + (y * width + x) * 4u;
-            if (px[3] != 255u) continue;
-            ++result.rgb[0][px[2]]; ++result.rgb[1][px[1]]; ++result.rgb[2][px[0]];
+            if (px[3] == 0u) continue;
+            // DecodedImage::srgbPixels is premultiplied BGRA. Recover straight
+            // color for visible translucent pixels; never count transparent RGB.
+            const auto straight = [alpha = static_cast<unsigned>(px[3])](unsigned value) {
+                return std::min(255u, (value * 255u + alpha / 2u) / alpha);
+            };
+            const auto b = straight(px[0]), g = straight(px[1]), r = straight(px[2]);
+            ++result.rgb[0][r]; ++result.rgb[1][g]; ++result.rgb[2][b];
             ++result.count;
-            if (std::max({px[0], px[1], px[2]}) == 255u) ++result.highlights;
-            if (std::max({px[0], px[1], px[2]}) == 0u) ++result.shadows;
+            if (std::max({b, g, r}) == 255u) ++result.highlights;
+            if (std::max({b, g, r}) == 0u) ++result.shadows;
         }
     }
     return result;

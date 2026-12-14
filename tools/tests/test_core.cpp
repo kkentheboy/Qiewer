@@ -727,6 +727,10 @@ void TestConsolidatedPreviewSafety() {
     CHECK(h.count == 2 && h.highlights == 1 && h.shadows == 1);
     CHECK(h.rgb[0][255] == 1 && h.rgb[1][128] == 1 && h.rgb[2][0] == 2);
     CHECK(SampleEditorPreviewHistogram(pixels,4,1).count == 0);
+    const std::vector<unsigned char> translucent{0,64,128,128, 255,255,255,0};
+    const auto alpha = SampleEditorPreviewHistogram(translucent,2,1);
+    CHECK(alpha.count == 1 && alpha.highlights == 1 && alpha.shadows == 0);
+    CHECK(alpha.rgb[0][255] == 1 && alpha.rgb[1][128] == 1 && alpha.rgb[2][0] == 1);
     unsigned char jfxx[]{'J','F','X','X',0,0x10,1,2};
     CHECK(DiscardOrSanitizeJpegPreviewMarker(0xe0,jfxx,sizeof(jfxx)));
     unsigned char exif[]{'E','x','i','f',0,0,1,2};
@@ -855,6 +859,12 @@ void TestSavePolicy() {
     CHECK(NormalizeSaveCopyBaseName(L"client.v2", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"client.v2");
     CHECK(NormalizeSaveCopyBaseName(L"client.v2.jpg", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"client.v2");
     CHECK(NormalizeSaveCopyBaseName(L"photo.jpg.png", SaveFormat::Png, normalizedName, &nameError) && normalizedName == L"photo");
+    for (const auto* input : {L"photo.jpg.", L"photo.jpg .", L"photo.jpg .png", L"photo.jpg... .png "}) {
+        CHECK(NormalizeSaveCopyBaseName(input,SaveFormat::Png,normalizedName,&nameError) && normalizedName==L"photo");
+    }
+    CHECK(!NormalizeSaveCopyBaseName(L".jpg",SaveFormat::Png,normalizedName,&nameError));
+    CHECK(!NormalizeSaveCopyBaseName(L"CON .txt",SaveFormat::Png,normalizedName,&nameError));
+    CHECK(NormalizeSaveCopyBaseName(L"archive.zip",SaveFormat::Png,normalizedName,&nameError) && normalizedName==L"archive.zip");
     CHECK(NormalizeSaveCopyBaseName(L"draft...", SaveFormat::Png, normalizedName, &nameError) &&
         normalizedName == L"draft");
     CHECK(!NormalizeSaveCopyBaseName(L"...", SaveFormat::Png, normalizedName, &nameError) &&

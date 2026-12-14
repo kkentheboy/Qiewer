@@ -109,18 +109,16 @@ bool NormalizeSaveCopyBaseName(
         }
     }
 
-    if (targetFormat != SaveFormat::PreserveSource) {
-        for (;;) {
-            const std::wstring typedExt = LowerExtension(candidate);
-            if (typedExt.empty() || (SaveFormatFromExtension(candidate) == SaveFormat::PreserveSource &&
-                !(isKnownImage && isKnownImage(candidate))) ||
-                candidate.size() <= typedExt.size()) break;
-            candidate.resize(candidate.size() - typedExt.size());
-        }
-    }
-
-    while (!candidate.empty() && (candidate.back() == L'.' || std::iswspace(candidate.back()))) {
-        candidate.pop_back();
+    // Win32 ignores trailing dots/spaces. Normalize before every suffix check,
+    // including after stripping a suffix, so the final name is authoritative.
+    for (;;) {
+        while (!candidate.empty() && (candidate.back() == L'.' || std::iswspace(candidate.back())))
+            candidate.pop_back();
+        if (candidate.empty() || targetFormat == SaveFormat::PreserveSource) break;
+        const std::wstring typedExt = LowerExtension(candidate);
+        if (typedExt.empty() || (SaveFormatFromExtension(candidate) == SaveFormat::PreserveSource &&
+            !(isKnownImage && isKnownImage(candidate)))) break;
+        candidate.resize(candidate.size() - typedExt.size());
     }
     if (candidate.empty()) {
         if (outError) *outError = L"文件名无效，请输入有效的名称。";
@@ -134,6 +132,7 @@ bool NormalizeSaveCopyBaseName(
     std::wstring stemPart = candidate;
     const std::size_t dotPos = stemPart.find(L'.');
     if (dotPos != std::wstring::npos) stemPart.resize(dotPos);
+    while (!stemPart.empty() && std::iswspace(stemPart.back())) stemPart.pop_back();
     std::wstring upperStem = stemPart;
     std::transform(upperStem.begin(), upperStem.end(), upperStem.begin(), [](wchar_t ch) {
         return static_cast<wchar_t>(std::towupper(ch));
