@@ -646,29 +646,55 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
         }
 
         case WM_ERASEBKGND: {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            FillRect(hdc, &client, state->bgBrush);
             return 1;
         }
 
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            FillRect(hdc, &client, state->bgBrush);
-            DrawRoundedCard(hdc, *state, state->formatCardRect, L"输出文件与格式");
-            DrawExtensionPill(hdc, *state);
+            RECT rc = ps.rcPaint;
+            if (rc.right <= rc.left || rc.bottom <= rc.top) {
+                GetClientRect(hwnd, &rc);
+            }
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            HDC memDc = (w > 0 && h > 0) ? CreateCompatibleDC(hdc) : nullptr;
+            HBITMAP memBmp = memDc ? CreateCompatibleBitmap(hdc, w, h) : nullptr;
+            HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+            const bool offscreen = memDc && memBmp && oldBmp;
+            if (memDc && !offscreen) {
+                if (memBmp) DeleteObject(memBmp);
+                DeleteDC(memDc);
+                memDc = nullptr;
+                memBmp = nullptr;
+            }
+            HDC targetDc = offscreen ? memDc : hdc;
+            if (offscreen) {
+                SetViewportOrgEx(memDc, -rc.left, -rc.top, nullptr);
+            }
+            if (state->bgBrush) {
+                FillRect(targetDc, &rc, state->bgBrush);
+            }
+            DrawRoundedCard(targetDc, *state, state->formatCardRect, L"输出文件与格式");
+            DrawExtensionPill(targetDc, *state);
             if (state->layout.hasColorCard &&
                 state->colorCardRect.right > state->colorCardRect.left) {
-                DrawRoundedCard(hdc, *state, state->colorCardRect, L"色彩空间");
+                DrawRoundedCard(targetDc, *state, state->colorCardRect, L"色彩空间");
             }
             if (state->dividerRect.right > state->dividerRect.left) {
-                HBRUSH divBrush = CreateSolidBrush(kCardBorderColor);
-                FillRect(hdc, &state->dividerRect, divBrush);
-                DeleteObject(divBrush);
+                HGDIOBJ stockBrush = GetStockObject(DC_BRUSH);
+                const COLORREF prevBrushColor = SetDCBrushColor(targetDc, kCardBorderColor);
+                FillRect(targetDc, &state->dividerRect, static_cast<HBRUSH>(stockBrush));
+                if (prevBrushColor != CLR_INVALID) {
+                    SetDCBrushColor(targetDc, prevBrushColor);
+                }
+            }
+            if (offscreen) {
+                SetViewportOrgEx(memDc, 0, 0, nullptr);
+                BitBlt(hdc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+                DeleteObject(memBmp);
+                DeleteDC(memDc);
             }
             EndPaint(hwnd, &ps);
             return 0;

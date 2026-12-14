@@ -4241,12 +4241,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
 
         case WM_SIZE:
+            if (wParam == SIZE_MINIMIZED) return 0;
             UpdateSettingsScrollInfo(*state, true);
             // Resize relocates the fixed chrome as well as the page. Repaint
-            // the final sibling geometry, including areas previously covered
-            // by native children; scroll-only input keeps its bounded redraw.
+            // the final sibling geometry without erasing background pixels
+            // directly onto the screen; double-buffered WM_PAINT fills the rect.
             RedrawWindow(hwnd, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+                RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
             return 0;
 
         case WM_HSCROLL: {
@@ -4335,19 +4336,43 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd, &paint);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            FillRect(dc, &client, state->background);
-            PaintSettingsCards(*state, dc);
+            RECT rc = paint.rcPaint;
+            if (rc.right <= rc.left || rc.bottom <= rc.top) {
+                GetClientRect(hwnd, &rc);
+            }
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            HDC memDc = (w > 0 && h > 0) ? CreateCompatibleDC(dc) : nullptr;
+            HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+            HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+            const bool offscreen = memDc && memBmp && oldBmp;
+            if (memDc && !offscreen) {
+                if (memBmp) DeleteObject(memBmp);
+                DeleteDC(memDc);
+                memDc = nullptr;
+                memBmp = nullptr;
+            }
+            HDC targetDc = offscreen ? memDc : dc;
+            if (offscreen) {
+                SetViewportOrgEx(memDc, -rc.left, -rc.top, nullptr);
+            }
+            if (state->background) {
+                FillRect(targetDc, &rc, state->background);
+            }
+            PaintSettingsCards(*state, targetDc);
+            if (offscreen) {
+                SetViewportOrgEx(memDc, 0, 0, nullptr);
+                BitBlt(dc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+                DeleteObject(memBmp);
+                DeleteDC(memDc);
+            }
             EndPaint(hwnd, &paint);
             return 0;
         }
 
         case WM_ERASEBKGND: {
             if (state->background) {
-                RECT rect{};
-                GetClientRect(hwnd, &rect);
-                FillRect(reinterpret_cast<HDC>(wParam), &rect, state->background);
                 return 1;
             }
             break;

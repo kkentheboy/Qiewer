@@ -212,6 +212,9 @@ struct DialogState {
     HBRUSH disabledControlBackground = nullptr;
     HIMAGELIST imageList = nullptr;
     UINT dpi = 96u;
+    int lastLayoutWidth = 0;
+    int lastLayoutHeight = 0;
+    UINT lastLayoutDpi = 0u;
 
     qiewer::editorshell::RoundRectSurfaceCache surfaceCache;
     qiewer::lucide::GlyphBitmapCache glyphCache;
@@ -2154,8 +2157,16 @@ void RecreateFont(DialogState& state) {
     }
 }
 
-void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
+void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool force = false) {
     if (!state.hwnd || clientWidth <= 0 || clientHeight <= 0) return;
+    if (!force && clientWidth == state.lastLayoutWidth &&
+        clientHeight == state.lastLayoutHeight &&
+        state.dpi == state.lastLayoutDpi) {
+        return;
+    }
+    state.lastLayoutWidth = clientWidth;
+    state.lastLayoutHeight = clientHeight;
+    state.lastLayoutDpi = state.dpi;
     const int margin = Scale(state, 16);
     const int gap = Scale(state, 12);
     const int colGap = Scale(state, 14);
@@ -3067,7 +3078,7 @@ void HandleDpiChanged(DialogState& state, WPARAM wParam, LPARAM lParam) {
     RebuildImageList(state);
     RECT client{};
     GetClientRect(state.hwnd, &client);
-    LayoutControls(state, client.right - client.left, client.bottom - client.top);
+    LayoutControls(state, client.right - client.left, client.bottom - client.top, true);
     RebuildList(state);
 }
 
@@ -3538,7 +3549,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             SetTimer(hwnd, kUiTimer, kUiTimerPeriodMs, nullptr);
             RECT client{};
             GetClientRect(hwnd, &client);
-            LayoutControls(*state, client.right - client.left, client.bottom - client.top);
+            LayoutControls(*state, client.right - client.left, client.bottom - client.top, true);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -3554,6 +3565,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_SIZE:
+            if (wParam == SIZE_MINIMIZED) return 0;
             LayoutControls(*state, LOWORD(lParam), HIWORD(lParam));
             return 0;
         case WM_DPICHANGED:
@@ -3583,10 +3595,12 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd, &paint);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            const int w = client.right - client.left;
-            const int h = client.bottom - client.top;
+            RECT rc = paint.rcPaint;
+            if (rc.right <= rc.left || rc.bottom <= rc.top) {
+                GetClientRect(hwnd, &rc);
+            }
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
             HDC memDc = (w > 0 && h > 0) ? CreateCompatibleDC(dc) : nullptr;
             HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
             HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
@@ -3598,10 +3612,14 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 memBmp = nullptr;
             }
             HDC targetDc = offscreen ? memDc : dc;
-            if (state->background) FillRect(targetDc, &client, state->background);
+            if (offscreen) {
+                SetViewportOrgEx(memDc, -rc.left, -rc.top, nullptr);
+            }
+            if (state->background) FillRect(targetDc, &rc, state->background);
             PaintDialogChrome(*state, targetDc);
             if (offscreen) {
-                BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                SetViewportOrgEx(memDc, 0, 0, nullptr);
+                BitBlt(dc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
                 SelectObject(memDc, oldBmp);
                 DeleteObject(memBmp);
                 DeleteDC(memDc);
