@@ -548,6 +548,7 @@ function Invoke-Soak {
 }
 
 function Invoke-Auto {
+    param([switch]$PreflightComplete)
     if (-not $PreflightComplete) {
         Invoke-Preflight
     }
@@ -619,5 +620,5 @@ switch ($Mode) {
         $fingerprint = Get-SoakFingerprint
         Write-Host "SOAK_FINGERPRINT=$fingerprint"
     }
-    "Auto" { Invoke-Auto }
+    "Auto" { Invoke-Auto -PreflightComplete:$PreflightComplete }
 }
