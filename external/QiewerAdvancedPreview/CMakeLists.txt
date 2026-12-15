@@ -39,7 +39,34 @@ list(PREPEND CMAKE_PREFIX_PATH "${QIEWER_PREVIEW_OPENEXR_PREFIX}")
 find_package(Imath CONFIG REQUIRED)
 find_package(OpenEXR CONFIG REQUIRED)
 
+# Compile the existing HLSL once per build configuration, not per renderer.
+# The generator is a build-only executable; only its bytecode is linked into
+# PreviewCore and its production consumers (including the isolated worker).
+add_executable(QiewerPreviewShaderCompiler EXCLUDE_FROM_ALL
+    tools/compile_preview_shaders.cpp)
+target_compile_definitions(QiewerPreviewShaderCompiler PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(QiewerPreviewShaderCompiler PRIVATE d3dcompiler)
+if(MSVC)
+    set_property(TARGET QiewerPreviewShaderCompiler PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPreviewShaderCompiler PRIVATE /W4 /WX /permissive- /utf-8)
+endif()
+set(_preview_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>")
+set(_preview_shader_header "${_preview_shader_dir}/preview_shader_bytecode.h")
+add_custom_command(
+    OUTPUT "${_preview_shader_header}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_preview_shader_dir}"
+    COMMAND ${CMAKE_COMMAND} -E chdir "${_preview_shader_dir}" "$<TARGET_FILE:QiewerPreviewShaderCompiler>"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${_preview_shader_dir}/preview_shader_bytecode.tmp" "${_preview_shader_header}"
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${_preview_shader_dir}/preview_shader_bytecode.tmp"
+    DEPENDS QiewerPreviewShaderCompiler
+        "${CMAKE_CURRENT_SOURCE_DIR}/preview/src/preview_shader_sources.h"
+    VERBATIM
+)
+
 add_library(QiewerPreviewCore STATIC
+    "${_preview_shader_header}"
     preview/src/asset_loaders.cpp
     preview/src/model_shading_normals.cpp
     preview/src/preview_probe.cpp
@@ -54,7 +81,8 @@ add_library(Qiewer::PreviewCore ALIAS QiewerPreviewCore)
 
 target_include_directories(QiewerPreviewCore
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/preview/include"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx"
+    PRIVATE "${_preview_shader_dir}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ufbx"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf"
 )
 target_compile_definitions(QiewerPreviewCore PRIVATE

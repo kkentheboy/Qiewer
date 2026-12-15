@@ -61,6 +61,7 @@ UiAsyncGateSnapshot UiAsyncGate::Snapshot() const {
 bool UiAsyncGate::CanCommitLocked(const UiAsyncTicket& ticket) const {
     return active_ && windowAlive_ && !closing_ && ticket.generation != 0u &&
         ticket.generation == generation_ && ticket.sourceIdentity == sourceIdentity_ &&
+        ticket.cancellation.state_ == cancellation_ &&
         !ticket.cancellation.IsCancelled();
 }
 
