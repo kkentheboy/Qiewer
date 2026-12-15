@@ -1852,6 +1852,10 @@ add_executable(QiewerPdfSessionRuntimeTests
     src/pdf_image_color.cpp
 )
 target_link_libraries(QiewerPdfSessionRuntimeTests PRIVATE QiewerUiAsyncGateObj QiewerFileIdentityObj QiewerPathUtilsObj QiewerAiElementEdit windowscodecs ole32)
+if(FASTICC_JPEG_TARGET)
+    target_compile_definitions(QiewerPdfSessionRuntimeTests PRIVATE FASTICC_HAVE_LIBJPEG=1)
+    target_link_libraries(QiewerPdfSessionRuntimeTests PRIVATE ${FASTICC_JPEG_TARGET})
+endif()
 target_compile_features(QiewerPdfSessionRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerPdfSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if(MSVC)

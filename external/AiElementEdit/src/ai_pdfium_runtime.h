@@ -150,7 +150,7 @@ struct PdfiumApi final {
     using BitmapGetStrideFn = int (__stdcall*)(FPDF_BITMAP);
     using BitmapGetBufferFn = void* (__stdcall*)(FPDF_BITMAP);
     using ImageObjGetImageMetadataFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, FPDF_PAGE, FPDF_IMAGEOBJ_METADATA*);
-    using ImageObjGetIccProfileDataDecodedFn = unsigned long (__stdcall*)(FPDF_PAGEOBJECT, FPDF_PAGE, std::uint8_t*, unsigned long);
+    using ImageObjGetIccProfileDataDecodedFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, FPDF_PAGE, std::uint8_t*, std::size_t, std::size_t*);
     using ImageObjGetRenderedBitmapFn = FPDF_BITMAP (__stdcall*)(FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT);
     using ImageObjGetBitmapFn = FPDF_BITMAP (__stdcall*)(FPDF_PAGEOBJECT);
     using ImageObjLoadJpegFileInlineFn = FPDF_BOOL (__stdcall*)(FPDF_PAGE*, int, FPDF_PAGEOBJECT, FPDF_FILEACCESS*);

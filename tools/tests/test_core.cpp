@@ -4251,6 +4251,23 @@ void TestCmykSessionAndUnsavedSummary() {
     CHECK(session.Checkpoint(L"水平翻转"));
     CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
         L"图片已水平翻转，尚未保存。");
+
+    // 7) Toggling convertToCmyk back to false clears unsaved changes; convertToRgb summarizes cleanly.
+    DocumentSession toggleSession;
+    toggleSession.Begin(64u, 48u);
+    toggleSession.State().convertToCmyk = true;
+    CHECK(toggleSession.Checkpoint(L"转换为 CMYK"));
+    CHECK(toggleSession.HasUnsavedChanges());
+    toggleSession.State().convertToCmyk = false;
+    CHECK(toggleSession.Checkpoint(L"恢复为 RGB"));
+    CHECK(!toggleSession.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(toggleSession.State(), toggleSession.SavedState()).empty());
+
+    toggleSession.State().convertToRgb = true;
+    CHECK(toggleSession.Checkpoint(L"转换为 RGB"));
+    CHECK(toggleSession.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(toggleSession.State(), toggleSession.SavedState()) ==
+        L"图片已转换为 RGB，尚未保存。");
 }
 
 }  // namespace

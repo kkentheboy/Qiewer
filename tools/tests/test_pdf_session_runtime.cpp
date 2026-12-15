@@ -1,5 +1,6 @@
 #include "pdf_session_runtime.h"
 #include "pdf_image_color.h"
+#include "ai_pdfium_runtime.h"
 #include <windows.h>
 #include <wincodec.h>
 #include <combaseapi.h>
@@ -850,6 +851,45 @@ std::vector<std::uint8_t> LoadSystemCmykIccForTest() {
     }
     return {};
 }
+
+bool RenderCenterBgraPixel(const std::filesystem::path& pdfPath,
+                           std::uint8_t& outB, std::uint8_t& outG, std::uint8_t& outR) {
+    outB = outG = outR = 0u;
+    std::ifstream in(pdfPath, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+
+    std::wstring err;
+    const auto api = qiewer::aiedit::detail::PdfiumApi::Load(err);
+    if (!api || !api->bitmapCreateEx || !api->renderPageBitmap) return false;
+    qiewer::aiedit::detail::PdfiumExecutionGuard guard;
+    auto doc = api->loadMemDocument64(bytes.data(), bytes.size(), nullptr);
+    if (!doc) return false;
+    auto page = api->loadPage(doc, 0);
+    if (!page) {
+        api->closeDocument(doc);
+        return false;
+    }
+    std::vector<std::uint8_t> bgra(32u * 32u * 4u, 128u);
+    auto bmp = api->bitmapCreateEx(32, 32, qiewer::aiedit::detail::FPDF_BITMAP_BGRA, bgra.data(), 32 * 4);
+    bool ok = false;
+    if (bmp) {
+        api->renderPageBitmap(bmp, page, 0, 0, 32, 32, 0, 0);
+        const std::size_t center = (16u * 32u + 16u) * 4u;
+        outB = bgra[center + 0u];
+        outG = bgra[center + 1u];
+        outR = bgra[center + 2u];
+        api->bitmapDestroy(bmp);
+        ok = true;
+    }
+    api->closePage(page);
+    api->closeDocument(doc);
+    return ok;
+}
 }  // namespace
 
 void TestColorModeRuntimeLifecycle() {
@@ -934,44 +974,72 @@ void TestPdfImageColorProbeAndConversionRoundtrip() {
     CHECK(vectorProbe.mode == fasticc::PdfImageColorMode::NoImages);
     CHECK(vectorProbe.totalImages == 0u);
 
-    std::vector<std::uint8_t> jpeg;
-    CHECK(EncodeSolidRgbJpegBytes(16u, 16u, 220u, 80u, 40u, jpeg));
+    std::vector<std::uint8_t> whiteJpeg;
+    CHECK(EncodeSolidRgbJpegBytes(16u, 16u, 255u, 255u, 255u, whiteJpeg));
 
-    const auto rgbPdf = root / L"rgb_image.pdf";
-    CHECK(WriteRgbJpegImagePdf(rgbPdf, jpeg, false));
-    const auto rgbProbe = fasticc::ProbePdfImageColorMode(rgbPdf.wstring());
-    CHECK(rgbProbe.succeeded);
-    CHECK(rgbProbe.mode == fasticc::PdfImageColorMode::Rgb);
-    CHECK(rgbProbe.totalImages == 1u && rgbProbe.convertibleImages == 1u);
+    const auto whiteRgbPdf = root / L"white_rgb_image.pdf";
+    CHECK(WriteRgbJpegImagePdf(whiteRgbPdf, whiteJpeg, false));
+    const auto whiteProbe = fasticc::ProbePdfImageColorMode(whiteRgbPdf.wstring());
+    CHECK(whiteProbe.succeeded);
+    CHECK(whiteProbe.mode == fasticc::PdfImageColorMode::Rgb);
+    CHECK(whiteProbe.totalImages == 1u && whiteProbe.convertibleImages == 1u);
+
+    std::vector<std::uint8_t> redJpeg;
+    CHECK(EncodeSolidRgbJpegBytes(16u, 16u, 230u, 30u, 30u, redJpeg));
+    const auto redRgbPdf = root / L"red_rgb_image.pdf";
+    CHECK(WriteRgbJpegImagePdf(redRgbPdf, redJpeg, false));
 
     const auto cmykIcc = LoadSystemCmykIccForTest();
     if (!cmykIcc.empty()) {
-        const auto cmykPdf = root / L"converted_cmyk.pdf";
+        const auto cmykPdf = root / L"white_cmyk.pdf";
         const auto toCmyk = fasticc::ConvertPdfImagesColorMode(
-            rgbPdf.wstring(), cmykPdf.wstring(), true, cmykIcc);
+            whiteRgbPdf.wstring(), cmykPdf.wstring(), true, cmykIcc);
         CHECK(toCmyk.succeeded);
         CHECK(toCmyk.convertedCount == 1u);
         CHECK(toCmyk.skippedTransparentCount == 0u);
+
+        {
+            std::ifstream cmykIn(cmykPdf, std::ios::binary);
+            std::string rawPdf((std::istreambuf_iterator<char>(cmykIn)), std::istreambuf_iterator<char>());
+            CHECK(rawPdf.find("/ColorSpace[/ICCBased ") != std::string::npos);
+            CHECK(rawPdf.find("/DecodeParms<</ColorTransform 0>>") != std::string::npos);
+        }
+
+        std::uint8_t cb = 0u, cg = 0u, cr = 0u;
+        CHECK(RenderCenterBgraPixel(cmykPdf, cb, cg, cr));
+        CHECK(cb > 235u && cg > 235u && cr > 235u);
 
         const auto cmykProbe = fasticc::ProbePdfImageColorMode(cmykPdf.wstring());
         CHECK(cmykProbe.succeeded);
         CHECK(cmykProbe.mode == fasticc::PdfImageColorMode::Cmyk);
         CHECK(cmykProbe.convertibleImages == 1u);
 
-        const auto backToRgbPdf = root / L"converted_back_rgb.pdf";
+        const auto backToRgbPdf = root / L"white_back_rgb.pdf";
         const auto toRgb = fasticc::ConvertPdfImagesColorMode(
             cmykPdf.wstring(), backToRgbPdf.wstring(), false, {});
         CHECK(toRgb.succeeded);
         CHECK(toRgb.convertedCount == 1u);
 
+        std::uint8_t rb = 0u, rg = 0u, rr = 0u;
+        CHECK(RenderCenterBgraPixel(backToRgbPdf, rb, rg, rr));
+        CHECK(rb > 235u && rg > 235u && rr > 235u);
+
         const auto reRgbProbe = fasticc::ProbePdfImageColorMode(backToRgbPdf.wstring());
         CHECK(reRgbProbe.succeeded);
         CHECK(reRgbProbe.mode == fasticc::PdfImageColorMode::Rgb);
+
+        const auto redCmykPdf = root / L"red_cmyk.pdf";
+        const auto redToCmyk = fasticc::ConvertPdfImagesColorMode(
+            redRgbPdf.wstring(), redCmykPdf.wstring(), true, cmykIcc);
+        CHECK(redToCmyk.succeeded);
+        std::uint8_t rcb = 0u, rcg = 0u, rcr = 0u;
+        CHECK(RenderCenterBgraPixel(redCmykPdf, rcb, rcg, rcr));
+        CHECK(rcr > 180u && rcg < 90u && rcb < 90u);
     }
 
     const auto alphaPdf = root / L"alpha_image.pdf";
     const auto alphaOutPdf = root / L"alpha_out.pdf";
-    CHECK(WriteRgbJpegImagePdf(alphaPdf, jpeg, true));
+    CHECK(WriteRgbJpegImagePdf(alphaPdf, redJpeg, true));
     const auto alphaProbe = fasticc::ProbePdfImageColorMode(alphaPdf.wstring());
     CHECK(alphaProbe.succeeded);
     CHECK(alphaProbe.totalImages == 1u);

@@ -254,6 +254,7 @@ struct EditSessionState {
     // exact color/annotation/crop space seen by the operation.
     std::shared_ptr<const EditSessionState> renderBaseState;
     bool convertToCmyk = false;
+    bool convertToRgb = false;
     AutoOptimizeState autoOptimize{};
     ColorAdjustmentState color{};
     MaskState mask{};
@@ -550,6 +551,7 @@ bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b)
 
 enum class UnsavedEditCategory : std::uint8_t {
     ConvertToCmyk,
+    ConvertToRgb,
     Rotate,
     Flip,
     Crop,

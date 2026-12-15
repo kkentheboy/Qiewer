@@ -9,12 +9,20 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string>
 #include <unordered_set>
 #include <vector>
+
+#ifdef FASTICC_HAVE_LIBJPEG
+#include <jpeglib.h>
+#include <setjmp.h>
+#endif
 
 namespace fasticc {
 namespace {
@@ -96,12 +104,14 @@ bool IsPdfImageObjectCmyk(
     const FPDF_IMAGEOBJ_METADATA& meta) {
     if (meta.colorspace == FPDF_COLORSPACE_DEVICECMYK) return true;
     if (meta.colorspace == FPDF_COLORSPACE_ICCBASED && api.imageObjGetIccProfileDataDecoded) {
-        const unsigned long iccBytes = api.imageObjGetIccProfileDataDecoded(obj, page, nullptr, 0ul);
-        if (iccBytes >= 128ul && iccBytes <= icc_core::kMaximumProfileBytes) {
-            std::vector<std::uint8_t> icc(static_cast<std::size_t>(iccBytes));
-            const unsigned long written = api.imageObjGetIccProfileDataDecoded(
-                obj, page, icc.data(), iccBytes);
-            if (written == iccBytes && icc_core::IsCmykProfile(icc)) {
+        std::size_t iccBytes = 0u;
+        if (api.imageObjGetIccProfileDataDecoded(obj, page, nullptr, 0u, &iccBytes) &&
+            iccBytes >= 128u && iccBytes <= icc_core::kMaximumProfileBytes) {
+            std::vector<std::uint8_t> icc(iccBytes);
+            std::size_t written = 0u;
+            if (api.imageObjGetIccProfileDataDecoded(
+                    obj, page, icc.data(), icc.size(), &written) &&
+                written == iccBytes && icc_core::IsCmykProfile(icc)) {
                 return true;
             }
         }
@@ -230,6 +240,106 @@ bool ExtractOpaquePixelsFromPdfBitmap(
     return true;
 }
 
+#ifdef FASTICC_HAVE_LIBJPEG
+#pragma warning(push)
+#pragma warning(disable: 4324)
+struct PdfJpegErrorMgr {
+    jpeg_error_mgr pub{};
+    jmp_buf jump{};
+};
+#pragma warning(pop)
+
+void HandlePdfJpegErrorExit(j_common_ptr cinfo) {
+    auto* err = reinterpret_cast<PdfJpegErrorMgr*>(cinfo->err);
+    longjmp(err->jump, 1);
+}
+
+#pragma warning(push)
+#pragma warning(disable: 4611)
+bool RunLibjpegRawInvertedCmykCompress(
+    UINT width,
+    UINT height,
+    const std::uint8_t* straightCmykPixels,
+    std::size_t straightCmykStride,
+    std::uint8_t* invertedRowScratch,
+    unsigned char** outMemBuffer,
+    unsigned long* outMemSize) noexcept {
+    jpeg_compress_struct cinfo{};
+    PdfJpegErrorMgr jerr{};
+    *outMemBuffer = nullptr;
+    *outMemSize = 0ul;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = &HandlePdfJpegErrorExit;
+    if (setjmp(jerr.jump) != 0) {
+        jpeg_destroy_compress(&cinfo);
+        if (*outMemBuffer) {
+            std::free(*outMemBuffer);
+            *outMemBuffer = nullptr;
+        }
+        *outMemSize = 0ul;
+        return false;
+    }
+
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, outMemBuffer, outMemSize);
+
+    cinfo.image_width = static_cast<JDIMENSION>(width);
+    cinfo.image_height = static_cast<JDIMENSION>(height);
+    cinfo.input_components = 4;
+    cinfo.in_color_space = JCS_CMYK;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_colorspace(&cinfo, JCS_CMYK);
+    cinfo.write_Adobe_marker = TRUE;
+    jpeg_set_quality(&cinfo, 95, TRUE);
+
+    jpeg_start_compress(&cinfo, TRUE);
+
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u;
+    while (cinfo.next_scanline < cinfo.image_height) {
+        const std::uint8_t* src = straightCmykPixels +
+            static_cast<std::size_t>(cinfo.next_scanline) * straightCmykStride;
+        for (std::size_t i = 0u; i < rowBytes; ++i) {
+            invertedRowScratch[i] = static_cast<std::uint8_t>(255u - src[i]);
+        }
+        JSAMPROW rowPtr[1] = {invertedRowScratch};
+        jpeg_write_scanlines(&cinfo, rowPtr, 1u);
+    }
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    return *outMemBuffer != nullptr && *outMemSize > 0ul;
+}
+#pragma warning(pop)
+
+bool EncodeRawInvertedCmykJpegWithLibjpeg(
+    UINT width,
+    UINT height,
+    const std::uint8_t* straightCmykPixels,
+    std::size_t straightCmykStride,
+    std::vector<std::uint8_t>& outJpeg) {
+    outJpeg.clear();
+    if (width == 0u || height == 0u || !straightCmykPixels ||
+        straightCmykStride < static_cast<std::size_t>(width) * 4u) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> invertedRow(static_cast<std::size_t>(width) * 4u);
+    unsigned char* memBuffer = nullptr;
+    unsigned long memSize = 0ul;
+    const bool ok = RunLibjpegRawInvertedCmykCompress(
+        width, height, straightCmykPixels, straightCmykStride, invertedRow.data(),
+        &memBuffer, &memSize);
+    if (ok && memBuffer && memSize > 0ul) {
+        outJpeg.assign(memBuffer, memBuffer + memSize);
+        std::free(memBuffer);
+        return true;
+    }
+    if (memBuffer) std::free(memBuffer);
+    return false;
+}
+#endif
+
 HRESULT EncodePdfImageJpeg(
     IWICImagingFactory* factory,
     UINT width,
@@ -238,6 +348,7 @@ HRESULT EncodePdfImageJpeg(
     bool targetCmyk,
     IWICColorContext* srgbContext,
     IWICColorContext* cmykContext,
+    const std::vector<std::uint8_t>& cmykIccProfile,
     std::vector<std::uint8_t>& outJpeg) {
     outJpeg.clear();
     if (!factory || width == 0u || height == 0u) return E_INVALIDARG;
@@ -266,7 +377,25 @@ HRESULT EncodePdfImageJpeg(
                 sourceBitmap.Get(), srgbContext, cmykContext, GUID_WICPixelFormat32bppCMYK);
         }
         if (FAILED(hr) || !transform) return FAILED(hr) ? hr : E_FAIL;
+#ifdef FASTICC_HAVE_LIBJPEG
+        std::vector<std::uint8_t> cmykPixels;
+        try {
+            cmykPixels.resize(static_cast<std::size_t>(bytes64));
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+        hr = transform->CopyPixels(
+            nullptr, static_cast<UINT>(stride64), static_cast<UINT>(bytes64), cmykPixels.data());
+        if (FAILED(hr)) return hr;
+        (void)cmykIccProfile;
+        return EncodeRawInvertedCmykJpegWithLibjpeg(
+            width, height, cmykPixels.data(), static_cast<std::size_t>(stride64),
+            outJpeg)
+            ? S_OK : E_FAIL;
+#else
+        (void)cmykIccProfile;
         encodeSource = transform;
+#endif
     }
 
     Microsoft::WRL::ComPtr<IStream> memStream;
@@ -353,25 +482,202 @@ int __stdcall ReadMemoryJpegBlock(
     return 1;
 }
 
-struct StreamFileWriter : FPDF_FILEWRITE {
-    std::ofstream* stream = nullptr;
-    bool writeError = false;
+struct MemoryPdfWriter : FPDF_FILEWRITE {
+    std::string* buffer = nullptr;
 };
 
-int __stdcall WritePdfBlock(
+int __stdcall WritePdfBufferBlock(
     FPDF_FILEWRITE* pThis,
     const void* pData,
     unsigned long size) {
-    auto* writer = static_cast<StreamFileWriter*>(pThis);
-    if (!writer || !writer->stream) return 0;
+    auto* writer = static_cast<MemoryPdfWriter*>(pThis);
+    if (!writer || !writer->buffer) return 0;
     if (size > 0ul) {
-        writer->stream->write(static_cast<const char*>(pData), static_cast<std::streamsize>(size));
-        if (!writer->stream->good()) {
-            writer->writeError = true;
+        try {
+            writer->buffer->append(static_cast<const char*>(pData), static_cast<std::size_t>(size));
+        } catch (...) {
             return 0;
         }
     }
     return 1;
+}
+
+void ReplaceAllAscii(std::string& text, const char* from, const std::string& to) {
+    const std::size_t fromLen = std::strlen(from);
+    if (fromLen == 0u) return;
+    std::size_t pos = 0u;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, fromLen, to);
+        pos += to.size();
+    }
+}
+
+bool AttachCmykIccColorSpaceToSavedPdf(
+    const std::string& inputPdf,
+    const std::vector<std::uint8_t>& cmykIccProfile,
+    std::string& outPdf) {
+    outPdf.clear();
+    if (cmykIccProfile.empty()) {
+        outPdf = inputPdf;
+        return true;
+    }
+
+    const std::size_t startXrefPos = inputPdf.rfind("startxref");
+    if (startXrefPos == std::string::npos) return false;
+    std::size_t p = startXrefPos + 9u;
+    while (p < inputPdf.size() && (inputPdf[p] == '\r' || inputPdf[p] == '\n' || inputPdf[p] == ' ')) ++p;
+    std::size_t xrefPos = 0u;
+    if (p >= inputPdf.size() || inputPdf[p] < '0' || inputPdf[p] > '9') return false;
+    while (p < inputPdf.size() && inputPdf[p] >= '0' && inputPdf[p] <= '9') {
+        xrefPos = xrefPos * 10u + static_cast<std::size_t>(inputPdf[p] - '0');
+        ++p;
+    }
+    if (xrefPos >= inputPdf.size() || inputPdf.compare(xrefPos, 4u, "xref") != 0) return false;
+
+    std::size_t cursor = xrefPos + 4u;
+    auto skipWs = [&](std::size_t& idx) {
+        while (idx < inputPdf.size() && (inputPdf[idx] == ' ' || inputPdf[idx] == '\t' ||
+               inputPdf[idx] == '\r' || inputPdf[idx] == '\n')) {
+            ++idx;
+        }
+    };
+    auto readUint = [&](std::size_t& idx, std::size_t& val) -> bool {
+        skipWs(idx);
+        if (idx >= inputPdf.size() || inputPdf[idx] < '0' || inputPdf[idx] > '9') return false;
+        val = 0u;
+        while (idx < inputPdf.size() && inputPdf[idx] >= '0' && inputPdf[idx] <= '9') {
+            val = val * 10u + static_cast<std::size_t>(inputPdf[idx] - '0');
+            ++idx;
+        }
+        return true;
+    };
+
+    struct XrefEntry {
+        std::size_t offset = 0u;
+        std::size_t gen = 0u;
+        bool inUse = false;
+    };
+    std::vector<XrefEntry> entries;
+    bool parsedAnySubsection = false;
+    for (;;) {
+        skipWs(cursor);
+        if (cursor >= startXrefPos || inputPdf[cursor] < '0' || inputPdf[cursor] > '9') break;
+        std::size_t subStart = 0u;
+        std::size_t subCount = 0u;
+        if (!readUint(cursor, subStart) || !readUint(cursor, subCount)) return false;
+        if (subStart + subCount > 10000000u) return false;
+        if (subStart + subCount > entries.size()) entries.resize(subStart + subCount);
+        for (std::size_t k = 0u; k < subCount; ++k) {
+            std::size_t off = 0u, gen = 0u;
+            if (!readUint(cursor, off) || !readUint(cursor, gen)) return false;
+            while (cursor < inputPdf.size() && inputPdf[cursor] == ' ') ++cursor;
+            if (cursor >= inputPdf.size() || (inputPdf[cursor] != 'n' && inputPdf[cursor] != 'f')) return false;
+            entries[subStart + k].offset = off;
+            entries[subStart + k].gen = gen;
+            entries[subStart + k].inUse = (inputPdf[cursor] == 'n');
+            ++cursor;
+        }
+        parsedAnySubsection = true;
+    }
+    if (!parsedAnySubsection || entries.size() < 2u) return false;
+
+    const std::size_t trailerKeyword = inputPdf.find("trailer", cursor);
+    if (trailerKeyword == std::string::npos || trailerKeyword >= startXrefPos) return false;
+    const std::size_t trailerStart = inputPdf.find("<<", trailerKeyword);
+    const std::size_t trailerEnd = inputPdf.rfind(">>", startXrefPos);
+    if (trailerStart == std::string::npos || trailerEnd == std::string::npos || trailerEnd <= trailerStart) {
+        return false;
+    }
+    std::string trailerDict = inputPdf.substr(trailerStart, trailerEnd + 2u - trailerStart);
+    const std::size_t objCount = entries.size();
+    const std::string iccObjIdStr = std::to_string(objCount);
+    const std::string iccColorSpaceReplacement = "/ColorSpace[/ICCBased " + iccObjIdStr + " 0 R]";
+    {
+        const std::size_t sizePos = trailerDict.find("/Size");
+        if (sizePos == std::string::npos) return false;
+        std::size_t numStart = sizePos + 5u;
+        while (numStart < trailerDict.size() && (trailerDict[numStart] == ' ' || trailerDict[numStart] == '\t')) {
+            ++numStart;
+        }
+        std::size_t numEnd = numStart;
+        while (numEnd < trailerDict.size() && trailerDict[numEnd] >= '0' && trailerDict[numEnd] <= '9') {
+            ++numEnd;
+        }
+        if (numEnd <= numStart) return false;
+        trailerDict.replace(numStart, numEnd - numStart, std::to_string(objCount + 1u));
+    }
+
+    struct ObjSpan {
+        std::size_t id = 0u;
+        std::size_t start = 0u;
+        std::size_t end = 0u;
+    };
+    std::vector<ObjSpan> spans;
+    spans.reserve(objCount);
+    for (std::size_t i = 1u; i < objCount; ++i) {
+        if (!entries[i].inUse) continue;
+        if (entries[i].offset >= xrefPos) return false;
+        spans.push_back(ObjSpan{i, entries[i].offset, 0u});
+    }
+    if (spans.empty()) return false;
+    std::sort(spans.begin(), spans.end(), [](const ObjSpan& a, const ObjSpan& b) {
+        return a.start < b.start;
+    });
+    for (std::size_t i = 0u; i < spans.size(); ++i) {
+        spans[i].end = (i + 1u < spans.size()) ? spans[i + 1u].start : xrefPos;
+    }
+
+    outPdf.reserve(inputPdf.size() + cmykIccProfile.size() + 1024u);
+    outPdf.append(inputPdf, 0u, spans.front().start);
+
+    std::vector<std::size_t> newOffsets(objCount + 1u, 0u);
+    for (const auto& span : spans) {
+        newOffsets[span.id] = outPdf.size();
+        const std::size_t len = span.end - span.start;
+        std::size_t headerLimit = std::min(len, std::size_t{8192u});
+        const std::size_t streamRel = inputPdf.find("stream", span.start);
+        if (streamRel != std::string::npos && streamRel < span.end) {
+            headerLimit = streamRel - span.start;
+        }
+        std::string header = inputPdf.substr(span.start, headerLimit);
+        const bool isImageObj = header.find("/Subtype/Image") != std::string::npos ||
+                                header.find("/Subtype /Image") != std::string::npos;
+        if (isImageObj &&
+            (header.find("/ColorSpace/DeviceCMYK") != std::string::npos ||
+             header.find("/ColorSpace /DeviceCMYK") != std::string::npos)) {
+            ReplaceAllAscii(header, "/ColorSpace /DeviceCMYK", iccColorSpaceReplacement);
+            ReplaceAllAscii(header, "/ColorSpace/DeviceCMYK", iccColorSpaceReplacement);
+        }
+        outPdf.append(header);
+        if (headerLimit < len) {
+            outPdf.append(inputPdf, span.start + headerLimit, len - headerLimit);
+        }
+    }
+
+    newOffsets[objCount] = outPdf.size();
+    outPdf += iccObjIdStr + " 0 obj\r\n<</Alternate/DeviceCMYK/Length " +
+              std::to_string(cmykIccProfile.size()) + "/N 4>>\r\nstream\r\n";
+    outPdf.append(reinterpret_cast<const char*>(cmykIccProfile.data()), cmykIccProfile.size());
+    outPdf += "\r\nendstream\r\nendobj\r\n";
+
+    const std::size_t newXrefPos = outPdf.size();
+    outPdf += "xref\r\n0 " + std::to_string(objCount + 1u) + "\r\n";
+    outPdf += "0000000000 65535 f\r\n";
+    for (std::size_t i = 1u; i <= objCount; ++i) {
+        char line[32]{};
+        if (i < objCount && !entries[i].inUse) {
+            std::snprintf(line, sizeof(line), "%010zu %05zu f\r\n",
+                          entries[i].offset, entries[i].gen);
+        } else {
+            const std::size_t gen = (i < objCount) ? entries[i].gen : 0u;
+            std::snprintf(line, sizeof(line), "%010zu %05zu n\r\n",
+                          newOffsets[i], gen);
+        }
+        outPdf += line;
+    }
+    outPdf += "trailer\r\n" + trailerDict + "\r\nstartxref\r\n" +
+              std::to_string(newXrefPos) + "\r\n%%EOF\r\n";
+    return true;
 }
 
 } // namespace
@@ -589,7 +895,7 @@ PdfImageColorConvertResult ConvertPdfImagesColorMode(
             std::vector<std::uint8_t> jpegBytes;
             if (FAILED(EncodePdfImageJpeg(
                     factory.Get(), pxW, pxH, pixels, targetCmyk,
-                    srgbContext.Get(), cmykContext.Get(), jpegBytes)) ||
+                    srgbContext.Get(), cmykContext.Get(), cmykIccProfile, jpegBytes)) ||
                 jpegBytes.empty() ||
                 jpegBytes.size() > static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
                 ++result.skippedOtherCount;
@@ -627,6 +933,27 @@ PdfImageColorConvertResult ConvertPdfImagesColorMode(
         return result;
     }
 
+    std::string savedPdfBuffer;
+    MemoryPdfWriter writer{};
+    writer.version = 1;
+    writer.WriteBlock = &WritePdfBufferBlock;
+    writer.buffer = &savedPdfBuffer;
+    const int saved = api->saveAsCopy(doc, &writer, 0ul);
+    if (!saved || savedPdfBuffer.empty()) {
+        result.error = qiewer::aiedit::detail::DescribePdfiumError(*api, L"保存转换后的 PDF 失败");
+        return result;
+    }
+
+    std::string finalPdfBytes;
+    if (targetCmyk) {
+        if (!AttachCmykIccColorSpaceToSavedPdf(savedPdfBuffer, cmykIccProfile, finalPdfBytes)) {
+            result.error = L"写入 PDF CMYK ICC 色彩空间失败。";
+            return result;
+        }
+    } else {
+        finalPdfBytes = std::move(savedPdfBuffer);
+    }
+
     std::error_code ec;
     const std::filesystem::path outPath(outputPdfPath);
     if (!outPath.parent_path().empty()) {
@@ -637,17 +964,13 @@ PdfImageColorConvertResult ConvertPdfImagesColorMode(
         result.error = L"无法创建临时 PDF 输出文件。";
         return result;
     }
-    StreamFileWriter writer{};
-    writer.version = 1;
-    writer.WriteBlock = &WritePdfBlock;
-    writer.stream = &outStream;
-    const int saved = api->saveAsCopy(doc, &writer, 0ul);
+    outStream.write(finalPdfBytes.data(), static_cast<std::streamsize>(finalPdfBytes.size()));
     outStream.flush();
     const bool streamOk = outStream.good();
     outStream.close();
-    if (!saved || writer.writeError || !streamOk) {
+    if (!streamOk) {
         std::filesystem::remove(outPath, ec);
-        result.error = qiewer::aiedit::detail::DescribePdfiumError(*api, L"保存转换后的 PDF 失败");
+        result.error = L"写入转换后的 PDF 文件失败。";
         return result;
     }
 

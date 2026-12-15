@@ -208,6 +208,7 @@ bool RestoreRuntimeStateEquivalent(
             RestoreRuntimeStateEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase &&
         a.convertToCmyk == b.convertToCmyk &&
+        a.convertToRgb == b.convertToRgb &&
         AutoStateIntentEqualIgnoringRestoreRuntime(a.autoOptimize, b.autoOptimize) &&
         ColorStateEqual(a.color, b.color) && MaskStateEqual(a.mask, b.mask) &&
         MatteBackgroundEqual(a.matte, b.matte) &&
@@ -2060,6 +2061,7 @@ bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noe
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && HistoryEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase && a.convertToCmyk == b.convertToCmyk &&
+        a.convertToRgb == b.convertToRgb &&
         AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
         CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
@@ -2090,6 +2092,7 @@ void ClearSessionMasks(EditSessionState& state) {
         if (mergeCrop && mergeAnnotations) {
             EditSessionState restored = base;
             if (state.convertToCmyk) restored.convertToCmyk = true;
+            if (state.convertToRgb) restored.convertToRgb = true;
             if (!state.crop.IsIdentity()) restored.crop = state.crop;
             if (!state.annotation.Empty()) restored.annotation = state.annotation;
             state = std::move(restored);
@@ -2104,6 +2107,7 @@ bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) 
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && PersistentEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase && a.convertToCmyk == b.convertToCmyk &&
+        a.convertToRgb == b.convertToRgb &&
         AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
         CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
@@ -2168,6 +2172,11 @@ bool AnyCmykConverted(const EditSessionState& state) noexcept {
         (state.renderBaseState && AnyCmykConverted(*state.renderBaseState));
 }
 
+bool AnyRgbConverted(const EditSessionState& state) noexcept {
+    return state.convertToRgb ||
+        (state.renderBaseState && AnyRgbConverted(*state.renderBaseState));
+}
+
 bool AnyBaseDiffers(
     const std::shared_ptr<const EditSessionState>& a,
     const std::shared_ptr<const EditSessionState>& b) noexcept {
@@ -2191,6 +2200,11 @@ void CollectUnsavedCategoriesRecursive(
         addUnique(UnsavedEditCategory::ConvertToCmyk,
             L"图片已转换为 CMYK，尚未保存。",
             L"已转换为 CMYK");
+    }
+    if (AnyRgbConverted(current) != AnyRgbConverted(saved)) {
+        addUnique(UnsavedEditCategory::ConvertToRgb,
+            L"图片已转换为 RGB，尚未保存。",
+            L"已转换为 RGB");
     }
 
     const int deltaTurns = ((TotalQuarterTurns(current) - TotalQuarterTurns(saved)) % 4 + 4) % 4;

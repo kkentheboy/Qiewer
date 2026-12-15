@@ -41668,9 +41668,10 @@ void RefreshUiFeedbackTicker() {
 
     bool CurrentImageEffectiveCmyk() const {
         if (editWorkspaceRuntime_.Session().Active() &&
-            SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath()) &&
-            editWorkspaceRuntime_.Session().State().convertToCmyk) {
-            return true;
+            SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())) {
+            const auto& state = editWorkspaceRuntime_.Session().State();
+            if (state.convertToCmyk) return true;
+            if (state.convertToRgb) return false;
         }
         return currentImage_ && currentImage_->sourceCmyk;
     }
@@ -42084,10 +42085,6 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y))) {
-            if (CanSwitchCmykProof()) {
-                SwitchCmykProof();
-                return true;
-            }
             if (fasticc::VerboseDiagnosticsEnabled()) {
                 fasticc::AppendDiagnosticLogVerbose(L"RAW_PAIR_BUTTON",
                     L"hit=1 enabled=" + std::to_wstring(CanSwitchRawJpegGroupMember() ? 1 : 0) +
@@ -42097,8 +42094,12 @@ void RefreshUiFeedbackTicker() {
                 SwitchRawJpegGroupMember();
                 return true;
             }
-            if (CanConvertRgbToCmykFromBadge()) {
-                ConvertCurrentRgbToCmyk();
+            if (CanToggleImageColorModeFromBadge()) {
+                ToggleCurrentImageColorMode();
+                return true;
+            }
+            if (CanSwitchCmykProof()) {
+                SwitchCmykProof();
                 return true;
             }
             return true;
@@ -42368,6 +42369,8 @@ void RefreshUiFeedbackTicker() {
             UiF(110.0f), (spec.bounds.right - spec.bounds.left) - margin * 2.0f);
 
         const bool hasFormatLabel = !spec.formatLabel.empty();
+        const bool badgeOnly = hasFormatLabel && spec.summaryText.empty() &&
+            spec.detailText.empty() && !showShootingSection;
         const std::wstring badgeText = (spec.cmykProofVisible && spec.formatLabel.find(L"CMYK") == std::wstring::npos
             ? std::wstring(L"CMYK")
             : spec.formatLabel) +
@@ -42389,14 +42392,14 @@ void RefreshUiFeedbackTicker() {
         const float formatBadgeWidth = hasFormatLabel ? std::clamp(
             measuredFormatWidth + formatHorizontalPadding * 2.0f, UiF(38.0f),
             spec.formatButtonEnabled ? UiF(156.0f) : UiF(132.0f)) : 0.0f;
-        const float activeFormatGap = hasFormatLabel ? formatGap : 0.0f;
+        const float activeFormatGap = (hasFormatLabel && !badgeOnly) ? formatGap : 0.0f;
         const float maximumTextWidth = std::min(
             UiF(360.0f), std::max(UiF(96.0f),
                 availableWidth - formatBadgeWidth - activeFormatGap - horizontalPadding * 2.0f));
 
         IDWriteTextLayout* layout = nullptr;
         DWRITE_TEXT_METRICS metrics{};
-        if (dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateTextLayout(
+        if (!badgeOnly && dwriteFactory_ && !spec.summaryText.empty() && SUCCEEDED(dwriteFactory_->CreateTextLayout(
                 spec.summaryText.c_str(), static_cast<UINT32>(spec.summaryText.size()), imageInfoTextFormat_,
                 maximumTextWidth, UiF(42.0f), &layout)) && layout) {
             layout->SetTextAlignment((showShootingSection && spec.expansionProgress > 0.001f)
@@ -42415,7 +42418,7 @@ void RefreshUiFeedbackTicker() {
             std::max(UiF(72.0f), availableWidth - formatBadgeWidth - activeFormatGap));
         const float maximumBoxWidth = std::min(UiF(374.0f),
             std::max(minBoxWidth, availableWidth - formatBadgeWidth - activeFormatGap));
-        const float collapsedBoxWidth = std::clamp(
+        const float collapsedBoxWidth = badgeOnly ? 0.0f : std::clamp(
             layoutMeasuredWidth + horizontalPadding * 2.0f,
             minBoxWidth, maximumBoxWidth);
         const float expandedBoxWidth = showShootingSection
@@ -42424,7 +42427,8 @@ void RefreshUiFeedbackTicker() {
         const float widthProgress = showShootingSection
             ? std::min(1.0f, spec.expansionProgress * 1.35f)
             : spec.expansionProgress;
-        const float boxWidth = collapsedBoxWidth + (expandedBoxWidth - collapsedBoxWidth) * widthProgress;
+        const float boxWidth = badgeOnly ? 0.0f
+            : (collapsedBoxWidth + (expandedBoxWidth - collapsedBoxWidth) * widthProgress);
         if (layout) {
             layout->SetMaxWidth(std::max(UiF(1.0f), boxWidth - horizontalPadding * 2.0f));
             layout->SetMaxHeight(std::max(UiF(1.0f), measuredHeight));
@@ -42501,20 +42505,20 @@ void RefreshUiFeedbackTicker() {
         } else {
             backgroundRect.top = std::max(spec.bounds.top + margin, detailAnchorEdge - shootingHeight);
         }
-        if (outInfoHitRect) *outInfoHitRect = backgroundRect;
+        if (outInfoHitRect) *outInfoHitRect = badgeOnly ? D2D1::RectF() : backgroundRect;
         if (outFormatBadgeRect) *outFormatBadgeRect = hasFormatLabel ? formatBadgeRect : D2D1::RectF();
 
-        ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
+        ID2D1SolidColorBrush* background = badgeOnly ? nullptr : GetCachedSolidColorBrush(
             spec.modelActive ? D2D1::ColorF(0.15f, 0.15f, 0.17f, 0.95f * spec.opacity)
                              : detailLayout ? D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.95f * spec.opacity)
                              : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.70f * spec.opacity));
-        ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(
+        ID2D1SolidColorBrush* textBrush = badgeOnly ? nullptr : GetCachedSolidColorBrush(
             spec.modelActive ? D2D1::ColorF(0.95f, 0.95f, 0.96f, spec.opacity)
                              : detailLayout ? D2D1::ColorF(0.13f, 0.13f, 0.13f, spec.opacity)
                              : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * spec.opacity));
-        if (background) renderTarget_->FillRoundedRectangle(
+        if (!badgeOnly && background) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(backgroundRect, UiF(5.0f), UiF(5.0f)), background);
-        if (spec.navigationHudActive) DrawNavigationMetadataBand(backgroundRect);
+        if (!badgeOnly && spec.navigationHudActive) DrawNavigationMetadataBand(backgroundRect);
         const float contentLeft = backgroundRect.left + horizontalPadding;
         const float shootingSpan = spec.anchorTopRight
             ? (backgroundRect.bottom - detailAnchorEdge)
@@ -42765,10 +42769,8 @@ void RefreshUiFeedbackTicker() {
             }
             if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageIndex() < pdfRuntime_.Document().pages.size()) {
                 formatLabel = PdfFormatBadgeLabel();
-                const std::wstring pageStr = std::to_wstring(pdfRuntime_.PageIndex() + 1u) + L" / " +
-                    std::to_wstring(pdfRuntime_.Document().PageCount()) + L" 页";
-                text = pageStr;
-                lastMetadataHudText_ = text;
+                text.clear();
+                lastMetadataHudText_.clear();
                 lastMetadataHudFormat_ = formatLabel;
             } else {
             const auto outputDimensions = hdrBrowse
@@ -58520,7 +58522,8 @@ void RefreshUiFeedbackTicker() {
             !pdfRuntime_.DocumentActive() && editWorkspaceRuntime_.Recipe().Empty();
     }
 
-    bool CanConvertRgbToCmykFromBadge() const {
+    bool CanToggleImageColorModeFromBadge() const {
+        const std::wstring sourcePath = CurrentSourcePath();
         return workspaceMode_ == WorkspaceMode::Normal &&
             !editWorkspaceRuntime_.Active() &&
             !IsCompareVisualMode() && !SequenceActive() &&
@@ -58528,7 +58531,7 @@ void RefreshUiFeedbackTicker() {
             !pdfRuntime_.DocumentActive() && !CurrentBrowseContentIsModel() &&
             !CurrentHdrBrowse2D() &&
             currentImage_ && !currentImage_->animationSource && !currentImage_->IsAnimated() &&
-            !CurrentImageEffectiveCmyk() && !CurrentSourcePath().empty() &&
+            !sourcePath.empty() && !IsPsdExtension(sourcePath) && !IsAiExtension(sourcePath) &&
             CurrentOperationGate().CanMutateImage().allowed &&
             !CanSwitchRawJpegGroupMember();
     }
@@ -58562,7 +58565,7 @@ void RefreshUiFeedbackTicker() {
     bool CanSwitchImageFormatBadge() const {
         if (pdfRuntime_.DocumentActive()) return CanConvertPdfImageColorFromBadge();
         if (editWorkspaceRuntime_.Active()) return false;
-        return CanSwitchCmykProof() || CanSwitchRawJpegGroupMember() || CanConvertRgbToCmykFromBadge();
+        return CanToggleImageColorModeFromBadge() || CanSwitchRawJpegGroupMember() || CanSwitchCmykProof();
     }
 
     bool CmykProofIsCurrent(const CmykProofRequest& request) const {
@@ -69945,9 +69948,13 @@ void RefreshUiFeedbackTicker() {
         BatchNativeColorInput& outNative,
         bool& outUseNative,
         std::wstring* errorMessage = nullptr,
-        bool forceTargetCmyk = false) {
+        bool forceTargetCmyk = false,
+        bool forceTargetRgb = false) {
         outNative = BatchNativeColorInput{};
         outUseNative = false;
+        if (forceTargetRgb) {
+            return true;
+        }
         if (forceTargetCmyk) {
             if (!BatchNativeFormatSupportedByTarget(container, BatchNativeColorModel::Cmyk, false)) {
                 if (errorMessage) {
@@ -70527,7 +70534,8 @@ void RefreshUiFeedbackTicker() {
         const std::function<bool()>& beginCommit = {},
         FileIdentityRecord* committedIdentity = nullptr,
         unsigned int densityDpi = 0u,
-        bool forceTargetCmyk = false) {
+        bool forceTargetCmyk = false,
+        bool forceTargetRgb = false) {
         if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (original.empty()) return false;
@@ -70540,7 +70548,7 @@ void RefreshUiFeedbackTicker() {
         bool useNativeColor = false;
         if (!PreparePreserveSourceNativeColorInput(
                 factoryOverride, image, original, container, ignoredBrokenIcc,
-                shouldCancel, nativeColor, useNativeColor, errorMessage, forceTargetCmyk)) {
+                shouldCancel, nativeColor, useNativeColor, errorMessage, forceTargetCmyk, forceTargetRgb)) {
             return false;
         }
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".tmp");
@@ -70798,19 +70806,22 @@ void RefreshUiFeedbackTicker() {
     }
 
 
-    void ConvertCurrentRgbToCmyk() {
-        if (!CanConvertRgbToCmykFromBadge()) return;
-        const std::vector<BYTE>* targetProfile = SafeDefaultCmykProfile();
-        if (!targetProfile || targetProfile->empty()) {
-            ShowToast(L"未找到可用的 CMYK 色彩配置文件，无法转换为 CMYK", fasticc::UiToastKind::WarningOrError);
-            return;
-        }
-        auto testImage = (std::max(currentImage_->width, currentImage_->height) > 256u)
-            ? fasticc::BuildPreviewProxy(*currentImage_, 256u)
-            : std::make_shared<DecodedImage>(*currentImage_);
-        if (!testImage || FAILED(ApplySessionCmykConversionToRenderedImage(wicFactory_, *testImage, {}))) {
-            ShowToast(L"无法转换为 CMYK，未修改当前图片", fasticc::UiToastKind::WarningOrError);
-            return;
+    void ToggleCurrentImageColorMode() {
+        if (!CanToggleImageColorModeFromBadge()) return;
+        const bool targetCmyk = !CurrentImageEffectiveCmyk();
+        if (targetCmyk) {
+            const std::vector<BYTE>* targetProfile = SafeDefaultCmykProfile();
+            if (!targetProfile || targetProfile->empty()) {
+                ShowToast(L"未找到可用的 CMYK 色彩配置文件，无法转换为 CMYK", fasticc::UiToastKind::WarningOrError);
+                return;
+            }
+            auto testImage = (std::max(currentImage_->width, currentImage_->height) > 256u)
+                ? fasticc::BuildPreviewProxy(*currentImage_, 256u)
+                : std::make_shared<DecodedImage>(*currentImage_);
+            if (!testImage || FAILED(ApplySessionCmykConversionToRenderedImage(wicFactory_, *testImage, {}))) {
+                ShowToast(L"无法转换为 CMYK，未修改当前图片", fasticc::UiToastKind::WarningOrError);
+                return;
+            }
         }
         const std::wstring sourcePath = CurrentSourcePath();
         const bool hadActiveSession = editWorkspaceRuntime_.Session().Active();
@@ -70825,14 +70836,29 @@ void RefreshUiFeedbackTicker() {
         if (!editWorkspaceRuntime_.Session().Active() ||
             !SamePath(editWorkspaceRuntime_.SourcePath(), sourcePath)) return;
 
-        InvalidateSourceReplacementCommitAuthority(L"ConvertCurrentRgbToCmyk");
-        editWorkspaceRuntime_.Session().State().convertToCmyk = true;
-        editWorkspaceRuntime_.Session().Checkpoint(L"转换为 CMYK");
+        InvalidateSourceReplacementCommitAuthority(L"ToggleCurrentImageColorMode");
+        const auto original = editWorkspaceRuntime_.OriginalPreview();
+        const bool originalCmyk = original && original->sourceCmyk;
+        auto& state = editWorkspaceRuntime_.Session().State();
+        if (targetCmyk) {
+            state.convertToRgb = false;
+            state.convertToCmyk = !originalCmyk;
+        } else {
+            state.convertToCmyk = false;
+            state.convertToRgb = originalCmyk;
+        }
+        editWorkspaceRuntime_.Session().Checkpoint(
+            targetCmyk ? L"转换为 CMYK" : L"转换为 RGB");
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         RefreshEditSessionPreview();
         UpdateToolbarState();
         UpdateTitle();
-        ShowToast(L"已转换为 CMYK（尚未保存）");
+        InvalidateCurrentImageInfoArea();
+        if (dirty_) {
+            ShowToast(targetCmyk ? L"已转换为 CMYK（尚未保存）" : L"已转换为 RGB（尚未保存）");
+        } else {
+            ShowToast(targetCmyk ? L"已恢复为 CMYK" : L"已恢复为 RGB");
+        }
     }
 
     void RotateCurrent(bool clockwise) {
@@ -74678,7 +74704,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!result.editSessionSave) return 0;
         const auto& state = result.editSessionState;
-        if (state.convertToCmyk || state.renderBaseState || state.autoOptimize.enabled ||
+        if (state.convertToCmyk || state.convertToRgb || state.renderBaseState || state.autoOptimize.enabled ||
             !state.color.IsIdentity() || !state.mask.IsIdentity() || state.matte.enabled) {
             return 0;
         }
@@ -74744,6 +74770,8 @@ void RefreshUiFeedbackTicker() {
                 }
                 if (result.rendered && result.editSessionState.convertToCmyk) {
                     result.rendered->sourceCmyk = true;
+                } else if (result.rendered && result.editSessionState.convertToRgb) {
+                    result.rendered->sourceCmyk = false;
                 }
             } else {
                 fasticc::AutoOptimizeComponentsResult execution{};
@@ -75524,6 +75552,7 @@ void RefreshUiFeedbackTicker() {
             }
             expectedFileIdentity = backupIdentity;
             const bool forceTargetCmyk = result.editSessionSave && result.editSessionState.convertToCmyk;
+            const bool forceTargetRgb = result.editSessionSave && result.editSessionState.convertToRgb;
             LosslessJpegStageResult losslessOutcome = LosslessJpegStageResult::FallbackToFullEncode;
             if (losslessQuarterTurns != 0) {
                 losslessOutcome = TryStageAndCommitLosslessJpegRotation(
@@ -75541,7 +75570,7 @@ void RefreshUiFeedbackTicker() {
                             *result.rendered, source, ignoredBrokenIcc,
                             &result.error, activeFactory, &saveSettings, shouldCancel,
                             &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi,
-                            forceTargetCmyk);
+                            forceTargetCmyk, forceTargetRgb);
                         if (saved) {
                             result.warning = L"JPEG 无损旋转不可用，已使用完整质量重编码保存";
                         }
@@ -75552,7 +75581,7 @@ void RefreshUiFeedbackTicker() {
                     *result.rendered, source, ignoredBrokenIcc,
                     &result.error, activeFactory, &saveSettings, shouldCancel,
                     &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi,
-                    forceTargetCmyk);
+                    forceTargetCmyk, forceTargetRgb);
             }
             if (saved) {
                 outputPath = source;
@@ -75629,8 +75658,10 @@ void RefreshUiFeedbackTicker() {
                 }
             }
             const bool sessionConvertedCmyk = result.editSessionSave && result.editSessionState.convertToCmyk;
+            const bool sessionConvertedRgb = result.editSessionSave && result.editSessionState.convertToRgb;
             const bool wantCmykCopy = ((explicitCopy && result.copyOptions.colorSpace == fasticc::SaveCopyColorSpace::Cmyk) ||
                 (!explicitCopy && sessionConvertedCmyk)) &&
+                !sessionConvertedRgb &&
                 fasticc::SaveFormatSupportsCmyk(targetFormat);
             if (losslessQuarterTurns != 0 && targetFormat == fasticc::SaveFormat::Jpeg && !wantCmykCopy) {
                 const LosslessJpegStageResult losslessOutcome = TryStageAndCommitLosslessJpegRotation(
@@ -76273,6 +76304,7 @@ void RefreshUiFeedbackTicker() {
         if (IsRawExtension(source)) return L"RAW 源文件不会被编辑结果直接覆盖。";
         if (IsPsdExtension(source)) return L"PSD/PSB 源文件不会被普通图片保存流程直接覆盖。";
         if (currentImage_->IsAnimated()) return L"动态图片不会用当前单帧编辑结果覆盖原文件。";
+        if (pdfRuntime_.DocumentActive() && fasticc::IsPdfDocumentPath(source)) return {};
         if (!IsEditableExtension(source)) {
             const std::wstring format = DisplayFormatName(source);
             return (format.empty() ? L"当前格式" : format) +

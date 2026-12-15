@@ -10185,26 +10185,39 @@
                         return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
                             !imageLoad_.IsForegroundActive() && SamePath(CurrentSourcePath(), rgbJpgPath);
                     }, 15000u);
-                    check(rgbLoaded && !CurrentImageEffectiveCmyk() && CanConvertRgbToCmykFromBadge() &&
+                    check(rgbLoaded && !CurrentImageEffectiveCmyk() && CanToggleImageColorModeFromBadge() &&
                         CanSwitchImageFormatBadge(),
-                        L"loaded RGB JPG exposes RGB->CMYK conversion on its format badge");
+                        L"loaded RGB JPG exposes RGB<->CMYK toggle on its format badge");
                     if (rgbLoaded) {
                         InvalidateRect(hwnd_, nullptr, FALSE);
                         UpdateWindow(hwnd_);
                         check(lastMetadataHudFormat_ == L"JPG \u00B7 RGB",
                             L"RGB JPG draws JPG · RGB badge label");
-                        ConvertCurrentRgbToCmyk();
+                        ToggleCurrentImageColorMode();
                         const bool previewReady = waitFor([&] {
                             return !editWorkspaceRuntime_.RestoreRequestActive() &&
                                 currentImage_ && currentImage_->sourceCmyk;
                         }, 15000u);
                         check(previewReady && CurrentImageEffectiveCmyk() && dirty_ &&
+                            CanToggleImageColorModeFromBadge() && CanSwitchImageFormatBadge() &&
                             CurrentUnsavedEditsPromptSummary() == L"图片已转换为 CMYK，尚未保存。",
-                            L"ConvertCurrentRgbToCmyk updates pixels, effective CMYK state, dirty, and prompt summary");
+                            L"ToggleCurrentImageColorMode updates pixels, effective CMYK state, dirty, and prompt summary");
                         InvalidateRect(hwnd_, nullptr, FALSE);
                         UpdateWindow(hwnd_);
                         check(lastMetadataHudFormat_ == L"JPG \u00B7 CMYK",
                             L"converted JPG draws JPG · CMYK badge label");
+                        ToggleCurrentImageColorMode();
+                        const bool toggledBackReady = waitFor([&] {
+                            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                currentImage_ && !currentImage_->sourceCmyk;
+                        }, 15000u);
+                        check(toggledBackReady && !CurrentImageEffectiveCmyk() && !dirty_,
+                            L"clicking badge again toggles back to clean RGB");
+                        ToggleCurrentImageColorMode();
+                        waitFor([&] {
+                            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                currentImage_ && currentImage_->sourceCmyk;
+                        }, 15000u);
                         UndoEditSessionState();
                         const bool undoneReady = waitFor([&] {
                             return !editWorkspaceRuntime_.RestoreRequestActive() &&
