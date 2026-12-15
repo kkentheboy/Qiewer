@@ -10,7 +10,7 @@
   },
   "groups": {
     "docs": ["AGENTS.md", "docs/**", "README.md", "\u7ed1\u5b9a\u6307\u4ee4.txt"],
-    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**", "tools/tests/test_validation_*.py", "tools/tests/test_validation_*.ps1"],
+    "validation": ["build_release.bat", "build_release_core.bat", "pack_source.py", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**", "tools/tests/test_validation_*.py", "tools/tests/test_validation_*.ps1"],
     "png": ["src/png_*", "src/compression_runtime*", "src/ipc/media_worker_*", "tools/media_worker.cpp", "tools/tests/test_media_worker.cpp", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
     "restore": ["src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/tests/test_restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
@@ -107,8 +107,8 @@
       "tests": ["tools/test_file_commit_authority_contract.py"]
     },
     {
-      "paths": ["_PACKAGE_METADATA/**"],
-      "tests": ["tools/test_pack_source_content_contract.py"]
+      "paths": ["_PACKAGE_METADATA/**", "pack_source.py"],
+      "tests": ["tools/test_pack_source_content_contract.py", "tools/test_source_provenance_contract.py"]
     },
     {
       "paths": ["tools/tests/test_validation_changed_files.ps1"],
@@ -296,6 +296,10 @@
     {
       "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py"],
       "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py"]
+    },
+    {
+      "paths": ["tools/test_editor_shell_shared_contract.py"],
+      "tests": ["tools/test_editor_shell_shared_contract.py"]
     },
     {
       "paths": ["tools/test_split_mode_contract.py"],

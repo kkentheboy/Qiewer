@@ -34,15 +34,23 @@ namespace {
 
 SRWLOCK gLogLock = SRWLOCK_INIT;
 SRWLOCK gLogFolderLock = SRWLOCK_INIT;
+SRWLOCK gPendingTimingLock = SRWLOCK_INIT;
 std::atomic<bool> gInstalled{false};
 std::wstring gLogFolder;
 
 
-// Controlled timing evidence must survive short cross-thread log contention.
-// Keep a bounded per-thread queue; no wait, worker, global scheduler or crash-
-// time blocking acquisition is introduced. Normal diagnostics remain best-effort.
-thread_local std::deque<std::string> gPendingTimingLines;
-thread_local std::size_t gPendingTimingBytes = 0u;
+// Controlled timing evidence must survive short cross-thread log contention and
+// short-lived worker exit. Keep a bounded process-wide queue guarded by a
+// non-blocking SRWLOCK never held across disk I/O; normal diagnostics remain best-effort.
+std::deque<std::string> gPendingTimingLines;
+std::size_t gPendingTimingBytes = 0u;
+
+struct PendingTimingLockGuard {
+    bool owned = TryAcquireSRWLockExclusive(&gPendingTimingLock) != 0;
+    ~PendingTimingLockGuard() {
+        if (owned) ReleaseSRWLockExclusive(&gPendingTimingLock);
+    }
+};
 
 bool IsControlledTimingCategory(const wchar_t* category) noexcept {
     static const bool controlled = []() noexcept {
@@ -59,10 +67,21 @@ bool IsControlledTimingCategory(const wchar_t* category) noexcept {
 
 void RetainTimingLine(std::string line) {
     constexpr std::size_t maximumBytes = 1024u * 1024u;
+    PendingTimingLockGuard pendingLock;
+    if (!pendingLock.owned) return;
     if (gPendingTimingLines.size() >= 256u ||
         line.size() > maximumBytes - gPendingTimingBytes) return;
     gPendingTimingLines.emplace_back(std::move(line));
     gPendingTimingBytes += gPendingTimingLines.back().size();
+}
+
+std::deque<std::string> TakePendingTimingLines() {
+    std::deque<std::string> batch;
+    PendingTimingLockGuard pendingLock;
+    if (!pendingLock.owned || gPendingTimingLines.empty()) return batch;
+    batch.swap(gPendingTimingLines);
+    gPendingTimingBytes = 0u;
+    return batch;
 }
 
 std::wstring ResolveLogFolder() {
@@ -332,11 +351,17 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
             return WriteFile(log.handle, entry.data(), static_cast<DWORD>(entry.size()),
                 &written, nullptr) && written == entry.size();
         };
-        while (!gPendingTimingLines.empty()) {
-            const auto& pending = gPendingTimingLines.front();
-            if (!append(pending)) return;
-            gPendingTimingBytes -= pending.size();
-            gPendingTimingLines.pop_front();
+        std::deque<std::string> pendingBatch = TakePendingTimingLines();
+        while (!pendingBatch.empty()) {
+            if (!append(pendingBatch.front())) {
+                while (!pendingBatch.empty()) {
+                    RetainTimingLine(std::move(pendingBatch.front()));
+                    pendingBatch.pop_front();
+                }
+                if (IsControlledTimingCategory(category)) RetainTimingLine(std::move(utf8));
+                return;
+            }
+            pendingBatch.pop_front();
         }
         if (!append(utf8) && IsControlledTimingCategory(category))
             RetainTimingLine(std::move(utf8));

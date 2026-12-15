@@ -9636,6 +9636,7 @@
                 settings_.overwriteOriginal = savedCropOverwrite;
                 if (editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy()) LeaveEditWorkspaceNow();
                 check(goTo(path), L"return to unchanged rotation fixture after crop Undo");
+                DeleteFileW(cropPath.c_str());
                 files_ = initialFiles;
                 currentIndex_ = initialIndex;
             }
@@ -9730,7 +9731,7 @@
             files_.push_back(failPath);
             const std::size_t indexB = files_.size();
             files_.push_back(otherPath);
-            NavigateTo(indexA, true);
+            NavigateTo(NavigationIndexForPath(failPath).value_or(indexA), true);
             const bool loadedA = waitFor([&] {
                 return SamePath(CurrentSourcePath(), failPath) &&
                     !imageLoad_.IsForegroundActive() &&
@@ -9781,7 +9782,7 @@
                 // On assertion failure the owned fixture must not contaminate
                 // the following case or trigger another interactive dialog.
                 if (dirty_) ResetEditSession();
-                NavigateTo(indexA, true);
+                NavigateTo(NavigationIndexForPath(failPath).value_or(indexA), true);
                 check(waitFor([&] { return SamePath(CurrentSourcePath(), failPath) && isReady() && !dirty_; },
                     15000u), L"unsaved navigation regression returns to clean fixture A");
             }
@@ -9906,7 +9907,7 @@
             // The A -> B transition above used the real save-confirm/navigation path.
             ResetEditSession();
             // P1-1: navigate back to A and verify full multi-step Undo/Redo restoration.
-            NavigateTo(indexA, true);
+            NavigateTo(NavigationIndexForPath(failPath).value_or(indexA), true);
             const bool restoredOnReturn = waitFor([&] {
                 return SamePath(CurrentSourcePath(), failPath) &&
                     !imageLoad_.IsForegroundActive() &&
@@ -9978,7 +9979,8 @@
             const bool queuedExplicitSave = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
             settings_.autoSaveEdits = false;
             gControlledFileSafetyDialogCapture = true;
-            NavigateTo(indexB, true);
+            const std::size_t liveIndexB = NavigationIndexForPath(otherPath).value_or(indexB);
+            NavigateTo(liveIndexB, true);
             gControlledFileSafetyDialogCapture = false;
             settings_.autoSaveEdits = savedAutoSavePref;
             check(queuedExplicitSave && waitFor([&] {
@@ -9991,7 +9993,7 @@
                 return !recipeSave_.HasPending();
             }, 15000u), L"the detached explicit save settles after the target is displayed");
 
-            NavigateTo(indexA, true);
+            NavigateTo(NavigationIndexForPath(failPath).value_or(indexA), true);
             if (waitFor([&] { return SamePath(CurrentSourcePath(), failPath) && isReady(); }, 15000u)) {
                 const auto [originalWidth, originalHeight] = ResolveDisplayedOutputDimensions();
                 settings_.overwriteOriginal = true;

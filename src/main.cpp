@@ -12259,7 +12259,9 @@ private:
                     const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_ &&
                         qiewer::integration::DecideBrowseRoute(CurrentSourcePath(), false).route ==
                             qiewer::integration::BrowseRoute::DeferredPreview2D;
-                    const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning &&
+                    const bool browseEditSessionActive = dirty_ || editWorkspaceRuntime_.Active() ||
+                        editWorkspaceRuntime_.Session().Active() || workspaceMode_ != WorkspaceMode::Normal;
+                    const bool finalTargetNeedsForeground = !browseEditSessionActive && !currentDeferredPreviewRunning &&
                         (heldFinalNeedsForeground || tapFinalNeedsForeground);
                     if (BrowseDiagEnabled()) {
                         fasticc::AppendDiagnosticLog(L"NAV_DIAG",
@@ -12294,7 +12296,7 @@ private:
                     if (finalTargetNeedsForeground) {
                         if (settledHeldFast) LoadCurrent(true);
                         else LoadCurrent(false);
-                    } else if (!currentTargetWorkRunning) {
+                    } else if (!browseEditSessionActive && !currentTargetWorkRunning) {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                     TryCommitPendingFullResolutionIfStable();
@@ -70875,6 +70877,8 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord identity =
             source.empty() ? FileIdentityRecord{} : displayedSourceIdentity_;
         InvalidateSourceReplacementCommitAuthority(L"EnsureQuickRasterEditSession");
+        if (hwnd_) KillTimer(hwnd_, kBrowseSettleTimerId);
+        navigationTapSettlePending_ = false;
         if ((!source.empty() && !identity.valid) ||
             !editWorkspaceRuntime_.EnsureRasterEditSession(currentImage_, source, identity)) return false;
         return editWorkspaceRuntime_.Session().Active() &&
