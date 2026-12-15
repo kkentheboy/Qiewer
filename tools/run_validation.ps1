@@ -7,7 +7,8 @@ param(
     # Explicit candidate paths supplement committed/index/worktree changes and
     # non-ignored untracked files collected from Git.
     [string[]]$ChangedFiles = @(),
-    [switch]$ForceSoak
+    [switch]$ForceSoak,
+    [switch]$PreflightComplete
 )
 
 Set-StrictMode -Version Latest
@@ -246,7 +247,7 @@ function Invoke-FullFast {
     }
     Invoke-Native "Full CTest excluding long soak" {
         $parallel = Get-CTestParallelJobs
-        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE soak
+        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE "soak|gui-interactive|core-aggregate"
     }
     Write-Host "[PASS] G2 Full Fast"
 }
@@ -288,23 +289,34 @@ function Invoke-ProductionValidation {
         Invoke-FullFast -PreflightComplete
         return
     }
-    if ($plan.mode -ne 'Targeted' -or -not @($plan.tests).Count -or -not @($plan.targets).Count) {
+    if ($plan.mode -ne 'Targeted' -or -not @($plan.targets).Count) {
         throw 'Invalid targeted validation plan'
     }
     Write-Host "[AUTO] Targeted validation: $($plan.reason)"
     Write-Host "[AUTO] Build targets: $($plan.targets -join ', ')"
     Write-Host "[AUTO] Tests ($(@($plan.tests).Count)): $($plan.tests -join ', ')"
+    $buildOnlyFiles = @()
+    if ($plan.PSObject.Properties["build_only_files"]) {
+        $buildOnlyFiles = @($plan.build_only_files)
+    }
+    if ($buildOnlyFiles.Count) {
+        Write-Host "[AUTO] Build-only production files (no direct native test): $($buildOnlyFiles -join ', ')"
+    }
     if (@($plan.conservative_checks).Count) {
         Write-Host "[AUTO] Computed source-check inputs cannot be narrowed; retained: $($plan.conservative_checks -join ', ')"
     }
     Invoke-Native 'Build affected validation targets' {
         & cmake.exe --build $buildPath --config $Configuration --target @($plan.targets)
     }
-    # Exact escaped names prevent partial matches and unexpected test expansion.
-    $selection = '^(' + ((@($plan.tests) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
-    Invoke-Native 'Related CTest excluding soak' {
-        $parallel = Get-CTestParallelJobs
-        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE soak -R $selection
+    if (@($plan.tests).Count) {
+        # Exact escaped names prevent partial matches and unexpected test expansion.
+        $selection = '^(' + ((@($plan.tests) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
+        Invoke-Native 'Related CTest excluding soak' {
+            $parallel = Get-CTestParallelJobs
+            & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error --parallel $parallel -LE soak -R $selection
+        }
+    } else {
+        Write-Host '[AUTO] No direct CTest mapping; affected targets were compiled without running unrelated suites'
     }
     Write-Host '[PASS] Auto targeted validation (not a Full-suite PASS)'
 }
@@ -536,7 +548,10 @@ function Invoke-Soak {
 }
 
 function Invoke-Auto {
-    Invoke-Preflight
+    param([switch]$PreflightComplete)
+    if (-not $PreflightComplete) {
+        Invoke-Preflight
+    }
     $changed = @(Get-ChangedFiles)
     if ($changed.Count -eq 0) {
         Write-Host "[AUTO] No changed files; G0 only"
@@ -599,11 +614,11 @@ function Invoke-Auto {
 
 switch ($Mode) {
     "Preflight" { Invoke-Preflight }
-    "Full" { Invoke-FullFast }
+    "Full" { Invoke-FullFast -PreflightComplete:$PreflightComplete }
     "Soak" { Invoke-Soak }
     "Fingerprint" {
         $fingerprint = Get-SoakFingerprint
         Write-Host "SOAK_FINGERPRINT=$fingerprint"
     }
-    "Auto" { Invoke-Auto }
+    "Auto" { Invoke-Auto -PreflightComplete:$PreflightComplete }
 }

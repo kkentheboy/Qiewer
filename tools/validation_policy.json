@@ -3,14 +3,14 @@
   "authority": "tools/run_validation.ps1",
   "modes": {
     "Preflight": "G0 cheap source/reference/syntax checks",
-    "Auto": "G0 + dependency-selected build/tests; explain Full fallback for broad or unknown dependencies; report soak due without executing it",
-    "Full": "G0 + build validation targets + CTest excluding soak",
+    "Auto": "G0 + dependency-selected build/tests; explicit per-test inputs override shared executable dependencies; build-only when no direct CTest maps; Full only for broad or unreliable impact",
+    "Full": "G0 + build validation targets + CTest excluding soak, interactive GUI and core aggregate harness",
     "Soak": "Acceptance/release or explicit diagnostic long stability tests; reuse matching PASS unless forced",
     "Fingerprint": "Print current long-gate scope fingerprint"
   },
   "groups": {
     "docs": ["AGENTS.md", "docs/**", "README.md", "\u7ed1\u5b9a\u6307\u4ee4.txt"],
-    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**"],
+    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**", "tools/tests/test_validation_*.py", "tools/tests/test_validation_*.ps1"],
     "png": ["src/png_*", "src/compression_runtime*", "src/ipc/media_worker_*", "tools/media_worker.cpp", "tools/tests/test_media_worker.cpp", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
     "restore": ["src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/tests/test_restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
@@ -21,7 +21,7 @@
   },
   "production_validation": {
     "application_targets": ["Qiewer"],
-    "full_paths": ["CMakeLists.txt", "**/CMakeLists.txt", "**/*.cmake", "resources/**"],
+    "full_paths": ["CMakeLists.txt", "cmake/**", "third_party/**/CMakeLists.txt", "third_party/**/*.cmake", "tools/prepare_production_main.cmake"],
     "source_check_inputs": {
       "tools/contract_effective_sources.py": ["installer/Qiewer.iss", "installer/Qiewer_core.iss", "build_release.bat", "build_release_core.bat"],
       "tools/test_source_provenance_contract.py": ["pack_source.py", "tools/**", "_PACKAGE_METADATA/**"],
@@ -32,21 +32,54 @@
     },
     "test_check_inputs": {
       "QiewerTestReachabilityAudit": ["CMakeLists.txt", "**/CMakeLists.txt", ".github/workflows/**", "tools/*.py", "tools/*.ps1", "tools/*.bat"],
-      "QiewerArchitectureContracts": ["src/main.cpp", "src/viewer_app_*.inc", "src/*runtime*", "src/*session*", "src/qiewer_document.h", "src/qiewer_layer*.h", "src/operation_gate.*", "src/file_commit_*", "src/edit_commit_*", "src/ui_async_gate.*", "src/image_cache_*", "src/image_load_*", "src/pdf_*", "src/compare_*", "src/sequence_*", "src/recipe_save_*", "src/browse_*", "docs/QIEWER_*.md", "tools/run_contract_suite.py"],
+      "QiewerArchitectureContracts": ["src/main.cpp", "src/qiewer_document.h", "src/qiewer_layer*.h", "src/operation_gate.*", "src/file_commit_*", "src/edit_commit_*", "src/ui_async_gate.*", "src/image_cache_*", "src/image_load_*", "docs/QIEWER_*.md", "tools/run_contract_suite.py"],
       "QiewerThumbnailAndShellContracts": ["thumbnail/**", "src/thumbnail_*", "src/shell_integration/**", "src/file_associations.*", "src/image_format_policy.*", "tools/cmyk_thumbnail_fix/**", "installer/**", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h", "tools/generate_installer_registry_cleanup.py", "tools/run_contract_suite.py"],
-      "QiewerViewerAndUiContracts": ["src/main.cpp", "src/viewer_app_*.inc", "src/settings.*", "src/toolbar_layout.*", "src/context_popup_layout.*", "src/viewport_*", "src/input_route_*", "src/tooltip_catalog.*", "src/batch_conversion_ui.*", "src/ocr/**", "src/browse_*", "src/animation_*", "src/apng_*", "src/sequence_*", "src/temporary_group.*", "src/edit_control_centering.h", "src/operation_gate.*", "src/tiled_*", "tools/run_contract_suite.py"],
-      "QiewerCompareAndSplitContracts": ["src/main.cpp", "src/compare_*", "src/split_*", "src/compression_runtime.*", "src/viewer_app_chrome.inc", "tools/run_contract_suite.py"],
-      "QiewerEditAndRestoreContracts": ["src/main.cpp", "src/viewer_app_edit.inc", "src/edit_*", "src/editor_*", "src/ui/editor_*", "src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_contract_suite.py"],
-      "QiewerRawAndExrContracts": ["src/main.cpp", "src/raw_*", "src/raw_core/**", "src/image_decode.*", "src/embedded_preview_decode.*", "src/advanced_preview_host.*", "external/QiewerAdvancedPreview/preview/src/preview_probe.cpp", "external/QiewerAdvancedPreview/preview/src/preview_session.cpp", "tools/run_contract_suite.py"],
-      "QiewerPdfAiContracts": ["src/main.cpp", "src/viewer_app_pdf.inc", "src/pdf_*", "src/ipc/pdf_worker_*", "tools/pdf_*", "external/AiElementEdit/**", "tools/run_contract_suite.py"],
-      "QiewerPsdContracts": ["src/main.cpp", "src/editor_*", "external/PsdQuickEdit/**", "tools/run_contract_suite.py"],
-      "QiewerModel3DContracts": ["src/advanced_preview_host.*", "src/ipc/model_worker_*", "tools/model_preview_host.cpp", "external/QiewerAdvancedPreview/**", "tools/run_contract_suite.py"]
-    }
+      "QiewerViewerAndUiContracts": ["src/viewer_app_browse_order.inc", "src/viewer_app_sequence.inc", "src/settings.*", "src/toolbar_layout.*", "src/context_popup_layout.*", "src/viewport_*", "src/input_route_*", "src/tooltip_catalog.*", "src/batch_conversion_ui.*", "src/ocr/**", "src/browse_*", "src/animation_*", "src/apng_*", "src/sequence_*", "src/temporary_group.*", "src/edit_control_centering.h", "src/operation_gate.*", "src/tiled_*", "resources/**", "tools/run_contract_suite.py"],
+      "QiewerCompareAndSplitContracts": ["src/compare_*", "src/split_*", "src/compression_runtime.*", "src/viewer_app_chrome.inc", "tools/run_contract_suite.py"],
+      "QiewerEditAndRestoreContracts": ["src/viewer_app_edit.inc", "src/edit_*", "src/editor_integration.*", "src/editor_preview_histogram.h", "src/editor_shell_theme.h", "src/ui/editor_*", "src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_contract_suite.py"],
+      "QiewerRawAndExrContracts": ["src/raw_*", "src/raw_core/**", "src/image_decode.*", "src/embedded_preview_decode.*", "src/advanced_preview_host.*", "external/QiewerAdvancedPreview/preview/src/preview_probe.cpp", "external/QiewerAdvancedPreview/preview/src/preview_session.cpp", "tools/run_contract_suite.py"],
+      "QiewerPdfAiContracts": ["src/viewer_app_pdf.inc", "src/pdf_*", "src/ipc/pdf_worker_*", "tools/pdf_*", "external/AiElementEdit/**", "tools/run_contract_suite.py"],
+      "QiewerPsdContracts": ["src/viewer_app_edit.inc", "external/PsdQuickEdit/**", "tools/test_psd_unified_edit_workspace_contract.py", "tools/run_contract_suite.py"],
+      "QiewerModel3DContracts": ["src/advanced_preview_host.*", "src/ipc/model_worker_*", "tools/model_preview_host.cpp", "external/QiewerAdvancedPreview/**", "tools/run_contract_suite.py"],
+      "QiewerCoreThumbnailBrowseTests": ["src/thumbnail_handler_state.*", "src/browse_runtime.*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
+      "QiewerCoreCompareSplitTests": ["src/compare_family.*","src/split_detector.*","src/split_session.*","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/jpeg_fast_decoder.*"],
+      "QiewerCoreSequenceAnimationTests": ["src/sequence_runtime.*", "src/animation_runtime.*", "src/apng_runtime.*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
+      "QiewerCoreSavePreviewTests": ["src/save_policy.*","src/preview_proxy.*","src/edit_recipe.*","src/editor_preview_histogram.h","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/jpeg_preview_metadata.h"],
+      "QiewerCoreRasterTests": ["src/jpeg_preview_metadata.h","src/raw_orientation.h","src/image_scale.*","src/jpeg_fast_decoder.*","src/image_scale_internal.h","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/editor_preview_histogram.h"],
+      "QiewerCoreEditRestoreTests": ["src/chroma_key.*","src/auto_optimize*","src/restore_engine.*","src/edit_session.*","src/restore_artifact_cache.*","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/save_policy.*","src/image_scale.*","src/edit_recipe.*","src/ui/hsl_color_picker_popup.*"],
+      "QiewerCoreThreadPoolTests": ["src/thread_pool.*","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/image_scale.*","src/chroma_key.*"],
+      "QiewerCoreColorUiTests": ["src/oklch_preview.*", "src/ui/numeric_scrub_edit.h", "src/ui/popup_toggle_guard.h", "src/ui/hsl_color_picker_popup.*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
+      "QiewerCorePngTests": ["src/png_*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
+      "QiewerPsdQuickEditTests": ["external/PsdQuickEdit/CMakeLists.txt", "external/PsdQuickEdit/tests/core_selftest.cpp", "external/PsdQuickEdit/src/psd_backend.*", "external/PsdQuickEdit/src/psd_document_adapter.*", "external/PsdQuickEdit/src/psd_text_core.*", "external/PsdQuickEdit/src/psd_output_stage.h", "external/PsdQuickEdit/src/text_rasterizer_win.*", "external/PsdQuickEdit/src/thumbnail_encoder_win.*", "external/PsdQuickEdit/src/image_replace_win.*", "src/file_commit_transaction.*", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*", "src/diagnostics.*", "external/PsdQuickEdit/src/psd_quick_edit.h"],
+      "QiewerPsdQuickEditGuiTests": ["external/PsdQuickEdit/tests/core_selftest.cpp","external/PsdQuickEdit/src/psd_quick_edit_window.*","src/viewer_app_edit.inc","external/PsdQuickEdit/src/psd_quick_edit.h"],
+      "QiewerPsdBackendBoundaryTests": ["external/PsdQuickEdit/CMakeLists.txt", "external/PsdQuickEdit/tests/backend_boundary_selftest.cpp", "external/PsdQuickEdit/src/psd_backend.*", "external/PsdQuickEdit/src/psd_document_adapter.*"],
+      "QiewerAiElementEditTests": ["external/AiElementEdit/CMakeLists.txt", "external/AiElementEdit/tests/core_selftest.cpp", "external/AiElementEdit/src/ai_document_source.*", "external/AiElementEdit/src/ai_native_pdf_bridge.*", "external/AiElementEdit/src/ai_pdfium_runtime.*", "external/AiElementEdit/src/ai_element_document.*", "external/AiElementEdit/src/ai_neutral_*", "external/AiElementEdit/src/ai_retained_*", "external/AiElementEdit/src/ai_element_worker.*", "src/pdf_*", "src/embedded_preview_decode.*", "src/ipc/pdf_worker_*", "src/file_commit_transaction.*", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*", "src/diagnostics.*", "external/AiElementEdit/src/ai_element_edit.h", "external/AiElementEdit/src/ai_element_model.*"],
+      "QiewerAiElementEditGuiTests": ["external/AiElementEdit/tests/core_selftest.cpp","external/AiElementEdit/src/ai_element_edit_window.*","src/viewer_app_edit.inc","external/AiElementEdit/src/ai_element_edit.h"],
+      "QiewerAiRetainedSceneTests": ["external/AiElementEdit/CMakeLists.txt", "external/AiElementEdit/src/ai_retained_scene.*", "external/AiElementEdit/tests/retained_scene_selftest.cpp"],
+      "QiewerPdfWorkerSmokeTests": ["external/AiElementEdit/CMakeLists.txt", "src/pdf_*", "src/ipc/pdf_worker_*", "tools/pdf_backend_worker.cpp", "tools/pdf_worker_smoke_test.cpp", "external/AiElementEdit/src/ai_pdfium_runtime.*"],
+      "QiewerPdfWorkerFacadeTests": ["external/AiElementEdit/CMakeLists.txt", "src/pdf_*", "src/ipc/pdf_worker_*", "src/pdf_async_runtime.*", "src/ui_async_gate.*", "tools/pdf_document_inprocess_wrapper.cpp", "tools/pdf_text_inprocess_wrapper.cpp", "tools/pdf_worker_facade_test.cpp"],
+      "QiewerThumbnailProviderProbe": ["thumbnail/**", "src/thumbnail_*", "src/image_format_policy.*", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h"],
+      "QiewerModelRenderedThumbnail": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/preview/src/preview_renderer.cpp", "external/QiewerAdvancedPreview/preview/src/preview_session.cpp", "external/QiewerAdvancedPreview/preview/src/preview_probe.cpp", "external/QiewerAdvancedPreview/preview/src/model_shading_normals.*", "external/QiewerAdvancedPreview/preview/src/pbr/**", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/model_shading_normals.h", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/pbr/**", "external/QiewerAdvancedPreview/tools/model_worker.cpp", "src/advanced_preview_host.*", "src/ipc/model_worker_*", "tools/model_preview_host.cpp"],
+      "QiewerModelStreamThumbnail": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/asset_loaders.h", "external/QiewerAdvancedPreview/tools/model_worker.cpp", "tools/test_assets/model_stream_fixture.fbx", "src/advanced_preview_host.*", "src/ipc/model_worker_*", "tools/model_preview_host.cpp"],
+      "QiewerPreviewPbrTests": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/preview/src/pbr/**", "external/QiewerAdvancedPreview/tests/pbr_generator_tests.cpp", "tools/test_assets/pbr_fixture/**", "tools/test_assets/model_stream_fixture.fbx"],
+      "QiewerModelShadingNormalsTests": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/preview/src/model_shading_normals.*", "external/QiewerAdvancedPreview/tests/model_shading_normals_tests.cpp"],
+      "QiewerModelWorkerTests": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/tools/model_worker.cpp", "external/QiewerAdvancedPreview/tests/model_worker_tests.cpp", "src/ipc/model_worker_*"],
+      "QiewerModelWorkerHostCrashTests": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/tools/model_worker.cpp", "external/QiewerAdvancedPreview/tests/model_worker_host_crash_tests.cpp", "src/ipc/model_worker_*"],
+      "QiewerPbrFixtureContract": ["external/QiewerAdvancedPreview/tests/pbr_generator_tests.cpp", "tools/test_assets/pbr_fixture/**", "tools/test_assets/model_stream_fixture.fbx", "tools/test_pbr_fixture_contract.py"],
+      "QiewerRestoreWorkerTests": ["tools/restore_sdk_parity/CMakeLists.txt", "src/restore_*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/tests/test_restore_worker.cpp"]
+    },
+    "full_test_ratio": 0.75
   },
   "tooling_tests": [
+    {"paths":["tools/gui_test_lifecycle.py","tools/tests/test_gui_test_lifecycle.py","tools/test_gui_stress.py","tools/test_progressive_draft_delivery.py"],"tests":["tools/tests/test_gui_test_lifecycle.py"]},
     {
       "paths": ["tools/bind_dev_default_apps.ps1"],
-      "tests": [{"path": "tools/bind_dev_default_apps.ps1", "args": ["-Mode", "Plan"]}]
+      "tests": [
+        {
+          "path": "tools/bind_dev_default_apps.ps1",
+          "args": ["-Mode", "Plan"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_source_provenance_contract.py"],
@@ -54,7 +87,12 @@
     },
     {
       "paths": ["tools/run_contract_suite.py"],
-      "tests": [{"path": "tools/run_contract_suite.py", "args": ["--suite", "architecture"]}]
+      "tests": [
+        {
+          "path": "tools/run_contract_suite.py",
+          "args": ["--suite", "architecture"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/run_f32_interactive.ps1", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
@@ -115,7 +153,12 @@
     {
       "paths": ["tools/local_test_corpus.py", "tools/test_user_corpus_browse.py"],
       "reason": "Auto checks corpus path selection without opening windows. Controlled browsing requires an interactive desktop and the real corpus.",
-      "tests": [{"path": "tools/test_user_corpus_browse.py", "args": ["--self-test"]}]
+      "tests": [
+        {
+          "path": "tools/test_user_corpus_browse.py",
+          "args": ["--self-test"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_all_format_loading.py", "tools/test_stage3_resource_routes.py"],
@@ -161,7 +204,12 @@
     },
     {
       "paths": ["tools/test_input_routing.py"],
-      "tests": [{"path": "tools/test_input_routing.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}"]}]
+      "tests": [
+        {
+          "path": "tools/test_input_routing.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py", "tools/test_viewport_heavy_work_contract.py"],
@@ -173,7 +221,12 @@
     },
     {
       "paths": ["tools/dev_run.ps1"],
-      "tests": [{"path": "tools/dev_run.ps1", "args": ["-Mode", "Verify", "-BuildDir", "{BuildDir}"]}]
+      "tests": [
+        {
+          "path": "tools/dev_run.ps1",
+          "args": ["-Mode", "Verify", "-BuildDir", "{BuildDir}"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_raw_jpeg_session_gui.py"],
@@ -184,7 +237,10 @@
       "paths": ["tools/test_async_navigation_contract.py"],
       "tests": [
         "tools/test_async_navigation_contract.py",
-        {"path": "tools/test_async_navigation_contract.py", "args": ["--behavior-exe", "{BuildDir}/Qiewer.exe", "--run-dir", "{RunDir}"]}
+        {
+          "path": "tools/test_async_navigation_contract.py",
+          "args": ["--behavior-exe", "{BuildDir}/Qiewer.exe", "--run-dir", "{RunDir}"]
+        }
       ]
     },
     {
@@ -222,7 +278,12 @@
     },
     {
       "paths": ["tools/test_png_worker.py"],
-      "tests": [{"path": "tools/test_png_worker.py", "args": ["{BuildDir}/Qiewer.exe"]}]
+      "tests": [
+        {
+          "path": "tools/test_png_worker.py",
+          "args": ["{BuildDir}/Qiewer.exe"]
+        }
+      ]
     },
     {
       "paths": ["tools/test_compare_shell_registration_contract.py", "tools/shell_menu_order_probe.py"],
@@ -257,18 +318,39 @@
     {
       "paths": ["tools/test_other_path_production.py", "tools/thread_context_switch_pdh.py", "tools/test_progressive_draft_delivery.py"],
       "tests": [
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/jpeg_exif/left01.jpg"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/batch_conversion/basketball1.png"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "44"]},
-        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "45"]}
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/jpeg_exif/left01.jpg"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/batch_conversion/basketball1.png"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "44"]
+        },
+        {
+          "path": "tools/test_other_path_production.py",
+          "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "45"]
+        }
       ]
     },
     {
       "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/validation_scope.py", "tools/tests/test_validation_scope.py", "tools/tests/test_validation_policy.ps1"],
-      "tests": ["tools/tests/test_validation_policy.ps1", "tools/tests/test_validation_changed_files.ps1", "tools/tests/test_validation_ctest.ps1"]
+      "tests": ["tools/tests/test_validation_policy.ps1", "tools/tests/test_validation_changed_files.ps1", "tools/tests/test_validation_ctest.ps1", "tools/tests/test_validation_scope.py"]
     },
     {
       "paths": ["build_release.bat", "build_release_core.bat", "tools/vscode_build.bat", "tools/run_windows_validation.bat", "tools/test_release_validation_target_coverage.py", "tools/test_release_cleanup_safety_contract.py"],
@@ -282,26 +364,7 @@
   "soak": {
     "label": "soak",
     "evidence_path": "out/validation/soak-evidence.json",
-    "scope": [
-      "external/QiewerAdvancedPreview/CMakeLists.txt",
-      "external/QiewerAdvancedPreview/preview/src/**",
-      "external/QiewerAdvancedPreview/preview/include/**",
-      "external/QiewerAdvancedPreview/integration/qiewer/**",
-      "external/QiewerAdvancedPreview/third_party/**",
-      "external/QiewerAdvancedPreview/tools/model_worker.cpp",
-      "external/QiewerAdvancedPreview/tools/prepare_deps.ps1",
-      "external/QiewerAdvancedPreview/tests/model_worker_soak_tests.cpp",
-      "src/advanced_preview_host.cpp",
-      "src/advanced_preview_host.h",
-      "src/ipc/model_worker_client_win.h",
-      "src/ipc/model_worker_preview_bridge.h",
-      "src/ipc/model_worker_protocol.h",
-      "src/ipc/process_contract.h",
-      "src/ipc/shared_surface_win.h",
-      "src/resource_budget.h",
-      "tools/model_preview_host.cpp",
-      "CMakeLists.txt"
-    ],
+    "scope": ["external/QiewerAdvancedPreview/CMakeLists.txt", "external/QiewerAdvancedPreview/preview/src/**", "external/QiewerAdvancedPreview/preview/include/**", "external/QiewerAdvancedPreview/integration/qiewer/**", "external/QiewerAdvancedPreview/third_party/**", "external/QiewerAdvancedPreview/tools/model_worker.cpp", "external/QiewerAdvancedPreview/tools/prepare_deps.ps1", "external/QiewerAdvancedPreview/tests/model_worker_soak_tests.cpp", "src/advanced_preview_host.cpp", "src/advanced_preview_host.h", "src/ipc/model_worker_client_win.h", "src/ipc/model_worker_preview_bridge.h", "src/ipc/model_worker_protocol.h", "src/ipc/process_contract.h", "src/ipc/shared_surface_win.h", "src/resource_budget.h", "tools/model_preview_host.cpp", "CMakeLists.txt"],
     "ignore_version_only_in": ["CMakeLists.txt"]
   }
 }

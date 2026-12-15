@@ -51,6 +51,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 
 #if defined(FASTICC_HAVE_LIBJPEG)
@@ -4272,44 +4273,82 @@ void TestCmykSessionAndUnsavedSummary() {
 
 }  // namespace
 
-int main() {
-    TestThumbnailHandlerState();
-    TestBrowseRuntime();
-    TestCompareFamilyParsing();
-    TestCompareFollowerPlanning();
-    TestSequenceRuntime();
-    TestSequenceRuntimeInvariants();
-    TestAnimationRuntime();
-    TestApngRuntime();
-    TestSavePolicy();
-    TestConsolidatedPreviewSafety();
-    TestExtendedXmpAndLateMarkers();
-    TestRawStatusMetadataAndClippingPrecision();
-    TestChromaKey();
-    TestAutoOptimize();
-    TestImageScale();
-    TestFastJpegDecoder();
-    TestRequestedSplitImage();
-    TestThreadPoolPriority();
-    TestThreadPoolExceptionPropagation();
-    TestSubmitBatchAndJoinFailureInjection();
-    TestParallelForNestedStarvation();
-    TestParallelForFailureInjection();
-    TestStage4ParallelAlgorithmEvidence();
-    TestStage4ParallelSizingEvidence();
-    TestGestureProxyReuseAndVisibleRegion();
-    TestPreviewProxyAndRecipe();
-    TestSplitRuntime();
-    TestOklchBlackWhitePreview();
-    TestSplitAutoOptimizeAndInvert();
-    TestEditSessionStateEngine();
-    TestPngStructureValidation();
-    TestPngRgbaQuantizer();
-    TestPngPerceptualQuality();
-    TestCanvasTransformAndAlphaLoss();
-    TestNumericScrubAccumulator();
-    TestPopupButtonToggleGuard();
-    TestCmykSessionAndUnsavedSummary();
-    std::cout << "core tests passed\n";
+int main(int argc, char** argv) {
+    std::string suite = "all";
+    if (argc == 3 && std::string(argv[1]) == "--suite") {
+        suite = argv[2];
+    } else if (argc != 1) {
+        std::cerr << "usage: QiewerCoreTests [--suite <name>]\n";
+        return 2;
+    }
+
+    const bool all = suite == "all";
+    const std::array<const char*, 9> suites = {
+        "thumbnail_browse", "compare_split", "sequence_animation", "save_preview",
+        "raster", "edit_restore", "thread_pool", "color_ui", "png"
+    };
+    if (!all && std::find_if(suites.begin(), suites.end(), [&](const char* name) {
+            return suite == name;
+        }) == suites.end()) {
+        std::cerr << "unknown core test suite: " << suite << '\n';
+        return 2;
+    }
+
+    if (all || suite == "thumbnail_browse") {
+        TestThumbnailHandlerState();
+        TestBrowseRuntime();
+    }
+    if (all || suite == "compare_split") {
+        TestCompareFamilyParsing();
+        TestCompareFollowerPlanning();
+        TestRequestedSplitImage();
+        TestSplitRuntime();
+    }
+    if (all || suite == "sequence_animation") {
+        TestSequenceRuntime();
+        TestSequenceRuntimeInvariants();
+        TestAnimationRuntime();
+        TestApngRuntime();
+    }
+    if (all || suite == "save_preview") {
+        TestSavePolicy();
+        TestConsolidatedPreviewSafety();
+        TestGestureProxyReuseAndVisibleRegion();
+        TestPreviewProxyAndRecipe();
+    }
+    if (all || suite == "raster") {
+        TestExtendedXmpAndLateMarkers();
+        TestRawStatusMetadataAndClippingPrecision();
+        TestImageScale();
+        TestFastJpegDecoder();
+    }
+    if (all || suite == "edit_restore") {
+        TestChromaKey();
+        TestAutoOptimize();
+        TestSplitAutoOptimizeAndInvert();
+        TestEditSessionStateEngine();
+        TestCanvasTransformAndAlphaLoss();
+        TestCmykSessionAndUnsavedSummary();
+    }
+    if (all || suite == "thread_pool") {
+        TestThreadPoolPriority();
+        TestThreadPoolExceptionPropagation();
+        TestSubmitBatchAndJoinFailureInjection();
+        TestParallelForNestedStarvation();
+        TestParallelForFailureInjection();
+        TestStage4ParallelAlgorithmEvidence();
+        TestStage4ParallelSizingEvidence();
+    }
+    if (all || suite == "color_ui") {
+        TestOklchBlackWhitePreview();
+        TestNumericScrubAccumulator();
+        TestPopupButtonToggleGuard();
+    }
+    if (all || suite == "png") {
+        TestPngStructureValidation();
+        TestPngRgbaQuantizer();
+        TestPngPerceptualQuality();
+    }
+    std::cout << "core tests passed: " << suite << '\n';
     return 0;
 }

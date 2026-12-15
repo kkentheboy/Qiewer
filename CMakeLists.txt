@@ -1031,12 +1031,35 @@ if(MSVC)
 else()
     target_compile_options(QiewerCoreTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
-add_test(NAME QiewerCoreTests COMMAND QiewerCoreTests)
+set(QIEWER_CORE_CTESTS
+    QiewerCoreTests
+    QiewerCoreThumbnailBrowseTests
+    QiewerCoreCompareSplitTests
+    QiewerCoreSequenceAnimationTests
+    QiewerCoreSavePreviewTests
+    QiewerCoreRasterTests
+    QiewerCoreEditRestoreTests
+    QiewerCoreThreadPoolTests
+    QiewerCoreColorUiTests
+    QiewerCorePngTests
+)
+add_test(NAME QiewerCoreTests COMMAND QiewerCoreTests --suite all)
+set_tests_properties(QiewerCoreTests PROPERTIES LABELS "core-aggregate")
+add_test(NAME QiewerCoreThumbnailBrowseTests COMMAND QiewerCoreTests --suite thumbnail_browse)
+add_test(NAME QiewerCoreCompareSplitTests COMMAND QiewerCoreTests --suite compare_split)
+add_test(NAME QiewerCoreSequenceAnimationTests COMMAND QiewerCoreTests --suite sequence_animation)
+add_test(NAME QiewerCoreSavePreviewTests COMMAND QiewerCoreTests --suite save_preview)
+add_test(NAME QiewerCoreRasterTests COMMAND QiewerCoreTests --suite raster)
+add_test(NAME QiewerCoreEditRestoreTests COMMAND QiewerCoreTests --suite edit_restore)
+add_test(NAME QiewerCoreThreadPoolTests COMMAND QiewerCoreTests --suite thread_pool)
+add_test(NAME QiewerCoreColorUiTests COMMAND QiewerCoreTests --suite color_ui)
+add_test(NAME QiewerCorePngTests COMMAND QiewerCoreTests --suite png)
+# The suite cases share temporary fixtures and the Restore runtime. Keep their
+# execution serialized even though each case is independently selectable.
+set_tests_properties(${QIEWER_CORE_CTESTS} PROPERTIES RESOURCE_LOCK "core_tests")
 if(WIN32)
-    # Restore-linked tests must resolve the already staged, authority-owned
-    # runtime instead of depending on the caller's ambient PATH.
-    set_tests_properties(QiewerCoreTests PROPERTIES
-        RESOURCE_LOCK "restore_worker"
+    set_tests_properties(${QIEWER_CORE_CTESTS} PROPERTIES
+        RESOURCE_LOCK "core_tests;restore_worker"
         ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
         ENVIRONMENT

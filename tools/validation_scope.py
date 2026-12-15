@@ -315,7 +315,13 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
     conservative = set()
     for test in inventory["tests"]:
         properties = {p["name"]: p["value"] for p in test.get("properties", [])}
-        if policy["soak_label"] in properties.get("LABELS", []):
+        labels = set(properties.get("LABELS", []))
+        if policy["soak_label"] in labels or "core-aggregate" in labels:
+            continue
+        # Interactive GUI tests are opt-in for Auto. They must have an
+        # explicit per-test UI input scope; shared executable dependencies
+        # alone must never pull a desktop-interaction test into a fast run.
+        if "gui-interactive" in labels and test["name"] not in dependencies.test_inputs:
             continue
         command = test.get("command", [])
         if not command:
@@ -329,15 +335,16 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
                                if str((build / arg).resolve()).lower() in artifact_targets}
         scripts = [p for arg in command if (p := relative(root, build / arg)) is not None
                    and Path(p).suffix.lower() in {".py", ".ps1", ".cmake", ".bat"}]
-        run = bool(command_targets & affected)
         if not command_targets and not scripts:
             raise FullRequired(f"Unrecognized CTest command: {test['name']}")
         if test["name"] in dependencies.test_inputs:
+            # An explicit per-test input scope is authoritative. Do not also
+            # select every test that happens to share a linked executable.
             inputs = dependencies.test_dependencies(test["name"], scripts)
-            if inputs & changed:
-                run = True
+            run = bool(inputs & changed)
             covered.update(inputs & changed)
         else:
+            run = bool(command_targets & affected)
             for script in scripts:
                 inputs = dependencies.script_dependencies(script)
                 if inputs is None or inputs & changed:
@@ -353,16 +360,48 @@ def make_plan(root: Path, build: Path, files: list[str], policy: dict,
     uncovered = changed - covered
     if uncovered:
         raise FullRequired("No reliable dependency coverage for: " + ", ".join(sorted(uncovered)))
-    # A production change observed only by the application has no runtime test
-    # coverage inferred here. Keep the full suite rather than bless source checks.
-    untested = [path for path, reach in affected_by_file.items()
-                if Path(path).suffix.lower() not in {".py", ".ps1"} and not (reach & native_selected)]
-    if untested:
-        raise FullRequired("Changed production has no identifiable native test consumer: " + ", ".join(untested))
-    if not selected:
-        raise FullRequired("No related non-soak tests could be selected")
-    return {"mode": "Targeted", "reason": "CMake source/include/link dependencies and source-reader inputs",
-            "targets": sorted(build_targets), "tests": sorted(selected), "conservative_checks": sorted(conservative)}
+
+    # Full is reserved for changes whose dependency scope reaches most of the
+    # normal CTest inventory. A missing direct runtime test is build-only, not
+    # a reason to execute unrelated modules.
+    full_test_ratio = float(policy.get("full_test_ratio", 0.75))
+    if not 0.0 < full_test_ratio <= 1.0:
+        raise ValueError("full_test_ratio must be in (0, 1]")
+
+    def labels_for(test: dict) -> set[str]:
+        return {
+            value for prop in test.get("properties", []) if prop.get("name") == "LABELS"
+            for value in prop.get("value", [])
+        }
+
+    full_suite_tests = [
+        test for test in inventory["tests"]
+        if not labels_for(test).intersection({policy["soak_label"], "gui-interactive", "core-aggregate"})
+    ]
+    normal_test_count = len(full_suite_tests)
+    full_impact_count = sum(
+        1 for test in full_suite_tests if test["name"] in selected
+    )
+    if normal_test_count and full_impact_count / normal_test_count >= full_test_ratio:
+        raise FullRequired(
+            f"Dependency impact selects {full_impact_count}/{normal_test_count} non-soak, "
+            f"non-interactive tests (Full threshold {full_test_ratio:.0%})"
+        )
+
+    # Report production files that are compiled through the application but
+    # have no directly selected native test consumer. Their validation is the
+    # affected-target build plus any selected static/source-reader checks.
+    build_only = [
+        path for path, reach in affected_by_file.items()
+        if reach and Path(path).suffix.lower() not in {".py", ".ps1"}
+        and not (reach & native_selected)
+    ]
+    reason = ("dependency-scoped CTest selection" if selected
+              else "affected application targets build; no direct CTest mapping")
+    return {"mode": "Targeted", "reason": reason,
+            "targets": sorted(build_targets), "tests": sorted(selected),
+            "build_only_files": sorted(build_only),
+            "conservative_checks": sorted(conservative)}
 
 
 def main() -> int:

@@ -1251,7 +1251,7 @@ def _run_heavy_admission_case40(exe: Path, run: Path, source: Path, samples: Pat
         if path.is_file() and path.suffix.casefold() in (".jpg", ".jpeg", ".webp")
     }
     try:
-        with viewer(exe, source) as (process, hwnd):
+        with viewer(exe, source, forbid_modal=True) as (process, hwnd):
             wait_for(process, log, "[VIEWPORT_READY]", timeout=30)
             webp = run / "admission.webp"
             compare_source = run / "compare-source.jpg"
@@ -1694,7 +1694,10 @@ def main() -> int:
             if not commit_event: raise ctypes.WinError()
             os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT"] = name
             os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS"] = "65000"
-        with viewer(exe, source) as (process, hwnd):
+        # These automatic regression cases own their prompt choices via
+        # controlled callbacks; an actual native modal is a test failure.
+        # Other cases may deliberately exercise native dialogs (e.g. case 11).
+        with viewer(exe, source, forbid_modal=case in (10, 34, 41, 44, 45)) as (process, hwnd):
             time.sleep(2)
             if case in (44, 45):
                 result = _send_controlled_message(hwnd, case, timeout_ms=40_000)

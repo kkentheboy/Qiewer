@@ -79,8 +79,6 @@ if not defined ISCC_EXE (
   exit /b 1
 )
 
-for %%I in ("%CMAKE_EXE%") do set "CTEST_EXE=%%~dpIctest.exe"
-if not exist "%CTEST_EXE%" set "CTEST_EXE=ctest.exe"
 
 call :remove_dir_strict "build"
 if errorlevel 1 goto :failed
@@ -180,11 +178,8 @@ if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerPdfWorker.exe"
 if errorlevel 1 goto :failed
 
-pushd build
-"%CTEST_EXE%" --output-on-failure -LE soak
-set "TEST_ERROR=%ERRORLEVEL%"
-popd
-if not "%TEST_ERROR%"=="0" goto :failed
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Full -BuildDir build -Configuration Release -PreflightComplete
+if errorlevel 1 goto :failed
 
 rem Reconfigure and rebuild shipping binaries without test hooks.
 "%CMAKE_EXE%" -S . -B build -DQIEWER_ENABLE_TEST_HOOKS=OFF

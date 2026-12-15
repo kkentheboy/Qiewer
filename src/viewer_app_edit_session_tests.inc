@@ -9738,6 +9738,54 @@
             }, 15000u);
             check(loadedA, L"navigated to fixture A cleanly");
 
+            // Real browse rotation followed by real navigation. Declare each
+            // response; never leave a native prompt open or remember a default.
+            if (loadedA) {
+                const auto before = QueryFileIdentity(failPath);
+                const bool oldAutoSave = settings_.autoSaveEdits;
+                const auto oldDefault = sessionUnsavedEditsDefault_;
+                const auto oldPrompt = controlledUnsavedEditsPrompt_;
+                settings_.autoSaveEdits = false;
+                sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
+                int choice = IDCANCEL;
+                int promptCount = 0;
+                controlledUnsavedEditsPrompt_ = [&](int& selected, BOOL& remember) -> HRESULT {
+                    ++promptCount;
+                    selected = choice;
+                    remember = FALSE;
+                    return S_OK;
+                };
+                RotateCurrent(true);
+                const bool rotated = waitFor([&] {
+                    return dirty_ && editWorkspaceRuntime_.Session().Active() &&
+                        !editWorkspaceRuntime_.RestoreRequestActive() &&
+                        CurrentEditSessionState().crop.quarterTurns == 1;
+                }, 15000u);
+                check(rotated, L"unsaved navigation fixture is rotated and dirty");
+                if (rotated) {
+                    const auto history = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+                    NavigateTo(indexB, true);
+                    check(promptCount == 1 && SamePath(CurrentSourcePath(), failPath) &&
+                        dirty_ && editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == history,
+                        L"rotation then navigation Cancel keeps source and edit history");
+                    choice = IDNO;
+                    NavigateTo(indexB, true);
+                    check(waitFor([&] { return SamePath(CurrentSourcePath(), otherPath) && isReady(); },
+                            15000u) && promptCount == 2 && !dirty_ &&
+                        SameFileIdentity(before, QueryFileIdentity(failPath)) && !recipeSave_.HasPending(),
+                        L"rotation then navigation Discard loads neighbor without writing original");
+                }
+                controlledUnsavedEditsPrompt_ = oldPrompt;
+                sessionUnsavedEditsDefault_ = oldDefault;
+                settings_.autoSaveEdits = oldAutoSave;
+                // On assertion failure the owned fixture must not contaminate
+                // the following case or trigger another interactive dialog.
+                if (dirty_) ResetEditSession();
+                NavigateTo(indexA, true);
+                check(waitFor([&] { return SamePath(CurrentSourcePath(), failPath) && isReady() && !dirty_; },
+                    15000u), L"unsaved navigation regression returns to clean fixture A");
+            }
+
             const int savedQuickQuality = settings_.quickJpegQuality;
             const bool savedOverwritePref = settings_.overwriteOriginal;
             settings_.quickJpegQuality = 71;
