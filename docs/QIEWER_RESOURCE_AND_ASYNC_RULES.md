@@ -346,6 +346,12 @@ Use the narrowest identity already owned by the capability:
 
 A RequestId is not a generation. A GenerationTag is not a RequestId.
 
+An in-process `UiAsyncGate` ticket must carry the exact cancellation state
+issued by that gate's current Begin, not just a matching generation and source.
+Independent lanes or gates may have identical generation/source values without
+sharing commit authority. Delivery remains nonblocking with respect to Begin;
+the receiver must revalidate the ticket before applying visible state.
+
 The 3D client validates both values against the exact outstanding call under
 its existing I/O mutex. A complete backend error retires the call, while a
 malformed or incomplete response retires the channel and its worker resources.

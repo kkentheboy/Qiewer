@@ -23,6 +23,28 @@ void TestIndependentLanes() {
     CHECK(runtime.CanCommit(fasticc::ViewerPipelineLane::Upgrade, upgrade));
 }
 
+void TestCrossLaneTicketsRejected() {
+    using Lane = fasticc::ViewerPipelineLane;
+    fasticc::ViewerPipelineRuntime runtime;
+    const Lane lanes[] = {Lane::Foreground, Lane::Upgrade, Lane::Prefetch};
+    const fasticc::UiAsyncTicket tickets[] = {
+        runtime.Begin(lanes[0], L"same.jpg"),
+        runtime.Begin(lanes[1], L"same.jpg"),
+        runtime.Begin(lanes[2], L"same.jpg")
+    };
+    int deliveries = 0;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(runtime.CanCommit(lanes[i], tickets[i]));
+        for (int j = 0; j < 3; ++j) {
+            if (i == j) continue;
+            CHECK(!runtime.CanCommit(lanes[i], tickets[j]));
+            CHECK(!runtime.DeliverIfCurrent(lanes[i], tickets[j],
+                [&] { ++deliveries; return true; }));
+        }
+    }
+    CHECK(deliveries == 0);
+}
+
 void TestLaneCancellationDoesNotPoisonOthers() {
     fasticc::ViewerPipelineRuntime runtime;
     const auto foreground = runtime.Begin(fasticc::ViewerPipelineLane::Foreground, L"a");
@@ -287,6 +309,7 @@ int main() {
     TestThumbnailInputDecisions();
     TestThumbnailSharedMechanics();
     TestIndependentLanes();
+    TestCrossLaneTicketsRejected();
     TestLaneCancellationDoesNotPoisonOthers();
     TestWindowLifecycleInvalidatesAllLanes();
     TestPrefetchRetirementAndHandoffFaults();

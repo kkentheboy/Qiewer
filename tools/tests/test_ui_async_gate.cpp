@@ -52,6 +52,25 @@ void TestRepeatedSourceAndRevisionChangesStayLatestOnly() {
     CHECK(gate.CanCommit(changedRevision));
 }
 
+void TestForeignGateTicketRejected() {
+    fasticc::UiAsyncGate a, b;
+    const auto x = a.Begin(L"same.jpg");
+    const auto y = b.Begin(L"same.jpg");
+    CHECK(x.generation == y.generation);
+    CHECK(x.sourceIdentity == y.sourceIdentity);
+    CHECK(a.CanCommit(x));
+    CHECK(b.CanCommit(y));
+    CHECK(!a.CanCommit(y));
+    CHECK(!b.CanCommit(x));
+    int deliveries = 0;
+    CHECK(!a.DeliverIfCurrent(y, [&] { ++deliveries; return true; }));
+    CHECK(!b.DeliverIfCurrent(x, [&] { ++deliveries; return true; }));
+    CHECK(deliveries == 0);
+    a.Cancel();
+    CHECK(b.CanCommit(y));
+    CHECK(!b.CanCommit(x));
+}
+
 void TestSourceIdentityMustMatch() {
     fasticc::UiAsyncGate gate;
     auto ticket = gate.Begin(L"c:\\images\\one.png");
@@ -482,6 +501,7 @@ void TestPostedMessageWindowDestroyedBeforeOwnerRecycle() {
 int main() {
     TestLatestGenerationWins();
     TestRepeatedSourceAndRevisionChangesStayLatestOnly();
+    TestForeignGateTicketRejected();
     TestSourceIdentityMustMatch();
     TestCancellationAndWindowLifetime();
     TestClosingAndFailedDelivery();
