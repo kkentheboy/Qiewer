@@ -12772,7 +12772,16 @@ private:
                     !ToolbarPanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                     return SendMessageW(hwnd_, WM_LBUTTONDOWN, wParam, lParam);
                 }
-                if (std::exchange(imageInfoConsumedLeftDown_, false)) return 0;
+                if (std::exchange(imageInfoConsumedLeftDown_, false)) {
+                    const int x = GET_X_LPARAM(lParam);
+                    const int y = GET_Y_LPARAM(lParam);
+                    if (CurrentImageInfoContainsPoint(x, y) &&
+                        IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y)) &&
+                        HandleCurrentImageInfoClick(x, y)) {
+                        SetFocus(hwnd_);
+                    }
+                    return 0;
+                }
                 if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
                     if (GetCapture() != hwnd_) SetCapture(hwnd_);
@@ -42746,9 +42755,12 @@ void RefreshUiFeedbackTicker() {
 
         const std::wstring path = CurrentSourcePath();
         const bool transientSource = path.empty() && !transientSourceDisplayName_.empty();
+        const bool quickEditMatchesSource = editWorkspaceRuntime_.Session().Active() &&
+            SamePath(editWorkspaceRuntime_.SourcePath(), path);
         const bool sourceMatchesImage = transientSource || hdrBrowse ||
             pdfRuntime_.DocumentActive() || editWorkspaceRuntime_.Active() ||
-            ((currentImageMatchesSource_ || dirty_ || editWorkspaceRuntime_.RecipeSourceImage()) &&
+            ((currentImageMatchesSource_ || dirty_ || quickEditMatchesSource ||
+              editWorkspaceRuntime_.RecipeSourceImage()) &&
              SamePath(path, currentSourceInfoPath_));
         std::wstring text;
         FileInfoCardSpec cardSpec{};
@@ -42810,7 +42822,8 @@ void RefreshUiFeedbackTicker() {
             const std::wstring fileSize = FormatFileSizeWithUnknown(fileBytes, fileSizeKnown);
             text = dimensions + L" — " + fileSize;
             cardSpec.expansionProgress = CurrentImageInfoExpansionProgress();
-            cardSpec.shootingSection = !transientSource && currentImageMatchesSource_ &&
+            cardSpec.shootingSection = !transientSource &&
+                (currentImageMatchesSource_ || quickEditMatchesSource) &&
                 (IsRawExtension(path) || fasticc::IsJpegFamilyExtension(path));
             if (cardSpec.expansionProgress > 0.001f) {
                 AppendFileInfoDetailRow(cardSpec, L"尺寸", dimensions);
