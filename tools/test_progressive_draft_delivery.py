@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import random
 import sys
+import threading
 import time
 
 from PIL import Image, ImageGrab
 
 import test_gui_stress as gui
+from gui_test_lifecycle import UnexpectedOwnedModal, monitor_forbidden_modals
 
 
 def wait_for(process, log: Path, token: str, timeout: float = 30.0) -> str:
@@ -27,32 +29,68 @@ def wait_for(process, log: Path, token: str, timeout: float = 30.0) -> str:
 
 
 @contextmanager
-def viewer(exe: Path, image: Path | str, *additional_arguments: Path | str):
-    # Keep the process handle before window discovery, so even startup failure
-    # cannot leave a test-created Viewer running.
+def viewer(exe: Path, image: Path | str, *additional_arguments: Path | str,
+           forbid_modal: bool = False):
+    # Real dialog tests opt in to their own explicit handling. For cases that
+    # must not show a modal, a monitor aborts the owned child on an unexpected
+    # native dialog rather than silently saving/discarding or waiting for CC.
     process = gui.subprocess.Popen(
         [str(exe), str(image), *map(str, additional_arguments)],
         stdout=gui.subprocess.DEVNULL, stderr=gui.subprocess.DEVNULL
     )
     hwnd = 0
-    try:
+    stop = threading.Event()
+    errors = []
+    monitor = None
+    failed = False
+
+    def watch():
         try:
-            hwnd = gui.find_window(process.pid, timeout=4.0)
-        except AssertionError:
-            desktop = gui.user32.OpenInputDesktop(0, False, 0x01FF)
-            if desktop:
-                gui.user32.SetThreadDesktop(desktop)
-            hwnd = gui.find_window(process.pid, timeout=4.0)
-        if not gui.responsive(hwnd):
-            raise AssertionError("Viewer is unresponsive after startup")
-        yield process, hwnd
+            with gui.input_protocol._input_desktop(gui.input_protocol.USER32):
+                monitor_forbidden_modals(
+                    process, stop, lambda: gui.owned_modal_dialogs(process.pid, hwnd))
+        except Exception as error:
+            errors.append(error)
+            print(f"[FAIL] Viewer modal monitor: {error}", file=sys.stderr)
+
+    def check_monitor():
+        if errors:
+            raise AssertionError(str(errors[0])) from errors[0]
+
+    try:
+        with gui.input_protocol._input_desktop(gui.input_protocol.USER32):
+            hwnd = gui.find_window(process.pid, timeout=8.0)
+            if not gui.responsive(hwnd):
+                raise AssertionError("Viewer is unresponsive after startup")
+            if forbid_modal:
+                monitor = threading.Thread(target=watch, name="owned-viewer-modal-monitor", daemon=True)
+                monitor.start()
+            yield process, hwnd
+            check_monitor()
+    except BaseException as error:
+        failed = True
+        if errors:
+            raise AssertionError(str(errors[0])) from error
+        raise
     finally:
-        if process.poll() is None:
-            if hwnd:
-                gui.close_process(process, hwnd)
-            else:
-                process.kill()  # Only this test-created process.
-                process.wait(timeout=3)
+        stop.set()
+        if monitor is not None:
+            monitor.join(timeout=2)
+        try:
+            with gui.input_protocol._input_desktop(gui.input_protocol.USER32):
+                if process.poll() is None:
+                    if hwnd:
+                        gui.close_process(process, hwnd)
+                    else:
+                        process.kill()  # Only this test-created process.
+                        process.wait(timeout=3)
+            if monitor is not None and monitor.is_alive():
+                raise AssertionError("owned Viewer modal monitor did not finish")
+            check_monitor()
+        except Exception as cleanup_error:
+            if not failed:
+                raise
+            print(f"[FAIL] Viewer cleanup: {cleanup_error}", file=sys.stderr)
 
 
 def main() -> int:
