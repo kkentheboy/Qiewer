@@ -34,6 +34,27 @@ struct FPDF_IFSDK_PAUSE {
     void* user = nullptr;
 };
 
+struct FPDF_IMAGEOBJ_METADATA {
+    unsigned int width = 0u;
+    unsigned int height = 0u;
+    float horizontal_dpi = 0.0f;
+    float vertical_dpi = 0.0f;
+    unsigned int bits_per_pixel = 0u;
+    int colorspace = 0;
+    int marked_content_id = -1;
+};
+
+struct FPDF_FILEACCESS {
+    unsigned long m_FileLen = 0ul;
+    int (__stdcall* m_GetBlock)(void* param, unsigned long position, unsigned char* pBuf, unsigned long size) = nullptr;
+    void* m_Param = nullptr;
+};
+
+struct FPDF_FILEWRITE {
+    int version = 1;
+    int (__stdcall* WriteBlock)(FPDF_FILEWRITE* pThis, const void* pData, unsigned long size) = nullptr;
+};
+
 constexpr int FPDF_PAGEOBJ_UNKNOWN = 0;
 constexpr int FPDF_PAGEOBJ_TEXT = 1;
 constexpr int FPDF_PAGEOBJ_PATH = 2;
@@ -44,6 +65,14 @@ constexpr int FPDF_SEGMENT_UNKNOWN = -1;
 constexpr int FPDF_SEGMENT_LINETO = 0;
 constexpr int FPDF_SEGMENT_BEZIERTO = 1;
 constexpr int FPDF_SEGMENT_MOVETO = 2;
+constexpr int FPDF_COLORSPACE_UNKNOWN = 0;
+constexpr int FPDF_COLORSPACE_DEVICEGRAY = 1;
+constexpr int FPDF_COLORSPACE_DEVICERGB = 2;
+constexpr int FPDF_COLORSPACE_DEVICECMYK = 3;
+constexpr int FPDF_COLORSPACE_ICCBASED = 7;
+constexpr int FPDF_BITMAP_GRAY = 1;
+constexpr int FPDF_BITMAP_BGR = 2;
+constexpr int FPDF_BITMAP_BGRx = 3;
 constexpr int FPDF_BITMAP_BGRA = 4;
 constexpr int FPDF_RENDER_ANNOT = 0x01;
 constexpr int FPDF_RENDER_NO_NATIVETEXT = 0x04;
@@ -115,6 +144,18 @@ struct PdfiumApi final {
     using BitmapCreateExFn = FPDF_BITMAP (__stdcall*)(int, int, int, void*, int);
     using BitmapDestroyFn = void (__stdcall*)(FPDF_BITMAP);
     using BitmapFillRectFn = void (__stdcall*)(FPDF_BITMAP, int, int, int, int, unsigned int);
+    using BitmapGetFormatFn = int (__stdcall*)(FPDF_BITMAP);
+    using BitmapGetWidthFn = int (__stdcall*)(FPDF_BITMAP);
+    using BitmapGetHeightFn = int (__stdcall*)(FPDF_BITMAP);
+    using BitmapGetStrideFn = int (__stdcall*)(FPDF_BITMAP);
+    using BitmapGetBufferFn = void* (__stdcall*)(FPDF_BITMAP);
+    using ImageObjGetImageMetadataFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, FPDF_PAGE, FPDF_IMAGEOBJ_METADATA*);
+    using ImageObjGetIccProfileDataDecodedFn = unsigned long (__stdcall*)(FPDF_PAGEOBJECT, FPDF_PAGE, std::uint8_t*, unsigned long);
+    using ImageObjGetRenderedBitmapFn = FPDF_BITMAP (__stdcall*)(FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT);
+    using ImageObjGetBitmapFn = FPDF_BITMAP (__stdcall*)(FPDF_PAGEOBJECT);
+    using ImageObjLoadJpegFileInlineFn = FPDF_BOOL (__stdcall*)(FPDF_PAGE*, int, FPDF_PAGEOBJECT, FPDF_FILEACCESS*);
+    using PageObjHasTransparencyFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT);
+    using SaveAsCopyFn = FPDF_BOOL (__stdcall*)(FPDF_DOCUMENT, FPDF_FILEWRITE*, unsigned long);
     using RenderPageBitmapFn = void (__stdcall*)(FPDF_BITMAP, FPDF_PAGE, int, int, int, int, int, int);
     using RenderPageBitmapStartFn = int (__stdcall*)(FPDF_BITMAP, FPDF_PAGE, int, int, int, int, int, int, FPDF_IFSDK_PAUSE*);
     using RenderPageContinueFn = int (__stdcall*)(FPDF_PAGE, FPDF_IFSDK_PAUSE*);
@@ -142,6 +183,18 @@ struct PdfiumApi final {
     bool HasObjectMatrix() const noexcept { return pageObjGetMatrix != nullptr; }
     bool HasPageBoxEditing() const noexcept {
         return pageGetMediaBox && pageSetMediaBox && pageGetCropBox && pageSetCropBox;
+    }
+    bool HasImageColorProbe() const noexcept {
+        return imageObjGetImageMetadata != nullptr;
+    }
+    bool HasImageColorConversion() const noexcept {
+        return HasImageColorProbe() &&
+            (imageObjGetRenderedBitmap || imageObjGetBitmap) &&
+            imageObjLoadJpegFileInline &&
+            pageGenerateContent &&
+            bitmapGetFormat && bitmapGetWidth && bitmapGetHeight &&
+            bitmapGetStride && bitmapGetBuffer &&
+            saveAsCopy;
     }
     const std::wstring& DllPath() const noexcept { return dllPath; }
 
@@ -193,6 +246,18 @@ struct PdfiumApi final {
     BitmapCreateExFn bitmapCreateEx = nullptr;
     BitmapDestroyFn bitmapDestroy = nullptr;
     BitmapFillRectFn bitmapFillRect = nullptr;
+    BitmapGetFormatFn bitmapGetFormat = nullptr;
+    BitmapGetWidthFn bitmapGetWidth = nullptr;
+    BitmapGetHeightFn bitmapGetHeight = nullptr;
+    BitmapGetStrideFn bitmapGetStride = nullptr;
+    BitmapGetBufferFn bitmapGetBuffer = nullptr;
+    ImageObjGetImageMetadataFn imageObjGetImageMetadata = nullptr;
+    ImageObjGetIccProfileDataDecodedFn imageObjGetIccProfileDataDecoded = nullptr;
+    ImageObjGetRenderedBitmapFn imageObjGetRenderedBitmap = nullptr;
+    ImageObjGetBitmapFn imageObjGetBitmap = nullptr;
+    ImageObjLoadJpegFileInlineFn imageObjLoadJpegFileInline = nullptr;
+    PageObjHasTransparencyFn pageObjHasTransparency = nullptr;
+    SaveAsCopyFn saveAsCopy = nullptr;
     RenderPageBitmapFn renderPageBitmap = nullptr;
     RenderPageBitmapStartFn renderPageBitmapStart = nullptr;
     RenderPageContinueFn renderPageContinue = nullptr;

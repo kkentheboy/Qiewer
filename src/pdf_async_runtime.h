@@ -20,6 +20,8 @@ enum class PdfAsyncKind : std::uint8_t {
     TextSearch,
     ExportPages,
     PrefetchPage,
+    ColorProbe,
+    ColorConvert,
     Count,
 };
 

@@ -136,6 +136,18 @@ std::shared_ptr<PdfiumApi> PdfiumApi::Load(std::wstring& error) {
     LoadOptional(api->module, "FPDFPage_SetMediaBox", api->pageSetMediaBox);
     LoadOptional(api->module, "FPDFPage_GetCropBox", api->pageGetCropBox);
     LoadOptional(api->module, "FPDFPage_SetCropBox", api->pageSetCropBox);
+    LoadOptional(api->module, "FPDFBitmap_GetFormat", api->bitmapGetFormat);
+    LoadOptional(api->module, "FPDFBitmap_GetWidth", api->bitmapGetWidth);
+    LoadOptional(api->module, "FPDFBitmap_GetHeight", api->bitmapGetHeight);
+    LoadOptional(api->module, "FPDFBitmap_GetStride", api->bitmapGetStride);
+    LoadOptional(api->module, "FPDFBitmap_GetBuffer", api->bitmapGetBuffer);
+    LoadOptional(api->module, "FPDFImageObj_GetImageMetadata", api->imageObjGetImageMetadata);
+    LoadOptional(api->module, "FPDFImageObj_GetIccProfileDataDecoded", api->imageObjGetIccProfileDataDecoded);
+    LoadOptional(api->module, "FPDFImageObj_GetRenderedBitmap", api->imageObjGetRenderedBitmap);
+    LoadOptional(api->module, "FPDFImageObj_GetBitmap", api->imageObjGetBitmap);
+    LoadOptional(api->module, "FPDFImageObj_LoadJpegFileInline", api->imageObjLoadJpegFileInline);
+    LoadOptional(api->module, "FPDFPageObj_HasTransparency", api->pageObjHasTransparency);
+    LoadOptional(api->module, "FPDF_SaveAsCopy", api->saveAsCopy);
     api->initLibrary();
     g_runtimeWeak = api;
     return api;

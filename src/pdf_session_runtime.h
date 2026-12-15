@@ -4,6 +4,7 @@
 #include "path_utils.h"
 #include "pdf_async_runtime.h"
 #include "pdf_document.h"
+#include "pdf_image_color.h"
 #include "pdf_text_search.h"
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -47,6 +49,11 @@ struct PdfPageCompletion {
 };
 struct PdfTextWork {
     std::uint64_t searchGeneration=0u;
+    std::shared_ptr<std::atomic<bool>> cancel;
+};
+struct PdfColorWork {
+    std::uint64_t documentGeneration=0u;
+    std::uint64_t colorGeneration=0u;
     std::shared_ptr<std::atomic<bool>> cancel;
 };
 struct PdfScrollIndicatorMetrics {
@@ -150,11 +157,36 @@ public:
         std::size_t totalBytes=0u;
     };
 
+    ~PdfSessionRuntime() {
+        CancelOperations();
+        session_.reset();
+        RemoveFileQuietly(stagedColorPdfPath_);
+    }
+
     // ---- Read-only core session state. Mutations go through behavior methods. ----
     bool DocumentActive() const noexcept { return documentActive_; }
     bool PageBusy() const noexcept { return pageBusy_; }
     bool SearchBusy() const noexcept { return searchBusy_; }
     bool HasText() const noexcept { return hasText_; }
+    PdfImageColorMode SourceImageColorMode() const noexcept { return sourceImageColorMode_; }
+    PdfImageColorMode CurrentImageColorMode() const noexcept { return currentImageColorMode_; }
+    std::size_t PdfImageCount() const noexcept { return pdfImageCount_; }
+    std::size_t PdfConvertibleImageCount() const noexcept { return pdfConvertibleImageCount_; }
+    bool ColorProbeBusy() const noexcept { return colorProbeBusy_; }
+    bool ColorConvertBusy() const noexcept { return colorConvertBusy_; }
+    std::uint64_t ColorGeneration() const noexcept { return colorGeneration_; }
+    const std::wstring& StagedColorPdfPath() const noexcept { return stagedColorPdfPath_; }
+    std::wstring TakeStagedColorPdfPath() noexcept {
+        std::wstring staged = std::move(stagedColorPdfPath_);
+        stagedColorPdfPath_.clear();
+        return staged;
+    }
+    bool HasUnsavedColorChange() const noexcept {
+        return documentActive_ && colorDirty_;
+    }
+    const std::wstring& ActiveBackendPdfPath() const noexcept {
+        return !stagedColorPdfPath_.empty() ? stagedColorPdfPath_ : document_.path;
+    }
     const std::vector<std::wstring>& TextPages() const noexcept { return textPages_; }
     const std::wstring& TextStatusError() const noexcept { return textStatusError_; }
     const PdfTextSearchReport& SearchReport() const noexcept { return searchReport_; }
@@ -183,14 +215,17 @@ public:
     std::uint64_t BeginDocumentOpen(const std::wstring& path, std::uint32_t initialPage) {
         CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
         CancelToken(photoshopCancel_); CancelToken(exportCancel_); CancelToken(textCancel_);
+        CancelToken(colorCancel_);
         openCancel_=FreshToken(); pageCancel_=FreshToken(); galleryCancel_=FreshToken();
         photoshopCancel_=FreshToken(); exportCancel_=FreshToken(); textCancel_=FreshToken();
-        ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
+        colorCancel_=FreshToken();
+        ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_; ++colorGeneration_;
         searchBusy_=true; searchPanelActive_=false; hasText_=false; textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
         ++generation_;
         documentActive_=true;
         ClearPageCache();
         session_.reset();
+        ResetColorState();
         documentIdentity_={};
         pageSelectionActive_=false; pageBusy_=true;
         thumbnailBatchBusy_=false; photoshopBusy_=false; exportBusy_=false;
@@ -211,9 +246,11 @@ public:
         pageSelection_.assign(document_.PageCount(), false);
     }
     void FailDocumentOpen() {
+        CancelToken(colorCancel_); ++colorGeneration_;
         pageBusy_=false; pendingPageIndex_.reset(); queuedPageRequest_.reset();
         spread_=false; pagePlacement_.reset();
         documentActive_=false; session_.reset();
+        ResetColorState();
         documentIdentity_={};
         ClearPageCache();
         searchBusy_=false; hasText_=false; textPages_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
@@ -223,12 +260,14 @@ public:
     void CancelOperations() noexcept {
         CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
         CancelToken(photoshopCancel_); CancelToken(exportCancel_); CancelToken(textCancel_);
+        CancelToken(colorCancel_);
     }
     void ExitDocumentSession(bool preserveInactive = false,
                              const FileIdentityRecord* identity = nullptr,
                              float panX = 0.0f, float panY = 0.0f) {
+        const bool hadUnsavedColor = HasUnsavedColorChange();
         CancelOperations();
-        ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
+        ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_; ++colorGeneration_;
         documentActive_=false; pageSelectionActive_=false; pageBusy_=false; thumbnailBatchBusy_=false;
         spread_=false; pagePlacement_.reset();
         photoshopBusy_=false; exportBusy_=false; searchBusy_=false; searchPanelActive_=false; hasText_=false;
@@ -238,9 +277,10 @@ public:
         const FileIdentityRecord openedIdentity = documentIdentity_;
         documentIdentity_={};
         document_={}; session_.reset(); displayedPreviewEdge_=0u; pageSelection_.clear(); selectionAnchor_.reset();
+        ResetColorState();
         galleryPrefetchPending_=false; thumbnailGpuPromotionQueue_.clear();
 
-        if (preserveInactive && openedIdentity.valid && !exitedPath.empty() &&
+        if (!hadUnsavedColor && preserveInactive && openedIdentity.valid && !exitedPath.empty() &&
             (!identity || SameFileIdentity(openedIdentity, *identity))) {
             InactiveDocumentRecord record;
             record.path = exitedPath;
@@ -461,6 +501,115 @@ public:
             if (!searchReport_.matches.empty()) currentSearchMatch_=0u;
         } else {
             searchReport_={}; currentSearchMatch_.reset();
+        }
+        return true;
+    }
+
+    // PDF embedded image color-mode probe & conversion lifecycle.
+    PdfColorWork BeginColorProbe() {
+        CancelToken(colorCancel_);
+        colorCancel_ = FreshToken();
+        colorProbeBusy_ = true;
+        colorConvertBusy_ = false;
+        sourceImageColorMode_ = PdfImageColorMode::Unknown;
+        currentImageColorMode_ = PdfImageColorMode::Unknown;
+        pdfImageCount_ = 0u;
+        pdfConvertibleImageCount_ = 0u;
+        return PdfColorWork{generation_, ++colorGeneration_, colorCancel_};
+    }
+
+    bool CompleteColorProbe(
+        std::uint64_t docGeneration,
+        std::uint64_t colorGen,
+        PdfImageColorMode mode,
+        std::size_t totalImages,
+        std::size_t convertibleImages,
+        bool cancelled) {
+        if (docGeneration != generation_ || colorGen != colorGeneration_) return false;
+        colorProbeBusy_ = false;
+        if (cancelled) return false;
+        sourceImageColorMode_ = mode;
+        currentImageColorMode_ = mode;
+        pdfImageCount_ = totalImages;
+        pdfConvertibleImageCount_ = convertibleImages;
+        return true;
+    }
+
+    PdfColorWork BeginColorConvert() {
+        CancelToken(colorCancel_);
+        colorCancel_ = FreshToken();
+        colorConvertBusy_ = true;
+        return PdfColorWork{generation_, ++colorGeneration_, colorCancel_};
+    }
+
+    bool FailColorConvert(std::uint64_t docGeneration, std::uint64_t colorGen) noexcept {
+        if (docGeneration != generation_ || colorGen != colorGeneration_) return false;
+        colorConvertBusy_ = false;
+        return true;
+    }
+
+    bool CommitColorConversion(
+        std::uint64_t docGeneration,
+        std::uint64_t colorGen,
+        std::wstring stagedPdfPath,
+        PdfImageColorMode targetMode,
+        std::shared_ptr<PdfDocumentSession> newSession,
+        PdfDocumentDescriptor newDescriptor) {
+        if (docGeneration != generation_ || colorGen != colorGeneration_ || !documentActive_ || !newSession) {
+            return false;
+        }
+        colorConvertBusy_ = false;
+        const std::wstring previousStaged = std::move(stagedColorPdfPath_);
+        stagedColorPdfPath_ = std::move(stagedPdfPath);
+        currentImageColorMode_ = targetMode;
+        colorDirty_ = true;
+        SwapBackendSessionLocked(std::move(newSession), std::move(newDescriptor));
+        if (!previousStaged.empty() && previousStaged != stagedColorPdfPath_) {
+            RemoveFileQuietly(previousStaged);
+        }
+        return true;
+    }
+
+    bool DiscardStagedColorConversion(
+        std::shared_ptr<PdfDocumentSession> originalSession = nullptr,
+        PdfDocumentDescriptor originalDescriptor = {}) {
+        if (!documentActive_) return false;
+        CancelToken(colorCancel_);
+        ++colorGeneration_;
+        colorConvertBusy_ = false;
+        colorDirty_ = false;
+        currentImageColorMode_ = sourceImageColorMode_;
+        const std::wstring previousStaged = std::move(stagedColorPdfPath_);
+        stagedColorPdfPath_.clear();
+        if (originalSession) {
+            SwapBackendSessionLocked(std::move(originalSession), std::move(originalDescriptor));
+        } else {
+            session_.reset();
+        }
+        RemoveFileQuietly(previousStaged);
+        return true;
+    }
+
+    bool MarkColorConversionSaved(
+        bool overwritten,
+        const FileIdentityRecord& newIdentity,
+        std::shared_ptr<PdfDocumentSession> reloadedSession = nullptr,
+        PdfDocumentDescriptor reloadedDescriptor = {}) {
+        if (!documentActive_) return false;
+        sourceImageColorMode_ = currentImageColorMode_;
+        colorDirty_ = false;
+        if (overwritten) {
+            if (newIdentity.valid) {
+                documentIdentity_ = newIdentity;
+            }
+            const std::wstring previousStaged = std::move(stagedColorPdfPath_);
+            stagedColorPdfPath_.clear();
+            if (reloadedSession) {
+                SwapBackendSessionLocked(std::move(reloadedSession), std::move(reloadedDescriptor));
+            } else {
+                session_.reset();
+            }
+            RemoveFileQuietly(previousStaged);
         }
         return true;
     }
@@ -802,6 +951,50 @@ private:
         return std::make_shared<std::atomic<bool>>(false);
     }
 
+    static void RemoveFileQuietly(const std::wstring& path) noexcept {
+        if (path.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(path), ec);
+    }
+
+    void ResetColorState() noexcept {
+        sourceImageColorMode_ = PdfImageColorMode::Unknown;
+        currentImageColorMode_ = PdfImageColorMode::Unknown;
+        pdfImageCount_ = 0u;
+        pdfConvertibleImageCount_ = 0u;
+        colorProbeBusy_ = false;
+        colorConvertBusy_ = false;
+        colorDirty_ = false;
+        const std::wstring stale = std::move(stagedColorPdfPath_);
+        stagedColorPdfPath_.clear();
+        RemoveFileQuietly(stale);
+    }
+
+    void SwapBackendSessionLocked(
+        std::shared_ptr<PdfDocumentSession> newSession,
+        PdfDocumentDescriptor newDescriptor) {
+        CancelToken(pageCancel_); pageCancel_ = FreshToken();
+        CancelToken(galleryCancel_); galleryCancel_ = FreshToken();
+        ++pageRequestGeneration_; ++galleryGeneration_; ++prefetchGeneration_;
+        pageBusy_ = false;
+        pendingPageIndex_.reset();
+        queuedPageRequest_.reset();
+        displayedPreviewEdge_ = 0u;
+        const std::wstring logicalPath = document_.path;
+        session_ = std::move(newSession);
+        if (newDescriptor.PageCount() > 0u) {
+            newDescriptor.path = logicalPath;
+            document_ = std::move(newDescriptor);
+            if (pageIndex_ >= document_.PageCount()) {
+                pageIndex_ = document_.PageCount() - 1u;
+            }
+            if (pageSelection_.size() != document_.PageCount()) {
+                pageSelection_.assign(document_.PageCount(), false);
+            }
+        }
+        ClearPageCache();
+    }
+
     bool documentActive_=false, pageSelectionActive_=false, pageBusy_=false, thumbnailBatchBusy_=false, photoshopBusy_=false;
     bool searchPanelActive_=false, searchBusy_=false, hasText_=false;
     std::vector<std::wstring> textPages_; std::wstring textStatusError_, textTooltipText_;
@@ -833,7 +1026,17 @@ private:
     std::shared_ptr<std::atomic<bool>> photoshopCancel_=FreshToken();
     std::shared_ptr<std::atomic<bool>> exportCancel_=FreshToken();
     std::shared_ptr<std::atomic<bool>> textCancel_=FreshToken();
+    std::shared_ptr<std::atomic<bool>> colorCancel_=FreshToken();
     std::uint64_t searchGeneration_=0u;
+    std::uint64_t colorGeneration_=0u;
+    PdfImageColorMode sourceImageColorMode_ = PdfImageColorMode::Unknown;
+    PdfImageColorMode currentImageColorMode_ = PdfImageColorMode::Unknown;
+    std::size_t pdfImageCount_ = 0u;
+    std::size_t pdfConvertibleImageCount_ = 0u;
+    bool colorProbeBusy_ = false;
+    bool colorConvertBusy_ = false;
+    bool colorDirty_ = false;
+    std::wstring stagedColorPdfPath_;
     void PruneInactiveRecordsLocked(std::chrono::steady_clock::time_point now) {
         for (auto it = inactiveRecords_.begin(); it != inactiveRecords_.end();) {
             if (now - it->lastReturnUse > inactiveTtl_) {

@@ -409,6 +409,7 @@ if(WIN32)
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
         src/pdf_document.cpp
+        src/pdf_image_color.cpp
         src/pdf_text_search.cpp
         src/pdf_async_runtime.cpp
         src/image_scale.cpp
@@ -1848,8 +1849,9 @@ add_test(NAME QiewerCompareSessionRuntimeTests COMMAND QiewerCompareSessionRunti
 add_executable(QiewerPdfSessionRuntimeTests
     tools/tests/test_pdf_session_runtime.cpp
     src/pdf_async_runtime.cpp
+    src/pdf_image_color.cpp
 )
-target_link_libraries(QiewerPdfSessionRuntimeTests PRIVATE QiewerUiAsyncGateObj QiewerFileIdentityObj QiewerPathUtilsObj)
+target_link_libraries(QiewerPdfSessionRuntimeTests PRIVATE QiewerUiAsyncGateObj QiewerFileIdentityObj QiewerPathUtilsObj QiewerAiElementEdit windowscodecs ole32)
 target_compile_features(QiewerPdfSessionRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerPdfSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if(MSVC)

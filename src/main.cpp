@@ -100,6 +100,7 @@
 #include "pdf_document.h"
 #include "pdf_async_runtime.h"
 #include "pdf_session_runtime.h"
+#include "pdf_image_color.h"
 #include "pdf_text_search.h"
 #include "edit_control_centering.h"
 #include "image_scale.h"
@@ -2252,6 +2253,17 @@ struct PdfAsyncResult {
     bool hasText = false;
     bool cancelled = false;
     std::wstring error;
+    fasticc::PdfImageColorProbeResult colorProbe{};
+    fasticc::PdfImageColorConvertResult colorConvert{};
+    fasticc::PdfImageColorMode targetColorMode = fasticc::PdfImageColorMode::Unknown;
+    bool discardToOriginal = false;
+    std::wstring stagedPdfPath;
+
+    ~PdfAsyncResult() {
+        if (!stagedPdfPath.empty()) {
+            DeleteFileW(stagedPdfPath.c_str());
+        }
+    }
 };
 
 // Tracks only producer execution lifetime so the owner timer remains armed
@@ -12844,7 +12856,8 @@ private:
                 }
                 if (pdfRuntime_.DocumentActive()) {
                     if (pdfRuntime_.PageSelectionActive() || PdfSelectionTopPanelContainsPoint(x, y) ||
-                        ToolbarPanelContainsPoint(x, y) || PdfScrollIndicatorHitTest(x, y)) return 0;
+                        ToolbarPanelContainsPoint(x, y) || PdfScrollIndicatorHitTest(x, y) ||
+                        CurrentImageInfoContainsPoint(x, y)) return 0;
                     const RECT viewport = ocrOverlay_.UsesSplitWorkspace() ? ActiveImageViewportRect() : ImageViewportRect();
                     if (x >= viewport.left && x < viewport.right && y >= viewport.top && y < viewport.bottom) {
                         if (pdfRuntime_.Fit()) ZoomPdfToActual(POINT{x, y});
@@ -42043,7 +42056,8 @@ void RefreshUiFeedbackTicker() {
 
     bool CurrentImageInfoContainsPoint(int x, int y) const {
         if (CurrentFileDetailsHidden() || workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
-            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
+            SequenceActive() || IsChromaMode() ||
+            (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) ||
             colorSamplerActive_ || ocrBoxSelectionActive_ ||
             normalThumbnailBrowserState_.visible || RunningImagePanelContainsPoint(x, y) ||
             TemporaryGroupPanelContainsPoint(x, y) ||
@@ -42054,11 +42068,21 @@ void RefreshUiFeedbackTicker() {
             return rect.right > rect.left && rect.bottom > rect.top &&
                 IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
         };
+        if (pdfRuntime_.DocumentActive()) {
+            return hit(currentImageFormatBadgeRect_);
+        }
         return hit(currentImageInfoHitRect_) || hit(currentImageFormatBadgeRect_);
     }
 
     bool HandleCurrentImageInfoClick(int x, int y) {
         if (!CurrentImageInfoContainsPoint(x, y)) return false;
+        if (pdfRuntime_.DocumentActive()) {
+            if (IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y)) &&
+                CanConvertPdfImageColorFromBadge()) {
+                TogglePdfImageColorMode();
+            }
+            return true;
+        }
         if (IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y))) {
             if (CanSwitchCmykProof()) {
                 SwitchCmykProof();
@@ -42685,7 +42709,8 @@ void RefreshUiFeedbackTicker() {
         if (CurrentFileDetailsHidden()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         if (!renderTarget_ || !imageInfoTextFormat_ ||
             workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
-            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
+            SequenceActive() || IsChromaMode() ||
+            (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         float infoOpacity = 1.0f;
         if (normalThumbnailBrowserState_.visible) {
             if (!normalThumbnailBrowserState_.closing) {
@@ -42739,7 +42764,7 @@ void RefreshUiFeedbackTicker() {
                 RefreshCurrentImageFileInfo();
             }
             if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageIndex() < pdfRuntime_.Document().pages.size()) {
-                formatLabel = L"PDF";
+                formatLabel = PdfFormatBadgeLabel();
                 const std::wstring pageStr = std::to_wstring(pdfRuntime_.PageIndex() + 1u) + L" / " +
                     std::to_wstring(pdfRuntime_.Document().PageCount()) + L" 页";
                 text = pageStr;
@@ -47583,6 +47608,16 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
+        if (pdfRuntime_.HasUnsavedColorChange() && !pdfRuntime_.PageSelectionActive()) {
+            if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) {
+                SaveCurrentEdits();
+                return;
+            }
+            if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) {
+                UndoLastEdit();
+                return;
+            }
+        }
         if (ShortcutMatchesWithControl(settings_.shortcutFileDetails, key, control)) {
             ToggleDetailsPresentationFallback(key);
             return;
@@ -48514,6 +48549,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::wstring CurrentUnsavedEditsPromptSummary() const {
+        if (pdfRuntime_.DocumentActive() && pdfRuntime_.HasUnsavedColorChange()) {
+            return pdfRuntime_.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk
+                ? L"PDF 内图片已转换为 CMYK，尚未保存。"
+                : L"PDF 内图片已转换为 RGB，尚未保存。";
+        }
         if (editWorkspaceRuntime_.Session().Active() &&
             editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
             const std::wstring summary = fasticc::FormatUnsavedEditsSummary(
@@ -54608,7 +54648,12 @@ void RefreshUiFeedbackTicker() {
     }
 
     void EnterPdfPageSelection() {
-        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u || pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) return;
+        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u ||
+            pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) return;
+        if (pdfRuntime_.ColorConvertBusy()) {
+            ShowToast(L"正在转换 PDF 图片色彩模式，请稍候");
+            return;
+        }
         ResetPdfPageSelectionDrag();
         if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) ClosePdfSearchPanel();
         pdfRuntime_.CancelGalleryOperation();
@@ -54658,15 +54703,32 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void RetirePdfBackend(std::shared_ptr<fasticc::PdfDocumentSession> session) {
-        if (!session || shuttingDown_.load()) return;
+    void RetirePdfBackend(
+        std::shared_ptr<fasticc::PdfDocumentSession> session,
+        std::wstring stagedFileToDelete = {}) {
+        if (!session && stagedFileToDelete.empty()) return;
+        if (shuttingDown_.load()) {
+            session.reset();
+            if (!stagedFileToDelete.empty()) {
+                DeleteFileW(stagedFileToDelete.c_str());
+            }
+            return;
+        }
         ReapAuxiliaryThreads();
         try {
-            auxiliaryThreads_.emplace_back([session = std::move(session)]() mutable {
+            auxiliaryThreads_.emplace_back([session = std::move(session),
+                    stagedFileToDelete = std::move(stagedFileToDelete)]() mutable {
                 session.reset();
+                if (!stagedFileToDelete.empty()) {
+                    DeleteFileW(stagedFileToDelete.c_str());
+                }
             });
         } catch (...) {
             // Allocation failure falls back to ordinary safe owner release.
+            session.reset();
+            if (!stagedFileToDelete.empty()) {
+                DeleteFileW(stagedFileToDelete.c_str());
+            }
         }
     }
 
@@ -54683,11 +54745,13 @@ void RefreshUiFeedbackTicker() {
         const auto identity = CachedFolderIdentity(pdfRuntime_.Document().path);
         // Retain only the identity bound to the actual opened page pixels.
         // Unknown current folder state is checked by the next background open.
-        RetirePdfBackend(pdfRuntime_.TakeBackendSession());
+        std::wstring stagedPath = pdfRuntime_.TakeStagedColorPdfPath();
+        RetirePdfBackend(pdfRuntime_.TakeBackendSession(), std::move(stagedPath));
         pdfRuntime_.ExitDocumentSession(
             preserveInactive,
             identity.valid ? &identity : nullptr,
             panX_, panY_);
+        dirty_ = false;
         RefreshUiFeedbackTicker();
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
     }
@@ -54722,6 +54786,512 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         if (hwnd_ && IsWindow(hwnd_)) SetFocus(hwnd_);
         InvalidateImageViewport();
+    }
+
+    static std::wstring CreatePdfColorStagePath() {
+        std::array<wchar_t, MAX_PATH + 1> temp{};
+        const DWORD n = GetTempPathW(static_cast<DWORD>(temp.size()), temp.data());
+        std::filesystem::path root = (n > 0u && n < temp.size())
+            ? std::filesystem::path(temp.data())
+            : std::filesystem::temp_directory_path();
+        root /= L"Qiewer";
+        root /= L"PdfColor";
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+        return (root / (CreateUniqueTempToken() + L".pdf")).wstring();
+    }
+
+    void QueuePdfImageColorProbe() {
+        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().path.empty() ||
+            pdfRuntime_.Document().PageCount() == 0u) {
+            return;
+        }
+        const std::wstring path = pdfRuntime_.Document().path;
+        const auto colorWork = pdfRuntime_.BeginColorProbe();
+        if (!ArmOwnerCompletionTimer()) {
+            pdfRuntime_.CompleteColorProbe(colorWork.documentGeneration, colorWork.colorGeneration,
+                fasticc::PdfImageColorMode::Unknown, 0u, 0u, true);
+            return;
+        }
+        const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ColorProbe, path, colorWork.colorGeneration);
+        ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
+        try {
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::ColorProbe;
+            result->generation = colorWork.documentGeneration;
+            result->operationGeneration = colorWork.colorGeneration;
+            result->ticket = ticket;
+            result->path = path;
+            const auto cancel = colorWork.cancel;
+            auxiliaryThreads_.emplace_back([this, path, cancel, result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
+                    result->colorProbe = fasticc::ProbePdfImageColorMode(path, cancel.get());
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        result->cancelled = true;
+                    }
+                    if (!shuttingDown_.load()) {
+                        pdfRuntime_.Async().DeliverIfCurrent(
+                            fasticc::PdfAsyncKind::ColorProbe,
+                            result->ticket,
+                            [this, &result]() {
+                                return PublishPdfOwnerResult(std::move(result));
+                            });
+                    }
+                } catch (...) {
+                }
+            });
+        } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+            pdfRuntime_.CompleteColorProbe(colorWork.documentGeneration, colorWork.colorGeneration,
+                fasticc::PdfImageColorMode::Unknown, 0u, 0u, true);
+        }
+    }
+
+    void TogglePdfImageColorMode() {
+        if (!CanConvertPdfImageColorFromBadge()) return;
+        const auto currentMode = pdfRuntime_.CurrentImageColorMode();
+        if (currentMode != fasticc::PdfImageColorMode::Rgb &&
+            currentMode != fasticc::PdfImageColorMode::Cmyk) {
+            return;
+        }
+        const bool targetCmyk = currentMode == fasticc::PdfImageColorMode::Rgb;
+        const auto targetMode = targetCmyk
+            ? fasticc::PdfImageColorMode::Cmyk
+            : fasticc::PdfImageColorMode::Rgb;
+        if (pdfRuntime_.HasUnsavedColorChange() &&
+            targetMode == pdfRuntime_.SourceImageColorMode()) {
+            DiscardPdfColorConversionAndReload(true);
+            return;
+        }
+        StartPdfColorConversion(targetCmyk);
+    }
+
+    void StartPdfColorConversion(bool targetCmyk) {
+        if (!CanConvertPdfImageColorFromBadge()) return;
+        std::vector<std::uint8_t> cmykIcc;
+        if (targetCmyk) {
+            const std::vector<BYTE>* profile = SafeDefaultCmykProfile();
+            if (!profile || profile->empty()) {
+                ShowToast(L"未找到可用的 CMYK 色彩配置文件，无法转换为 CMYK", fasticc::UiToastKind::WarningOrError);
+                return;
+            }
+            cmykIcc.assign(profile->begin(), profile->end());
+        }
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 PDF 色彩转换任务", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const std::wstring logicalPath = pdfRuntime_.Document().path;
+        const std::wstring inputPath = pdfRuntime_.ActiveBackendPdfPath();
+        const std::wstring tempPath = CreatePdfColorStagePath();
+        const std::uint32_t pageIndex = pdfRuntime_.PageIndex();
+        const std::uint32_t previewEdge = PdfNavigationPreviewEdge();
+        const auto colorWork = pdfRuntime_.BeginColorConvert();
+        const auto cancel = colorWork.cancel;
+        const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ColorConvert, logicalPath, colorWork.colorGeneration);
+        BeginOverlayLease(
+            fasticc::OverlayLeaseKind::PdfAction,
+            colorWork.colorGeneration,
+            targetCmyk ? L"正在将 PDF 内图片转换为 CMYK…" : L"正在将 PDF 内图片转换为 RGB…");
+        ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
+        try {
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::ColorConvert;
+            result->generation = colorWork.documentGeneration;
+            result->operationGeneration = colorWork.colorGeneration;
+            result->ticket = ticket;
+            result->path = logicalPath;
+            result->pageIndex = pageIndex;
+            result->previewEdge = previewEdge;
+            result->preserveView = true;
+            result->targetColorMode = targetCmyk
+                ? fasticc::PdfImageColorMode::Cmyk
+                : fasticc::PdfImageColorMode::Rgb;
+            result->stagedPdfPath = tempPath;
+            auxiliaryThreads_.emplace_back([this, logicalPath, inputPath, tempPath, targetCmyk,
+                    cmykIcc = std::move(cmykIcc), pageIndex, previewEdge, cancel,
+                    result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
+                    result->colorConvert = fasticc::ConvertPdfImagesColorMode(
+                        inputPath, tempPath, targetCmyk, cmykIcc, cancel.get());
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        result->cancelled = true;
+                    } else if (!result->colorConvert.succeeded) {
+                        result->error = result->colorConvert.error.empty()
+                            ? L"PDF 图片色彩模式转换失败" : result->colorConvert.error;
+                    } else if (result->colorConvert.convertedCount == 0u) {
+                        result->error = result->colorConvert.skippedTransparentCount > 0u
+                            ? L"PDF 内图片均包含透明通道，当前不予转换"
+                            : L"PDF 中没有可转换的图片";
+                    } else {
+                        result->session = fasticc::PdfDocumentSession::Open(
+                            tempPath, result->error, cancel.get());
+                        if (result->session && result->session->PageCount() > 0u) {
+                            const std::uint32_t targetPage = std::min(pageIndex, result->session->PageCount() - 1u);
+                            result->pageIndex = targetPage;
+                            result->document.path = logicalPath;
+                            result->document.pages.resize(result->session->PageCount());
+                            fasticc::PdfPageDescriptor descriptor{};
+                            if (result->session->PageDescriptor(targetPage, descriptor, result->error, cancel.get(), true)) {
+                                result->document.pages[targetPage] = descriptor;
+                                result->pageDescriptors.emplace_back(targetPage, descriptor);
+                            }
+                            if (result->error.empty()) {
+                                result->session->RenderPreview(
+                                    targetPage, previewEdge, result->image, result->error, cancel.get(), true);
+                            }
+                        } else if (result->error.empty()) {
+                            result->error = L"无法重新打开转换后的 PDF";
+                        }
+                    }
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        result->cancelled = true;
+                    }
+                    if (!shuttingDown_.load()) {
+                        pdfRuntime_.Async().DeliverIfCurrent(
+                            fasticc::PdfAsyncKind::ColorConvert,
+                            result->ticket,
+                            [this, &result]() {
+                                return PublishPdfOwnerResult(std::move(result));
+                            });
+                    }
+                } catch (...) {
+                }
+            });
+        } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+            pdfRuntime_.FailColorConvert(colorWork.documentGeneration, colorWork.colorGeneration);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+        }
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
+    void DiscardPdfColorConversionAndReload(bool notifyUser) {
+        if (!pdfRuntime_.DocumentActive() || !pdfRuntime_.HasUnsavedColorChange() ||
+            pdfRuntime_.ColorConvertBusy()) {
+            return;
+        }
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 PDF 恢复任务", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const std::wstring logicalPath = pdfRuntime_.Document().path;
+        const std::uint32_t pageIndex = pdfRuntime_.PageIndex();
+        const std::uint32_t previewEdge = PdfNavigationPreviewEdge();
+        const auto colorWork = pdfRuntime_.BeginColorConvert();
+        const auto cancel = colorWork.cancel;
+        const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ColorConvert, logicalPath, colorWork.colorGeneration);
+        BeginOverlayLease(
+            fasticc::OverlayLeaseKind::PdfAction,
+            colorWork.colorGeneration,
+            L"正在恢复 PDF 原始色彩模式…");
+        ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
+        try {
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::ColorConvert;
+            result->generation = colorWork.documentGeneration;
+            result->operationGeneration = colorWork.colorGeneration;
+            result->ticket = ticket;
+            result->path = logicalPath;
+            result->pageIndex = pageIndex;
+            result->previewEdge = previewEdge;
+            result->preserveView = true;
+            result->discardToOriginal = true;
+            result->targetColorMode = pdfRuntime_.SourceImageColorMode();
+            result->hasText = notifyUser;
+            auxiliaryThreads_.emplace_back([this, logicalPath, pageIndex, previewEdge, cancel,
+                    result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
+                    result->session = fasticc::PdfDocumentSession::Open(
+                        logicalPath, result->error, cancel.get());
+                    if (result->session && result->session->PageCount() > 0u) {
+                        const std::uint32_t targetPage = std::min(pageIndex, result->session->PageCount() - 1u);
+                        result->pageIndex = targetPage;
+                        result->document.path = logicalPath;
+                        result->document.pages.resize(result->session->PageCount());
+                        fasticc::PdfPageDescriptor descriptor{};
+                        if (result->session->PageDescriptor(targetPage, descriptor, result->error, cancel.get(), true)) {
+                            result->document.pages[targetPage] = descriptor;
+                            result->pageDescriptors.emplace_back(targetPage, descriptor);
+                        }
+                        if (result->error.empty()) {
+                            result->session->RenderPreview(
+                                targetPage, previewEdge, result->image, result->error, cancel.get(), true);
+                        }
+                    } else if (result->error.empty()) {
+                        result->error = L"无法重新载入原 PDF";
+                    }
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        result->cancelled = true;
+                    }
+                    if (!shuttingDown_.load()) {
+                        pdfRuntime_.Async().DeliverIfCurrent(
+                            fasticc::PdfAsyncKind::ColorConvert,
+                            result->ticket,
+                            [this, &result]() {
+                                return PublishPdfOwnerResult(std::move(result));
+                            });
+                    }
+                } catch (...) {
+                }
+            });
+        } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+            pdfRuntime_.FailColorConvert(colorWork.documentGeneration, colorWork.colorGeneration);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+        }
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
+    bool PromptSavePdfCopyPath(const std::wstring& source, std::wstring& outPath) {
+        outPath.clear();
+        const std::filesystem::path sourceFs(source);
+        std::wstring stem = sourceFs.stem().wstring();
+        if (stem.empty()) stem = L"document";
+        const wchar_t* suffix = pdfRuntime_.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk
+            ? L"_cmyk" : L"_rgb";
+        if (ControlledGuiValidationMode()) {
+            outPath = BuildUniqueEditedPath(sourceFs.parent_path().wstring(), source, suffix, L".pdf");
+            return !outPath.empty();
+        }
+        std::wstring directory = settings_.lastSaveCopyDirectory.empty()
+            ? sourceFs.parent_path().wstring() : settings_.lastSaveCopyDirectory;
+        std::wstring suggestedName = stem + suffix + L".pdf";
+        for (;;) {
+            std::vector<wchar_t> buffer(32768u, L'\0');
+            if (suggestedName.size() >= buffer.size()) return false;
+            std::copy(suggestedName.begin(), suggestedName.end(), buffer.begin());
+            const wchar_t filter[] = L"PDF 文档 (*.pdf)\0*.pdf\0\0";
+            OPENFILENAMEW dialog{};
+            dialog.lStructSize = sizeof(dialog);
+            dialog.hwndOwner = hwnd_;
+            dialog.lpstrFilter = filter;
+            dialog.lpstrFile = buffer.data();
+            dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+            dialog.lpstrInitialDir = directory.c_str();
+            dialog.lpstrTitle = L"选择保存 PDF 副本的完整路径（不会覆盖原文件）";
+            dialog.lpstrDefExt = L"pdf";
+            dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+            if (!GetSaveFileNameW(&dialog)) return false;
+            std::filesystem::path selected(buffer.data());
+            if (!fasticc::IsPdfDocumentPath(selected.wstring())) {
+                selected += L".pdf";
+            }
+            const std::wstring target = selected.wstring();
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(target, ec);
+            if (ec || exists || SamePath(source, target)) {
+                ShowCenteredMessageBox(hwnd_, L"最终目标已存在或与原文件相同，请更换文件名。",
+                    L"Qiewer", MB_OK | MB_ICONWARNING);
+                directory = selected.parent_path().wstring();
+                continue;
+            }
+            outPath = target;
+            settings_.lastSaveCopyDirectory = selected.parent_path().wstring();
+            QueueSettingsSave();
+            return true;
+        }
+    }
+
+    bool SaveCurrentPdfColorConversion(bool notifyUser) {
+        if (!pdfRuntime_.DocumentActive() || !pdfRuntime_.HasUnsavedColorChange()) return true;
+        if (pdfRuntime_.ColorConvertBusy()) {
+            if (notifyUser) ShowToast(L"正在转换 PDF 图片色彩模式，请稍候");
+            return false;
+        }
+        const std::wstring source = pdfRuntime_.Document().path;
+        const std::wstring stagedPath = pdfRuntime_.StagedColorPdfPath();
+        if (source.empty() || stagedPath.empty()) return false;
+
+        FileIdentityRecord expectedIdentity = QueryFileIdentity(
+            source, fasticc::FileIdentityQuerySite::WriteBoundary);
+        if (!expectedIdentity.valid) {
+            if (notifyUser) {
+                ShowCenteredMessageBox(hwnd_, L"无法确认原 PDF 文件身份，本次保存已取消。",
+                    L"Qiewer", MB_OK | MB_ICONWARNING);
+            }
+            return false;
+        }
+
+        const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);
+        if (writeChoice == SaveWriteChoice::Cancel ||
+            !pdfRuntime_.DocumentActive() || !SamePath(pdfRuntime_.Document().path, source)) {
+            return false;
+        }
+        const bool overwriteRequested = writeChoice == SaveWriteChoice::Overwrite;
+
+        if (!overwriteRequested) {
+            std::wstring targetPath;
+            if (notifyUser) {
+                if (!PromptSavePdfCopyPath(source, targetPath)) return false;
+            } else {
+                const wchar_t* suffix = pdfRuntime_.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk
+                    ? L"_cmyk" : L"_rgb";
+                targetPath = BuildUniqueEditedPath(
+                    std::filesystem::path(source).parent_path().wstring(), source, suffix, L".pdf");
+            }
+            if (targetPath.empty()) return false;
+            const std::wstring tempTarget = BuildSiblingTemporaryPath(targetPath, L".save");
+            if (!CopyFileW(stagedPath.c_str(), tempTarget.c_str(), FALSE)) {
+                if (notifyUser) {
+                    ShowCenteredMessageBox(hwnd_, L"无法写入 PDF 临时文件。", L"Qiewer", MB_OK | MB_ICONERROR);
+                }
+                return false;
+            }
+            const FileIdentityRecord tempIdentity = QueryFileIdentity(
+                tempTarget, fasticc::FileIdentityQuerySite::WriteBoundary);
+            const auto probe = fasticc::ProbePdfImageColorMode(tempTarget);
+            if (!probe.succeeded) {
+                fasticc::FileCommitTransaction::DeleteOwnedFile(tempTarget, tempIdentity);
+                if (notifyUser) {
+                    ShowCenteredMessageBox(hwnd_, L"保存前校验 PDF 失败，原文件未做任何修改。", L"Qiewer", MB_OK | MB_ICONERROR);
+                }
+                return false;
+            }
+            fasticc::FileCommitPublishResult publish{};
+            {
+                FileCommitActivity commitActivity(
+                    activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
+                if (!commitActivity.Allowed()) {
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(tempTarget, tempIdentity);
+                    return false;
+                }
+                publish = fasticc::FileCommitTransaction::PublishNew(tempTarget, targetPath, &tempIdentity);
+            }
+            if (!publish.committed) {
+                if (publish.recoveryPath.empty()) {
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(tempTarget,
+                        publish.retainedStagedIdentity.valid ? publish.retainedStagedIdentity : tempIdentity);
+                }
+                if (notifyUser) {
+                    const std::wstring message = publish.error.empty() ? L"无法保存 PDF 副本。" : publish.error;
+                    ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
+                }
+                return false;
+            }
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, targetPath.c_str(), nullptr);
+            pdfRuntime_.MarkColorConversionSaved(false, {});
+            dirty_ = false;
+            UpdateToolbarState();
+            UpdateTitle();
+            InvalidateCurrentImageInfoArea();
+            if (notifyUser) {
+                ShowToast(L"已保存 PDF 副本：" + std::filesystem::path(targetPath).filename().wstring(),
+                    fasticc::UiToastKind::ActionSuccess);
+            }
+            return true;
+        }
+
+        const auto openedIdentity = pdfRuntime_.DocumentIdentity();
+        if (openedIdentity.valid && !SameFileIdentity(expectedIdentity, openedIdentity)) {
+            if (notifyUser) {
+                ShowCenteredMessageBox(
+                    hwnd_,
+                    L"原 PDF 在当前画面加载后已被其他程序修改或替换。为避免覆盖外部修改，本次覆盖保存已取消。请重新打开该文件。",
+                    L"Qiewer", MB_OK | MB_ICONWARNING);
+            }
+            return false;
+        }
+
+        const std::wstring tempSource = BuildSiblingTemporaryPath(source, L".save");
+        if (!CopyFileW(stagedPath.c_str(), tempSource.c_str(), FALSE)) {
+            if (notifyUser) {
+                ShowCenteredMessageBox(hwnd_, L"无法写入 PDF 临时文件。", L"Qiewer", MB_OK | MB_ICONERROR);
+            }
+            return false;
+        }
+        const FileIdentityRecord tempIdentity = QueryFileIdentity(
+            tempSource, fasticc::FileIdentityQuerySite::WriteBoundary);
+        const auto probe = fasticc::ProbePdfImageColorMode(tempSource);
+        if (!probe.succeeded) {
+            fasticc::FileCommitTransaction::DeleteOwnedFile(tempSource, tempIdentity);
+            if (notifyUser) {
+                ShowCenteredMessageBox(hwnd_, L"保存前校验 PDF 失败，原文件未做任何修改。", L"Qiewer", MB_OK | MB_ICONERROR);
+            }
+            return false;
+        }
+
+        std::wstring backupFailure;
+        const std::wstring backupPath = CreateUndoBackup(
+            source, nullptr, &expectedIdentity, {}, &backupFailure);
+        if (backupPath.empty()) {
+            fasticc::FileCommitTransaction::DeleteOwnedFile(tempSource, tempIdentity);
+            if (notifyUser) {
+                const std::wstring msg = backupFailure.empty()
+                    ? L"无法创建覆盖备份，原 PDF 未做任何修改。"
+                    : (L"无法创建覆盖备份：" + backupFailure);
+                ShowCenteredMessageBox(hwnd_, msg.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
+            }
+            return false;
+        }
+
+        FileIdentityRecord committedIdentity{};
+        std::wstring replaceError;
+        if (!ReplaceOriginalFile(
+                source, tempSource, fasticc::policy::kPreserveFileTimesOnRotate,
+                &replaceError, &expectedIdentity, &committedIdentity, &tempIdentity)) {
+            DeleteUndoBackupFile(backupPath);
+            if (notifyUser && !replaceError.empty()) {
+                ShowCenteredMessageBox(hwnd_, replaceError.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
+            }
+            return false;
+        }
+        DeleteUndoBackupFile(backupPath);
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, source.c_str(), nullptr);
+
+        std::wstring openError;
+        fasticc::PdfDocumentDescriptor reloadedDoc{};
+        std::shared_ptr<fasticc::PdfDocumentSession> reloadedSession;
+        if (!shuttingDown_.load()) {
+            reloadedSession = fasticc::PdfDocumentSession::Open(source, openError);
+            if (reloadedSession && reloadedSession->PageCount() > 0u) {
+                reloadedDoc.path = source;
+                reloadedDoc.pages.resize(reloadedSession->PageCount());
+                fasticc::PdfPageDescriptor pageDesc{};
+                const std::uint32_t curPage = std::min(pdfRuntime_.PageIndex(), reloadedSession->PageCount() - 1u);
+                if (reloadedSession->PageDescriptor(curPage, pageDesc, openError, nullptr, true)) {
+                    reloadedDoc.pages[curPage] = pageDesc;
+                }
+            }
+        }
+        auto oldSession = pdfRuntime_.TakeBackendSession();
+        auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
+        RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
+        pdfRuntime_.MarkColorConversionSaved(
+            true,
+            committedIdentity.valid ? committedIdentity : QueryFileIdentity(source, fasticc::FileIdentityQuerySite::WriteBoundary),
+            std::move(reloadedSession),
+            std::move(reloadedDoc));
+        ClearPdfThumbnailCache();
+        ClearPdfRegionTile(true);
+        pdfNeighborTextures_ = {};
+        InvalidateCachedPath(source);
+        InvalidateThumbnailPath(source);
+        dirty_ = false;
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateCurrentImageInfoArea();
+        if (notifyUser) {
+            ShowToast(L"已覆盖保存 PDF", fasticc::UiToastKind::ActionSuccess);
+        }
+        return true;
     }
 
     void QueuePdfTextDocumentExtraction(
@@ -55497,6 +56067,10 @@ void RefreshUiFeedbackTicker() {
 
     void EnterPdfDocument(const std::wstring& path, std::uint32_t initialPage = 0u) {
         if (path.empty() || !fasticc::IsPdfDocumentPath(path) || shuttingDown_.load()) return;
+        if (pdfRuntime_.DocumentActive() && !SamePath(pdfRuntime_.Document().path, path) &&
+            pdfRuntime_.HasUnsavedColorChange() && !ConfirmSaveOrDiscardEdits()) {
+            return;
+        }
         if (!ArmOwnerCompletionTimer()) {
             ShowToast(L"无法启动 PDF 打开结果通知", fasticc::UiToastKind::WarningOrError);
             return;
@@ -55653,6 +56227,10 @@ void RefreshUiFeedbackTicker() {
 
     void SendPdfPagesToPhotoshop(std::vector<std::uint32_t> selected) {
         if (!pdfRuntime_.DocumentActive() || !pdfRuntime_.PageSelectionActive() || pdfRuntime_.PhotoshopBusy() || !pdfRuntime_.Session() || selected.empty()) return;
+        if (pdfRuntime_.ColorConvertBusy()) {
+            ShowToast(L"正在转换 PDF 图片色彩模式，请稍候");
+            return;
+        }
         if (!ArmOwnerCompletionTimer()) {
             ShowToast(L"无法启动 PDF 发送结果通知", fasticc::UiToastKind::WarningOrError);
             return;
@@ -55803,6 +56381,10 @@ void RefreshUiFeedbackTicker() {
 
     void ExportPdfPagesInternal(std::vector<std::uint32_t> pages) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.ExportBusy() || !pdfRuntime_.Session() || pages.empty()) return;
+        if (pdfRuntime_.ColorConvertBusy()) {
+            ShowToast(L"正在转换 PDF 图片色彩模式，请稍候");
+            return;
+        }
         std::wstring targetFolder;
         if (!PickPdfExportFolder(targetFolder)) return;
         if (!ArmOwnerCompletionTimer()) {
@@ -56191,6 +56773,7 @@ void RefreshUiFeedbackTicker() {
                     else if (!PdfContinuousView()) ClampPan();
                 }
                 QueuePdfTextDocumentExtraction();
+                QueuePdfImageColorProbe();
                 LayoutToolbarButtons(); UpdateToolbarState(); return;
             }
             case fasticc::PdfAsyncKind::PagePreview: {
@@ -56312,6 +56895,94 @@ void RefreshUiFeedbackTicker() {
                 } else {
                     SafeRelease(tileBitmap);
                 }
+                return;
+            }
+            case fasticc::PdfAsyncKind::ColorProbe: {
+                pdfRuntime_.CompleteColorProbe(
+                    result->generation,
+                    result->operationGeneration,
+                    result->colorProbe.mode,
+                    result->colorProbe.totalImages,
+                    result->colorProbe.convertibleImages,
+                    result->cancelled);
+                UpdateToolbarState();
+                InvalidateCurrentImageInfoArea();
+                return;
+            }
+            case fasticc::PdfAsyncKind::ColorConvert: {
+                if (result->generation != pdfRuntime_.Generation() ||
+                    result->operationGeneration != pdfRuntime_.ColorGeneration()) {
+                    return;
+                }
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+                if (result->cancelled || !result->error.empty() || !result->session || !result->image) {
+                    pdfRuntime_.FailColorConvert(result->generation, result->operationGeneration);
+                    if (!result->cancelled) {
+                        ShowToast(result->error.empty() ? L"PDF 色彩模式转换失败" : result->error,
+                            fasticc::UiToastKind::WarningOrError);
+                    }
+                    UpdateToolbarState();
+                    InvalidateImageViewport();
+                    return;
+                }
+                if (result->discardToOriginal) {
+                    auto oldSession = pdfRuntime_.TakeBackendSession();
+                    auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
+                    RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
+                    pdfRuntime_.DiscardStagedColorConversion(
+                        std::move(result->session), std::move(result->document));
+                    applyDescriptors(result->pageDescriptors);
+                    ClearPdfThumbnailCache();
+                    ClearPdfRegionTile(true);
+                    pdfNeighborTextures_ = {};
+                    DisplayPdfPageImage(result->image, true, result->previewEdge, {}, result->pageIndex);
+                    dirty_ = false;
+                    UpdateToolbarState();
+                    UpdateTitle();
+                    InvalidateCurrentImageInfoArea();
+                    if (result->hasText) {
+                        ShowToast(L"已撤销对 PDF 的色彩模式修改");
+                    }
+                    return;
+                }
+                std::wstring committedStaged = std::move(result->stagedPdfPath);
+                result->stagedPdfPath.clear();
+                auto oldSession = pdfRuntime_.TakeBackendSession();
+                auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
+                RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
+                if (!pdfRuntime_.CommitColorConversion(
+                        result->generation,
+                        result->operationGeneration,
+                        committedStaged,
+                        result->targetColorMode,
+                        std::move(result->session),
+                        std::move(result->document))) {
+                    if (!committedStaged.empty()) {
+                        DeleteFileW(committedStaged.c_str());
+                    }
+                    return;
+                }
+                applyDescriptors(result->pageDescriptors);
+                ClearPdfThumbnailCache();
+                ClearPdfRegionTile(true);
+                pdfNeighborTextures_ = {};
+                DisplayPdfPageImage(result->image, true, result->previewEdge, {}, result->pageIndex);
+                dirty_ = true;
+                UpdateToolbarState();
+                UpdateTitle();
+                InvalidateCurrentImageInfoArea();
+                std::wstring message = L"已将 PDF 内 " +
+                    std::to_wstring(result->colorConvert.convertedCount) +
+                    L" 张图片转换为 " +
+                    (result->targetColorMode == fasticc::PdfImageColorMode::Cmyk
+                        ? L"CMYK（尚未保存）"
+                        : L"RGB（尚未保存）");
+                if (result->colorConvert.skippedTransparentCount > 0u) {
+                    message += L"，已跳过 " +
+                        std::to_wstring(result->colorConvert.skippedTransparentCount) +
+                        L" 张含透明通道图片";
+                }
+                ShowToast(message, fasticc::UiToastKind::ActionSuccess);
                 return;
             }
             case fasticc::PdfAsyncKind::PrefetchPage:
@@ -57862,7 +58533,34 @@ void RefreshUiFeedbackTicker() {
             !CanSwitchRawJpegGroupMember();
     }
 
+    std::wstring PdfFormatBadgeLabel() const {
+        switch (pdfRuntime_.CurrentImageColorMode()) {
+            case fasticc::PdfImageColorMode::Cmyk:
+                return L"PDF \x00B7 CMYK";
+            case fasticc::PdfImageColorMode::Rgb:
+                return L"PDF \x00B7 RGB";
+            case fasticc::PdfImageColorMode::NoImages:
+            case fasticc::PdfImageColorMode::Unknown:
+            default:
+                return L"PDF";
+        }
+    }
+
+    bool CanConvertPdfImageColorFromBadge() const {
+        if (workspaceMode_ != WorkspaceMode::Normal || !pdfRuntime_.DocumentActive() ||
+            pdfRuntime_.PageSelectionActive() || !pdfRuntime_.Session() ||
+            pdfRuntime_.ColorProbeBusy() || pdfRuntime_.ColorConvertBusy() ||
+            pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) {
+            return false;
+        }
+        const auto mode = pdfRuntime_.CurrentImageColorMode();
+        return (mode == fasticc::PdfImageColorMode::Rgb ||
+                mode == fasticc::PdfImageColorMode::Cmyk) &&
+            pdfRuntime_.PdfConvertibleImageCount() > 0u;
+    }
+
     bool CanSwitchImageFormatBadge() const {
+        if (pdfRuntime_.DocumentActive()) return CanConvertPdfImageColorFromBadge();
         if (editWorkspaceRuntime_.Active()) return false;
         return CanSwitchCmykProof() || CanSwitchRawJpegGroupMember() || CanConvertRgbToCmykFromBadge();
     }
@@ -72398,6 +73096,12 @@ void RefreshUiFeedbackTicker() {
 
     void UndoLastEdit() {
         if (CaptureControlledInputAction(L"Undo")) return;
+        if (pdfRuntime_.DocumentActive()) {
+            if (pdfRuntime_.HasUnsavedColorChange() && !pdfRuntime_.ColorConvertBusy()) {
+                DiscardPdfColorConversionAndReload(true);
+            }
+            return;
+        }
         const bool quickSessionActive =
             editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.Active();
         if (quickSessionActive && editWorkspaceRuntime_.Session().CanUndo()) {
@@ -76081,6 +76785,9 @@ void RefreshUiFeedbackTicker() {
         if (CaptureControlledInputAction(L"Save")) return true;
         const bool notifyUser = request.notifyUser;
         if (!dirty_) return true;
+        if (pdfRuntime_.DocumentActive() && pdfRuntime_.HasUnsavedColorChange()) {
+            return SaveCurrentPdfColorConversion(notifyUser);
+        }
         const fasticc::OperationGateDecision saveGate = CurrentOperationGate().CanCommit();
         if (!saveGate.allowed) return false;
 

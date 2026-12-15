@@ -43,7 +43,7 @@ Principal production owners are:
 - Compare session/panes: `CompareSessionRuntime`;
 - multi-image Collage composition (`WorkspaceMode::Collage`): `CollageSession` (`src/collage_session.*`, layout/composite helpers in `src/collage_layout.*`);
 - Sequence playback/session: `SequenceSessionRuntime`;
-- PDF page/search/gallery/zoom/selection/generation: `PdfSessionRuntime`;
+- PDF page/search/gallery/zoom/selection/image-color/generation: `PdfSessionRuntime`; (`src/pdf_image_color.*` executes stateless PDFium/WIC embedded-image probe and conversion under `PdfiumExecutionGuard` while `PdfSessionRuntime` owns probe/conversion state and staged temporary PDF lifecycle;)
 - raster workspace lifecycle: `EditWorkspaceRuntime`;
 - selection/history/Undo/Redo/dirty/revision semantics: `DocumentSession` (the evolved `EditSession`; the old name is only a type alias);
 - persistent document content: `QiewerDocument`;
@@ -353,7 +353,7 @@ Process isolation is an execution boundary, not a business-state boundary.
 - Main 2D presentation (`ViewerApp`): uses Direct2D 1.1 `ID2D1DeviceContext` over a DXGI Flip-Model swap chain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with high-quality cubic / nearest-neighbor (>=3x) / interactive linear interpolation and opt-in 10/16-bit FP16 HDR output (`QIEWER_HDR_SWAPCHAIN=1`). Setting `QIEWER_LEGACY_D2D_HWND_RT=1` forces the legacy `ID2D1HwndRenderTarget` rollback path.
 - Media & Restore workers (`QiewerMediaWorker.exe`, `QiewerRestoreWorker.exe`): execution-only child processes isolating LibRaw/RAW decode + PNG quantization (`QiewerMediaWorker`) and OpenCV image restoration (`QiewerRestoreWorker`) over overlapped named pipes and shared memory without taking over `ViewerApp`, `ImageLoadRuntime`, or `EditWorkspaceRuntime` ownership.
 - For 3D and 2D HDR/EXR/DDS, `AdvancedPreviewHost` owns the current path, generation, mode and presentation. `ModelWorkerPreviewBridge` and `QiewerModelWorker.exe` use protocol 1.8 for model loading and rendering, leased shared surfaces and isolated `--browse2d-only` decoding.
-- ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; `QiewerPdfWorker.exe` (protocol 1.4) executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work, including `SourceRect` high-zoom viewport region rendering (`RenderPreviewRegion`) when displayed page edges exceed 4096 px while retaining the full-page base bitmap.
+- ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation plus embedded-image color-mode probe/conversion state (`SourceImageColorMode`, `CurrentImageColorMode`, and staged temporary PDF lifetime); `QiewerPdfWorker.exe` (protocol 1.4) executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work, including `SourceRect` high-zoom viewport region rendering (`RenderPreviewRegion`) when displayed page edges exceed 4096 px while retaining the full-page base bitmap, while `src/pdf_image_color.*` is a stateless execution helper serialized via `PdfiumExecutionGuard`.
 - AI / PSD editors: `AiElementEdit` retains PDFium/native recovery as its object import/edit backend (never the ordinary PDF backend) and accelerates its edit canvas via Direct2D 1.1 (`ID2D1HwndRenderTarget` + `ID2D1DeviceContext` + `ID2D1GdiInteropRenderTarget` with GDI fallback); `PsdQuickEdit` upgrades its existing Direct2D preview target to `ID2D1DeviceContext` with high-quality cubic / nearest / linear interpolation and 1:1 pixel alignment.
 
 Floating toolbar visibility and workspace changes share ViewerApp's completed

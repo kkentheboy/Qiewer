@@ -1,4 +1,9 @@
 #include "pdf_session_runtime.h"
+#include "pdf_image_color.h"
+#include <windows.h>
+#include <wincodec.h>
+#include <combaseapi.h>
+#include <fstream>
 #include "pdf_async_runtime.h"
 #include <cstdio>
 #include <memory>
@@ -712,6 +717,276 @@ void TestAsyncOldDocumentAndPageCannotPublish() {
     CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview, newerPage));
 }
 
+namespace {
+bool EncodeSolidRgbJpegBytes(std::uint32_t width, std::uint32_t height,
+                             std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                             std::vector<std::uint8_t>& outJpeg) {
+    outJpeg.clear();
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninit = SUCCEEDED(comHr);
+    IWICImagingFactory* factory = nullptr;
+    IStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    bool ok = false;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr) && factory) hr = CreateStreamOnHGlobal(nullptr, TRUE, &stream);
+    if (SUCCEEDED(hr) && stream) hr = factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
+    if (SUCCEEDED(hr) && encoder) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr) && encoder) hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (SUCCEEDED(hr) && frame) hr = frame->Initialize(nullptr);
+    if (SUCCEEDED(hr) && frame) hr = frame->SetSize(width, height);
+    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+    if (SUCCEEDED(hr) && frame) hr = frame->SetPixelFormat(&pf);
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 3u);
+    for (std::size_t i = 0; i < pixels.size(); i += 3u) {
+        pixels[i + 0u] = b;
+        pixels[i + 1u] = g;
+        pixels[i + 2u] = r;
+    }
+    if (SUCCEEDED(hr) && frame) {
+        hr = frame->WritePixels(height, width * 3u, static_cast<UINT>(pixels.size()), pixels.data());
+    }
+    if (SUCCEEDED(hr) && frame) hr = frame->Commit();
+    if (SUCCEEDED(hr) && encoder) hr = encoder->Commit();
+    if (SUCCEEDED(hr) && stream) {
+        STATSTG stat{};
+        if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0u) {
+            const LARGE_INTEGER zero{};
+            if (SUCCEEDED(stream->Seek(zero, STREAM_SEEK_SET, nullptr))) {
+                outJpeg.resize(static_cast<std::size_t>(stat.cbSize.QuadPart));
+                ULONG readBytes = 0u;
+                ok = SUCCEEDED(stream->Read(outJpeg.data(), static_cast<ULONG>(outJpeg.size()), &readBytes)) &&
+                    readBytes == outJpeg.size();
+            }
+        }
+    }
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (uninit) CoUninitialize();
+    return ok && !outJpeg.empty();
+}
+
+bool WriteRawPdfObjects(const std::filesystem::path& outPath, const std::vector<std::string>& objects) {
+    std::string pdf = "%PDF-1.4\n";
+    std::vector<std::size_t> offsets;
+    offsets.reserve(objects.size() + 1u);
+    offsets.push_back(0u);
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        offsets.push_back(pdf.size());
+        pdf += std::to_string(i + 1u) + " 0 obj\n" + objects[i] + "\nendobj\n";
+    }
+    const std::size_t xrefPos = pdf.size();
+    pdf += "xref\n0 " + std::to_string(objects.size() + 1u) + "\n";
+    pdf += "0000000000 65535 f \n";
+    for (std::size_t i = 1u; i < offsets.size(); ++i) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", offsets[i]);
+        pdf += buf;
+    }
+    pdf += "trailer\n<< /Size " + std::to_string(objects.size() + 1u) + " /Root 1 0 R >>\n";
+    pdf += "startxref\n" + std::to_string(xrefPos) + "\n%%EOF\n";
+    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(pdf.data(), static_cast<std::streamsize>(pdf.size()));
+    return out.good();
+}
+
+bool WriteVectorOnlyPdf(const std::filesystem::path& outPath) {
+    const std::string content = "0 0 0 rg 10 10 50 50 re f\n";
+    return WriteRawPdfObjects(outPath, {
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "\nendstream"
+    });
+}
+
+bool WriteRgbJpegImagePdf(const std::filesystem::path& outPath, const std::vector<std::uint8_t>& jpeg, bool withSMask) {
+    const std::string content = "q 64 0 0 64 10 10 cm /Im0 Do Q\n";
+    std::string imgDict = "<< /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+                          "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
+                          std::to_string(jpeg.size());
+    if (withSMask) imgDict += " /SMask 6 0 R";
+    imgDict += " >>\nstream\n";
+    imgDict.append(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
+    imgDict += "\nendstream";
+    std::vector<std::string> objs = {
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "\nendstream",
+        imgDict
+    };
+    if (withSMask) {
+        std::string maskBytes(256u, '\x80');
+        objs.push_back(
+            "<< /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Length " +
+            std::to_string(maskBytes.size()) + " >>\nstream\n" + maskBytes + "\nendstream");
+    }
+    return WriteRawPdfObjects(outPath, objs);
+}
+
+std::vector<std::uint8_t> LoadSystemCmykIccForTest() {
+    wchar_t winDir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(winDir, ARRAYSIZE(winDir));
+    if (n == 0u || n >= ARRAYSIZE(winDir)) return {};
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(winDir) / L"System32" / L"spool" / L"drivers" / L"color" / L"USWebCoatedSWOP.icc",
+        std::filesystem::path(winDir) / L"System32" / L"spool" / L"drivers" / L"color" / L"RSWOP.icm",
+    };
+    for (const auto& candidate : candidates) {
+        std::ifstream in(candidate, std::ios::binary | std::ios::ate);
+        if (!in) continue;
+        const auto sz = in.tellg();
+        if (sz <= 0) continue;
+        in.seekg(0);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+        if (in.read(reinterpret_cast<char*>(bytes.data()), sz)) return bytes;
+    }
+    return {};
+}
+}  // namespace
+
+void TestColorModeRuntimeLifecycle() {
+    PdfSessionRuntime s;
+    const auto docGen = s.BeginDocumentOpen(L"color_test.pdf", 0u);
+    CHECK(s.SourceImageColorMode() == fasticc::PdfImageColorMode::Unknown);
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Unknown);
+    CHECK(!s.HasUnsavedColorChange());
+
+    const auto probe = s.BeginColorProbe();
+    CHECK(s.ColorProbeBusy());
+    CHECK(!s.CompleteColorProbe(docGen, probe.colorGeneration - 1u, fasticc::PdfImageColorMode::Rgb, 1u, 1u, false));
+    CHECK(s.CompleteColorProbe(docGen, probe.colorGeneration, fasticc::PdfImageColorMode::Rgb, 2u, 2u, false));
+    CHECK(!s.ColorProbeBusy());
+    CHECK(s.SourceImageColorMode() == fasticc::PdfImageColorMode::Rgb);
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Rgb);
+    CHECK(s.PdfImageCount() == 2u && s.PdfConvertibleImageCount() == 2u);
+
+    const auto conv = s.BeginColorConvert();
+    CHECK(s.ColorConvertBusy());
+    CHECK(s.FailColorConvert(docGen, conv.colorGeneration));
+    CHECK(!s.ColorConvertBusy());
+
+    std::error_code ec;
+    const auto tempRoot = std::filesystem::temp_directory_path(ec) / L"qiewer_pdf_runtime_color_test";
+    std::filesystem::create_directories(tempRoot, ec);
+    const auto stagedPath = tempRoot / L"staged.pdf";
+    {
+        std::ofstream out(stagedPath, std::ios::binary | std::ios::trunc);
+        out << "%PDF-1.4\n";
+    }
+    const auto conv2 = s.BeginColorConvert();
+    auto fakeSession = std::shared_ptr<fasticc::PdfDocumentSession>(
+        reinterpret_cast<fasticc::PdfDocumentSession*>(0x1),
+        [](fasticc::PdfDocumentSession*) {});
+    fasticc::PdfDocumentDescriptor desc{};
+    desc.pages.resize(1u);
+    CHECK(s.CommitColorConversion(
+        docGen, conv2.colorGeneration, stagedPath.wstring(),
+        fasticc::PdfImageColorMode::Cmyk, fakeSession, desc));
+    CHECK(s.HasUnsavedColorChange());
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk);
+    CHECK(s.ActiveBackendPdfPath() == stagedPath.wstring());
+
+    // Unsaved conversion: Discard removes staged file and restores source color mode.
+    CHECK(s.DiscardStagedColorConversion());
+    CHECK(!s.HasUnsavedColorChange());
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Rgb);
+    CHECK(!std::filesystem::exists(stagedPath, ec));
+
+    // Re-commit then Save Copy: clears dirty without discarding the staged preview path,
+    // and ExitDocumentSession cleans up the staged file afterward.
+    {
+        std::ofstream out(stagedPath, std::ios::binary | std::ios::trunc);
+        out << "%PDF-1.4\n";
+    }
+    const auto conv3 = s.BeginColorConvert();
+    CHECK(s.CommitColorConversion(
+        docGen, conv3.colorGeneration, stagedPath.wstring(),
+        fasticc::PdfImageColorMode::Cmyk, fakeSession, desc));
+    CHECK(s.MarkColorConversionSaved(false, {}));
+    CHECK(!s.HasUnsavedColorChange());
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk);
+    CHECK(s.ActiveBackendPdfPath() == stagedPath.wstring());
+    CHECK(std::filesystem::exists(stagedPath, ec));
+    s.ExitDocumentSession(false);
+    CHECK(!s.DocumentActive());
+    CHECK(!std::filesystem::exists(stagedPath, ec));
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
+void TestPdfImageColorProbeAndConversionRoundtrip() {
+    std::error_code ec;
+    const auto root = std::filesystem::temp_directory_path(ec) / L"qiewer_pdf_image_color_e2e";
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    const auto vectorPdf = root / L"vector.pdf";
+    CHECK(WriteVectorOnlyPdf(vectorPdf));
+    const auto vectorProbe = fasticc::ProbePdfImageColorMode(vectorPdf.wstring());
+    CHECK(vectorProbe.succeeded);
+    CHECK(vectorProbe.mode == fasticc::PdfImageColorMode::NoImages);
+    CHECK(vectorProbe.totalImages == 0u);
+
+    std::vector<std::uint8_t> jpeg;
+    CHECK(EncodeSolidRgbJpegBytes(16u, 16u, 220u, 80u, 40u, jpeg));
+
+    const auto rgbPdf = root / L"rgb_image.pdf";
+    CHECK(WriteRgbJpegImagePdf(rgbPdf, jpeg, false));
+    const auto rgbProbe = fasticc::ProbePdfImageColorMode(rgbPdf.wstring());
+    CHECK(rgbProbe.succeeded);
+    CHECK(rgbProbe.mode == fasticc::PdfImageColorMode::Rgb);
+    CHECK(rgbProbe.totalImages == 1u && rgbProbe.convertibleImages == 1u);
+
+    const auto cmykIcc = LoadSystemCmykIccForTest();
+    if (!cmykIcc.empty()) {
+        const auto cmykPdf = root / L"converted_cmyk.pdf";
+        const auto toCmyk = fasticc::ConvertPdfImagesColorMode(
+            rgbPdf.wstring(), cmykPdf.wstring(), true, cmykIcc);
+        CHECK(toCmyk.succeeded);
+        CHECK(toCmyk.convertedCount == 1u);
+        CHECK(toCmyk.skippedTransparentCount == 0u);
+
+        const auto cmykProbe = fasticc::ProbePdfImageColorMode(cmykPdf.wstring());
+        CHECK(cmykProbe.succeeded);
+        CHECK(cmykProbe.mode == fasticc::PdfImageColorMode::Cmyk);
+        CHECK(cmykProbe.convertibleImages == 1u);
+
+        const auto backToRgbPdf = root / L"converted_back_rgb.pdf";
+        const auto toRgb = fasticc::ConvertPdfImagesColorMode(
+            cmykPdf.wstring(), backToRgbPdf.wstring(), false, {});
+        CHECK(toRgb.succeeded);
+        CHECK(toRgb.convertedCount == 1u);
+
+        const auto reRgbProbe = fasticc::ProbePdfImageColorMode(backToRgbPdf.wstring());
+        CHECK(reRgbProbe.succeeded);
+        CHECK(reRgbProbe.mode == fasticc::PdfImageColorMode::Rgb);
+    }
+
+    const auto alphaPdf = root / L"alpha_image.pdf";
+    const auto alphaOutPdf = root / L"alpha_out.pdf";
+    CHECK(WriteRgbJpegImagePdf(alphaPdf, jpeg, true));
+    const auto alphaProbe = fasticc::ProbePdfImageColorMode(alphaPdf.wstring());
+    CHECK(alphaProbe.succeeded);
+    CHECK(alphaProbe.totalImages == 1u);
+    if (!cmykIcc.empty()) {
+        const auto skipRes = fasticc::ConvertPdfImagesColorMode(
+            alphaPdf.wstring(), alphaOutPdf.wstring(), true, cmykIcc);
+        CHECK(!skipRes.succeeded);
+        CHECK(skipRes.convertedCount == 0u);
+        CHECK(skipRes.skippedTransparentCount == 1u);
+        CHECK(!skipRes.error.empty());
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
 int main() {
     TestCancellationBeforeRetirement(); TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
@@ -726,5 +1001,7 @@ int main() {
     TestAsyncKindsStayIndependent();
     TestAsyncCancelAllAndClosing();
     TestAsyncOldDocumentAndPageCannotPublish();
+    TestColorModeRuntimeLifecycle();
+    TestPdfImageColorProbeAndConversionRoundtrip();
     return failures==0?0:1;
 }
