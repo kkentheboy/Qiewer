@@ -890,6 +890,47 @@ bool RenderCenterBgraPixel(const std::filesystem::path& pdfPath,
     api->closeDocument(doc);
     return ok;
 }
+
+bool QueryFirstImagePixelSize(const std::filesystem::path& pdfPath,
+                              std::uint32_t& outW, std::uint32_t& outH) {
+    outW = outH = 0u;
+    std::ifstream in(pdfPath, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+
+    std::wstring err;
+    const auto api = qiewer::aiedit::detail::PdfiumApi::Load(err);
+    if (!api || !api->imageObjGetImageMetadata) return false;
+    qiewer::aiedit::detail::PdfiumExecutionGuard guard;
+    auto doc = api->loadMemDocument64(bytes.data(), bytes.size(), nullptr);
+    if (!doc) return false;
+    auto page = api->loadPage(doc, 0);
+    if (!page) {
+        api->closeDocument(doc);
+        return false;
+    }
+    bool ok = false;
+    const int count = api->pageCountObjects(page);
+    for (int i = 0; i < count; ++i) {
+        auto obj = api->pageGetObject(page, i);
+        if (obj && api->pageObjGetType(obj) == qiewer::aiedit::detail::FPDF_PAGEOBJ_IMAGE) {
+            qiewer::aiedit::detail::FPDF_IMAGEOBJ_METADATA meta{};
+            if (api->imageObjGetImageMetadata(obj, page, &meta)) {
+                outW = meta.width;
+                outH = meta.height;
+                ok = true;
+                break;
+            }
+        }
+    }
+    api->closePage(page);
+    api->closeDocument(doc);
+    return ok;
+}
 }  // namespace
 
 void TestColorModeRuntimeLifecycle() {
@@ -1035,6 +1076,33 @@ void TestPdfImageColorProbeAndConversionRoundtrip() {
         std::uint8_t rcb = 0u, rcg = 0u, rcr = 0u;
         CHECK(RenderCenterBgraPixel(redCmykPdf, rcb, rcg, rcr));
         CHECK(rcr > 180u && rcg < 90u && rcb < 90u);
+
+        // High-DPI image placed into 64x64 pt box must keep native pixel resolution (400x400), not 72 DPI.
+        std::vector<std::uint8_t> hiResJpeg;
+        CHECK(EncodeSolidRgbJpegBytes(400u, 400u, 20u, 120u, 220u, hiResJpeg));
+        const auto hiResPdf = root / L"hires_rgb.pdf";
+        const auto hiResCmykPdf = root / L"hires_cmyk.pdf";
+        {
+            const std::string content = "q 64 0 0 64 10 10 cm /Im0 Do Q\n";
+            std::string imgDict = "<< /Type /XObject /Subtype /Image /Width 400 /Height 400 "
+                                  "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
+                                  std::to_string(hiResJpeg.size()) + " >>\nstream\n";
+            imgDict.append(reinterpret_cast<const char*>(hiResJpeg.data()), hiResJpeg.size());
+            imgDict += "\nendstream";
+            CHECK(WriteRawPdfObjects(hiResPdf, {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
+                "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "\nendstream",
+                imgDict
+            }));
+        }
+        const auto hiResConv = fasticc::ConvertPdfImagesColorMode(
+            hiResPdf.wstring(), hiResCmykPdf.wstring(), true, cmykIcc);
+        CHECK(hiResConv.succeeded);
+        std::uint32_t hw = 0u, hh = 0u;
+        CHECK(QueryFirstImagePixelSize(hiResCmykPdf, hw, hh));
+        CHECK(hw == 400u && hh == 400u);
     }
 
     const auto alphaPdf = root / L"alpha_image.pdf";

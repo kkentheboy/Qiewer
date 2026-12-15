@@ -290,8 +290,12 @@ bool RunLibjpegRawInvertedCmykCompress(
     cinfo.in_color_space = JCS_CMYK;
     jpeg_set_defaults(&cinfo);
     jpeg_set_colorspace(&cinfo, JCS_CMYK);
+    for (int comp = 0; comp < 4; ++comp) {
+        cinfo.comp_info[comp].h_samp_factor = 1;
+        cinfo.comp_info[comp].v_samp_factor = 1;
+    }
     cinfo.write_Adobe_marker = TRUE;
-    jpeg_set_quality(&cinfo, 95, TRUE);
+    jpeg_set_quality(&cinfo, 96, TRUE);
 
     jpeg_start_compress(&cinfo, TRUE);
 
@@ -869,9 +873,42 @@ PdfImageColorConvertResult ConvertPdfImagesColorMode(
                 continue;
             }
 
-            FPDF_BITMAP bmp = api->imageObjGetRenderedBitmap
+            FPDF_BITMAP renderedBmp = api->imageObjGetRenderedBitmap
                 ? api->imageObjGetRenderedBitmap(doc, page, obj) : nullptr;
-            if (!bmp && api->imageObjGetBitmap) bmp = api->imageObjGetBitmap(obj);
+            if (renderedBmp) {
+                const int fmt = api->bitmapGetFormat(renderedBmp);
+                const int rw = api->bitmapGetWidth(renderedBmp);
+                const int rh = api->bitmapGetHeight(renderedBmp);
+                const int rstride = api->bitmapGetStride(renderedBmp);
+                const auto* rbuf = static_cast<const std::uint8_t*>(api->bitmapGetBuffer(renderedBmp));
+                if (fmt == FPDF_BITMAP_BGRA && rw > 0 && rh > 0 && rstride >= rw * 4 && rbuf) {
+                    bool foundAlpha = false;
+                    for (int y = 0; y < rh && !foundAlpha; ++y) {
+                        const std::uint8_t* row = rbuf + static_cast<std::size_t>(y) * static_cast<std::size_t>(rstride);
+                        for (int x = 0; x < rw; ++x) {
+                            if (row[static_cast<std::size_t>(x) * 4u + 3u] < 255u) {
+                                foundAlpha = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (foundAlpha) {
+                        api->bitmapDestroy(renderedBmp);
+                        ++result.skippedTransparentCount;
+                        continue;
+                    }
+                }
+            }
+
+            // Use the native-resolution image bitmap (not page-DPI rendered bitmap)
+            // so high-DPI scanned pages and embedded photos keep 100% sharpness.
+            FPDF_BITMAP bmp = api->imageObjGetBitmap ? api->imageObjGetBitmap(obj) : nullptr;
+            if (bmp) {
+                if (renderedBmp) api->bitmapDestroy(renderedBmp);
+            } else {
+                bmp = renderedBmp;
+                renderedBmp = nullptr;
+            }
             if (!bmp) {
                 ++result.skippedOtherCount;
                 continue;
