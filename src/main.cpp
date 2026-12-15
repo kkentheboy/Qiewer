@@ -41681,9 +41681,12 @@ void RefreshUiFeedbackTicker() {
     bool CurrentImageEffectiveCmyk() const {
         if (editWorkspaceRuntime_.Session().Active() &&
             SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())) {
-            const auto& state = editWorkspaceRuntime_.Session().State();
+            const auto& state = CurrentEditSessionState();
             if (state.convertToCmyk) return true;
             if (state.convertToRgb) return false;
+            if (const auto original = editWorkspaceRuntime_.OriginalPreview()) {
+                return original->sourceCmyk;
+            }
         }
         return currentImage_ && currentImage_->sourceCmyk;
     }
@@ -66971,6 +66974,8 @@ void RefreshUiFeedbackTicker() {
                                     result->error = L"无法转换为 CMYK，未找到可用配置文件或色彩转换失败。";
                                 }
                             }
+                        } else if (result->image && snapshot.convertToRgb && !cancelled()) {
+                            result->image->sourceCmyk = false;
                         }
                         if (result->image && result->chromaInputEdge != 0u) {
                             if (result->execution.restoreDegraded) result->image.reset();
@@ -70887,7 +70892,7 @@ void RefreshUiFeedbackTicker() {
             editActiveTool_ != fasticc::EditTool::CropTransform || editorTransformPreviewActive_;
         colorCacheOptions.applyAnnotations = true;
         const fasticc::EditSessionState currentStateForCache = editWorkspaceRuntime_.Session().Active()
-            ? editWorkspaceRuntime_.Session().State()
+            ? CurrentEditSessionState()
             : fasticc::EditSessionState{};
         const bool alreadyCachedTarget = editWorkspaceRuntime_.LookupColorTogglePreview(
             currentStateForCache, colorCacheOptions, targetCmyk, &fasticc::PersistentEquivalent) != nullptr;
@@ -70919,9 +70924,11 @@ void RefreshUiFeedbackTicker() {
             !SamePath(editWorkspaceRuntime_.SourcePath(), sourcePath)) return;
 
         InvalidateSourceReplacementCommitAuthority(L"ToggleCurrentImageColorMode");
-        if (currentImage_) {
+        CancelPendingFullUpgrade();
+        if (currentImage_ && !pendingRestorePreviewToken_.Valid() &&
+            currentImage_->sourceCmyk == !targetCmyk) {
             editWorkspaceRuntime_.StoreColorTogglePreview(
-                editWorkspaceRuntime_.Session().State(), colorCacheOptions,
+                CurrentEditSessionState(), colorCacheOptions,
                 !targetCmyk, currentImage_, &fasticc::PersistentEquivalent);
         }
         const auto original = editWorkspaceRuntime_.OriginalPreview();
