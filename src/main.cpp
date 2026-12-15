@@ -1155,6 +1155,9 @@ struct RestorePreviewAsyncResult {
     fasticc::RenderedPreviewCacheKey previewKey{};
     std::wstring gpuKey;
     fasticc::RestoreArtifactKey artifactKey{};
+    fasticc::EditSessionState sessionSnapshot{};
+    fasticc::EditSessionRenderOptions renderOptions{};
+    bool effectiveCmyk = false;
     fasticc::EditSessionRenderResult execution{};
     std::shared_ptr<DecodedImage> image;
     bool prepareMaskInput = false;
@@ -54708,29 +54711,33 @@ void RefreshUiFeedbackTicker() {
     void RetirePdfBackend(
         std::shared_ptr<fasticc::PdfDocumentSession> session,
         std::wstring stagedFileToDelete = {}) {
-        if (!session && stagedFileToDelete.empty()) return;
-        if (shuttingDown_.load()) {
-            session.reset();
-            if (!stagedFileToDelete.empty()) {
-                DeleteFileW(stagedFileToDelete.c_str());
+        std::vector<std::shared_ptr<fasticc::PdfDocumentSession>> sessions;
+        if (session) sessions.push_back(std::move(session));
+        std::vector<std::wstring> files;
+        if (!stagedFileToDelete.empty()) files.push_back(std::move(stagedFileToDelete));
+        RetirePdfBackend(std::move(sessions), std::move(files));
+    }
+
+    void RetirePdfBackend(
+        std::vector<std::shared_ptr<fasticc::PdfDocumentSession>> sessions,
+        std::vector<std::wstring> stagedFilesToDelete) {
+        if (sessions.empty() && stagedFilesToDelete.empty()) return;
+        auto cleanup = [sessions = std::move(sessions),
+                        files = std::move(stagedFilesToDelete)]() mutable {
+            sessions.clear();
+            for (const auto& file : files) {
+                if (!file.empty()) DeleteFileW(file.c_str());
             }
+        };
+        if (shuttingDown_.load()) {
+            cleanup();
             return;
         }
         ReapAuxiliaryThreads();
         try {
-            auxiliaryThreads_.emplace_back([session = std::move(session),
-                    stagedFileToDelete = std::move(stagedFileToDelete)]() mutable {
-                session.reset();
-                if (!stagedFileToDelete.empty()) {
-                    DeleteFileW(stagedFileToDelete.c_str());
-                }
-            });
+            auxiliaryThreads_.emplace_back(std::move(cleanup));
         } catch (...) {
             // Allocation failure falls back to ordinary safe owner release.
-            session.reset();
-            if (!stagedFileToDelete.empty()) {
-                DeleteFileW(stagedFileToDelete.c_str());
-            }
         }
     }
 
@@ -54747,8 +54754,10 @@ void RefreshUiFeedbackTicker() {
         const auto identity = CachedFolderIdentity(pdfRuntime_.Document().path);
         // Retain only the identity bound to the actual opened page pixels.
         // Unknown current folder state is checked by the next background open.
-        std::wstring stagedPath = pdfRuntime_.TakeStagedColorPdfPath();
-        RetirePdfBackend(pdfRuntime_.TakeBackendSession(), std::move(stagedPath));
+        std::vector<std::shared_ptr<fasticc::PdfDocumentSession>> sessions;
+        std::vector<std::wstring> stagedPaths;
+        pdfRuntime_.TakeAllBackendsAndStagedPaths(sessions, stagedPaths);
+        RetirePdfBackend(std::move(sessions), std::move(stagedPaths));
         pdfRuntime_.ExitDocumentSession(
             preserveInactive,
             identity.valid ? &identity : nullptr,
@@ -54854,6 +54863,34 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool SwapPdfToCachedColorVariant(bool notifyUser) {
+        if (!pdfRuntime_.SwapToAlternateColorVariant()) return false;
+        ClearPdfThumbnailCache();
+        ClearPdfRegionTile(true);
+        pdfNeighborTextures_ = {};
+        dirty_ = pdfRuntime_.HasUnsavedColorChange();
+        const std::uint32_t currentPage = pdfRuntime_.PageIndex();
+        const std::uint32_t previewEdge = PdfNavigationPreviewEdge();
+        if (auto cached = pdfRuntime_.FindPageCache(currentPage)) {
+            DisplayPdfPageImage(cached, true, previewEdge, {}, currentPage, true);
+        } else {
+            RequestPdfPage(currentPage, previewEdge, true);
+        }
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateCurrentImageInfoArea();
+        if (notifyUser) {
+            const bool isCmyk =
+                pdfRuntime_.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk;
+            if (dirty_) {
+                ShowToast(isCmyk ? L"已切换为 CMYK（尚未保存）" : L"已切换为 RGB（尚未保存）");
+            } else {
+                ShowToast(isCmyk ? L"已恢复为 CMYK" : L"已恢复为 RGB");
+            }
+        }
+        return true;
+    }
+
     void TogglePdfImageColorMode() {
         if (!CanConvertPdfImageColorFromBadge()) return;
         const auto currentMode = pdfRuntime_.CurrentImageColorMode();
@@ -54865,6 +54902,10 @@ void RefreshUiFeedbackTicker() {
         const auto targetMode = targetCmyk
             ? fasticc::PdfImageColorMode::Cmyk
             : fasticc::PdfImageColorMode::Rgb;
+        if (pdfRuntime_.CanSwapToAlternateColorVariant(targetMode) &&
+            SwapPdfToCachedColorVariant(true)) {
+            return;
+        }
         if (pdfRuntime_.HasUnsavedColorChange() &&
             targetMode == pdfRuntime_.SourceImageColorMode()) {
             DiscardPdfColorConversionAndReload(true);
@@ -55273,9 +55314,10 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         }
-        auto oldSession = pdfRuntime_.TakeBackendSession();
-        auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
-        RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
+        std::vector<std::shared_ptr<fasticc::PdfDocumentSession>> oldSessions;
+        std::vector<std::wstring> oldStaged;
+        pdfRuntime_.TakeAllBackendsAndStagedPaths(oldSessions, oldStaged);
+        RetirePdfBackend(std::move(oldSessions), std::move(oldStaged));
         pdfRuntime_.MarkColorConversionSaved(
             true,
             committedIdentity.valid ? committedIdentity : QueryFileIdentity(source, fasticc::FileIdentityQuerySite::WriteBoundary),
@@ -56928,9 +56970,10 @@ void RefreshUiFeedbackTicker() {
                     return;
                 }
                 if (result->discardToOriginal) {
-                    auto oldSession = pdfRuntime_.TakeBackendSession();
-                    auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
-                    RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
+                    std::vector<std::shared_ptr<fasticc::PdfDocumentSession>> oldSessions;
+                    std::vector<std::wstring> oldStaged;
+                    pdfRuntime_.TakeAllBackendsAndStagedPaths(oldSessions, oldStaged);
+                    RetirePdfBackend(std::move(oldSessions), std::move(oldStaged));
                     pdfRuntime_.DiscardStagedColorConversion(
                         std::move(result->session), std::move(result->document));
                     applyDescriptors(result->pageDescriptors);
@@ -56949,9 +56992,6 @@ void RefreshUiFeedbackTicker() {
                 }
                 std::wstring committedStaged = std::move(result->stagedPdfPath);
                 result->stagedPdfPath.clear();
-                auto oldSession = pdfRuntime_.TakeBackendSession();
-                auto oldStaged = pdfRuntime_.TakeStagedColorPdfPath();
-                RetirePdfBackend(std::move(oldSession), std::move(oldStaged));
                 if (!pdfRuntime_.CommitColorConversion(
                         result->generation,
                         result->operationGeneration,
@@ -66753,7 +66793,12 @@ void RefreshUiFeedbackTicker() {
             chromaWorkingImage_ = std::move(result->maskWorking);
             chromaSessionOriginal_ = chromaWorkingImage_;
         }
-        if (cacheable) editWorkspaceRuntime_.StoreRenderedPreview(result->previewKey, result->image);
+        if (cacheable) {
+            editWorkspaceRuntime_.StoreRenderedPreview(result->previewKey, result->image);
+            editWorkspaceRuntime_.StoreColorTogglePreview(
+                result->sessionSnapshot, result->renderOptions, result->effectiveCmyk,
+                result->image, &fasticc::PersistentEquivalent);
+        }
         const ULONGLONG presentStartedAt = GetTickCount64();
         const bool presented = result->regionPreview
             ? PresentEditRegionPreview(result->image, result->sourceRegion, result->viewDestination)
@@ -66837,6 +66882,12 @@ void RefreshUiFeedbackTicker() {
         result->previewKey = previewKey;
         result->gpuKey = gpuKey;
         result->artifactKey = CurrentRestoreArtifactKey();
+        result->sessionSnapshot = snapshot;
+        result->renderOptions = options;
+        const auto origColorPreview = editWorkspaceRuntime_.OriginalPreview();
+        const bool origColorCmyk = origColorPreview && origColorPreview->sourceCmyk;
+        result->effectiveCmyk = snapshot.convertToCmyk
+            ? true : (snapshot.convertToRgb ? false : origColorCmyk);
         const auto original = editWorkspaceRuntime_.OriginalPreview();
         const auto interactionInput = transientDraft ? nullptr : PrepareEditorInteractionInput(snapshot);
         if (interactionInput) {
@@ -67082,7 +67133,16 @@ void RefreshUiFeedbackTicker() {
         const bool prepareMaskInput = editWorkspaceRuntime_.Active() &&
             editActiveTool_ == fasticc::EditTool::Mask && !chromaWorkingImage_;
         const bool prepareQuickChroma = IsChromaMode() && chromaSessionUsesDocument_ && !chromaWorkingImage_;
-        if (auto preview = (transientDraft || prepareMaskInput || prepareQuickChroma) ? nullptr : editWorkspaceRuntime_.LookupRenderedPreview(previewKey)) {
+        auto cachedPreview = (transientDraft || prepareMaskInput || prepareQuickChroma)
+            ? nullptr : editWorkspaceRuntime_.LookupRenderedPreview(previewKey);
+        if (!cachedPreview && !transientDraft && !prepareMaskInput && !prepareQuickChroma) {
+            if (auto cachedColor = editWorkspaceRuntime_.LookupColorTogglePreview(
+                    snapshot, options, CurrentImageEffectiveCmyk(), &fasticc::PersistentEquivalent)) {
+                editWorkspaceRuntime_.StoreRenderedPreview(previewKey, cachedColor);
+                cachedPreview = std::move(cachedColor);
+            }
+        }
+        if (auto preview = std::move(cachedPreview)) {
             editWorkspaceRuntime_.CancelPreviewRequest();
             pendingRestorePreviewToken_ = {};
             const ULONGLONG presentStartedAt = GetTickCount64();
@@ -70809,7 +70869,16 @@ void RefreshUiFeedbackTicker() {
     void ToggleCurrentImageColorMode() {
         if (!CanToggleImageColorModeFromBadge()) return;
         const bool targetCmyk = !CurrentImageEffectiveCmyk();
-        if (targetCmyk) {
+        fasticc::EditSessionRenderOptions colorCacheOptions{};
+        colorCacheOptions.applyCropTransform =
+            editActiveTool_ != fasticc::EditTool::CropTransform || editorTransformPreviewActive_;
+        colorCacheOptions.applyAnnotations = true;
+        const fasticc::EditSessionState currentStateForCache = editWorkspaceRuntime_.Session().Active()
+            ? editWorkspaceRuntime_.Session().State()
+            : fasticc::EditSessionState{};
+        const bool alreadyCachedTarget = editWorkspaceRuntime_.LookupColorTogglePreview(
+            currentStateForCache, colorCacheOptions, targetCmyk, &fasticc::PersistentEquivalent) != nullptr;
+        if (targetCmyk && !alreadyCachedTarget) {
             const std::vector<BYTE>* targetProfile = SafeDefaultCmykProfile();
             if (!targetProfile || targetProfile->empty()) {
                 ShowToast(L"未找到可用的 CMYK 色彩配置文件，无法转换为 CMYK", fasticc::UiToastKind::WarningOrError);
@@ -70837,6 +70906,11 @@ void RefreshUiFeedbackTicker() {
             !SamePath(editWorkspaceRuntime_.SourcePath(), sourcePath)) return;
 
         InvalidateSourceReplacementCommitAuthority(L"ToggleCurrentImageColorMode");
+        if (currentImage_) {
+            editWorkspaceRuntime_.StoreColorTogglePreview(
+                editWorkspaceRuntime_.Session().State(), colorCacheOptions,
+                !targetCmyk, currentImage_, &fasticc::PersistentEquivalent);
+        }
         const auto original = editWorkspaceRuntime_.OriginalPreview();
         const bool originalCmyk = original && original->sourceCmyk;
         auto& state = editWorkspaceRuntime_.Session().State();
@@ -73124,6 +73198,10 @@ void RefreshUiFeedbackTicker() {
         if (CaptureControlledInputAction(L"Undo")) return;
         if (pdfRuntime_.DocumentActive()) {
             if (pdfRuntime_.HasUnsavedColorChange() && !pdfRuntime_.ColorConvertBusy()) {
+                if (pdfRuntime_.CanSwapToAlternateColorVariant(pdfRuntime_.SourceImageColorMode()) &&
+                    SwapPdfToCachedColorVariant(true)) {
+                    return;
+                }
                 DiscardPdfColorConversionAndReload(true);
             }
             return;

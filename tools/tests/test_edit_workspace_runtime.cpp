@@ -618,6 +618,53 @@ int main() {
                                     runtime.Session().StateVersion()),
           "new document identity must expire the old preview identity");
 
+    // 2b. Dual-variant color toggle preview cache
+    {
+        const auto sameBaseState = +[](const fasticc::EditSessionState& a,
+                                        const fasticc::EditSessionState& b) noexcept {
+            return a.convertToCmyk == b.convertToCmyk &&
+                a.convertToRgb == b.convertToRgb &&
+                a.color.exposureEv == b.color.exposureEv;
+        };
+        fasticc::EditWorkspaceRuntime colorRuntime;
+        colorRuntime.BeginWorkspace(replacementPixels, L"doc-color-toggle.png", {});
+
+        fasticc::EditSessionRenderOptions colorOpts{};
+        auto rgbVariant = std::make_shared<fasticc::DecodedImage>();
+        rgbVariant->srgbPixels.resize(32u);
+        auto cmykVariant = std::make_shared<fasticc::DecodedImage>();
+        cmykVariant->srgbPixels.resize(32u);
+
+        auto toggleState = colorRuntime.Session().State();
+        toggleState.convertToCmyk = false;
+        toggleState.convertToRgb = false;
+        colorRuntime.StoreColorTogglePreview(toggleState, colorOpts, false, rgbVariant, sameBaseState);
+        toggleState.convertToCmyk = true;
+        colorRuntime.StoreColorTogglePreview(toggleState, colorOpts, true, cmykVariant, sameBaseState);
+
+        Check(colorRuntime.LookupColorTogglePreview(toggleState, colorOpts, false, sameBaseState) == rgbVariant,
+              "color toggle cache must retain RGB variant across CMYK toggle");
+        Check(colorRuntime.LookupColorTogglePreview(toggleState, colorOpts, true, sameBaseState) == cmykVariant,
+              "color toggle cache must retain CMYK variant");
+
+        auto modifiedState = toggleState;
+        modifiedState.color.exposureEv = 0.5f;
+        Check(colorRuntime.LookupColorTogglePreview(modifiedState, colorOpts, false, sameBaseState) == nullptr,
+              "non-color-mode edits must invalidate color toggle preview cache");
+
+        colorRuntime.TrimRenderedPreviewCache(0u);
+        Check(colorRuntime.LookupColorTogglePreview(toggleState, colorOpts, false, sameBaseState) == nullptr,
+              "zero-budget trim must clear color toggle preview cache");
+
+        colorRuntime.StoreColorTogglePreview(toggleState, colorOpts, false, rgbVariant, sameBaseState);
+        colorRuntime.StoreColorTogglePreview(toggleState, colorOpts, true, cmykVariant, sameBaseState);
+        colorRuntime.ResetWorkspace();
+        Check(colorRuntime.LookupColorTogglePreview(toggleState, colorOpts, false, sameBaseState) == nullptr,
+              "reset workspace must clear RGB color toggle preview cache");
+        Check(colorRuntime.LookupColorTogglePreview(toggleState, colorOpts, true, sameBaseState) == nullptr,
+              "reset workspace must clear CMYK color toggle preview cache");
+    }
+
     // 3. GPU key formatting and parsing
     std::wstring gpuKey = runtime.MakeGpuPreviewKey(fasticc::EditSessionRenderOptions{});
     Check(fasticc::EditWorkspaceRuntime::IsGpuPreviewKey(gpuKey), "MakeGpuPreviewKey output should be recognized by IsGpuPreviewKey");

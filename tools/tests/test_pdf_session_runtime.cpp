@@ -936,6 +936,14 @@ bool QueryFirstImagePixelSize(const std::filesystem::path& pdfPath,
 void TestColorModeRuntimeLifecycle() {
     PdfSessionRuntime s;
     const auto docGen = s.BeginDocumentOpen(L"color_test.pdf", 0u);
+    auto origSession = std::shared_ptr<fasticc::PdfDocumentSession>(
+        reinterpret_cast<fasticc::PdfDocumentSession*>(0x2),
+        [](fasticc::PdfDocumentSession*) {});
+    fasticc::PdfDocumentDescriptor desc{};
+    desc.pages.resize(1u);
+    s.CompleteDocumentOpen(origSession, desc, 0u);
+    auto rgbPageImg = Image(1200u);
+    s.StorePageCache(0u, rgbPageImg, docGen);
     CHECK(s.SourceImageColorMode() == fasticc::PdfImageColorMode::Unknown);
     CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Unknown);
     CHECK(!s.HasUnsavedColorChange());
@@ -966,13 +974,29 @@ void TestColorModeRuntimeLifecycle() {
     auto fakeSession = std::shared_ptr<fasticc::PdfDocumentSession>(
         reinterpret_cast<fasticc::PdfDocumentSession*>(0x1),
         [](fasticc::PdfDocumentSession*) {});
-    fasticc::PdfDocumentDescriptor desc{};
-    desc.pages.resize(1u);
     CHECK(s.CommitColorConversion(
         docGen, conv2.colorGeneration, stagedPath.wstring(),
         fasticc::PdfImageColorMode::Cmyk, fakeSession, desc));
+    auto cmykPageImg = Image(1200u);
+    s.StorePageCache(0u, cmykPageImg, docGen);
     CHECK(s.HasUnsavedColorChange());
     CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk);
+    CHECK(s.ActiveBackendPdfPath() == stagedPath.wstring());
+
+    // Instant dual-variant swap back to RGB retains page cache and clears unsaved dirty flag.
+    CHECK(s.CanSwapToAlternateColorVariant(fasticc::PdfImageColorMode::Rgb));
+    CHECK(s.SwapToAlternateColorVariant());
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Rgb);
+    CHECK(!s.HasUnsavedColorChange());
+    CHECK(s.FindPageCache(0u) == rgbPageImg);
+    CHECK(std::filesystem::exists(stagedPath, ec));
+
+    // Swap back to cached CMYK without re-converting or re-rendering.
+    CHECK(s.CanSwapToAlternateColorVariant(fasticc::PdfImageColorMode::Cmyk));
+    CHECK(s.SwapToAlternateColorVariant());
+    CHECK(s.CurrentImageColorMode() == fasticc::PdfImageColorMode::Cmyk);
+    CHECK(s.HasUnsavedColorChange());
+    CHECK(s.FindPageCache(0u) == cmykPageImg);
     CHECK(s.ActiveBackendPdfPath() == stagedPath.wstring());
 
     // Unsaved conversion: Discard removes staged file and restores source color mode.

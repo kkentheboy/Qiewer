@@ -537,6 +537,59 @@ void EditWorkspaceRuntime::ClearRenderedPreviewCache() {
     std::lock_guard<std::mutex> lock(previewCacheMutex_);
     previewCache_.clear();
     previewCacheBytes_ = 0u;
+    colorToggleCache_ = {};
+}
+
+namespace {
+std::uint32_t ColorToggleOptionsVariant(const EditSessionRenderOptions& options) noexcept {
+    return (options.applyCropTransform ? 1u : 0u) |
+           (options.applyAnnotations ? 2u : 0u) |
+           (options.boundedCanvasDraftPreview ? 4u : 0u);
+}
+
+EditSessionState StripColorToggleFlags(const EditSessionState& state) {
+    EditSessionState stripped = state;
+    stripped.convertToCmyk = false;
+    stripped.convertToRgb = false;
+    return stripped;
+}
+}  // namespace
+
+std::shared_ptr<DecodedImage> EditWorkspaceRuntime::LookupColorTogglePreview(
+    const EditSessionState& state,
+    const EditSessionRenderOptions& options,
+    bool targetCmyk,
+    ColorToggleStateEqualFn stateEqual) const {
+    if (!stateEqual) return nullptr;
+    const std::uint32_t variant = ColorToggleOptionsVariant(options);
+    const EditSessionState base = StripColorToggleFlags(state);
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    if (!colorToggleCache_.valid || colorToggleCache_.optionsVariant != variant ||
+        !stateEqual(base, colorToggleCache_.baseState)) {
+        return nullptr;
+    }
+    return targetCmyk ? colorToggleCache_.cmykPreview : colorToggleCache_.rgbPreview;
+}
+
+void EditWorkspaceRuntime::StoreColorTogglePreview(
+    const EditSessionState& state,
+    const EditSessionRenderOptions& options,
+    bool targetCmyk,
+    std::shared_ptr<DecodedImage> image,
+    ColorToggleStateEqualFn stateEqual) {
+    if (!image || !stateEqual) return;
+    const std::uint32_t variant = ColorToggleOptionsVariant(options);
+    EditSessionState base = StripColorToggleFlags(state);
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    if (!colorToggleCache_.valid || colorToggleCache_.optionsVariant != variant ||
+        !stateEqual(base, colorToggleCache_.baseState)) {
+        colorToggleCache_ = {};
+        colorToggleCache_.valid = true;
+        colorToggleCache_.baseState = std::move(base);
+        colorToggleCache_.optionsVariant = variant;
+    }
+    if (targetCmyk) colorToggleCache_.cmykPreview = std::move(image);
+    else colorToggleCache_.rgbPreview = std::move(image);
 }
 
 void EditWorkspaceRuntime::TrimRenderedPreviewCache(std::size_t targetBudgetBytes) {
@@ -552,6 +605,9 @@ void EditWorkspaceRuntime::TrimRenderedPreviewCache(std::size_t targetBudgetByte
         previewCacheBytes_ = previewCacheBytes_ >= oldest->second.byteSize
             ? previewCacheBytes_ - oldest->second.byteSize : 0u;
         previewCache_.erase(oldest);
+    }
+    if (targetBudgetBytes == 0u) {
+        colorToggleCache_ = {};
     }
 }
 

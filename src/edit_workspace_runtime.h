@@ -216,10 +216,23 @@ public:
         return image->srgbPixels.size() + image->displayPixels.size();
     }
 
+    using ColorToggleStateEqualFn = bool (*)(const EditSessionState&, const EditSessionState&) noexcept;
+
     RenderedPreviewCacheKey MakePreviewKey(std::uint32_t stageOrVariant = 0u) const;
     RenderedPreviewCacheKey MakePreviewKey(const EditSessionRenderOptions& options) const;
     std::shared_ptr<DecodedImage> LookupRenderedPreview(const RenderedPreviewCacheKey& key);
     void StoreRenderedPreview(const RenderedPreviewCacheKey& key, std::shared_ptr<DecodedImage> image);
+    std::shared_ptr<DecodedImage> LookupColorTogglePreview(
+        const EditSessionState& state,
+        const EditSessionRenderOptions& options,
+        bool targetCmyk,
+        ColorToggleStateEqualFn stateEqual) const;
+    void StoreColorTogglePreview(
+        const EditSessionState& state,
+        const EditSessionRenderOptions& options,
+        bool targetCmyk,
+        std::shared_ptr<DecodedImage> image,
+        ColorToggleStateEqualFn stateEqual);
     void ClearRenderedPreviewCache();
     void TrimRenderedPreviewCache(std::size_t targetBudgetBytes);
     // A rendered preview may gain its monitor-prepared display buffer after it
@@ -294,6 +307,14 @@ private:
     std::atomic<std::uint64_t> previewInteractionEpoch_{0u};
     std::atomic_bool restoreRequestActive_{false};
     std::atomic_bool previewInteractionActive_{false};
+    struct ColorTogglePreviewCache {
+        bool valid = false;
+        EditSessionState baseState{};
+        std::uint32_t optionsVariant = 0u;
+        std::shared_ptr<DecodedImage> rgbPreview;
+        std::shared_ptr<DecodedImage> cmykPreview;
+    };
+    ColorTogglePreviewCache colorToggleCache_{};
     std::atomic_bool closing_{false};
 };
 
