@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from gui_test_lifecycle import wait_for_clean_exit
+
 import navigation_test_input as input_protocol
 from navigation_test_input import (
     INPUT_MODE_DISCRETE,
@@ -50,6 +52,12 @@ user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetClassNameW.restype = ctypes.c_int
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
 user32.SendMessageTimeoutW.argtypes = [
     wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ULONG_PTR),
@@ -219,8 +227,9 @@ class Win32Process:
         return self.returncode
 
     def kill(self) -> None:
-        kernel32.TerminateProcess(self._hProcess, 1)
-        self.returncode = 1
+        if not kernel32.TerminateProcess(self._hProcess, 1) and self.poll() is None:
+            raise ctypes.WinError()
+        # TerminateProcess is asynchronous; wait must observe the actual exit.
 
     def wait(self, timeout: float = 3.0) -> int:
         if self.returncode is not None:
@@ -228,8 +237,11 @@ class Win32Process:
         res = kernel32.WaitForSingleObject(self._hProcess, int(timeout * 1000))
         if res == 0x00000102:
             raise subprocess.TimeoutExpired(cmd=str(self.pid), timeout=timeout)
+        if res != 0:
+            raise ctypes.WinError()
         code = wintypes.DWORD()
-        kernel32.GetExitCodeProcess(self._hProcess, ctypes.byref(code))
+        if not kernel32.GetExitCodeProcess(self._hProcess, ctypes.byref(code)):
+            raise ctypes.WinError()
         self.returncode = code.value
         return self.returncode
 
@@ -240,31 +252,60 @@ class Win32Process:
             kernel32.CloseHandle(self._hProcess)
 
 
-def close_process(process: subprocess.Popen[bytes] | Win32Process, hwnd: int, timeout: float = 22.0) -> None:
+def owned_modal_dialogs(pid: int, owner: int) -> list[str]:
+    """Visible native dialogs owned by the exact test-created Viewer."""
+    found: list[str] = []
+
+    @EnumWindowsProc
+    def inspect(hwnd: int, _: int) -> bool:
+        window_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
+        if (window_pid.value != pid or user32.GetWindow(hwnd, 4) != owner
+                or not user32.IsWindowVisible(hwnd)):
+            return True
+        kind = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, kind, len(kind))
+        if kind.value == "#32770":
+            caption = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, caption, len(caption))
+            found.append(f"hwnd={hwnd:#x} class={kind.value} title={caption.value!r}")
+        return True
+
+    user32.EnumWindows(inspect, 0)
+    return found
+
+
+def close_process(process: subprocess.Popen[bytes] | Win32Process, hwnd: int,
+                  timeout: float = 22.0) -> None:
     if process.poll() is not None:
         raise AssertionError(f"Qiewer exited unexpectedly: {process.returncode}")
-    ctypes.set_last_error(0)
-    if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
-        error = ctypes.get_last_error()
-        process.kill()
-        process.wait(timeout=3)
-        raise AssertionError(
-            f"WM_CLOSE PostMessage failed for pid={process.pid}: winerror={error}"
-        )
+
+    def check():
+        dialogs = owned_modal_dialogs(process.pid, hwnd)
+        if dialogs:
+            raise AssertionError("unexpected owned modal during test cleanup: " + "; ".join(dialogs))
+
     close_started = time.monotonic()
     try:
-        process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
+        check()
+        ctypes.set_last_error(0)
+        if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+            raise AssertionError(
+                f"WM_CLOSE PostMessage failed for pid={process.pid}: winerror={ctypes.get_last_error()}")
+        wait_for_clean_exit(process, timeout, check)
+        if process.returncode != 0:
+            raise AssertionError(f"Qiewer exit code after WM_CLOSE: {process.returncode:#x}")
+    except BaseException as exc:
         elapsed = time.monotonic() - close_started
-        working_set, peak, handles = process_metrics(process.pid)
-        process.kill()
-        process.wait(timeout=3)
-        raise AssertionError(
-            f"Qiewer pid={process.pid} did not exit {elapsed:.1f}s after WM_CLOSE; "
-            f"WS={working_set} peakWS={peak} handles={handles}"
-        ) from exc
-    if process.returncode not in (0,):
-        raise AssertionError(f"Qiewer exit code after WM_CLOSE: {process.returncode:#x}")
+        if process.poll() is None:
+            working_set, peak, handles = process_metrics(process.pid)
+            process.kill()
+            process.wait(timeout=3)
+            print(f"[FAIL] owned Viewer pid={process.pid} terminated after {elapsed:.1f}s; "
+                  f"WS={working_set} peakWS={peak} handles={handles}", file=sys.stderr)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise AssertionError(f"Qiewer pid={process.pid} did not exit after WM_CLOSE") from exc
+        raise
 
 
 def launch(exe: Path, image: Path) -> tuple[subprocess.Popen[bytes] | Win32Process, int]:
@@ -283,22 +324,25 @@ def _launch_process(exe: Path, image: Path) -> tuple[subprocess.Popen[bytes] | W
     cmd = f'"{exe}" "{image}"'
     if kernel32.CreateProcessW(None, cmd, None, None, False, 0, None, None, ctypes.byref(si), ctypes.byref(pi)):
         proc = Win32Process(pi)
-        hwnd = find_window(proc.pid)
-        if not responsive(hwnd):
-            proc.kill()
-            proc.wait(timeout=3)
-            raise AssertionError("Qiewer window is not responding after launch")
-        return proc, hwnd
+        return _finish_launch(proc)
 
     process = subprocess.Popen(
         [str(exe), str(image)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
-    hwnd = find_window(process.pid)
-    if not responsive(hwnd):
-        process.kill()
-        process.wait(timeout=3)
-        raise AssertionError("Qiewer window is not responding after launch")
-    return process, hwnd
+    return _finish_launch(process)
+
+
+def _finish_launch(process):
+    try:
+        hwnd = find_window(process.pid)
+        if not responsive(hwnd):
+            raise AssertionError("Qiewer window is not responding after launch")
+        return process, hwnd
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        raise
 
 
 def _write_protocol_report(path: Path | None, report: dict) -> None:

@@ -44,6 +44,7 @@
     }
   },
   "tooling_tests": [
+    {"paths":["tools/gui_test_lifecycle.py","tools/tests/test_gui_test_lifecycle.py","tools/test_gui_stress.py","tools/test_progressive_draft_delivery.py"],"tests":["tools/tests/test_gui_test_lifecycle.py"]},
     {
       "paths": ["tools/bind_dev_default_apps.ps1"],
       "tests": [{"path": "tools/bind_dev_default_apps.ps1", "args": ["-Mode", "Plan"]}]
