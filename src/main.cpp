@@ -42109,12 +42109,12 @@ void RefreshUiFeedbackTicker() {
                 SwitchRawJpegGroupMember();
                 return true;
             }
-            if (CanToggleImageColorModeFromBadge()) {
-                ToggleCurrentImageColorMode();
-                return true;
-            }
             if (CanSwitchCmykProof()) {
                 SwitchCmykProof();
+                return true;
+            }
+            if (CanToggleImageColorModeFromBadge()) {
+                ToggleCurrentImageColorMode();
                 return true;
             }
             return true;
@@ -42810,7 +42810,10 @@ void RefreshUiFeedbackTicker() {
             }
             if (formatLabel.empty()) formatLabel = L"图片";
             if (!hdrBrowse && currentImage_) {
-                formatLabel = FormatBadgeLabelWithColorMode(formatLabel, CurrentImageEffectiveCmyk());
+                const bool badgeShowsCmyk = CanSwitchCmykProof()
+                    ? (CmykProofBitmap() != nullptr)
+                    : CurrentImageEffectiveCmyk();
+                formatLabel = FormatBadgeLabelWithColorMode(formatLabel, badgeShowsCmyk);
             }
             const std::wstring expansionKey = CurrentImageInfoExpansionKey();
             if (currentImageInfoExpandedPath_ != expansionKey) {
@@ -58566,7 +58569,7 @@ void RefreshUiFeedbackTicker() {
 
     bool CanSwitchCmykProof() const {
         const bool sessionConvertedFromRgb = editWorkspaceRuntime_.Session().Active() &&
-            editWorkspaceRuntime_.Session().State().convertToCmyk &&
+            CurrentEditSessionState().convertToCmyk &&
             editWorkspaceRuntime_.OriginalPreview() &&
             !editWorkspaceRuntime_.OriginalPreview()->sourceCmyk;
         return workspaceMode_ == WorkspaceMode::Normal && currentImageMatchesSource_ &&
@@ -58696,6 +58699,7 @@ void RefreshUiFeedbackTicker() {
                 cmykProofVisibleGeneration_ = 0;
                 ShowToast(L"无法显示 CMYK 预览", fasticc::UiToastKind::WarningOrError);
             }
+            InvalidateCurrentImageInfoArea();
             InvalidateImagePresentation();
         }
     }
@@ -58705,11 +58709,13 @@ void RefreshUiFeedbackTicker() {
         const auto generation = imageLoad_.CurrentGeneration();
         if (cmykProofVisibleGeneration_ == generation) {
             cmykProofVisibleGeneration_ = 0;
+            InvalidateCurrentImageInfoArea();
             InvalidateImagePresentation();
             return;
         }
         cmykProofVisibleGeneration_ = generation;
         if (CmykProofBitmap()) {
+            InvalidateCurrentImageInfoArea();
             InvalidateImagePresentation();
             return;
         }
@@ -69995,17 +70001,22 @@ void RefreshUiFeedbackTicker() {
             factory, image, BatchNativeColorModel::Cmyk, {}, shouldCancel, cmykNative);
         if (FAILED(hr)) return hr;
 
-        IWICColorContext* cmykContext = nullptr;
-        hr = CreateValidatedIccContextFromBytes(factory, cmykNative.iccProfile, &cmykContext);
-        if (FAILED(hr) || !cmykContext) {
-            SafeRelease(cmykContext);
-            return FAILED(hr) ? hr : E_FAIL;
-        }
         std::vector<BYTE> convertedSrgb;
-        hr = ConvertCmykWithWicContextToSrgb(
-            factory, cmykNative.width, cmykNative.height,
-            cmykNative.pixels, {}, cmykContext, convertedSrgb, shouldCancel);
-        SafeRelease(cmykContext);
+        hr = fasticc::RenderCmykPaperProof(
+            cmykNative.width, cmykNative.height,
+            cmykNative.pixels, {}, cmykNative.iccProfile, {}, convertedSrgb, shouldCancel);
+        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            IWICColorContext* cmykContext = nullptr;
+            hr = CreateValidatedIccContextFromBytes(factory, cmykNative.iccProfile, &cmykContext);
+            if (SUCCEEDED(hr) && cmykContext) {
+                hr = ConvertCmykWithWicContextToSrgb(
+                    factory, cmykNative.width, cmykNative.height,
+                    cmykNative.pixels, {}, cmykContext, convertedSrgb, shouldCancel);
+            } else if (SUCCEEDED(hr)) {
+                hr = E_FAIL;
+            }
+            SafeRelease(cmykContext);
+        }
         const std::size_t expectedBytes = static_cast<std::size_t>(cmykNative.width) * cmykNative.height * 4u;
         if (FAILED(hr) || convertedSrgb.size() != expectedBytes) {
             return FAILED(hr) ? hr : E_FAIL;
