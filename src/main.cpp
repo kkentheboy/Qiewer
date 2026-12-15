@@ -4266,21 +4266,35 @@ const std::vector<BYTE>* SafeDefaultCmykProfile() {
     std::call_once(once, []() {
         std::vector<std::wstring> candidates;
         const wchar_t* commonRoots[] = {L"CommonProgramFiles", L"CommonProgramFiles(x86)"};
+        std::vector<std::wstring> adobeDirs;
         for (const wchar_t* variable : commonRoots) {
             wchar_t commonFiles[MAX_PATH]{};
             const DWORD commonLength = GetEnvironmentVariableW(
                 variable, commonFiles, ARRAYSIZE(commonFiles));
             if (commonLength > 0u && commonLength < ARRAYSIZE(commonFiles)) {
-                candidates.emplace_back(std::wstring(commonFiles) +
-                    L"\\Adobe\\Color\\Profiles\\Recommended\\USWebCoatedSWOP.icc");
+                adobeDirs.emplace_back(std::wstring(commonFiles) +
+                    L"\\Adobe\\Color\\Profiles\\Recommended\\");
             }
         }
+        std::wstring colorDir;
         wchar_t windowsDir[MAX_PATH]{};
         const UINT windowsLength = GetWindowsDirectoryW(windowsDir, ARRAYSIZE(windowsDir));
         if (windowsLength > 0u && windowsLength < ARRAYSIZE(windowsDir)) {
-            const std::wstring colorDir = std::wstring(windowsDir) +
-                L"\\System32\\spool\\drivers\\color\\";
-            candidates.emplace_back(colorDir + L"USWebCoatedSWOP.icc");
+            colorDir = std::wstring(windowsDir) + L"\\System32\\spool\\drivers\\color\\";
+        }
+        const wchar_t* profileNames[] = {
+            L"JapanColor2001Coated.icc",
+            L"USWebCoatedSWOP.icc",
+        };
+        for (const wchar_t* profileName : profileNames) {
+            for (const std::wstring& adobeDir : adobeDirs) {
+                candidates.emplace_back(adobeDir + profileName);
+            }
+            if (!colorDir.empty()) {
+                candidates.emplace_back(colorDir + profileName);
+            }
+        }
+        if (!colorDir.empty()) {
             candidates.emplace_back(colorDir + L"RSWOP.icm");
         }
         for (const std::wstring& candidate : candidates) {
@@ -31390,6 +31404,9 @@ void RefreshUiFeedbackTicker() {
         std::wstring formatLabel = DisplayFormatName(path);
         if (formatLabel == L"JPEG" && CompareRawJpegCounterpart(index)) formatLabel = DisplayRasterCompanionFormatName(path);
         if (formatLabel.empty()) formatLabel = L"图片";
+        if (image->sourceCmyk) {
+            formatLabel = FormatBadgeLabelWithColorMode(formatLabel, true);
+        }
 
         FileInfoCardSpec spec{};
         spec.bounds = side;
@@ -58568,23 +58585,17 @@ void RefreshUiFeedbackTicker() {
     };
 
     bool CanSwitchCmykProof() const {
-        const bool sessionConvertedFromRgb = editWorkspaceRuntime_.Session().Active() &&
-            CurrentEditSessionState().convertToCmyk &&
-            editWorkspaceRuntime_.OriginalPreview() &&
-            !editWorkspaceRuntime_.OriginalPreview()->sourceCmyk;
-        return workspaceMode_ == WorkspaceMode::Normal && currentImageMatchesSource_ &&
-            currentImage_ && currentImage_->sourceCmyk && !currentImage_->animationSource &&
-            displayedSourceIdentity_.valid && !dirty_ && !blackWhitePreview_ &&
-            !sessionConvertedFromRgb &&
-            !IsCompareVisualMode() && !SequenceActive() &&
-            !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode() &&
-            !pdfRuntime_.DocumentActive() && editWorkspaceRuntime_.Recipe().Empty();
+        return false;
     }
 
     bool CanToggleImageColorModeFromBadge() const {
         const std::wstring sourcePath = CurrentSourcePath();
+        const bool sourceOriginallyCmyk = editWorkspaceRuntime_.Session().Active()
+            ? (editWorkspaceRuntime_.OriginalPreview() && editWorkspaceRuntime_.OriginalPreview()->sourceCmyk)
+            : (currentImage_ && currentImage_->sourceCmyk);
         return workspaceMode_ == WorkspaceMode::Normal &&
             !editWorkspaceRuntime_.Active() &&
+            !sourceOriginallyCmyk &&
             !IsCompareVisualMode() && !SequenceActive() &&
             !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode() &&
             !pdfRuntime_.DocumentActive() && !CurrentBrowseContentIsModel() &&
@@ -58613,6 +58624,9 @@ void RefreshUiFeedbackTicker() {
             pdfRuntime_.PageSelectionActive() || !pdfRuntime_.Session() ||
             pdfRuntime_.ColorProbeBusy() || pdfRuntime_.ColorConvertBusy() ||
             pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) {
+            return false;
+        }
+        if (pdfRuntime_.SourceImageColorMode() != fasticc::PdfImageColorMode::Rgb) {
             return false;
         }
         const auto mode = pdfRuntime_.CurrentImageColorMode();
@@ -58820,9 +58834,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CanSwitchCompareCmykProof(std::size_t index) const {
-        const auto& image = compareSession_.PaneImage()[index];
-        return image && image->sourceCmyk && !image->animationSource &&
-            compareSession_.PaneIdentity()[index].valid;
+        (void)index;
+        return false;
     }
 
     bool CanSwitchCompareFormat(std::size_t index) const {
@@ -70002,9 +70015,9 @@ void RefreshUiFeedbackTicker() {
         if (FAILED(hr)) return hr;
 
         std::vector<BYTE> convertedSrgb;
-        hr = fasticc::RenderCmykPaperProof(
-            cmykNative.width, cmykNative.height,
-            cmykNative.pixels, {}, cmykNative.iccProfile, {}, convertedSrgb, shouldCancel);
+        hr = ConvertEmbeddedIccCmykToSrgb(
+            factory, cmykNative.width, cmykNative.height,
+            cmykNative.pixels, {}, cmykNative.iccProfile, convertedSrgb, shouldCancel);
         if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
             IWICColorContext* cmykContext = nullptr;
             hr = CreateValidatedIccContextFromBytes(factory, cmykNative.iccProfile, &cmykContext);

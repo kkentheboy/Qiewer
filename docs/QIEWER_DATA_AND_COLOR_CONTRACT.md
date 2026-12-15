@@ -462,7 +462,8 @@ prompts so edits are neither silently discarded nor replaced by `displayPixels`/
   (`SaveImageOverPath`, `SaveImageOverOriginal`) preserve the source's container
   format and color space: CMYK JPEG/TIFF sources convert rendered Working sRGB
   pixels back to `32bppCMYK` via the source's embedded CMYK ICC (or
-  `SafeDefaultCmykProfile()`) and verify the emitted CMYK color model/ICC before
+  `SafeDefaultCmykProfile()`, which prioritizes `JapanColor2001Coated.icc` before
+  `USWebCoatedSWOP.icc` and `RSWOP.icm`) and verify the emitted CMYK color model/ICC before
   replacement; RGB sources with a valid embedded RGB ICC preserve that profile on
   compatible non-PNG containers. Interactive Save Copy (`ShowSaveCopyOptionsDialog`
   in `src/ui/save_copy_dialog.*`, invoked before `QueueEditCommit` / `SaveCurrentEdits`
@@ -470,6 +471,13 @@ prompts so edits are neither silently discarded nor replaced by `displayPixels`/
   `TIFF`, `BMP`), JPEG quality, and—when the source is CMYK—choose between `CMYK`
   (for CMYK-capable JPEG/TIFF) and `RGB (sRGB)`, while defaulting via `ResolveDefaultCopyFormat`
   from `AppSettings::saveOpaqueAsJpeg` (default `true`) and `AppSettings::editDefaultSaveFormat`.
+- **Viewer CMYK Display & Format-Badge Conversion Policy**: Originally-CMYK sources
+  (across CMYK raster formats and CMYK PDFs) render via standard screen-adapted ICC
+  transforms and display a read-only `<FMT> · CMYK` badge in Normal and Compare modes
+  without a D50 absolute-colorimetric paper-proof toggle. Interactive badge-driven
+  `RGB ↔ CMYK` conversion is enabled only for originally-RGB sources, and its in-session
+  CMYK preview converts via standard ICC (`ConvertEmbeddedIccCmykToSrgb` / WIC fallback)
+  rather than D50 paper-white proofing.
 
 `CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
 

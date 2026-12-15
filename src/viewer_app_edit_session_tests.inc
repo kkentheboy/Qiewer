@@ -10243,6 +10243,62 @@
                             ReadSourceColorProfileForSave(wicFactory_, rgbJpgPath, savedModel, savedIcc);
                         check(probedCmyk && savedModel == BatchNativeColorModel::Cmyk && !savedIcc.empty(),
                             L"saving CMYK-converted RGB JPG encodes real CMYK + ICC profile and clears dirty");
+
+                        if (probedCmyk) {
+                            ResetEditSession();
+                            LoadCurrent();
+                            const bool reloadedCmyk = waitFor([&] {
+                                return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+                                    !imageLoad_.IsForegroundActive() && SamePath(CurrentSourcePath(), rgbJpgPath);
+                            }, 15000u);
+                            if (reloadedCmyk) {
+                                InvalidateRect(hwnd_, nullptr, FALSE);
+                                UpdateWindow(hwnd_);
+                            }
+                            check(reloadedCmyk && CurrentImageEffectiveCmyk() &&
+                                lastMetadataHudFormat_ == L"JPG \u00B7 CMYK" &&
+                                !CanSwitchCmykProof() && !CanToggleImageColorModeFromBadge() &&
+                                !CanSwitchImageFormatBadge(),
+                                L"originally-CMYK image displays read-only JPG · CMYK badge without proof/toggle switch");
+                        }
+
+                        const auto whiteImg = makeSample(false, 255u, 255u, 255u);
+                        const std::wstring whiteRgbPath = (fmtRoot / L"white_rgb.jpg").wstring();
+                        std::wstring whiteErr;
+                        const bool whiteSaved = SaveImageToChosenPath(
+                            *whiteImg, whiteRgbPath, GUID_ContainerFormatJpeg, {}, &whiteErr, wicFactory_);
+                        if (whiteSaved) {
+                            ResetEditSession();
+                            files_ = {whiteRgbPath};
+                            currentIndex_ = 0u;
+                            LoadCurrent();
+                            const bool whiteLoaded = waitFor([&] {
+                                return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+                                    !imageLoad_.IsForegroundActive() && SamePath(CurrentSourcePath(), whiteRgbPath);
+                            }, 15000u);
+                            if (whiteLoaded) {
+                                ToggleCurrentImageColorMode();
+                                const bool whiteCmykReady = waitFor([&] {
+                                    return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                        currentImage_ && currentImage_->sourceCmyk &&
+                                        currentImage_->srgbPixels.size() >= 4u;
+                                }, 15000u);
+                                bool neutralWhite = false;
+                                if (whiteCmykReady) {
+                                    const std::size_t cx = currentImage_->width / 2u;
+                                    const std::size_t cy = currentImage_->height / 2u;
+                                    const std::size_t off = (cy * currentImage_->width + cx) * 4u;
+                                    if (off + 3u < currentImage_->srgbPixels.size()) {
+                                        const int b = currentImage_->srgbPixels[off + 0u];
+                                        const int g = currentImage_->srgbPixels[off + 1u];
+                                        const int r = currentImage_->srgbPixels[off + 2u];
+                                        neutralWhite = (r >= 240 && g >= 240 && b >= 240 && std::abs(r - b) <= 12);
+                                    }
+                                }
+                                check(whiteCmykReady && neutralWhite,
+                                    L"RGB->CMYK badge preview uses standard screen-adapted ICC transform without D50 yellowing");
+                            }
+                        }
                     }
                     ResetEditSession();
                     settings_.overwriteOriginal = savedOverwrite2;
