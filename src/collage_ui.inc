@@ -142,7 +142,7 @@
             0, 0, Ui(16), Ui(24), hwnd_, nullptr, instance_, nullptr);
         collageGridRatioButton_ = CreateOwnerButton(L"1:1", kButtonCollageGridRatio, 54);
         collageVariantButton_ = CreateOwnerButton(L"换方案", kButtonCollageVariant, 84);
-        collageReorderButton_ = CreateOwnerButton(L"重排：开", kButtonCollageReorder, 74);
+        collageReorderButton_ = CreateOwnerButton(L"重排", kButtonCollageReorder, 74);
         collageOutputWidthEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(58), Ui(24), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageOutputWidth)), instance_, nullptr);
@@ -164,12 +164,14 @@
             SendMessageW(edit, EM_SETLIMITTEXT, 2, 0);
             SetWindowSubclass(edit, CollageDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             fasticc::MakeEditControlVerticallyCentered(edit, true, 2);
+            fasticc::SetCenteredEditCombinedBoxMember(edit, true);
         }
         for (HWND edit : {collageOutputWidthEdit_, collageOutputHeightEdit_}) {
             if (!edit) continue;
             SendMessageW(edit, EM_SETLIMITTEXT, 5, 0);
             SetWindowSubclass(edit, CollageOutputSizeEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             fasticc::MakeEditControlVerticallyCentered(edit, true, 2);
+            fasticc::SetCenteredEditCombinedBoxMember(edit, true);
         }
         if (collageRowsEdit_) SendMessageW(collageRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
         if (collageColsEdit_) SendMessageW(collageColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
@@ -228,7 +230,8 @@
         } else {
             SetControlTextIfChanged(collageVariantButton_, L"换方案");
         }
-        SetControlTextIfChanged(collageReorderButton_, style.smartAllowReorder ? L"重排：开" : L"重排：关");
+        SetControlTextIfChanged(collageReorderButton_, L"重排");
+        if (collageReorderButton_) InvalidateRect(collageReorderButton_, nullptr, FALSE);
         SetControlTextIfChanged(collageGapButton_, L"间距 " + std::to_wstring(style.gapPx));
         const wchar_t* bgLabel = L"白底";
         switch (style.backgroundKind) {
@@ -238,6 +241,7 @@
             case fasticc::CollageBackgroundKind::Custom: bgLabel = L"自选底"; break;
         }
         SetControlTextIfChanged(collageBackgroundButton_, bgLabel);
+        if (collageBackgroundButton_) InvalidateRect(collageBackgroundButton_, nullptr, FALSE);
         collageUpdatingControls_ = false;
         UpdateToolbarState();
         LayoutToolbarButtons();

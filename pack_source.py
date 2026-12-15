@@ -69,6 +69,7 @@ ROOT_GENERATED_DIR_PATTERNS = (
 
 ROOT_GENERATED_FILE_PATTERNS = (
     "Qiewer_Source_v*.zip",
+    "Qiewer_UI_Screenshots*.zip",
     "Qiewer_*_ISOLATED_VALIDATION*.zip",
     "Qiewer_*_VALIDATION*.zip",
     "Qiewer_*_MERGE_NOW*.zip",

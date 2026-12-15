@@ -9,8 +9,37 @@
 #include <cmath>
 #include <vector>
 #include "ui/lucide_icons.h"
+#include "ui_theme.h"
 
 namespace qiewer::editorshell {
+
+inline constexpr COLORREF ToColorRef(const fasticc::UiRgb& rgb) noexcept {
+    return RGB(rgb.r, rgb.g, rgb.b);
+}
+
+inline constexpr COLORREF kBrandAccent = ToColorRef(fasticc::UiPalette::kBrandAccent);
+inline constexpr COLORREF kPrimarySubmit = ToColorRef(fasticc::UiPalette::kPrimarySubmit);
+inline constexpr COLORREF kPrimarySubmitHover = ToColorRef(fasticc::UiPalette::kPrimarySubmitHover);
+inline constexpr COLORREF kPrimarySubmitPress = ToColorRef(fasticc::UiPalette::kPrimarySubmitPress);
+inline constexpr COLORREF kToolAccent = ToColorRef(fasticc::UiPalette::kToolAccent);
+inline constexpr COLORREF kToolSelectedFill = ToColorRef(fasticc::UiPalette::kToolSelectedFill);
+inline constexpr COLORREF kToolSelectedHover = ToColorRef(fasticc::UiPalette::kToolSelectedHover);
+inline constexpr COLORREF kToolSelectedPress = ToColorRef(fasticc::UiPalette::kToolSelectedPress);
+inline constexpr COLORREF kToolSelectedBorder = ToColorRef(fasticc::UiPalette::kToolSelectedBorder);
+inline constexpr COLORREF kToolSelectedText = ToColorRef(fasticc::UiPalette::kToolSelectedText);
+inline constexpr COLORREF kBrandLightFill = ToColorRef(fasticc::UiPalette::kBrandLightFill);
+inline constexpr COLORREF kBrandLightBorder = ToColorRef(fasticc::UiPalette::kBrandLightBorder);
+inline constexpr COLORREF kBrandLightText = ToColorRef(fasticc::UiPalette::kBrandLightText);
+inline constexpr COLORREF kSurfaceCard = ToColorRef(fasticc::UiPalette::kSurfaceCard);
+inline constexpr COLORREF kTextPrimary = ToColorRef(fasticc::UiPalette::kTextPrimary);
+inline constexpr COLORREF kTextSecondary = ToColorRef(fasticc::UiPalette::kTextSecondary);
+inline constexpr COLORREF kTextMuted = ToColorRef(fasticc::UiPalette::kTextMuted);
+inline constexpr COLORREF kTextDisabled = ToColorRef(fasticc::UiPalette::kTextDisabled);
+inline constexpr COLORREF kControlBorder = ToColorRef(fasticc::UiPalette::kControlBorder);
+inline constexpr COLORREF kGroupBg = ToColorRef(fasticc::UiPalette::kGroupBg);
+inline constexpr COLORREF kDividerColor = ToColorRef(fasticc::UiPalette::kDivider);
+inline constexpr COLORREF kFeedbackSuccess = ToColorRef(fasticc::UiPalette::kFeedbackSuccess);
+inline constexpr COLORREF kFeedbackError = ToColorRef(fasticc::UiPalette::kFeedbackError);
 
 inline constexpr int kMargin = 14;
 // Logical pixels; each HWND owner performs its single DPI conversion.
@@ -32,10 +61,10 @@ inline constexpr int kBodyFontLogicalPx = 14;
 inline constexpr int kPanelInset = 12;
 
 inline constexpr COLORREF kCanvasColor = RGB(214, 214, 214);
-inline constexpr COLORREF kPanelColor = RGB(246, 246, 246);
-inline constexpr COLORREF kPanelBorderColor = RGB(205, 205, 205);
-inline constexpr COLORREF kTextColor = RGB(42, 42, 42);
-inline constexpr COLORREF kSelectedColor = RGB(232, 226, 218);
+inline constexpr COLORREF kPanelColor = ToColorRef(fasticc::UiPalette::kSurfacePanel);
+inline constexpr COLORREF kPanelBorderColor = ToColorRef(fasticc::UiPalette::kShellBorder);
+inline constexpr COLORREF kTextColor = ToColorRef(fasticc::UiPalette::kTextPrimary);
+inline constexpr COLORREF kSelectedColor = ToColorRef(fasticc::UiPalette::kBrandLightFill);
 
 // Paint the fixed editor frame as one surface with a central opening. Padding
 // belongs to controls, never between the docked left/right/footer surfaces.
@@ -209,9 +238,9 @@ struct ButtonVisual {
 };
 
 // External editors use HWND owner-draw buttons, while the image editor owns
-// the equivalent drawing in main.cpp. Keep the state palette identical here:
-// normal actions merge into the panel, selected tools are solid orange, and a
-// press uses the same warm neutral feedback as the image editor.
+// the equivalent drawing in main.cpp. Keep the dual-accent state palette
+// aligned: normal actions merge into the panel, selected tools use low-saturation
+// blue (#EDF3FA / #CADBEC / #365D86), and primary submit uses deep amber (#965B28).
 constexpr ButtonVisual ResolveButtonVisual(
     bool enabled,
     bool pressed,
@@ -220,20 +249,21 @@ constexpr ButtonVisual ResolveButtonVisual(
     bool exitAction = false) noexcept {
     ButtonVisual visual{};
     if (!enabled) {
-        visual.text = RGB(190, 190, 190);
+        visual.text = kTextDisabled;
     } else if (selected) {
-        visual.background = pressed ? RGB(164, 101, 45) :
-            (hovered ? RGB(208, 142, 76) : RGB(190, 125, 61));
-        visual.text = RGB(255, 255, 255);
-        visual.border = RGB(151, 91, 39);
+        visual.background = pressed ? kToolSelectedPress :
+            (hovered ? kToolSelectedHover : kToolSelectedFill);
+        visual.text = kToolSelectedText;
+        visual.border = kToolSelectedBorder;
         visual.drawSurface = true;
+        visual.drawBorder = true;
     } else if (pressed) {
-        visual.background = exitAction ? RGB(212, 216, 220) : RGB(232, 212, 190);
-        visual.text = exitAction ? RGB(52, 56, 60) : RGB(125, 68, 20);
+        visual.background = exitAction ? RGB(212, 216, 220) : kBrandLightBorder;
+        visual.text = exitAction ? kTextPrimary : kBrandLightText;
         visual.drawSurface = true;
     } else if (hovered) {
-        visual.background = exitAction ? RGB(224, 227, 230) : RGB(241, 227, 210);
-        visual.text = exitAction ? RGB(52, 56, 60) : RGB(138, 78, 28);
+        visual.background = exitAction ? RGB(224, 227, 230) : kBrandLightFill;
+        visual.text = exitAction ? kTextPrimary : kBrandLightText;
         visual.drawSurface = true;
     }
     return visual;

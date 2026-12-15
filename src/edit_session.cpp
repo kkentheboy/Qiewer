@@ -207,6 +207,7 @@ bool RestoreRuntimeStateEquivalent(
         (a.renderBaseState && b.renderBaseState &&
             RestoreRuntimeStateEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase &&
+        a.convertToCmyk == b.convertToCmyk &&
         AutoStateIntentEqualIgnoringRestoreRuntime(a.autoOptimize, b.autoOptimize) &&
         ColorStateEqual(a.color, b.color) && MaskStateEqual(a.mask, b.mask) &&
         MatteBackgroundEqual(a.matte, b.matte) &&
@@ -2058,7 +2059,8 @@ bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) no
 bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && HistoryEquivalent(*a.renderBaseState, *b.renderBaseState));
-    return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+    return sameBase && a.convertToCmyk == b.convertToCmyk &&
+        AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
         CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
 }
@@ -2087,6 +2089,7 @@ void ClearSessionMasks(EditSessionState& state) {
             (base.annotation.Empty() && base.crop.IsIdentity());
         if (mergeCrop && mergeAnnotations) {
             EditSessionState restored = base;
+            if (state.convertToCmyk) restored.convertToCmyk = true;
             if (!state.crop.IsIdentity()) restored.crop = state.crop;
             if (!state.annotation.Empty()) restored.annotation = state.annotation;
             state = std::move(restored);
@@ -2100,13 +2103,177 @@ bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) 
     // diagnostics remain runtime provenance, not saved recipe content.
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && PersistentEquivalent(*a.renderBaseState, *b.renderBaseState));
-    return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+    return sameBase && a.convertToCmyk == b.convertToCmyk &&
+        AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
         CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
 }
 
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept {
     return PersistentEquivalent(a, b);
+}
+
+namespace {
+
+bool CropSelectionEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
+    const auto hasSelection = [](const CropTransformState& crop) {
+        return crop.enabled && (!NearlyEqual(crop.left, 0.0f) ||
+            !NearlyEqual(crop.top, 0.0f) || !NearlyEqual(crop.right, 1.0f) ||
+            !NearlyEqual(crop.bottom, 1.0f) || !NearlyEqual(crop.rotationDegrees, 0.0f));
+    };
+    const bool aSelection = hasSelection(a);
+    const bool bSelection = hasSelection(b);
+    if (aSelection != bSelection || !NearlyEqual(a.scale, b.scale)) return false;
+    if (!aSelection) return true;
+    return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
+        NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
+        NearlyEqual(a.rotationDegrees, b.rotationDegrees);
+}
+
+bool CanvasSizeEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
+    if (a.outputDpi != b.outputDpi) return false;
+    if (a.HasResize() != b.HasResize()) return false;
+    if (a.HasResize()) {
+        if (a.resizeWidthPx != b.resizeWidthPx || a.resizeHeightPx != b.resizeHeightPx ||
+            a.resizeFitMode != b.resizeFitMode ||
+            a.resizeBackgroundEnabled != b.resizeBackgroundEnabled) {
+            return false;
+        }
+        if (a.resizeBackgroundEnabled && a.resizeBackgroundRgb != b.resizeBackgroundRgb) {
+            return false;
+        }
+    }
+    if (a.HasExpand() != b.HasExpand()) return false;
+    if (a.HasExpand()) {
+        if (a.expandLeftPx != b.expandLeftPx || a.expandTopPx != b.expandTopPx ||
+            a.expandRightPx != b.expandRightPx || a.expandBottomPx != b.expandBottomPx ||
+            a.expandBackgroundEnabled != b.expandBackgroundEnabled) {
+            return false;
+        }
+        if (a.expandBackgroundEnabled && a.expandBackgroundRgb != b.expandBackgroundRgb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int TotalQuarterTurns(const EditSessionState& state) noexcept {
+    int total = state.crop.quarterTurns;
+    if (state.renderBaseState) total += TotalQuarterTurns(*state.renderBaseState);
+    return (total % 4 + 4) % 4;
+}
+
+bool AnyCmykConverted(const EditSessionState& state) noexcept {
+    return state.convertToCmyk ||
+        (state.renderBaseState && AnyCmykConverted(*state.renderBaseState));
+}
+
+bool AnyBaseDiffers(
+    const std::shared_ptr<const EditSessionState>& a,
+    const std::shared_ptr<const EditSessionState>& b) noexcept {
+    if (a == b) return false;
+    if (!a || !b) return true;
+    return !PersistentEquivalent(*a, *b);
+}
+
+void CollectUnsavedCategoriesRecursive(
+    const EditSessionState& current,
+    const EditSessionState& saved,
+    std::vector<UnsavedEditSummaryItem>& items) {
+    const auto addUnique = [&](UnsavedEditCategory cat, std::wstring single, std::wstring shortPhrase) {
+        for (const auto& existing : items) {
+            if (existing.category == cat) return;
+        }
+        items.push_back(UnsavedEditSummaryItem{cat, std::move(single), std::move(shortPhrase)});
+    };
+
+    if (AnyCmykConverted(current) != AnyCmykConverted(saved)) {
+        addUnique(UnsavedEditCategory::ConvertToCmyk,
+            L"图片已转换为 CMYK，尚未保存。",
+            L"已转换为 CMYK");
+    }
+
+    const int deltaTurns = ((TotalQuarterTurns(current) - TotalQuarterTurns(saved)) % 4 + 4) % 4;
+    if (deltaTurns == 1) {
+        addUnique(UnsavedEditCategory::Rotate,
+            L"图片已顺时针旋转 90°，尚未保存。",
+            L"已旋转 90°");
+    } else if (deltaTurns == 2) {
+        addUnique(UnsavedEditCategory::Rotate,
+            L"图片已旋转 180°，尚未保存。",
+            L"已旋转 180°");
+    } else if (deltaTurns == 3) {
+        addUnique(UnsavedEditCategory::Rotate,
+            L"图片已逆时针旋转 90°，尚未保存。",
+            L"已逆时针旋转 90°");
+    }
+
+    const bool flipHChanged = current.crop.flipHorizontal != saved.crop.flipHorizontal;
+    const bool flipVChanged = current.crop.flipVertical != saved.crop.flipVertical;
+    if (flipHChanged && flipVChanged) {
+        addUnique(UnsavedEditCategory::Flip, L"图片已翻转，尚未保存。", L"已翻转");
+    } else if (flipHChanged) {
+        addUnique(UnsavedEditCategory::Flip, L"图片已水平翻转，尚未保存。", L"已水平翻转");
+    } else if (flipVChanged) {
+        addUnique(UnsavedEditCategory::Flip, L"图片已垂直翻转，尚未保存。", L"已垂直翻转");
+    }
+
+    if (!CropSelectionEqual(current.crop, saved.crop)) {
+        addUnique(UnsavedEditCategory::Crop, L"图片已裁切，尚未保存。", L"已裁切");
+    }
+    if (!CanvasSizeEqual(current.crop, saved.crop)) {
+        addUnique(UnsavedEditCategory::CanvasSize, L"图片已调整画布尺寸，尚未保存。", L"已调整画布尺寸");
+    }
+    if (!AutoStateIntentEqual(current.autoOptimize, saved.autoOptimize)) {
+        addUnique(UnsavedEditCategory::AutoOptimize, L"图片已应用自动优化，尚未保存。", L"已应用自动优化");
+    }
+    if (!ColorStateEqual(current.color, saved.color)) {
+        addUnique(UnsavedEditCategory::ColorAdjustment, L"图片已调整颜色，尚未保存。", L"已调整颜色");
+    }
+    if (!MaskStateEqual(current.mask, saved.mask) ||
+        !MatteBackgroundEqual(current.matte, saved.matte) ||
+        AnyBaseDiffers(current.renderBaseState, saved.renderBaseState)) {
+        addUnique(UnsavedEditCategory::MaskOrMatte, L"图片已修改蒙版或背景，尚未保存。", L"已修改蒙版或背景");
+    }
+    if (!AnnotationStateEqual(current.annotation, saved.annotation)) {
+        addUnique(UnsavedEditCategory::Annotation, L"图片已添加标注，尚未保存。", L"已添加标注");
+    }
+
+    if (AnyBaseDiffers(current.renderBaseState, saved.renderBaseState)) {
+        static const EditSessionState kEmptyState{};
+        const EditSessionState& curBase = current.renderBaseState ? *current.renderBaseState : kEmptyState;
+        const EditSessionState& savBase = saved.renderBaseState ? *saved.renderBaseState : kEmptyState;
+        CollectUnsavedCategoriesRecursive(curBase, savBase, items);
+    }
+}
+
+} // namespace
+
+std::vector<UnsavedEditSummaryItem> SummarizeUnsavedEditCategories(
+    const EditSessionState& current,
+    const EditSessionState& saved) {
+    std::vector<UnsavedEditSummaryItem> items;
+    if (PersistentEquivalent(current, saved)) return items;
+    CollectUnsavedCategoriesRecursive(current, saved, items);
+    return items;
+}
+
+std::wstring FormatUnsavedEditsSummary(
+    const EditSessionState& current,
+    const EditSessionState& saved) {
+    const std::vector<UnsavedEditSummaryItem> items = SummarizeUnsavedEditCategories(current, saved);
+    if (items.empty()) return {};
+    if (items.size() == 1u) return items[0].singleSentence;
+    if (items.size() <= 3u) {
+        std::wstring result;
+        for (std::size_t i = 0u; i < items.size(); ++i) {
+            if (i > 0u) result += L"、";
+            result += items[i].shortPhrase;
+        }
+        result += L"，尚未保存。";
+        return result;
+    }
+    return L"图片经过多项修改，尚未保存。";
 }
 
 // Edit history first node created during DocumentSession::Begin:

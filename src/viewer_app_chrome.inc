@@ -130,7 +130,7 @@
             }
         };
         createInspectorFormat(15.0f, &editorInspectorTitleFormat_);
-        createInspectorFormat(11.5f, &editorInspectorHintFormat_);
+        createInspectorFormat(12.0f, &editorInspectorHintFormat_);
     }
 
 // PR01_MOVED: UpdateTooltipText

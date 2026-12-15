@@ -914,6 +914,7 @@
             SetWindowSubclass(splitRowsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
             fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_, true, 2);
+            fasticc::SetCenteredEditCombinedBoxMember(splitRowsEdit_, true);
             attachSplitScrub(splitRowsEdit_);
         }
         if (splitColsEdit_) {
@@ -921,6 +922,7 @@
             SetWindowSubclass(splitColsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
             fasticc::MakeEditControlVerticallyCentered(splitColsEdit_, true, 2);
+            fasticc::SetCenteredEditCombinedBoxMember(splitColsEdit_, true);
             attachSplitScrub(splitColsEdit_);
         }
         ApplyToolbarFonts();

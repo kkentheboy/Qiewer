@@ -8795,10 +8795,12 @@
                     if (!checkpoint.empty()) DeleteUndoBackupFile(checkpoint);
                     currentImageMatchesSource_ = true;
                 }
-                const bool jpgFormatLabel = lastMetadataHudFormat_ == DisplayRasterCompanionFormatName(jpgPath) &&
+                const bool jpgFormatLabel =
+                    lastMetadataHudFormat_ == FormatBadgeLabelWithColorMode(
+                        DisplayRasterCompanionFormatName(jpgPath), CurrentImageEffectiveCmyk()) &&
                     lastMetadataHudFormat_.find_first_of(L"\r\n") == std::wstring::npos;
                 check(jpgFormatLabel,
-                    L"phase 1 drawn badge keeps the current JPG format as a single-line real-format label");
+                    L"phase 1 drawn badge keeps the current JPG format and color mode as a single-line real-format label");
                 const bool badgeDrawn = currentImageFormatBadgeRect_.right > currentImageFormatBadgeRect_.left &&
                     currentImageFormatBadgeRect_.bottom > currentImageFormatBadgeRect_.top;
                 check(badgeDrawn, L"phase 1 has a drawn RAW/JPG format badge hit target");
@@ -8828,9 +8830,10 @@
             if (rawPresented) {
                 check(folderBrowse_.RawJpegPreferRaw(),
                     L"RAW browse preference remains active after the switched member is presented");
-                check(lastMetadataHudFormat_ == DisplayFormatName(rawPath) &&
+                check(lastMetadataHudFormat_ == FormatBadgeLabelWithColorMode(
+                        DisplayFormatName(rawPath), CurrentImageEffectiveCmyk()) &&
                     lastMetadataHudFormat_.find_first_of(L"\r\n") == std::wstring::npos,
-                    L"phase 2 current RAW format label is real and single-line");
+                    L"phase 2 current RAW format label with color mode is real and single-line");
                 check(RawViewportJpegCompanionPath(rawPath).empty(),
                     L"group mode has no RAW viewport JPG alias");
                 check(PhotoAssetPaths(rawPath).size() == 1u,
@@ -9564,6 +9567,8 @@
                 std::vector<BYTE> original, edited, recovered;
                 const bool ready = goTo(cropPath) && ReadImageFileBytes(cropPath, original);
                 check(ready, L"crop Undo fixture has a settled source");
+                const bool savedCropOverwrite = settings_.overwriteOriginal;
+                settings_.overwriteOriginal = true;
                 enum class CropUndoCase { Queued, Return, EarlyFrame, Replaced };
                 for (auto scenario : {CropUndoCase::Queued, CropUndoCase::Return,
                         CropUndoCase::EarlyFrame, CropUndoCase::Replaced}) {
@@ -9628,6 +9633,7 @@
                         returning ? L"returned crop Undo presents original raster and bitmap" :
                                L"immediate crop Undo never presents the tiny disk baseline");
                 }
+                settings_.overwriteOriginal = savedCropOverwrite;
                 if (editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy()) LeaveEditWorkspaceNow();
                 check(goTo(path), L"return to unchanged rotation fixture after crop Undo");
                 files_ = initialFiles;
@@ -10157,6 +10163,84 @@
                 controlledSaveCopyOptionsPrompt_ = savedPromptHook;
                 settings_.saveOpaqueAsJpeg = savedOpaqueJpegPref;
                 settings_.editDefaultSaveFormat = savedEditDefaultFmt;
+
+                // 5) Format badge naming (U+00B7) + RGB -> CMYK conversion + Undo/Redo + overwrite save.
+                check(FormatBadgeLabelWithColorMode(L"JPG", false) == L"JPG \u00B7 RGB" &&
+                    FormatBadgeLabelWithColorMode(L"JPG", true) == L"JPG \u00B7 CMYK" &&
+                    FormatBadgeLabelWithColorMode(L"TIFF", false) == L"TIFF \u00B7 RGB" &&
+                    FormatBadgeLabelWithColorMode(L"TIFF", true) == L"TIFF \u00B7 CMYK" &&
+                    FormatBadgeLabelWithColorMode(L"JPG", false).find(L'.') == std::wstring::npos,
+                    L"FormatBadgeLabelWithColorMode formats RGB/CMYK with centered U+00B7 middle dot");
+
+                if (SafeDefaultCmykProfile() != nullptr) {
+                    const auto savedFiles2 = files_;
+                    const auto savedIndex2 = currentIndex_;
+                    const bool savedOverwrite2 = settings_.overwriteOriginal;
+                    const std::wstring rgbJpgPath = (fmtRoot / L"opaque.jpg").wstring();
+                    ResetEditSession();
+                    files_ = {rgbJpgPath};
+                    currentIndex_ = 0u;
+                    LoadCurrent();
+                    const bool rgbLoaded = waitFor([&] {
+                        return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+                            !imageLoad_.IsForegroundActive() && SamePath(CurrentSourcePath(), rgbJpgPath);
+                    }, 15000u);
+                    check(rgbLoaded && !CurrentImageEffectiveCmyk() && CanConvertRgbToCmykFromBadge() &&
+                        CanSwitchImageFormatBadge(),
+                        L"loaded RGB JPG exposes RGB->CMYK conversion on its format badge");
+                    if (rgbLoaded) {
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        UpdateWindow(hwnd_);
+                        check(lastMetadataHudFormat_ == L"JPG \u00B7 RGB",
+                            L"RGB JPG draws JPG · RGB badge label");
+                        ConvertCurrentRgbToCmyk();
+                        const bool previewReady = waitFor([&] {
+                            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                currentImage_ && currentImage_->sourceCmyk;
+                        }, 15000u);
+                        check(previewReady && CurrentImageEffectiveCmyk() && dirty_ &&
+                            CurrentUnsavedEditsPromptSummary() == L"图片已转换为 CMYK，尚未保存。",
+                            L"ConvertCurrentRgbToCmyk updates pixels, effective CMYK state, dirty, and prompt summary");
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        UpdateWindow(hwnd_);
+                        check(lastMetadataHudFormat_ == L"JPG \u00B7 CMYK",
+                            L"converted JPG draws JPG · CMYK badge label");
+                        UndoEditSessionState();
+                        const bool undoneReady = waitFor([&] {
+                            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                currentImage_ && !currentImage_->sourceCmyk;
+                        }, 15000u);
+                        check(undoneReady && !CurrentImageEffectiveCmyk() && !dirty_,
+                            L"Undo reverts CMYK conversion back to clean RGB");
+                        RedoEditSessionState();
+                        const bool redoneReady = waitFor([&] {
+                            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                                currentImage_ && currentImage_->sourceCmyk;
+                        }, 15000u);
+                        check(redoneReady && CurrentImageEffectiveCmyk() && dirty_,
+                            L"Redo reapplies CMYK conversion and dirty state");
+                        settings_.overwriteOriginal = true;
+                        const bool saveQueued = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+                        const bool savedDone = saveQueued && waitFor([&] {
+                            return !dirty_ && recipeSave_.PendingCount() == 0u;
+                        }, 15000u);
+                        BatchNativeColorModel savedModel = BatchNativeColorModel::Unsupported;
+                        std::vector<BYTE> savedIcc;
+                        const bool probedCmyk = savedDone &&
+                            ReadSourceColorProfileForSave(wicFactory_, rgbJpgPath, savedModel, savedIcc);
+                        check(probedCmyk && savedModel == BatchNativeColorModel::Cmyk && !savedIcc.empty(),
+                            L"saving CMYK-converted RGB JPG encodes real CMYK + ICC profile and clears dirty");
+                    }
+                    ResetEditSession();
+                    settings_.overwriteOriginal = savedOverwrite2;
+                    files_ = savedFiles2;
+                    currentIndex_ = savedIndex2 < files_.size() ? savedIndex2 : 0u;
+                    LoadCurrent();
+                    waitFor([&] {
+                        return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+                            !imageLoad_.IsForegroundActive();
+                    }, 15000u);
+                }
                 std::filesystem::remove_all(fmtRoot, dirErr);
             }
         }

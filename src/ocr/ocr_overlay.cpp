@@ -1,5 +1,6 @@
 #include "ocr_overlay.h"
 #include "tencent_ocr_client.h"
+#include "../editor_shell_theme.h"
 #include <windowsx.h>
 
 #include <algorithm>
@@ -15,9 +16,9 @@ namespace {
 constexpr wchar_t kPopupClassName[] = L"QiewerOcrOverlay";
 constexpr BYTE kPopupOpacity = 242;
 constexpr COLORREF kPopupTransparentColor = RGB(1, 2, 3);
-constexpr COLORREF kCardColor = RGB(255, 255, 255);
-constexpr COLORREF kTextColor = RGB(31, 35, 41);
-constexpr COLORREF kCardBorderColor = RGB(211, 217, 224);
+constexpr COLORREF kCardColor = qiewer::editorshell::kSurfaceCard;
+constexpr COLORREF kTextColor = qiewer::editorshell::kTextPrimary;
+constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
 constexpr COLORREF kScrollbarTrackColor = RGB(229, 232, 236);
 constexpr COLORREF kScrollbarThumbColor = RGB(151, 158, 167);
 constexpr COLORREF kScrollbarThumbHoverColor = RGB(119, 127, 137);
@@ -1398,32 +1399,36 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             if (overlay->documentMode_) {
                 HBRUSH searchField = CreateSolidBrush(RGB(255, 255, 255));
                 HPEN searchBorder = CreatePen(PS_SOLID, std::max(1, scale(1)),
-                    GetFocus() == overlay->searchEdit_ ? RGB(213, 145, 78) : RGB(205, 211, 219));
+                    GetFocus() == overlay->searchEdit_
+                        ? qiewer::editorshell::kToolAccent
+                        : qiewer::editorshell::kControlBorder);
                 HGDIOBJ oldSearchBrush = searchField ? SelectObject(dc, searchField) : nullptr;
                 HGDIOBJ oldSearchPen = searchBorder ? SelectObject(dc, searchBorder) : nullptr;
                 RoundRect(dc, overlay->searchInputRect_.left, overlay->searchInputRect_.top,
                     overlay->searchInputRect_.right, overlay->searchInputRect_.bottom,
-                    scale(10), scale(10));
+                    scale(12), scale(12));
                 if (oldSearchPen) SelectObject(dc, oldSearchPen);
                 if (oldSearchBrush) SelectObject(dc, oldSearchBrush);
                 if (searchBorder) DeleteObject(searchBorder);
                 if (searchField) DeleteObject(searchField);
                 if (overlay->searchEdit_ && GetWindowTextLengthW(overlay->searchEdit_) > 0) {
-                    SetTextColor(dc, overlay->searchClearHovered_ ? RGB(92, 97, 104) : RGB(145, 151, 159));
+                    SetTextColor(dc, overlay->searchClearHovered_ ? kTextColor : qiewer::editorshell::kTextMuted);
                     RECT clearRect = overlay->searchClearRect_;
                     DrawTextW(dc, L"×", 1, &clearRect,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
-                const COLORREF closeColor = overlay->closeButtonPressed_ ? RGB(212, 218, 226)
-                    : overlay->closeButtonHovered_ ? RGB(224, 228, 234) : RGB(242, 244, 247);
+                const COLORREF closeColor = overlay->closeButtonPressed_ ? RGB(226, 230, 235)
+                    : overlay->closeButtonHovered_ ? RGB(241, 245, 249) : RGB(255, 255, 255);
                 HBRUSH closeBrush = CreateSolidBrush(closeColor);
+                HPEN closeBorder = CreatePen(PS_SOLID, std::max(1, scale(1)), qiewer::editorshell::kControlBorder);
                 HGDIOBJ oldCloseBrush = closeBrush ? SelectObject(dc, closeBrush) : nullptr;
-                HGDIOBJ oldClosePen = SelectObject(dc, GetStockObject(NULL_PEN));
+                HGDIOBJ oldClosePen = closeBorder ? SelectObject(dc, closeBorder) : SelectObject(dc, GetStockObject(NULL_PEN));
                 RoundRect(dc, overlay->closeButtonRect_.left, overlay->closeButtonRect_.top,
                     overlay->closeButtonRect_.right, overlay->closeButtonRect_.bottom,
-                    scale(10), scale(10));
+                    scale(14), scale(14));
                 if (oldClosePen) SelectObject(dc, oldClosePen);
                 if (oldCloseBrush) SelectObject(dc, oldCloseBrush);
+                if (closeBorder) DeleteObject(closeBorder);
                 if (closeBrush) DeleteObject(closeBrush);
                 SetTextColor(dc, kTextColor);
                 HGDIOBJ oldDocButtonFont = SelectObject(dc, overlay->buttonFont_
@@ -1464,17 +1469,23 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                 }
             }
 
-            auto drawButton = [&](const RECT& buttonRect, bool hovered, bool pressed, const wchar_t* caption, bool primary) {
-                const COLORREF color = pressed ? (primary ? RGB(222, 194, 164) : RGB(212, 218, 226))
-                    : hovered ? (primary ? RGB(232, 208, 182) : RGB(224, 228, 234))
-                    : (primary ? RGB(246, 232, 216) : RGB(242, 244, 247));
+            auto drawButton = [&](const RECT& buttonRect, bool hovered, bool pressed, const wchar_t* caption, bool primary, int radiusDip = 7) {
+                const COLORREF color = primary
+                    ? (pressed ? qiewer::editorshell::kPrimarySubmitPress
+                        : (hovered ? qiewer::editorshell::kPrimarySubmitHover : qiewer::editorshell::kPrimarySubmit))
+                    : (pressed ? RGB(226, 230, 235)
+                        : (hovered ? RGB(241, 245, 249) : RGB(255, 255, 255)));
                 HBRUSH brush = CreateSolidBrush(color);
+                HPEN pen = primary ? nullptr : CreatePen(PS_SOLID, std::max(1, scale(1)), qiewer::editorshell::kControlBorder);
                 HGDIOBJ oldBrush = brush ? SelectObject(dc, brush) : nullptr;
-                HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-                RoundRect(dc, buttonRect.left, buttonRect.top, buttonRect.right, buttonRect.bottom, scale(12), scale(12));
+                HGDIOBJ oldPen = pen ? SelectObject(dc, pen) : SelectObject(dc, GetStockObject(NULL_PEN));
+                const int diam = scale(radiusDip * 2);
+                RoundRect(dc, buttonRect.left, buttonRect.top, buttonRect.right, buttonRect.bottom, diam, diam);
                 if (oldPen) SelectObject(dc, oldPen);
                 if (oldBrush) SelectObject(dc, oldBrush);
+                if (pen) DeleteObject(pen);
                 if (brush) DeleteObject(brush);
+                SetTextColor(dc, primary ? RGB(255, 255, 255) : kTextColor);
                 RECT textRect = buttonRect;
                 DrawTextW(dc, caption, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             };
@@ -1484,31 +1495,33 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                 ? overlay->buttonFont_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)));
             if (!overlay->pending_) {
                 drawButton(overlay->copyButtonRect_, overlay->copyButtonHovered_,
-                    overlay->copyButtonPressed_, L"复制全部", true);
+                    overlay->copyButtonPressed_, L"复制全部", true, 7);
                 HBRUSH searchField = CreateSolidBrush(RGB(255, 255, 255));
                 HPEN searchBorder = CreatePen(PS_SOLID, std::max(1, scale(1)),
-                    GetFocus() == overlay->searchEdit_ ? RGB(213, 145, 78) : RGB(205, 211, 219));
+                    GetFocus() == overlay->searchEdit_
+                        ? qiewer::editorshell::kToolAccent
+                        : qiewer::editorshell::kControlBorder);
                 HGDIOBJ oldBrush = searchField ? SelectObject(dc, searchField) : nullptr;
                 HGDIOBJ oldPen = searchBorder ? SelectObject(dc, searchBorder) : nullptr;
                 RoundRect(dc, overlay->searchInputRect_.left, overlay->searchInputRect_.top,
                     overlay->searchInputRect_.right, overlay->searchInputRect_.bottom,
-                    scale(10), scale(10));
+                    scale(12), scale(12));
                 if (oldPen) SelectObject(dc, oldPen);
                 if (oldBrush) SelectObject(dc, oldBrush);
                 if (searchBorder) DeleteObject(searchBorder);
                 if (searchField) DeleteObject(searchField);
                 if (overlay->searchEdit_ && GetWindowTextLengthW(overlay->searchEdit_) > 0) {
                     RECT clearRect = overlay->searchClearRect_;
-                    SetTextColor(dc, overlay->searchClearHovered_ ? RGB(92, 97, 104) : RGB(145, 151, 159));
+                    SetTextColor(dc, overlay->searchClearHovered_ ? kTextColor : qiewer::editorshell::kTextMuted);
                     DrawTextW(dc, L"×", 1, &clearRect,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
                 drawButton(overlay->searchButtonRect_, overlay->searchButtonHovered_,
-                    overlay->searchButtonPressed_, L"", false);
+                    overlay->searchButtonPressed_, L"", false, 6);
                 const int cx = (overlay->searchButtonRect_.left + overlay->searchButtonRect_.right) / 2;
                 const int cy = (overlay->searchButtonRect_.top + overlay->searchButtonRect_.bottom) / 2;
                 const int radius = scale(5);
-                HPEN iconPen = CreatePen(PS_SOLID, std::max(1, scale(2)), RGB(72, 78, 86));
+                HPEN iconPen = CreatePen(PS_SOLID, std::max(1, scale(2)), qiewer::editorshell::kTextSecondary);
                 HGDIOBJ oldIconPen = iconPen ? SelectObject(dc, iconPen) : nullptr;
                 HGDIOBJ oldIconBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 Ellipse(dc, cx - radius - scale(2), cy - radius - scale(2),
@@ -1520,7 +1533,7 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                 if (iconPen) DeleteObject(iconPen);
             }
             drawButton(overlay->closeButtonRect_, overlay->closeButtonHovered_,
-                overlay->closeButtonPressed_, overlay->pending_ ? L"取消" : L"关闭", false);
+                overlay->closeButtonPressed_, overlay->pending_ ? L"取消" : L"关闭", false, 7);
             if (oldButtonFont) SelectObject(dc, oldButtonFont);
             EndPaint(hwnd, &paint);
             return 0;

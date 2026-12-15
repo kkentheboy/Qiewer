@@ -138,7 +138,12 @@ settings_add_control = settings[
     settings.index('HWND AddControl('):
     settings.index('HWND AddSwitchControl(', settings.index('HWND AddControl('))
 ]
-check('IsSettingsFieldBorderId(id)' in settings_add_control and
+settings_framed_helper = settings[
+    settings.index('bool IsSettingsFramedControlId('):
+    settings.index('void PaintSettingsFieldFrame(', settings.index('bool IsSettingsFramedControlId('))
+]
+check('IsSettingsFieldBorderId(id)' in settings_framed_helper and
+      'IsSettingsFramedControlId(id)' in settings_add_control and
       'SetWindowSubclass(control, SettingsFieldBorderSubclassProc' in settings_add_control,
       'settings fields are not connected to the shared frame painter')
 settings_scroll = settings[

@@ -1,6 +1,7 @@
 #include "editor_inspector_paint.h"
 
 #include "toolbar_layout.h"
+#include "ui_theme.h"
 
 #include <wrl/client.h>
 #include <cwchar>
@@ -39,8 +40,16 @@ void DrawEditorInspectorCards(
         if (!title) continue;
 
         const auto titleRect = rect(card.titleText);
+        auto headingRect = titleRect;
+        const float hintWidth = card.canReset ? std::min(
+            std::max(0.0f, titleRect.right - titleRect.left) * 0.45f,
+            hintFormat.GetFontSize() * 4.8f) : 0.0f;
+        if (card.canReset) {
+            headingRect.right = std::max(headingRect.left,
+                titleRect.right - hintWidth - hintFormat.GetFontSize() * 0.5f);
+        }
         target.DrawTextW(card.title, static_cast<UINT32>(std::wcslen(card.title)),
-            &textFormat, titleRect, title.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            &textFormat, headingRect, title.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (card.canReset) {
             const auto previousAlignment = hintFormat.GetTextAlignment();
             const auto previousParagraph = hintFormat.GetParagraphAlignment();
@@ -48,12 +57,16 @@ void DrawEditorInspectorCards(
             hintFormat.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             // Keep the smaller reset hint readable against the white card.
             const bool reset = card.id == resetFeedback;
-            const auto hint = brush(reset ? D2D1::ColorF(0.16f, 0.43f, 0.30f)
+            const auto hint = brush(reset ? D2D1::ColorF(41.0f / 255.0f, 110.0f / 255.0f, 77.0f / 255.0f)
                 : D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
             if (hint) {
                 const wchar_t* resetHint = reset ? L"✓ 已重置" : L"双击重置";
+                // Reserve only the helper's own column; the title is painted
+                // separately above so neither string can overlap the other.
+                auto hintRect = titleRect;
+                hintRect.left = hintRect.right - hintWidth;
                 target.DrawTextW(resetHint, static_cast<UINT32>(std::wcslen(resetHint)),
-                    &hintFormat, titleRect, hint.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    &hintFormat, hintRect, hint.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             hintFormat.SetTextAlignment(previousAlignment);
             hintFormat.SetParagraphAlignment(previousParagraph);
@@ -61,6 +74,50 @@ void DrawEditorInspectorCards(
         if (divider) {
             target.DrawLine(D2D1::Point2F(card.divider.left, card.divider.top),
                 D2D1::Point2F(card.divider.right, card.divider.top), divider.Get(), 1.0f);
+        }
+    }
+    if (!layout.actions.empty()) {
+        const auto& groupColor = UiPalette::kGroupBg;
+        const auto segBgBrush = brush(D2D1::ColorF(groupColor.Rf(), groupColor.Gf(), groupColor.Bf()));
+        if (segBgBrush) {
+            const float pad = std::max(2.0f, cornerRadius * 0.35f);
+            const float segRadius = std::max(4.0f, cornerRadius - 1.0f);
+            auto paintGroup = [&](std::initializer_list<EditorInspectorActionId> ids) {
+                bool any = false;
+                D2D1_RECT_F group{};
+                for (const auto& action : layout.actions) {
+                    if (!action.visible) continue;
+                    bool match = false;
+                    for (const auto id : ids) {
+                        if (action.id == id) { match = true; break; }
+                    }
+                    if (!match) continue;
+                    if (!any) {
+                        group = rect(action.bounds);
+                        any = true;
+                    } else {
+                        group.left = std::min(group.left, action.bounds.left);
+                        group.top = std::min(group.top, action.bounds.top);
+                        group.right = std::max(group.right, action.bounds.right);
+                        group.bottom = std::max(group.bottom, action.bounds.bottom);
+                    }
+                }
+                if (any && group.bottom > clip.top && group.top < clip.bottom) {
+                    group.left -= pad;
+                    group.top -= pad * 0.8f;
+                    group.right += pad;
+                    group.bottom += pad * 0.8f;
+                    target.FillRoundedRectangle(D2D1::RoundedRect(group, segRadius, segRadius), segBgBrush.Get());
+                }
+            };
+            paintGroup({EditorInspectorActionId::CropWidth, EditorInspectorActionId::CropAspectLock,
+                EditorInspectorActionId::CropHeight});
+            paintGroup({EditorInspectorActionId::MaskGlobal, EditorInspectorActionId::MaskLocal});
+            paintGroup({EditorInspectorActionId::MaskBackgroundTransparent, EditorInspectorActionId::MaskBackgroundColor});
+            paintGroup({EditorInspectorActionId::AnnotationBrush, EditorInspectorActionId::AnnotationRect,
+                EditorInspectorActionId::AnnotationLasso, EditorInspectorActionId::AnnotationEraser});
+            paintGroup({EditorInspectorActionId::TransformTabCrop, EditorInspectorActionId::TransformTabFixedSize,
+                EditorInspectorActionId::TransformTabExpand});
         }
     }
     if (!layout.fieldLabels.empty()) {

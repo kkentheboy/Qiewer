@@ -1,4 +1,6 @@
 #include "settings.h"
+#include "editor_shell_theme.h"
+#include "ui_theme.h"
 #include "file_associations.h"
 #include "settings_persistence.h"
 #include "win32_dialogs.h"
@@ -44,6 +46,8 @@
 
 namespace fasticc {
 namespace {
+
+constexpr COLORREF SettingsColor(UiRgb color) noexcept { return RGB(color.r, color.g, color.b); }
 
 constexpr wchar_t kSettingsClassName[] = L"QiewerSettingsWindow";
 constexpr UINT_PTR kSettingsFieldBorderSubclassId = 0x53464252; // 'SFBR'
@@ -476,6 +480,7 @@ struct SettingsWindowState {
     AppSettings edited;
     AppSettings* liveSettings = nullptr;
     SettingsDialogResult result;
+    qiewer::editorshell::RoundRectSurfaceCache controlSurfaceCache;
     HFONT font = nullptr;
     HFONT emphasisFont = nullptr;
     HFONT tabFont = nullptr;
@@ -943,17 +948,20 @@ void RecreateSettingsFont(SettingsWindowState& state) {
         state.tabFont = nullptr;
     }
     state.font = CreateFontW(
-        -ScaleForSettings(state, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        -ScaleForSettings(state, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    // Card headings are the only semibold text in the settings shell. Keep
+    // body controls and navigation regular so hierarchy comes from section
+    // titles rather than making every label heavier.
     state.emphasisFont = CreateFontW(
-        -ScaleForSettings(state, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        -ScaleForSettings(state, 14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
     state.tabFont = CreateFontW(
-        -ScaleForSettings(state, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        -ScaleForSettings(state, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable Display");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
     for (const ControlPlacement& placement : state.controls) {
         if (placement.hwnd && state.font) {
             SendMessageW(placement.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
@@ -997,7 +1005,7 @@ std::wstring HelpTextBuffer(const SettingsWindowState& state) {
 void ApplyHelpTextFormatting(SettingsWindowState& state) {
     if (!state.helpText || !IsWindow(state.helpText)) return;
     SendMessageW(state.helpText, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(state.helpText, EM_SETBKGNDCOLOR, 0, RGB(255, 255, 255));
+    SendMessageW(state.helpText, EM_SETBKGNDCOLOR, 0, SettingsColor(UiPalette::kSurfaceCard));
     SendMessageW(state.helpText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
         MAKELPARAM(ScaleForSettings(state, 18), ScaleForSettings(state, 20)));
 
@@ -1033,7 +1041,7 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     // Obtain RichEdit's exact internal text buffer matching cpMin/cpMax character indexing 1:1.
     std::wstring richText = HelpTextBuffer(state);
     const LONG textLength = static_cast<LONG>(richText.size());
-    applyRange(0, textLength, 10, false, RGB(78, 74, 70), 0, 40, 0, 0, 260);
+    applyRange(0, textLength, 10, false, SettingsColor(UiPalette::kTextSecondary), 0, 40, 0, 0, 260);
 
     std::wstring source = BuildSettingsHelpText(state.edited);
     std::size_t sourceBegin = 0u;
@@ -1049,11 +1057,11 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
                 const LONG begin = static_cast<LONG>(position);
                 const LONG end = static_cast<LONG>(position + line.size());
                 if (IsHelpSectionHeading(line)) {
-                    applyRange(begin, end, 16, true, RGB(145, 86, 38), 320, 100, 0, 0, 360);
+                    applyRange(begin, end, 16, true, SettingsColor(UiPalette::kBrandLightText), 320, 100, 0, 0, 360);
                 } else if (line.rfind(L"• ", 0u) == 0u) {
-                    applyRange(begin, end, 10, false, RGB(62, 58, 54), 20, 50, 0, 0, 260);
+                    applyRange(begin, end, 10, false, SettingsColor(UiPalette::kTextPrimary), 20, 50, 0, 0, 260);
                 } else {
-                    applyRange(begin, end, 12, true, RGB(46, 43, 40), 180, 40, 0, 0, 300);
+                    applyRange(begin, end, 12, true, SettingsColor(UiPalette::kTextPrimary), 180, 40, 0, 0, 300);
                 }
                 searchFrom = position + line.size();
             }
@@ -1203,6 +1211,11 @@ bool IsSettingsFieldBorderId(UINT id) {
     }
 }
 
+bool IsSettingsFramedControlId(UINT id) {
+    return IsSettingsFieldBorderId(id) || id == kIdSettingsSearch ||
+        id == kIdEditDefaultSaveFormat || id == kIdWheelBehavior;
+}
+
 void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     RECT windowRect{};
@@ -1221,18 +1234,20 @@ void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     const bool enabled = IsWindowEnabled(hwnd) != FALSE;
     const bool focused = GetFocus() == hwnd;
     const COLORREF borderColor = !enabled
-        ? RGB(228, 223, 218)
-        : (conflictHighlight ? RGB(204, 72, 46)
-            : (focused ? RGB(190, 125, 61) : RGB(211, 204, 196)));
+        ? SettingsColor(UiPalette::kDivider)
+        : (conflictHighlight ? SettingsColor(UiPalette::kFeedbackError)
+            : (focused ? SettingsColor(UiPalette::kToolAccent) : SettingsColor(UiPalette::kControlBorder)));
     const int borderWidth = std::max(1, ScaleForSettings(state, (focused || conflictHighlight) ? 2 : 1));
     HPEN border = CreatePen(PS_SOLID, borderWidth, borderColor);
     if (border) {
         HGDIOBJ oldPen = SelectObject(dc, border);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         const int inset = std::max(0, borderWidth / 2);
-        const int radius = std::max(2, ScaleForSettings(state, 5));
+        // GDI RoundRect takes the corner ellipse diameter, not a radius.
+        // The previous 5-DIP value produced almost square 2.5-DIP corners.
+        const int cornerDiameter = std::max(2, ScaleForSettings(state, 10));
         RoundRect(dc, inset, inset, std::max(inset + 1, width - inset),
-            std::max(inset + 1, height - inset), radius, radius);
+            std::max(inset + 1, height - inset), cornerDiameter, cornerDiameter);
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         DeleteObject(border);
@@ -1249,7 +1264,46 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     DWORD_PTR refData) {
     auto* state = reinterpret_cast<SettingsWindowState*>(refData);
     switch (message) {
+    case WM_ERASEBKGND: {
+        // Keep the native HOTKEY class state/input behavior, but avoid its
+        // square client bevel. The client is fully painted in WM_PAINT below.
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            return 1;
+        }
+        break;
+    }
     case WM_PAINT: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            if (dc) {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                HBRUSH background = state->cardBackground
+                    ? state->cardBackground
+                    : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+                FillRect(dc, &client, background);
+
+                const WORD hotkey = LOWORD(SendMessageW(hwnd, HKM_GETHOTKEY, 0, 0));
+                const std::wstring label = FormatShortcutBinding(
+                    BindingFromHotkeyControlWord(hotkey));
+                RECT textRect = client;
+                const int horizontalInset = ScaleForSettings(*state, 10);
+                textRect.left += horizontalInset;
+                textRect.right = std::max<LONG>(textRect.left, textRect.right - horizontalInset);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, IsWindowEnabled(hwnd)
+                    ? SettingsColor(UiPalette::kTextPrimary)
+                    : SettingsColor(UiPalette::kTextDisabled));
+                HGDIOBJ oldFont = state->font ? SelectObject(dc, state->font) : nullptr;
+                DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &textRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (oldFont) SelectObject(dc, oldFont);
+            }
+            EndPaint(hwnd, &paint);
+            PaintSettingsFieldFrame(*state, hwnd);
+            return 0;
+        }
         if (state && IsSettingsEditorPathDisplayId(
                 static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             PAINTSTRUCT paint{};
@@ -1268,7 +1322,7 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
             RECT textRect{horizontalInset, 0,
                 std::max<LONG>(horizontalInset, client.right - horizontalInset), client.bottom};
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, IsWindowEnabled(hwnd) ? RGB(62, 58, 54) : RGB(170, 165, 159));
+            SetTextColor(dc, IsWindowEnabled(hwnd) ? SettingsColor(UiPalette::kTextPrimary) : SettingsColor(UiPalette::kTextDisabled));
             HGDIOBJ oldFont = state->font ? SelectObject(dc, state->font) : nullptr;
             DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1280,14 +1334,20 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         // Keep native control content first, then draw the shared field frame
         // last so client painting cannot erase its lower or right edges.
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
-        if (state && IsSettingsFieldBorderId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+        if (state && IsSettingsFramedControlId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             PaintSettingsFieldFrame(*state, hwnd);
         }
         return result;
     }
     case WM_NCPAINT: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            // Do not let the common-control class repaint its square native
+            // frame over the shared rounded field border.
+            PaintSettingsFieldFrame(*state, hwnd);
+            return 0;
+        }
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
-        if (state && IsSettingsFieldBorderId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+        if (state && IsSettingsFramedControlId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             PaintSettingsFieldFrame(*state, hwnd);
         }
         return result;
@@ -1494,9 +1554,9 @@ void PaintSettingsVerticalScrollbar(SettingsWindowState& state, HDC dc) {
     const RECT thumb{track.left, thumbTop, track.right, thumbBottom};
 
     const COLORREF thumbColor = state.verticalScrollbarHovered
-        ? RGB(126, 111, 98) : RGB(145, 133, 121);
+        ? SettingsColor(UiPalette::kTextSecondary) : SettingsColor(UiPalette::kTextMuted);
 
-    HBRUSH trackBrush = CreateSolidBrush(RGB(235, 231, 226));
+    HBRUSH trackBrush = CreateSolidBrush(SettingsColor(UiPalette::kGroupBg));
     HBRUSH thumbBrush = CreateSolidBrush(thumbColor);
     if (!trackBrush || !thumbBrush) {
         if (trackBrush) DeleteObject(trackBrush);
@@ -2373,7 +2433,7 @@ HWND AddControl(
     UINT id) {
     DWORD resolvedStyle = style;
     DWORD resolvedExStyle = exStyle;
-    const bool fieldBorder = IsSettingsFieldBorderId(id);
+    const bool fieldBorder = IsSettingsFramedControlId(id);
     if (fieldBorder || (className && wcscmp(className, L"EDIT") == 0 &&
         (resolvedStyle & ES_MULTILINE) == 0)) {
         // The old STATICEDGE/CLIENTEDGE creates a retained top/left bevel inside
@@ -2415,9 +2475,6 @@ HWND AddControl(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                 SWP_FRAMECHANGED);
             RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
-        } else if (id == kIdWheelBehavior) {
-            SetWindowSubclass(control, SettingsFieldBorderSubclassProc,
-                kSettingsFieldBorderSubclassId, reinterpret_cast<DWORD_PTR>(&state));
         }
         if (className && wcscmp(className, L"BUTTON") == 0 &&
             (resolvedStyle & BS_TYPEMASK) == BS_OWNERDRAW) {
@@ -2464,6 +2521,58 @@ int SettingsCardY(const SectionCard& card) {
     return 16 + card.y;
 }
 
+// Owner-draw controls are opaque; erase their full old item before drawing
+// a smaller rounded surface. No additional invalidation or layout is needed.
+void PaintSettingsControlSurface(SettingsWindowState& state, HDC dc, const RECT& rect,
+    float radius, COLORREF base, COLORREF fill, bool drawBorder, COLORREF border) {
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0) return;
+    // Keep wide controls on the inexpensive native path instead of rasterizing
+    // a large uncached surface on every hover or scroll.
+    if (w <= qiewer::editorshell::RoundRectSurfaceCache::kMaxCachedWidth &&
+        h <= qiewer::editorshell::RoundRectSurfaceCache::kMaxCachedHeight) {
+        state.controlSurfaceCache.Paint(dc, rect, radius, base, true, fill, drawBorder, border);
+        return;
+    }
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    SetDCBrushColor(dc, fill);
+    SetDCPenColor(dc, border);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(drawBorder ? DC_PEN : NULL_PEN));
+    const int diameter = std::max(1, static_cast<int>(std::lround(radius * 2.0f)));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
+    RestoreDC(dc, saved);
+}
+
+void PaintSettingsNavItem(SettingsWindowState& state, const DRAWITEMSTRUCT& draw,
+    const RECT& item, bool selected, bool pressed, bool hovered, COLORREF base) {
+    SetDCBrushColor(draw.hDC, base);
+    FillRect(draw.hDC, &draw.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    const COLORREF fill = selected ? SettingsColor(pressed ? UiPalette::kToolSelectedPress :
+        hovered ? UiPalette::kToolSelectedHover : UiPalette::kToolSelectedFill) :
+        (pressed ? SettingsColor(UiPalette::kQuietControlPress) :
+        hovered ? SettingsColor(UiPalette::kQuietControlHover) : base);
+    if (selected || pressed || hovered) {
+        PaintSettingsControlSurface(state, draw.hDC, item, static_cast<float>(ScaleForSettings(state, 5)),
+            base, fill, false, fill);
+    }
+    if (selected) {
+        RECT indicator{item.left + ScaleForSettings(state, 4), item.top + ScaleForSettings(state, 7),
+            item.left + ScaleForSettings(state, 7), item.bottom - ScaleForSettings(state, 7)};
+        SetDCBrushColor(draw.hDC, SettingsColor(UiPalette::kBrandAccent));
+        FillRect(draw.hDC, &indicator, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+}
+
+void PaintSettingsKeyboardFocus(const DRAWITEMSTRUCT& draw, RECT bounds, int inset) {
+    if ((draw.itemState & ODS_FOCUS) && !(draw.itemState & ODS_NOFOCUSRECT)) {
+        InflateRect(&bounds, -inset, -inset);
+        if (bounds.right > bounds.left && bounds.bottom > bounds.top) DrawFocusRect(draw.hDC, &bounds);
+    }
+}
+
 void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
     RECT windowClient{};
     GetClientRect(state.hwnd, &windowClient);
@@ -2492,7 +2601,7 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
             ScaleForSettings(state, SettingsCardY(section)) - state.scrollY,
             ScaleForSettings(state, section.x + section.width + cardExtraX) - state.scrollX,
             ScaleForSettings(state, SettingsCardY(section) + section.height + cardExtraY) - state.scrollY};
-        HPEN border = CreatePen(PS_SOLID, 1, RGB(226, 220, 214));
+        HPEN border = CreatePen(PS_SOLID, 1, SettingsColor(UiPalette::kDivider));
         HGDIOBJ oldBrush = SelectObject(dc, state.cardBackground);
         HGDIOBJ oldPen = SelectObject(dc, border);
         const int radius = ScaleForSettings(state, 14);
@@ -2506,7 +2615,7 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
             card.top + ScaleForSettings(state, 8),
             card.left + ScaleForSettings(state, 20),
             card.top + ScaleForSettings(state, 22)};
-        HBRUSH accentBrush = CreateSolidBrush(RGB(190, 125, 61));
+        HBRUSH accentBrush = CreateSolidBrush(SettingsColor(UiPalette::kBrandAccent));
         FillRect(dc, &accent, accentBrush);
         DeleteObject(accentBrush);
         RECT title{
@@ -2515,7 +2624,7 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
             card.right - ScaleForSettings(state, 16),
             card.top + ScaleForSettings(state, 25)};
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(46, 43, 40));
+        SetTextColor(dc, SettingsColor(UiPalette::kTextPrimary));
         HGDIOBJ oldFont = SelectObject(dc,
             state.emphasisFont ? state.emphasisFont : state.font);
         DrawTextW(dc, section.title.c_str(), -1, &title,
@@ -3257,9 +3366,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (state->dpi == 0) state->dpi = 96;
             state->windowToken = gSettingsWindowToken.fetch_add(1u);
             RecreateSettingsFont(*state);
-            state->background = CreateSolidBrush(RGB(246, 244, 241));
-            state->cardBackground = CreateSolidBrush(RGB(255, 255, 255));
-            state->fieldBackground = CreateSolidBrush(RGB(250, 248, 245));
+            state->background = CreateSolidBrush(SettingsColor(UiPalette::kSurfacePanel));
+            state->cardBackground = CreateSolidBrush(SettingsColor(UiPalette::kSurfaceCard));
+            state->fieldBackground = CreateSolidBrush(SettingsColor(UiPalette::kTableHeaderBg));
 
             state->creationTab = -2;
             const wchar_t* tabLabels[] = {
@@ -3797,50 +3906,26 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 const bool selected = index == state->activeTab;
                 const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
                 const bool hovered = state->hoveredControl == draw->hwndItem;
-                HBRUSH fill = CreateSolidBrush(selected
-                    ? (pressed ? RGB(238, 220, 201)
-                        : (hovered ? RGB(244, 228, 210) : RGB(248, 239, 228)))
-                    : (pressed ? RGB(232, 227, 221)
-                        : (hovered ? RGB(250, 245, 239) : RGB(255, 255, 255))));
-                HPEN border = CreatePen(PS_SOLID, 1,
-                    selected ? RGB(224, 188, 151)
-                        : (hovered ? RGB(226, 193, 161) : RGB(230, 225, 220)));
-                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
-                HGDIOBJ oldPen = SelectObject(draw->hDC, border);
-                const int radius = ScaleForSettings(*state, 8);
-                RoundRect(draw->hDC, item.left, item.top, item.right, item.bottom, radius, radius);
-                SelectObject(draw->hDC, oldPen);
-                SelectObject(draw->hDC, oldBrush);
-                DeleteObject(border);
-                DeleteObject(fill);
-
-                if (selected) {
-                    RECT indicator{
-                        item.left + ScaleForSettings(*state, 4),
-                        item.top + ScaleForSettings(*state, 7),
-                        item.left + ScaleForSettings(*state, 7),
-                        item.bottom - ScaleForSettings(*state, 7)};
-                    HBRUSH indBrush = CreateSolidBrush(RGB(190, 125, 61));
-                    FillRect(draw->hDC, &indicator, indBrush);
-                    DeleteObject(indBrush);
-                }
+                PaintSettingsNavItem(*state, *draw, item, selected, pressed, hovered,
+                    SettingsColor(UiPalette::kSurfacePanel));
 
                 wchar_t label[64]{};
                 GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
                 SetBkMode(draw->hDC, TRANSPARENT);
-                SetTextColor(draw->hDC, selected ? RGB(145, 86, 38) : RGB(78, 74, 70));
+                SetTextColor(draw->hDC, selected ? SettingsColor(UiPalette::kToolSelectedText) : SettingsColor(UiPalette::kTextSecondary));
                 HGDIOBJ oldFont = SelectObject(draw->hDC,
-                    selected && state->emphasisFont ? state->emphasisFont : (state->tabFont ? state->tabFont : state->font));
+                    state->tabFont ? state->tabFont : state->font);
                 RECT textRect = item;
-                textRect.left += ScaleForSettings(*state, selected ? 16 : 12);
+                textRect.left += ScaleForSettings(*state, 16);
                 DrawTextW(draw->hDC, label, -1, &textRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(draw->hDC, oldFont);
+                PaintSettingsKeyboardFocus(*draw, item, ScaleForSettings(*state, 2));
                 return TRUE;
             }
 
             if (draw->hwndItem == state->tabSeparator) {
-                HBRUSH line = CreateSolidBrush(RGB(226, 220, 214));
+                HBRUSH line = CreateSolidBrush(SettingsColor(UiPalette::kDivider));
                 FillRect(draw->hDC, &draw->rcItem, line);
                 DeleteObject(line);
                 return TRUE;
@@ -3853,45 +3938,21 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 const bool selected = state->activeTab == kSettingsHelpTab && index == state->activeHelpSection;
                 const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
                 const bool hovered = state->hoveredControl == draw->hwndItem;
-                HBRUSH fill = CreateSolidBrush(selected
-                    ? (pressed ? RGB(238, 220, 201)
-                        : (hovered ? RGB(244, 228, 210) : RGB(248, 239, 228)))
-                    : (pressed ? RGB(242, 238, 233)
-                        : (hovered ? RGB(250, 245, 239) : RGB(255, 255, 255))));
-                HPEN border = CreatePen(PS_SOLID, 1,
-                    selected ? RGB(224, 188, 151)
-                        : (hovered ? RGB(226, 193, 161) : RGB(230, 225, 220)));
-                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
-                HGDIOBJ oldPen = SelectObject(draw->hDC, border);
-                const int radius = ScaleForSettings(*state, 8);
-                RoundRect(draw->hDC, button.left, button.top, button.right, button.bottom, radius, radius);
-                SelectObject(draw->hDC, oldPen);
-                SelectObject(draw->hDC, oldBrush);
-                DeleteObject(border);
-                DeleteObject(fill);
-
-                if (selected) {
-                    RECT indicator{
-                        button.left + ScaleForSettings(*state, 4),
-                        button.top + ScaleForSettings(*state, 7),
-                        button.left + ScaleForSettings(*state, 7),
-                        button.bottom - ScaleForSettings(*state, 7)};
-                    HBRUSH indBrush = CreateSolidBrush(RGB(190, 125, 61));
-                    FillRect(draw->hDC, &indicator, indBrush);
-                    DeleteObject(indBrush);
-                }
+                PaintSettingsNavItem(*state, *draw, button, selected, pressed, hovered,
+                    SettingsColor(UiPalette::kSurfaceCard));
 
                 wchar_t label[64]{};
                 GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
                 SetBkMode(draw->hDC, TRANSPARENT);
-                SetTextColor(draw->hDC, selected ? RGB(145, 86, 38) : RGB(78, 74, 70));
+                SetTextColor(draw->hDC, selected ? SettingsColor(UiPalette::kToolSelectedText) : SettingsColor(UiPalette::kTextSecondary));
                 HGDIOBJ oldFont = SelectObject(draw->hDC,
-                    selected && state->emphasisFont ? state->emphasisFont : state->font);
+                    state->tabFont ? state->tabFont : state->font);
                 RECT textRect = button;
-                textRect.left += ScaleForSettings(*state, selected ? 15 : 12);
+                textRect.left += ScaleForSettings(*state, 16);
                 DrawTextW(draw->hDC, label, -1, &textRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(draw->hDC, oldFont);
+                PaintSettingsKeyboardFocus(*draw, button, ScaleForSettings(*state, 2));
                 return TRUE;
             }
 
@@ -3906,12 +3967,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
                 // Owner-draw controls must clear their complete item rectangle.
                 // Otherwise switching tabs/enabled states can leave stale pixels behind.
-                HBRUSH itemBackground = CreateSolidBrush(
-                    !disabled && hovered ? RGB(252, 248, 244) : RGB(255, 255, 255));
-                FillRect(draw->hDC, &item, itemBackground);
-                DeleteObject(itemBackground);
+                const COLORREF itemBackground = SettingsColor(!disabled && hovered
+                    ? UiPalette::kTableHeaderBg : UiPalette::kSurfaceCard);
+                SetDCBrushColor(draw->hDC, itemBackground);
+                FillRect(draw->hDC, &item, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
                 SetBkMode(draw->hDC, TRANSPARENT);
-                SetTextColor(draw->hDC, disabled ? RGB(184, 180, 175) : RGB(62, 58, 54));
+                SetTextColor(draw->hDC, disabled ? SettingsColor(UiPalette::kTextDisabled) : SettingsColor(UiPalette::kTextPrimary));
                 HGDIOBJ oldFont = SelectObject(draw->hDC, state->font);
                 RECT textRect = item;
                 textRect.right -= ScaleForSettings(*state, 58);
@@ -3929,38 +3990,22 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     item.top + (item.bottom - item.top - switchHeight) / 2,
                     item.right,
                     item.top + (item.bottom - item.top - switchHeight) / 2 + switchHeight};
-                COLORREF trackColor = checked ? RGB(190, 125, 61) : RGB(218, 213, 207);
-                if (disabled) trackColor = checked ? RGB(223, 190, 157) : RGB(232, 228, 223);
-                if (pressed && !disabled) trackColor = checked ? RGB(169, 106, 49) : RGB(204, 198, 191);
-                else if (hovered && !disabled) trackColor = checked ? RGB(202, 140, 82) : RGB(205, 199, 192);
-                HBRUSH trackBrush = CreateSolidBrush(trackColor);
-                HPEN trackPen = CreatePen(PS_SOLID, 1, trackColor);
-                HGDIOBJ oldBrush = SelectObject(draw->hDC, trackBrush);
-                HGDIOBJ oldPen = SelectObject(draw->hDC, trackPen);
-                const int radius = switchHeight;
-                RoundRect(draw->hDC, track.left, track.top, track.right, track.bottom, radius, radius);
-                SelectObject(draw->hDC, oldPen);
-                SelectObject(draw->hDC, oldBrush);
-                DeleteObject(trackPen);
-                DeleteObject(trackBrush);
-
+                const COLORREF trackColor = SettingsColor(disabled ? UiPalette::kGroupBg :
+                    checked ? (pressed ? UiPalette::kToolSelectedText : UiPalette::kToolAccent) :
+                    (pressed ? UiPalette::kTextMuted : hovered ? UiPalette::kTextDisabled : UiPalette::kControlBorder));
+                state->controlSurfaceCache.Paint(draw->hDC, track, switchHeight * 0.5f,
+                    itemBackground, true, trackColor, false, trackColor);
                 const int inset = ScaleForSettings(*state, 2);
                 const int knobLeft = checked ? track.right - inset - knob : track.left + inset;
                 RECT knobRect{knobLeft, track.top + inset, knobLeft + knob, track.top + inset + knob};
-                HBRUSH knobBrush = CreateSolidBrush(disabled ? RGB(248, 246, 243) : RGB(255, 255, 255));
-                HPEN knobPen = CreatePen(PS_SOLID, 1, disabled ? RGB(221, 216, 210) : RGB(232, 226, 219));
-                oldBrush = SelectObject(draw->hDC, knobBrush);
-                oldPen = SelectObject(draw->hDC, knobPen);
-                Ellipse(draw->hDC, knobRect.left, knobRect.top, knobRect.right, knobRect.bottom);
-                SelectObject(draw->hDC, oldPen);
-                SelectObject(draw->hDC, oldBrush);
-                DeleteObject(knobPen);
-                DeleteObject(knobBrush);
+                const COLORREF knobColor = SettingsColor(UiPalette::kSurfaceCard);
+                state->controlSurfaceCache.Paint(draw->hDC, knobRect, knob * 0.5f,
+                    trackColor, true, knobColor, false, knobColor);
 
                 if (draw->itemState & ODS_FOCUS) {
                     RECT focus = item;
                     InflateRect(&focus, -ScaleForSettings(*state, 1), -ScaleForSettings(*state, 1));
-                    HPEN focusPen = CreatePen(PS_DOT, 1, RGB(190, 125, 61));
+                    HPEN focusPen = CreatePen(PS_DOT, 1, SettingsColor(UiPalette::kToolAccent));
                     HGDIOBJ oldFocusPen = SelectObject(draw->hDC, focusPen);
                     HGDIOBJ oldFocusBrush = SelectObject(draw->hDC, GetStockObject(NULL_BRUSH));
                     Rectangle(draw->hDC, focus.left, focus.top, focus.right, focus.bottom);
@@ -3978,34 +4023,31 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
                 const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
                 const bool hovered = state->hoveredControl == draw->hwndItem;
-                COLORREF fillColor = primary
-                    ? (hovered ? RGB(202, 139, 78) : RGB(190, 125, 61))
-                    : (hovered ? RGB(248, 243, 237) : RGB(255, 255, 255));
-                if (pressed) fillColor = primary ? RGB(164, 101, 45) : RGB(242, 238, 233);
-                if (disabled) fillColor = primary ? RGB(224, 188, 151) : RGB(245, 242, 238);
-                const COLORREF borderColor = primary ? fillColor :
-                    ((draw->itemState & ODS_FOCUS) ? RGB(216, 176, 136)
-                        : (hovered && !disabled ? RGB(226, 193, 161) : RGB(210, 203, 196)));
-                HBRUSH fill = CreateSolidBrush(fillColor);
-                HPEN border = CreatePen(PS_SOLID, 1, borderColor);
-                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
-                HGDIOBJ oldPen = SelectObject(draw->hDC, border);
-                const int radius = ScaleForSettings(*state, 9);
-                RoundRect(draw->hDC, button.left, button.top, button.right, button.bottom, radius, radius);
-                SelectObject(draw->hDC, oldPen);
-                SelectObject(draw->hDC, oldBrush);
-                DeleteObject(border);
-                DeleteObject(fill);
+                const bool panelButton = draw->hwndItem == state->saveButton ||
+                    draw->hwndItem == state->cancelButton || draw->hwndItem == state->searchClear;
+                const COLORREF base = SettingsColor(panelButton ? UiPalette::kSurfacePanel : UiPalette::kSurfaceCard);
+                const COLORREF fillColor = SettingsColor(disabled ? UiPalette::kQuietControlFill :
+                    primary ? (pressed ? UiPalette::kPrimarySubmitPress :
+                        hovered ? UiPalette::kPrimarySubmitHover : UiPalette::kPrimarySubmit) :
+                    (pressed ? UiPalette::kQuietControlPress : hovered ? UiPalette::kQuietControlHover : UiPalette::kSurfaceCard));
+                const COLORREF borderColor = SettingsColor(disabled ? UiPalette::kDivider :
+                    (draw->itemState & ODS_FOCUS) ? UiPalette::kToolAccent : UiPalette::kControlBorder);
+                SetDCBrushColor(draw->hDC, base);
+                FillRect(draw->hDC, &draw->rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                PaintSettingsControlSurface(*state, draw->hDC, button,
+                    static_cast<float>(ScaleForSettings(*state, 5)), base, fillColor,
+                    !primary || disabled, borderColor);
 
                 wchar_t label[128]{};
                 GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
                 SetBkMode(draw->hDC, TRANSPARENT);
-                SetTextColor(draw->hDC, disabled ? RGB(184, 180, 175) :
-                    (primary ? RGB(255, 255, 255) : RGB(62, 58, 54)));
+                SetTextColor(draw->hDC, disabled ? SettingsColor(UiPalette::kTextDisabled) :
+                    (primary ? SettingsColor(UiPalette::kSurfaceCard) : SettingsColor(UiPalette::kTextPrimary)));
                 HGDIOBJ oldFont = SelectObject(draw->hDC, state->font);
                 DrawTextW(draw->hDC, label, -1, &button,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(draw->hDC, oldFont);
+                PaintSettingsKeyboardFocus(*draw, button, ScaleForSettings(*state, 2));
                 return TRUE;
             }
 
@@ -4316,10 +4358,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             const HWND control = reinterpret_cast<HWND>(lParam);
             const bool field = IsSettingsFieldEdit(*state, control);
             const bool enabled = !control || IsWindowEnabled(control) != FALSE;
-            const COLORREF background = field ? RGB(250, 248, 245) : RGB(255, 255, 255);
+            const COLORREF background = field ? SettingsColor(UiPalette::kTableHeaderBg) : SettingsColor(UiPalette::kSurfaceCard);
             SetBkMode(dc, OPAQUE);
             SetBkColor(dc, background);
-            SetTextColor(dc, enabled ? RGB(62, 58, 54) : RGB(170, 165, 159));
+            SetTextColor(dc, enabled ? SettingsColor(UiPalette::kTextPrimary) : SettingsColor(UiPalette::kTextDisabled));
             if (field && state->fieldBackground) {
                 return reinterpret_cast<LRESULT>(state->fieldBackground);
             }
@@ -4331,7 +4373,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         case WM_CTLCOLORBTN: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(62, 58, 54));
+            SetTextColor(dc, SettingsColor(UiPalette::kTextPrimary));
             const HWND control = reinterpret_cast<HWND>(lParam);
             if (control == state->headerBackdrop || control == state->contentHeaderBackdrop ||
                 control == state->footerBackdrop) {
@@ -4339,9 +4381,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
             if (control == state->shortcutStatusLabel) {
                 SetTextColor(dc, state->conflictHighlightFirst < kShortcutDefinitions.size()
-                    ? RGB(194, 68, 44) : RGB(122, 108, 95));
+                    ? SettingsColor(UiPalette::kFeedbackError) : SettingsColor(UiPalette::kTextMuted));
             } else if (control && !IsWindowEnabled(control)) {
-                SetTextColor(dc, RGB(170, 165, 159));
+                SetTextColor(dc, SettingsColor(UiPalette::kTextDisabled));
             }
             return reinterpret_cast<LRESULT>(
                 state->cardBackground ? state->cardBackground : state->background);

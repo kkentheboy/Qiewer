@@ -88,32 +88,34 @@ constexpr int kOutputActionButtonHeightLogical = 28;
 constexpr int kOutputActionColumnWidthLogical = 64;
 constexpr std::size_t kMaxDropFilesPerFolder = 2000u;
 
-// Warm-white + amber design tokens matching Qiewer's Save Copy & Editor shell.
-constexpr COLORREF kCanvasColor = RGB(246, 244, 241);
-constexpr COLORREF kCardColor = RGB(255, 255, 255);
-constexpr COLORREF kCardBorderColor = RGB(226, 220, 213);
-constexpr COLORREF kControlBorderColor = RGB(214, 207, 199);
-constexpr COLORREF kControlHoverBorderColor = RGB(198, 168, 136);
-constexpr COLORREF kControlDisabledBgColor = RGB(249, 247, 245);
-constexpr COLORREF kTextColor = RGB(46, 42, 38);
-constexpr COLORREF kMutedTextColor = RGB(115, 108, 100);
-constexpr COLORREF kDisabledTextColor = RGB(172, 166, 160);
-constexpr COLORREF kAccentColor = RGB(190, 125, 61);
-constexpr COLORREF kAccentHoverColor = RGB(204, 141, 78);
-constexpr COLORREF kAccentPressedColor = RGB(164, 101, 45);
-constexpr COLORREF kAccentDisabledColor = RGB(224, 192, 158);
-constexpr COLORREF kErrorColor = RGB(184, 54, 44);
+// Unified dual-accent design tokens from editor_shell_theme.h / ui_theme.h.
+constexpr COLORREF kCanvasColor = qiewer::editorshell::kPanelColor;
+constexpr COLORREF kCardColor = qiewer::editorshell::kSurfaceCard;
+constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
+constexpr COLORREF kControlBorderColor = qiewer::editorshell::kControlBorder;
+constexpr COLORREF kControlHoverBorderColor = qiewer::editorshell::kToolSelectedBorder;
+constexpr COLORREF kControlDisabledBgColor = RGB(248, 250, 252);
+constexpr COLORREF kTextColor = qiewer::editorshell::kTextPrimary;
+constexpr COLORREF kMutedTextColor = qiewer::editorshell::kTextMuted;
+constexpr COLORREF kDisabledTextColor = qiewer::editorshell::kTextDisabled;
+constexpr COLORREF kAccentColor = qiewer::editorshell::kBrandAccent;
+constexpr COLORREF kAccentHoverColor = qiewer::editorshell::kPrimarySubmitHover;
+constexpr COLORREF kAccentPressedColor = qiewer::editorshell::kPrimarySubmitPress;
+constexpr COLORREF kPrimarySubmitColor = qiewer::editorshell::kPrimarySubmit;
+constexpr COLORREF kAccentDisabledColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitDisabled);
+constexpr COLORREF kFocusBorderColor = qiewer::editorshell::kToolAccent;
+constexpr COLORREF kErrorColor = qiewer::editorshell::kFeedbackError;
 constexpr COLORREF kErrorBgColor = RGB(253, 236, 234);
 constexpr COLORREF kErrorBorderColor = RGB(236, 192, 188);
-constexpr COLORREF kSuccessColor = RGB(36, 118, 62);
-constexpr COLORREF kSuccessBgColor = RGB(232, 245, 236);
-constexpr COLORREF kWorkingColor = RGB(162, 96, 34);
-constexpr COLORREF kWorkingBgColor = RGB(252, 241, 228);
-constexpr COLORREF kNeutralBadgeBgColor = RGB(242, 239, 235);
-constexpr COLORREF kHeaderBgColor = RGB(249, 247, 244);
-constexpr COLORREF kRowAltColor = RGB(252, 251, 249);
-constexpr COLORREF kRowSelectedColor = RGB(244, 236, 226);
-constexpr COLORREF kProgressTrackColor = RGB(236, 232, 226);
+constexpr COLORREF kSuccessColor = qiewer::editorshell::kFeedbackSuccess;
+constexpr COLORREF kSuccessBgColor = RGB(232, 244, 238);
+constexpr COLORREF kWorkingColor = qiewer::editorshell::kBrandLightText;
+constexpr COLORREF kWorkingBgColor = qiewer::editorshell::kBrandLightFill;
+constexpr COLORREF kNeutralBadgeBgColor = RGB(241, 245, 249);
+constexpr COLORREF kHeaderBgColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kTableHeaderBg);
+constexpr COLORREF kRowAltColor = RGB(255, 255, 255);
+constexpr COLORREF kRowSelectedColor = qiewer::editorshell::kToolSelectedFill;
+constexpr COLORREF kProgressTrackColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kProgressTrack);
 
 enum class RowStage : std::uint8_t {
     WaitingInspection,
@@ -964,9 +966,9 @@ LRESULT CALLBACK BatchEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
             const bool hovered = enabled && state->hoveredControl == hwnd;
             const bool valid = IsEditValid(*state, hwnd);
             const COLORREF fill = enabled ? kCardColor : kControlDisabledBgColor;
-            const COLORREF border = !enabled ? RGB(230, 224, 217)
+            const COLORREF border = !enabled ? RGB(226, 230, 235)
                 : !valid ? kErrorColor
-                : focused ? kAccentColor
+                : focused ? kFocusBorderColor
                 : hovered ? kControlHoverBorderColor : kControlBorderColor;
             const float radius = static_cast<float>(Scale(*state, 6));
             state->surfaceCache.Paint(
@@ -1038,8 +1040,8 @@ LRESULT CALLBACK BatchComboSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                 const bool focused = enabled && (GetFocus() == hwnd || dropped);
                 const bool hovered = enabled && state->hoveredControl == hwnd;
                 const COLORREF fill = enabled ? kCardColor : kControlDisabledBgColor;
-                const COLORREF border = !enabled ? RGB(230, 224, 217)
-                    : focused ? kAccentColor
+                const COLORREF border = !enabled ? RGB(226, 230, 235)
+                    : focused ? kFocusBorderColor
                     : hovered ? kControlHoverBorderColor : kControlBorderColor;
                 state->surfaceCache.Paint(
                     targetDc, surface,
@@ -1285,7 +1287,7 @@ LRESULT CALLBACK BatchEmptySubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                     const int top = (h - boxH) / 2;
                     const RECT box{left, top, left + boxW, top + boxH};
                     const COLORREF boxFill = (state->emptyHovered && interactive)
-                        ? RGB(252, 248, 243) : RGB(249, 247, 244);
+                        ? qiewer::editorshell::kToolSelectedFill : RGB(248, 250, 252);
                     const float radius = static_cast<float>(Scale(*state, 12));
                     qiewer::editorshell::PaintSmoothRoundRect(
                         targetDc, box, radius, kCardColor, true, boxFill, false, 0, 0.0f);
@@ -1293,7 +1295,7 @@ LRESULT CALLBACK BatchEmptySubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                     RECT borderRc = box;
                     InflateRect(&borderRc, -1, -1);
                     HPEN dashPen = CreatePen(PS_DASH, 1,
-                        (state->emptyHovered && interactive) ? kAccentColor : RGB(212, 204, 195));
+                        (state->emptyHovered && interactive) ? kFocusBorderColor : kControlBorderColor);
                     const HGDIOBJ oldPen = SelectObject(targetDc, dashPen);
                     const HGDIOBJ oldBrush = SelectObject(targetDc, GetStockObject(NULL_BRUSH));
                     const int diam = Scale(*state, 22);
@@ -1309,7 +1311,7 @@ LRESULT CALLBACK BatchEmptySubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                     const RECT badge{badgeX, badgeY, badgeX + badgeSide, badgeY + badgeSide};
                     qiewer::editorshell::PaintSmoothRoundRect(
                         targetDc, badge, static_cast<float>(Scale(*state, 12)),
-                        boxFill, true, RGB(246, 236, 224), false, 0, 0.0f);
+                        boxFill, true, qiewer::editorshell::kBrandLightFill, false, 0, 0.0f);
                     const int iconExtent = Scale(*state, 24);
                     const RECT iconRc{
                         badgeX + (badgeSide - iconExtent) / 2,
@@ -1599,13 +1601,13 @@ void DrawStatusBadgeCell(const DialogState& state, HDC dc, int rowIndex,
                 pillFill = kErrorBgColor;
                 textColor = kErrorColor;
             } else {
-                pillFill = RGB(243, 239, 234);
-                textColor = RGB(96, 88, 80);
+                pillFill = kNeutralBadgeBgColor;
+                textColor = kMutedTextColor;
             }
             break;
         case RowStage::Cancelled:
-            pillFill = RGB(242, 240, 237);
-            textColor = RGB(128, 121, 114);
+            pillFill = kNeutralBadgeBgColor;
+            textColor = kDisabledTextColor;
             break;
         case RowStage::WaitingInspection:
             pillFill = kNeutralBadgeBgColor;
@@ -1653,13 +1655,13 @@ void DrawOutputActionCell(const DialogState& state, HDC dc, int rowIndex,
 
     const COLORREF fill = isErrorDetail
         ? (hovered ? RGB(251, 224, 221) : kErrorBgColor)
-        : (hovered ? RGB(249, 242, 233) : kCardColor);
+        : (hovered ? qiewer::editorshell::kToolSelectedFill : kCardColor);
     const COLORREF border = isErrorDetail
         ? (hovered ? kErrorColor : kErrorBorderColor)
-        : (hovered ? kAccentColor : kControlBorderColor);
+        : (hovered ? kFocusBorderColor : kControlBorderColor);
     const COLORREF textColor = isErrorDetail
         ? kErrorColor
-        : (hovered ? kAccentPressedColor : kTextColor);
+        : (hovered ? qiewer::editorshell::kToolSelectedText : kTextColor);
 
     qiewer::editorshell::PaintSmoothRoundRect(
         dc, button, static_cast<float>(Scale(state, 6)),
@@ -1689,13 +1691,13 @@ LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDR
         FillRect(cd->hdc, &client, state.cardBackground);
 
         RECT ch = cd->rc;
-        const int trackH = std::max(4, Scale(state, 5));
+        const int trackH = std::max(3, Scale(state, 3));
         const int cy = (ch.top + ch.bottom) / 2;
         RECT track{ch.left, cy - trackH / 2, ch.right, cy + (trackH + 1) / 2};
         const float r = static_cast<float>(trackH) * 0.5f;
         qiewer::editorshell::PaintSmoothRoundRect(
             cd->hdc, track, r,
-            kCardColor, true, RGB(228, 222, 215), false, 0, 0.0f);
+            kCardColor, true, kProgressTrackColor, false, 0, 0.0f);
 
         RECT thumbRc{};
         SendMessageW(state.qualitySlider, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumbRc));
@@ -1704,7 +1706,7 @@ LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDR
             RECT active{track.left, track.top, std::min(track.right, thumbCenter), track.bottom};
             qiewer::editorshell::PaintSmoothRoundRect(
                 cd->hdc, active, r,
-                kCardColor, true, disabled ? RGB(204, 198, 192) : kAccentColor,
+                kCardColor, true, disabled ? RGB(205, 210, 216) : kAccentColor,
                 false, 0, 0.0f);
         }
         return CDRF_SKIPDEFAULT;
@@ -1712,11 +1714,11 @@ LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDR
     if (cd->dwItemSpec == TBCD_THUMB) {
         RECT t = cd->rc;
         const int size = std::min(t.right - t.left, t.bottom - t.top);
-        const int d = std::clamp(size, Scale(state, 12), Scale(state, 15));
+        const int d = std::clamp(size, Scale(state, 10), Scale(state, 13));
         const int cx = (t.left + t.right) / 2;
         const int cy = (t.top + t.bottom) / 2;
         RECT knob{cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d};
-        const COLORREF fill = disabled ? RGB(196, 190, 184)
+        const COLORREF fill = disabled ? RGB(205, 210, 216)
             : ((cd->uItemState & CDIS_SELECTED) ? kAccentPressedColor
                 : ((cd->uItemState & CDIS_HOT) ? kAccentHoverColor : kAccentColor));
         qiewer::editorshell::PaintSmoothRoundRect(
@@ -1788,8 +1790,7 @@ LRESULT HandleBatchCustomDraw(DialogState& state, NMHDR* notification) {
             textRect.right -= Scale(state, 8);
             SetBkMode(draw->hdc, TRANSPARENT);
             SetTextColor(draw->hdc, kMutedTextColor);
-            const HGDIOBJ oldFont = SelectObject(draw->hdc,
-                state.emphasisFont ? state.emphasisFont : state.font);
+            const HGDIOBJ oldFont = SelectObject(draw->hdc, state.font);
             const UINT align = (draw->dwItemSpec == kStatusColumn || draw->dwItemSpec == kOutputActionColumn)
                 ? DT_CENTER : DT_LEFT;
             DrawTextW(draw->hdc, text, -1, &textRect,
@@ -1843,7 +1844,7 @@ LRESULT HandleBatchCustomDraw(DialogState& state, NMHDR* notification) {
         if (index >= 0 && static_cast<std::size_t>(index) < state.rows.size()) {
             const BatchRow& row = state.rows[static_cast<std::size_t>(index)];
             if (draw->iSubItem == 4) {
-                textColor = kAccentPressedColor;
+                textColor = kTextColor;
             } else if (draw->iSubItem == 6 && row.stage == RowStage::Completed &&
                        row.preview.bytes > 0u && row.result.bytes > 0u &&
                        row.result.bytes < row.preview.bytes) {
@@ -3400,24 +3401,26 @@ bool DrawBatchButton(DialogState& state, const DRAWITEMSTRUCT& draw) {
     if (primary) {
         fillColor = disabled ? kAccentDisabledColor
             : pressed ? kAccentPressedColor
-            : hovered ? kAccentHoverColor : kAccentColor;
+            : hovered ? kAccentHoverColor : kPrimarySubmitColor;
         borderColor = fillColor;
         textColor = RGB(255, 255, 255);
     } else if (cancelBtn) {
         fillColor = disabled ? kControlDisabledBgColor
-            : pressed ? RGB(248, 224, 221)
-            : hovered ? kErrorBgColor : kCardColor;
-        borderColor = disabled ? RGB(230, 224, 217)
-            : hovered ? kErrorColor : kErrorBorderColor;
-        textColor = disabled ? kDisabledTextColor : kErrorColor;
+            : pressed ? RGB(235, 238, 242)
+            : hovered ? RGB(248, 250, 252) : kCardColor;
+        borderColor = disabled ? RGB(226, 230, 235)
+            : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
+                : hovered ? RGB(190, 198, 208) : kControlBorderColor);
+        textColor = disabled ? kDisabledTextColor : kTextColor;
     } else {
         fillColor = disabled ? kControlDisabledBgColor
-            : pressed ? RGB(241, 234, 226)
-            : hovered ? RGB(249, 244, 238) : kCardColor;
-        borderColor = disabled ? RGB(230, 224, 217)
-            : ((draw.itemState & ODS_FOCUS) ? kAccentColor
-                : hovered ? RGB(214, 178, 142) : kControlBorderColor);
-        textColor = disabled ? kDisabledTextColor : kTextColor;
+            : pressed ? qiewer::editorshell::kToolSelectedPress
+            : hovered ? qiewer::editorshell::kToolSelectedFill : kCardColor;
+        borderColor = disabled ? RGB(226, 230, 235)
+            : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
+                : hovered ? qiewer::editorshell::kToolSelectedBorder : kControlBorderColor);
+        textColor = disabled ? kDisabledTextColor
+            : (hovered ? qiewer::editorshell::kToolSelectedText : kTextColor);
     }
 
     const float radius = static_cast<float>(Scale(state, 7));

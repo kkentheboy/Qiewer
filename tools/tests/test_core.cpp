@@ -4178,6 +4178,81 @@ void TestPopupButtonToggleGuard() {
     DestroyWindow(parent);
 }
 
+void TestCmykSessionAndUnsavedSummary() {
+    using namespace fasticc;
+
+    DocumentSession session;
+    session.Begin(64u, 48u);
+    CHECK(!session.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()).empty());
+
+    // 1) convertToCmyk participates in Dirty / Undo / Redo / MarkSaved.
+    session.State().convertToCmyk = true;
+    CHECK(session.Checkpoint(L"转换为 CMYK"));
+    CHECK(session.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"图片已转换为 CMYK，尚未保存。");
+
+    CHECK(session.Undo());
+    CHECK(!session.State().convertToCmyk);
+    CHECK(!session.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()).empty());
+
+    CHECK(session.Redo());
+    CHECK(session.State().convertToCmyk);
+    CHECK(session.HasUnsavedChanges());
+
+    // 2) 1 item: CW 90° rotation.
+    session.Undo();
+    session.State().crop.RotateQuarterTurn(true);
+    CHECK(session.Checkpoint(L"顺时针旋转"));
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"图片已顺时针旋转 90°，尚未保存。");
+
+    // 3) Multiple color adjustments collapse into 1 category.
+    session.Undo();
+    session.State().color.exposureEv = 0.5f;
+    CHECK(session.Checkpoint(L"曝光"));
+    session.State().color.contrast = 20.0f;
+    CHECK(session.Checkpoint(L"对比度"));
+    session.State().color.saturation = 15.0f;
+    CHECK(session.Checkpoint(L"饱和度"));
+    const auto colorOnly = SummarizeUnsavedEditCategories(session.State(), session.SavedState());
+    CHECK(colorOnly.size() == 1u);
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"图片已调整颜色，尚未保存。");
+
+    // 4) 2-3 items: CMYK + CW 90° + Crop.
+    session.State().color.Reset();
+    CHECK(session.Checkpoint(L"重置颜色"));
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()).empty());
+    session.State().convertToCmyk = true;
+    CHECK(session.Checkpoint(L"转换为 CMYK"));
+    session.State().crop.RotateQuarterTurn(true);
+    CHECK(session.Checkpoint(L"顺时针旋转"));
+    session.State().crop.enabled = true;
+    session.State().crop.left = 0.1f;
+    session.State().crop.right = 0.9f;
+    CHECK(session.Checkpoint(L"裁切"));
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"已转换为 CMYK、已旋转 90°、已裁切，尚未保存。");
+
+    // 5) 4+ items collapse into unified summary.
+    session.State().color.exposureEv = 0.3f;
+    CHECK(session.Checkpoint(L"曝光"));
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"图片经过多项修改，尚未保存。");
+
+    // 6) MarkSaved clears summary; subsequent edit reports only new delta.
+    session.MarkSaved();
+    CHECK(!session.HasUnsavedChanges());
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()).empty());
+    session.State().crop.flipHorizontal = true;
+    CHECK(session.Checkpoint(L"水平翻转"));
+    CHECK(FormatUnsavedEditsSummary(session.State(), session.SavedState()) ==
+        L"图片已水平翻转，尚未保存。");
+}
+
 }  // namespace
 
 int main() {
@@ -4217,6 +4292,7 @@ int main() {
     TestCanvasTransformAndAlphaLoss();
     TestNumericScrubAccumulator();
     TestPopupButtonToggleGuard();
+    TestCmykSessionAndUnsavedSummary();
     std::cout << "core tests passed\n";
     return 0;
 }

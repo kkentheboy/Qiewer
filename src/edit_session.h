@@ -253,6 +253,7 @@ struct EditSessionState {
     // writable Session or a rendered proxy, so full-quality replay retains the
     // exact color/annotation/crop space seen by the operation.
     std::shared_ptr<const EditSessionState> renderBaseState;
+    bool convertToCmyk = false;
     AutoOptimizeState autoOptimize{};
     ColorAdjustmentState color{};
     MaskState mask{};
@@ -453,6 +454,7 @@ public:
     }
     EditSessionState& State() noexcept { return MutableState(); }
     const EditSessionState& State() const noexcept { return state_; }
+    const EditSessionState& SavedState() const noexcept { return savedState_; }
 
     bool Checkpoint(const std::wstring& label = {});
     // Captures the settled crop, logical group input, version and live Session
@@ -545,6 +547,34 @@ bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) 
 // Source compatibility for callers outside the current tree. New history and
 // persistence code must use the explicit semantic comparator above.
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept;
+
+enum class UnsavedEditCategory : std::uint8_t {
+    ConvertToCmyk,
+    Rotate,
+    Flip,
+    Crop,
+    CanvasSize,
+    AutoOptimize,
+    ColorAdjustment,
+    MaskOrMatte,
+    Annotation
+};
+
+struct UnsavedEditSummaryItem {
+    UnsavedEditCategory category = UnsavedEditCategory::ColorAdjustment;
+    std::wstring singleSentence;
+    std::wstring shortPhrase;
+};
+
+// Summarizes active unsaved edit categories between `current` and `saved`.
+std::vector<UnsavedEditSummaryItem> SummarizeUnsavedEditCategories(
+    const EditSessionState& current,
+    const EditSessionState& saved);
+
+// Formats the concise unsaved-edits prompt text (1 item, 2-3 items, or 4+ items).
+std::wstring FormatUnsavedEditsSummary(
+    const EditSessionState& current,
+    const EditSessionState& saved);
 
 struct EditSessionRenderOptions {
     bool produceDisplayPixels = false;

@@ -153,6 +153,13 @@
             if (error && error->empty()) *error = L"Restore SDK 不可用，无法确认自动优化结果。";
             return {};
         }
+        if (rendered && sessionSnapshot.convertToCmyk &&
+            FAILED(ApplySessionCmykConversionToRenderedImage(nullptr, *rendered, shouldCancel))) {
+            if (error && error->empty() && !(shouldCancel && shouldCancel())) {
+                *error = L"无法转换当前编辑结果的 CMYK 像素用于剪贴板复制。";
+            }
+            return {};
+        }
         return rendered;
     }
 

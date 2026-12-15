@@ -21,7 +21,7 @@ checks = {
         "kPanelRadius = 18", "kButtonRadius = 10")),
     "shared shell owns native image editor button states":
         "ResolveButtonVisual" in THEME and "DrawButtonFrame" in THEME and
-        "RGB(190, 125, 61)" in THEME and "RGB(232, 212, 190)" in THEME,
+        "kToolSelectedFill" in THEME and "kPrimarySubmit" in THEME and "kBrandLightFill" in THEME,
     "ai uses the shared theme": '#include "../../../src/editor_shell_theme.h"' in AI and "editorshell::kPanelColor" in AI,
     "psd uses the shared theme": '#include "../../../src/editor_shell_theme.h"' in PSD and "editorshell::kPanelColor" in PSD,
     "both editors use the shared button renderer":

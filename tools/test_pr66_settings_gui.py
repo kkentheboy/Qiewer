@@ -861,11 +861,12 @@ def select_ocr_engine(settings: int, ids: dict[str, int], index: int, process, d
 def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, process,
                                 deadline: float) -> None:
     """Check all four painted edges using only the harness's empty OCR fixture."""
-    colors = ((211, 204, 196), (228, 223, 218), (190, 125, 61))
+    colors = ((203, 213, 225), (222, 226, 230), (72, 108, 149))
     groups = (
         ("viewing_tab", ("toolbar_delay",)),
         ("editing_tab", ("ocr_combo", "ocr_secret_id", "ocr_secret_key",
                          "static_editor_path", "raw_editor_path", "psd_editor_path", "ai_editor_path")),
+        ("shortcuts_tab", ("shortcut_base",)),
     )
     for page, names in groups:
         post_settings_button(settings, ids[page], direct_child_for_id(settings, ids[page]), process, deadline)
@@ -1238,8 +1239,8 @@ def check_shortcut_paint(settings: int, ids: dict[str, int], case: Path,
         raise AssertionError(f"Wide shortcuts page should lay out 2 columns, got X buckets={sorted(hotkey_columns)}")
     for control in hotkeys:
         # Hotkey text starts at its client left edge (a single I is only a
-        # few pixels wide). Inspect the actual client, excluding only the
-        # native non-client frame rather than cropping away short bindings.
+        # few pixels wide). The native input protocol remains in the HOTKEY
+        # class; only its client/frame painting is replaced by the shared UI.
         origin = wintypes.POINT(0, 0)
         if not user32.ClientToScreen(control, ctypes.byref(origin)) or not user32.ScreenToClient(
                 settings, ctypes.byref(origin)):
@@ -1247,7 +1248,16 @@ def check_shortcut_paint(settings: int, ids: dict[str, int], case: Path,
         _, _, width, height = client_rect(control)
         if _natural_frame_ink_ratio(frame, (origin.x, origin.y,
                                           origin.x + width, origin.y + height)) < 0.001:
-            raise AssertionError(f"Shortcut field did not paint its native text: {hwnd_string(control)}")
+            raise AssertionError(f"Shortcut field did not paint its text: {hwnd_string(control)}")
+        outer = window_rect_in_parent(control, settings)
+        field_image = frame.crop(outer)
+        if field_image.width < 12 or field_image.height < 12:
+            raise AssertionError("Shortcut field capture is too small to inspect its rounded frame")
+        corner_points = ((1, 1), (field_image.width - 2, 1),
+                         (1, field_image.height - 2), (field_image.width - 2, field_image.height - 2))
+        if any(min(field_image.getpixel(point)) < 232 for point in corner_points):
+            raise AssertionError(
+                f"Shortcut field still exposes a square/native bevel at its corners: {hwnd_string(control)}")
     original = send_message_timeout(field, HKM_GETHOTKEY, 0, 0, 1200)
     focus_control(settings, field, deadline)
     try:
@@ -1765,9 +1775,10 @@ def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]
             continue  # opaque, fixed content-header backdrop
         considered += 1
         effective_rect = rect
-        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         rgn_box = wintypes.RECT()
-        rgn_kind = gdi32.GetWindowRgnBox(hwnd, ctypes.byref(rgn_box))
+        user32.GetWindowRgnBox.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRgnBox.restype = ctypes.c_int
+        rgn_kind = user32.GetWindowRgnBox(hwnd, ctypes.byref(rgn_box))
         if rgn_kind in (2, 3):  # SIMPLEREGION or COMPLEXREGION
             effective_rect = (
                 rect[0] + rgn_box.left,
@@ -1924,13 +1935,17 @@ def observe_natural_first_frame(settings: int, ids: dict[str, int], open_started
     # plain background independently of row text, so the underlying Viewer is
     # not mistaken for a Settings frame. A presented blank Settings shell still
     # reaches the unchanged per-row text assertions below.
+    source = (PROJECT_DIR / "src" / "settings.cpp").read_text(encoding="utf-8")
     background_match = re.search(
-        r"state->background\s*=\s*CreateSolidBrush\(RGB\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\)",
-        (PROJECT_DIR / "src" / "settings.cpp").read_text(encoding="utf-8"),
-    )
+        r"state->background\s*=\s*CreateSolidBrush\(SettingsColor\(UiPalette::(\w+)\)\)", source)
     if background_match is None:
-        raise AssertionError("could not resolve the Settings parent background")
-    background_rgb = tuple(int(value) for value in background_match.groups())
+        raise AssertionError("could not resolve the Settings parent background token")
+    palette = (PROJECT_DIR / "src" / "ui_theme.h").read_text(encoding="utf-8")
+    token_match = re.search(r"\b" + re.escape(background_match.group(1)) +
+        r"\s*\{\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*\}", palette)
+    if token_match is None:
+        raise AssertionError("could not resolve the Settings parent background RGB")
+    background_rgb = tuple(int(value, 16) for value in token_match.groups())
     background_x = max(1, rects["general_tab"][0] // 3)
     background_top = rects["general_tab"][1]
     background_bottom = max(rect[3] for rect in rects.values())

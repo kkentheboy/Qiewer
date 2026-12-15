@@ -12,6 +12,7 @@ namespace fasticc {
 constexpr UINT_PTR kCenteredEditSubclassId = 0x45444954; // 'EDIT'
 constexpr DWORD_PTR kCenteredEditRoundedFrameFlag = 0x10000u;
 constexpr wchar_t kCenteredEditBaseColorProp[] = L"QiewerCenteredEditBaseColor";
+constexpr wchar_t kCenteredEditCombinedBoxProp[] = L"QiewerCombinedBoxMember";
 
 inline int CenteredEditFrameThicknessPx(UINT dpi, bool focused, int focusedFrameDip = 1) noexcept {
     if (!focused || focusedFrameDip <= 1) return 1;
@@ -122,7 +123,9 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 const COLORREF baseColor = rawBase
                     ? static_cast<COLORREF>(reinterpret_cast<std::uintptr_t>(rawBase) & 0x00FFFFFFu)
                     : RGB(255, 255, 255);
-                const COLORREF borderColor = focused ? RGB(181, 115, 53) : RGB(218, 222, 228);
+                const COLORREF borderColor = focused
+                    ? qiewer::editorshell::kToolAccent
+                    : qiewer::editorshell::kControlBorder;
                 const RECT bounds{0, 0, windowWidth, windowHeight};
                 qiewer::editorshell::PaintSmoothRoundRect(
                     dc,
@@ -148,6 +151,13 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
 
             if (drawFrame) {
+                if (GetPropW(hwnd, kCenteredEditCombinedBoxProp) != nullptr) {
+                    ExcludeClipRect(dc, clientLeft, clientTop, clientRight, clientBottom);
+                    RECT bounds{0, 0, windowWidth, windowHeight};
+                    FillRect(dc, &bounds, brush);
+                    ReleaseDC(hwnd, dc);
+                    return 0;
+                }
                 // Paint the complete padding and frame together. Native EDIT
                 // theme repainting must not overwrite one edge on focus changes.
                 ExcludeClipRect(dc, clientLeft, clientTop, clientRight, clientBottom);
@@ -232,11 +242,22 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             if (drawFrame || roundedFrame) {
                 const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
                 RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+                if (GetPropW(hwnd, kCenteredEditCombinedBoxProp) != nullptr) {
+                    if (HWND parent = GetParent(hwnd)) {
+                        RECT wr{};
+                        if (GetWindowRect(hwnd, &wr)) {
+                            MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&wr), 2);
+                            InflateRect(&wr, 28, 6);
+                            InvalidateRect(parent, &wr, FALSE);
+                        }
+                    }
+                }
                 return result;
             }
             break;
         case WM_NCDESTROY:
             RemovePropW(hwnd, kCenteredEditBaseColorProp);
+            RemovePropW(hwnd, kCenteredEditCombinedBoxProp);
             RemoveWindowSubclass(hwnd, CenteredEditSubclassProc, uIdSubclass);
             break;
     }
@@ -251,6 +272,15 @@ inline int GetCenteredEditFocusedFrameDip(HWND hwnd) noexcept {
     }
     if ((refData & kCenteredEditRoundedFrameFlag) != 0u) return 1;
     return static_cast<int>(refData);
+}
+
+inline bool SetCenteredEditCombinedBoxMember(HWND hwnd, bool enabled) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (enabled) {
+        return SetPropW(hwnd, kCenteredEditCombinedBoxProp, reinterpret_cast<HANDLE>(1)) != FALSE;
+    }
+    RemovePropW(hwnd, kCenteredEditCombinedBoxProp);
+    return true;
 }
 
 inline bool SetCenteredEditRoundedBorderBaseColor(HWND hwnd, COLORREF baseColor) noexcept {

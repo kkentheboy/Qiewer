@@ -28,18 +28,20 @@ constexpr UINT kIdSetDefaultFormat = 3106;
 constexpr UINT kIdSaveCopyConfirm = IDOK;
 constexpr UINT kIdSaveCopyCancel = IDCANCEL;
 
-constexpr COLORREF kDialogBgColor = RGB(246, 244, 241);
-constexpr COLORREF kCardBgColor = RGB(255, 255, 255);
-constexpr COLORREF kCardBorderColor = RGB(226, 220, 213);
-constexpr COLORREF kPillBgColor = RGB(243, 239, 234);
-constexpr COLORREF kPillBorderColor = RGB(224, 218, 211);
-constexpr COLORREF kAccentColor = RGB(190, 125, 61);
-constexpr COLORREF kAccentHoverColor = RGB(202, 139, 78);
-constexpr COLORREF kAccentPressedColor = RGB(164, 101, 45);
-constexpr COLORREF kAccentDisabledColor = RGB(224, 188, 151);
-constexpr COLORREF kErrorTextColor = RGB(186, 56, 44);
-constexpr COLORREF kMutedTextColor = RGB(112, 105, 98);
-constexpr COLORREF kBodyTextColor = RGB(48, 44, 40);
+constexpr COLORREF kDialogBgColor = qiewer::editorshell::kPanelColor;
+constexpr COLORREF kCardBgColor = qiewer::editorshell::kSurfaceCard;
+constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
+constexpr COLORREF kPillBgColor = RGB(248, 250, 252);
+constexpr COLORREF kPillBorderColor = qiewer::editorshell::kControlBorder;
+constexpr COLORREF kAccentColor = qiewer::editorshell::kBrandAccent;
+constexpr COLORREF kPrimarySubmitColor = qiewer::editorshell::kPrimarySubmit;
+constexpr COLORREF kAccentHoverColor = qiewer::editorshell::kPrimarySubmitHover;
+constexpr COLORREF kAccentPressedColor = qiewer::editorshell::kPrimarySubmitPress;
+constexpr COLORREF kAccentDisabledColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitDisabled);
+constexpr COLORREF kFocusBorderColor = qiewer::editorshell::kToolAccent;
+constexpr COLORREF kErrorTextColor = qiewer::editorshell::kFeedbackError;
+constexpr COLORREF kMutedTextColor = qiewer::editorshell::kTextMuted;
+constexpr COLORREF kBodyTextColor = qiewer::editorshell::kTextPrimary;
 
 struct SaveCopyDialogLayout {
     int clientW = 480;
@@ -287,16 +289,16 @@ void DrawOwnerButton(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& dra
     const bool hovered = !disabled && state.hoveredButton == draw.hwndItem;
 
     COLORREF fillColor = primary
-        ? (hovered ? kAccentHoverColor : kAccentColor)
-        : (hovered ? RGB(248, 243, 237) : kCardBgColor);
-    if (pressed && !disabled) fillColor = primary ? kAccentPressedColor : RGB(241, 236, 230);
-    if (disabled) fillColor = primary ? kAccentDisabledColor : RGB(245, 242, 238);
+        ? (hovered ? kAccentHoverColor : kPrimarySubmitColor)
+        : (hovered ? RGB(248, 250, 252) : kCardBgColor);
+    if (pressed && !disabled) fillColor = primary ? kAccentPressedColor : RGB(235, 238, 242);
+    if (disabled) fillColor = primary ? kAccentDisabledColor : RGB(248, 250, 252);
     const COLORREF borderColor = primary
         ? fillColor
-        : ((draw.itemState & ODS_FOCUS) ? kAccentColor
-            : (hovered ? RGB(216, 176, 136) : RGB(210, 203, 196)));
+        : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
+            : (hovered ? RGB(190, 198, 208) : kPillBorderColor));
 
-    const float radius = static_cast<float>(ScaleDip(state, 8));
+    const float radius = static_cast<float>(ScaleDip(state, 7));
     qiewer::editorshell::PaintSmoothRoundRect(
         draw.hDC, rc, radius,
         kDialogBgColor, true, fillColor,
@@ -305,8 +307,8 @@ void DrawOwnerButton(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& dra
     wchar_t label[64]{};
     GetWindowTextW(draw.hwndItem, label, static_cast<int>(std::size(label)));
     SetBkMode(draw.hDC, TRANSPARENT);
-    SetTextColor(draw.hDC, disabled ? RGB(176, 172, 168)
-        : (primary ? RGB(255, 255, 255) : RGB(56, 52, 48)));
+    SetTextColor(draw.hDC, disabled ? qiewer::editorshell::kTextDisabled
+        : (primary ? RGB(255, 255, 255) : kBodyTextColor));
     HGDIOBJ oldFont = SelectObject(draw.hDC, state.font);
     DrawTextW(draw.hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(draw.hDC, oldFont);
@@ -326,7 +328,7 @@ void DrawRoundedCard(HDC hdc, const SaveCopyDialogState& state, const RECT& rect
         titleRect.right -= ScaleDip(state, 14);
         titleRect.bottom = titleRect.top + ScaleDip(state, 20);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(74, 67, 60));
+        SetTextColor(hdc, kBodyTextColor);
         HGDIOBJ oldFont = SelectObject(hdc, state.boldFont ? state.boldFont : state.font);
         DrawTextW(hdc, title, -1, &titleRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, oldFont);
@@ -341,7 +343,7 @@ void DrawExtensionPill(HDC hdc, const SaveCopyDialogState& state) {
         kCardBgColor, true, kPillBgColor,
         true, kPillBorderColor, 1.0f);
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(94, 87, 80));
+    SetTextColor(hdc, kMutedTextColor);
     HGDIOBJ oldFont = SelectObject(hdc, state.font);
     RECT textRc = state.extPillRect;
     DrawTextW(hdc, state.currentExtension.c_str(), -1, &textRc,
@@ -364,13 +366,13 @@ LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NM
         FillRect(cd->hdc, &client, state.cardBrush);
 
         RECT ch = cd->rc;
-        const int trackH = std::max(4, ScaleDip(state, 5));
+        const int trackH = std::max(3, ScaleDip(state, 3));
         const int cy = (ch.top + ch.bottom) / 2;
         RECT track{ch.left, cy - trackH / 2, ch.right, cy + (trackH + 1) / 2};
         const float r = static_cast<float>(trackH) / 2.0f;
         qiewer::editorshell::PaintSmoothRoundRect(
             cd->hdc, track, r,
-            kCardBgColor, true, RGB(224, 218, 211), false, 0, 0.0f);
+            kCardBgColor, true, qiewer::editorshell::ToColorRef(fasticc::UiPalette::kProgressTrack), false, 0, 0.0f);
 
         RECT thumbRc{};
         SendMessageW(state.qualitySlider, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumbRc));
@@ -379,7 +381,7 @@ LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NM
             RECT active{track.left, track.top, std::min(track.right, thumbCenter), track.bottom};
             qiewer::editorshell::PaintSmoothRoundRect(
                 cd->hdc, active, r,
-                kCardBgColor, true, disabled ? RGB(204, 198, 192) : kAccentColor,
+                kCardBgColor, true, disabled ? RGB(205, 210, 216) : kAccentColor,
                 false, 0, 0.0f);
         }
         return CDRF_SKIPDEFAULT;
@@ -387,11 +389,11 @@ LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NM
     if (cd->dwItemSpec == TBCD_THUMB) {
         RECT t = cd->rc;
         const int size = std::min(t.right - t.left, t.bottom - t.top);
-        const int d = std::clamp(size, ScaleDip(state, 12), ScaleDip(state, 16));
+        const int d = std::clamp(size, ScaleDip(state, 10), ScaleDip(state, 12));
         const int cx = (t.left + t.right) / 2;
         const int cy = (t.top + t.bottom) / 2;
         RECT knob{cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d};
-        const COLORREF fill = disabled ? RGB(196, 190, 184)
+        const COLORREF fill = disabled ? RGB(205, 210, 216)
             : ((cd->uItemState & CDIS_SELECTED) ? kAccentPressedColor
                 : ((cd->uItemState & CDIS_HOT) ? kAccentHoverColor : kAccentColor));
         qiewer::editorshell::PaintSmoothRoundRect(
@@ -664,7 +666,7 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                 DrawRoundedCard(hdc, *state, state->colorCardRect, L"色彩空间");
             }
             if (state->dividerRect.right > state->dividerRect.left) {
-                HBRUSH divBrush = CreateSolidBrush(RGB(230, 224, 217));
+                HBRUSH divBrush = CreateSolidBrush(kCardBorderColor);
                 FillRect(hdc, &state->dividerRect, divBrush);
                 DeleteObject(divBrush);
             }

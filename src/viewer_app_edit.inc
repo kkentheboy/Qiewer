@@ -1466,20 +1466,30 @@
             return 0;
         }
         if (message == WM_MOUSEMOVE) {
-            if (!GetPropW(control, L"QiewerSliderHover")) {
+            const bool hoverChanged = !GetPropW(control, L"QiewerSliderHover");
+            if (hoverChanged) {
                 SetPropW(control, L"QiewerSliderHover", reinterpret_cast<HANDLE>(1));
                 TRACKMOUSEEVENT tracking{};
                 tracking.cbSize = sizeof(tracking);
                 tracking.dwFlags = TME_LEAVE;
                 tracking.hwndTrack = control;
                 TrackMouseEvent(&tracking);
+            }
+            const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
+            if (hoverChanged || GetCapture() == control) {
                 InvalidateRect(control, nullptr, FALSE);
             }
+            return result;
         } else if (message == WM_MOUSELEAVE) {
             RemovePropW(control, L"QiewerSliderHover");
             InvalidateRect(control, nullptr, FALSE);
-        } else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+        } else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+                   message == WM_KEYDOWN || message == WM_KEYUP ||
+                   message == WM_ENABLE || message == WM_SIZE ||
+                   message == TBM_SETPOS) {
+            const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
             InvalidateRect(control, nullptr, FALSE);
+            return result;
         } else if (message == WM_LBUTTONDBLCLK) {
             const auto kind = static_cast<EditorParameterKind>(id);
             if (HWND labelControl = app->EditorControlForParameter(kind)) {
@@ -1492,16 +1502,28 @@
             HDC dc = BeginPaint(control, &paint);
             RECT client{}, channel{}, thumb{};
             GetClientRect(control, &client);
-            FillRect(dc, &client, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
             SendMessageW(control, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
             SendMessageW(control, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
-            const int cy = (thumb.top + thumb.bottom) / 2;
-            const int cx = (thumb.left + thumb.right) / 2;
+
+            const int width = std::max(0L, client.right - client.left);
+            const int height = std::max(0L, client.bottom - client.top);
+            HDC memDc = (width > 0 && height > 0) ? CreateCompatibleDC(dc) : nullptr;
+            HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+            HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+            HDC paintDc = (oldBmp && oldBmp != HGDI_ERROR) ? memDc : dc;
+
+            FillRect(paintDc, &client, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+            const int cy = (client.top + client.bottom) / 2;
+            const int cx = std::clamp<int>(
+                (thumb.left + thumb.right) / 2, channel.left, std::max(channel.left, channel.right));
             const bool isHovered = GetPropW(control, L"QiewerSliderHover") != nullptr;
             const bool isPressed = GetCapture() == control;
-            const int baseRadius = std::max(4, app->Ui(5));
-            const int radius = isPressed ? baseRadius + std::max(1, app->Ui(2))
-                : (isHovered ? baseRadius + std::max(1, app->Ui(1)) : baseRadius);
+            const int maxRadius = std::max(3, (height - 2) / 2);
+            const int baseRadius = std::min(maxRadius, std::max(4, app->Ui(4)));
+            const int radius = std::min(maxRadius,
+                isPressed ? baseRadius + std::max(1, app->Ui(2))
+                          : (isHovered ? baseRadius + std::max(1, app->Ui(1)) : baseRadius));
+            const int haloRadius = std::min(maxRadius, radius + std::max(2, app->Ui(2)));
             const bool enabled = IsWindowEnabled(control) != FALSE;
             const int trackHalf = std::max(1, app->Ui(1));
             const RECT trackRect{
@@ -1510,7 +1532,7 @@
                 channel.right,
                 cy + trackHalf + 1};
             app->roundRectSurfaceCache_.Paint(
-                dc, trackRect, static_cast<float>(trackHalf),
+                paintDc, trackRect, static_cast<float>(trackHalf),
                 RGB(255, 255, 255), true, RGB(218, 222, 228), false, 0);
             const int rangeMin = static_cast<int>(SendMessageW(control, TBM_GETRANGEMIN, 0, 0));
             const int rangeMax = static_cast<int>(SendMessageW(control, TBM_GETRANGEMAX, 0, 0));
@@ -1520,27 +1542,34 @@
                     static_cast<double>(channel.right - channel.left) *
                     static_cast<double>(-rangeMin) /
                     static_cast<double>(rangeMax - rangeMin)));
+                const int tickHalfH = std::max(3, app->Ui(3));
+                const RECT zeroTick{originX, cy - tickHalfH, originX + 1, cy + tickHalfH + 1};
+                HBRUSH tickBrush = CreateSolidBrush(RGB(203, 213, 225));
+                if (tickBrush) {
+                    FillRect(paintDc, &zeroTick, tickBrush);
+                    DeleteObject(tickBrush);
+                }
             }
             const int activeLeft = std::clamp<int>(std::min(originX, cx), channel.left, channel.right);
             const int activeRight = std::clamp<int>(std::max(originX, cx), channel.left, channel.right);
             if (activeRight > activeLeft) {
                 const RECT activeTrack{activeLeft, cy - trackHalf, activeRight, cy + trackHalf + 1};
                 app->roundRectSurfaceCache_.Paint(
-                    dc, activeTrack, static_cast<float>(trackHalf),
+                    paintDc, activeTrack, static_cast<float>(trackHalf),
                     RGB(255, 255, 255), true,
                     enabled ? RGB(212, 162, 114) : RGB(202, 205, 210), false, 0);
             }
             if (enabled && (isHovered || isPressed)) {
                 qiewer::editorshell::PaintSmoothCircle(
-                    dc,
+                    paintDc,
                     static_cast<float>(cx),
                     static_cast<float>(cy),
-                    static_cast<float>(radius + std::max(2, app->Ui(3))),
+                    static_cast<float>(haloRadius),
                     isPressed ? RGB(246, 224, 200) : RGB(250, 236, 220),
                     false, 0, 0.0f);
             }
             qiewer::editorshell::PaintSmoothCircle(
-                dc,
+                paintDc,
                 static_cast<float>(cx),
                 static_cast<float>(cy),
                 static_cast<float>(radius),
@@ -1548,12 +1577,23 @@
                 true,
                 enabled ? RGB(154, 92, 38) : RGB(172, 172, 172),
                 1.0f);
+
+            if (paintDc == memDc) {
+                BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+            }
+            if (oldBmp && oldBmp != HGDI_ERROR) SelectObject(memDc, oldBmp);
+            if (memBmp) DeleteObject(memBmp);
+            if (memDc) DeleteDC(memDc);
             EndPaint(control, &paint);
             return 0;
         }
         if ((message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) &&
-            app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id))
+            app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id)) {
             app->EndEditorParameterScrub(false);
+        }
+        if (message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) {
+            InvalidateRect(control, nullptr, FALSE);
+        }
         if (message == WM_NCDESTROY) {
             RemovePropW(control, L"QiewerSliderHover");
             RemoveWindowSubclass(control, EditorParameterSliderSubclassProc, id);
@@ -1635,12 +1675,7 @@
     }
 
     void ExpandEditorParameterSlider(EditorParameterKind kind) {
-        auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
-        if (widget.expanded) return;
-        ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
-        widget.expanded = true;
-        LayoutToolbarButtons();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        (void)kind;
     }
 
     bool HandleEditorParameterWidgetCommand(UINT id, UINT notification) {

@@ -1383,8 +1383,8 @@ def main() -> int:
                                  "rawBackgroundTimeoutMs", "rawForegroundTimeoutMs", "undoSteps"):
         if user_setting_residue in settings_h:
             failures.append(f"runtime-only field still leaks into AppSettings: {user_setting_residue}")
-    if "-ScaleForSettings(state, 12)" not in settings_cpp:
-        failures.append("settings dialog font regression: expected 12 logical pixels")
+    if "-ScaleForSettings(state, 13)" not in settings_cpp:
+        failures.append("settings dialog font regression: expected 13 logical pixels")
 
     animation = (SRC / "animation_runtime.cpp").read_text(encoding="utf-8")
     require_tokens("animation runtime", animation, (

@@ -215,17 +215,20 @@ require('case kButtonAutoOptimize:' in main and 'EnterEditWorkspace();' in main 
         'bool EnsureEditorAutoOptimizePlan()' in main,
         'main Auto Optimize entry is not routed through EditWorkspace')
 
-# The Basic Lighting pilot projects a resident slider from existing Inspector geometry.
+# All Inspector parameter rows project resident inline sliders from Inspector geometry.
 inline_inspector_geometry = block(toolbar_layout_cpp,
     'EditorInspectorLayout BuildEditorInspectorLayout(', 'EditorCardId HitTestEditorCardHeader(')
 require('bool sliderInline = false;' in toolbar_layout_h and
         'bool expandedDetailsVisible = false;' in toolbar_layout_h and
-        'card.id == EditorCardId::BasicLighting' in inline_inspector_geometry and
+        'ParameterUsesInlineSlider(' in inline_inspector_geometry and
         'parameter.sliderInline = true;' in inline_inspector_geometry,
-        'Basic Lighting inline slider must remain a derived Inspector layout projection')
+        'Inline parameter slider must remain a derived Inspector layout projection')
 inspector_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 require('row.sliderInline' in inspector_layout and 'row.expandedDetailsVisible' in inspector_layout,
         'inline slider HWND placement must remain distinct from its optional range detail row')
+dblclk_block = block(main, 'case WM_LBUTTONDBLCLK:', 'case WM_LBUTTONDOWN:')
+require('HandleEditorInspectionOverlayClick(' in dblclk_block,
+        'Editor histogram inspection overlay must consume double-clicks before viewport zoom')
 parameter_value_owner = block(edit_inc, 'static LRESULT CALLBACK EditorParameterValueSubclassProc(',
                               'void EnsureEditorParameterWidgets()')
 parameter_widget_creation = block(edit_inc, 'void EnsureEditorParameterWidgets()',
