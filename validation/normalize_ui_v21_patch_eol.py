@@ -94,42 +94,73 @@ def normalize_new_file_section(
             new_seen += 1
             i += 1
 
-    def candidate(eol: bytes) -> bytes:
-        return b"".join(
-            record["body"][1:] + (b"" if record["no_newline"] else eol)
-            for record in records
-        )
+    def candidate(eol: bytes, final_newline: bool, bom: bytes) -> bytes:
+        parts = []
+        for index, record in enumerate(records):
+            payload = record["body"][1:]
+            if index == 0:
+                payload = bom + payload
+            if record["no_newline"] or (index == len(records) - 1 and not final_newline):
+                parts.append(payload)
+            else:
+                parts.append(payload + eol)
+        return b"".join(parts)
 
     selected = None
-    for eol in (b"\n", b"\r\n"):
-        if git_blob_sha(candidate(eol)).startswith(expected_new):
-            selected = eol
+    selected_final_newline = True
+    selected_bom = b""
+    for bom in (b"", b"\xef\xbb\xbf"):
+        for final_newline in (True, False):
+            for eol in (b"\n", b"\r\n"):
+                if git_blob_sha(candidate(eol, final_newline, bom)).startswith(expected_new):
+                    selected = eol
+                    selected_final_newline = final_newline
+                    selected_bom = bom
+                    break
+            if selected is not None:
+                break
+        if selected is not None:
             break
     if selected is None:
-        lf_sha = git_blob_sha(candidate(b"\n"))
-        crlf_sha = git_blob_sha(candidate(b"\r\n"))
+        candidates = {
+            "lf_final": git_blob_sha(candidate(b"\n", True, b"")),
+            "crlf_final": git_blob_sha(candidate(b"\r\n", True, b"")),
+            "lf_no_final": git_blob_sha(candidate(b"\n", False, b"")),
+            "crlf_no_final": git_blob_sha(candidate(b"\r\n", False, b"")),
+            "bom_lf_final": git_blob_sha(candidate(b"\n", True, b"\xef\xbb\xbf")),
+            "bom_crlf_final": git_blob_sha(candidate(b"\r\n", True, b"\xef\xbb\xbf")),
+        }
         raise RuntimeError(
             f"cannot reconstruct new-file blob {path}: expected={expected_new}, "
-            f"LF={lf_sha}, CRLF={crlf_sha}"
+            f"candidates={candidates}"
         )
 
     out: list[bytes] = []
+    line_index = 0
     for kind, value in segments:
         if kind == "raw":
             out.append(value)
             continue
         record = value
-        if record["no_newline"]:
-            # Keep a patch-line delimiter; the marker tells git apply to omit
-            # the final newline from the resulting file.
-            out.append(record["body"] + (record["patch_eol"] or b"\n"))
+        body = record["body"]
+        if line_index == 0 and selected_bom:
+            body = body[:1] + selected_bom + body[1:]
+        is_final = line_index == len(records) - 1
+        if record["no_newline"] or (is_final and not selected_final_newline):
+            out.append(body + (record["patch_eol"] or b"\n"))
+            if is_final and not record["no_newline"] and not selected_final_newline:
+                out.append(b"\\ No newline at end of file\n")
         else:
-            out.append(record["body"] + selected)
+            out.append(body + selected)
             if selected != record["patch_eol"]:
                 stats["normalized_hunk_lines"] += 1
+        line_index += 1
+
     stats["hunks"] += hunk_count
     stats["new_files_normalized"] += 1
     stats["new_files_crlf" if selected == b"\r\n" else "new_files_lf"] += 1
+    stats["new_files_no_final_newline"] += int(not selected_final_newline)
+    stats["new_files_bom"] += int(bool(selected_bom))
     return out
 
 def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes]:
@@ -295,6 +326,8 @@ def main() -> int:
         "new_files_normalized": 0,
         "new_files_crlf": 0,
         "new_files_lf": 0,
+        "new_files_no_final_newline": 0,
+        "new_files_bom": 0,
     }
     normalized = b"".join(
         b"".join(normalize_section(section, stats)) for section in sections
