@@ -94,7 +94,23 @@ def normalize_new_file_section(
             new_seen += 1
             i += 1
 
-    def candidate(eol: bytes, final_newline: bool, bom: bytes) -> bytes:
+    def patterns(count: int):
+        lf = b"\n"
+        crlf = b"\r\n"
+        yield "lf", [lf] * count
+        yield "crlf", [crlf] * count
+        for split in range(1, count):
+            yield f"lf-crlf-{split}", [lf] * split + [crlf] * (count - split)
+            yield f"crlf-lf-{split}", [crlf] * split + [lf] * (count - split)
+        for index in range(count):
+            mixed_lf = [lf] * count
+            mixed_lf[index] = crlf
+            yield f"lf-except-{index}", mixed_lf
+            mixed_crlf = [crlf] * count
+            mixed_crlf[index] = lf
+            yield f"crlf-except-{index}", mixed_crlf
+
+    def candidate(eols: list[bytes], final_newline: bool, bom: bytes) -> bytes:
         parts = []
         for index, record in enumerate(records):
             payload = record["body"][1:]
@@ -103,36 +119,32 @@ def normalize_new_file_section(
             if record["no_newline"] or (index == len(records) - 1 and not final_newline):
                 parts.append(payload)
             else:
-                parts.append(payload + eol)
+                parts.append(payload + eols[index])
         return b"".join(parts)
 
-    selected = None
+    selected_eols = None
     selected_final_newline = True
     selected_bom = b""
+    selected_pattern = ""
     for bom in (b"", b"\xef\xbb\xbf"):
         for final_newline in (True, False):
-            for eol in (b"\n", b"\r\n"):
-                if git_blob_sha(candidate(eol, final_newline, bom)).startswith(expected_new):
-                    selected = eol
+            for pattern_name, eols in patterns(len(records)):
+                if git_blob_sha(candidate(eols, final_newline, bom)).startswith(expected_new):
+                    selected_eols = eols
                     selected_final_newline = final_newline
                     selected_bom = bom
+                    selected_pattern = pattern_name
                     break
-            if selected is not None:
+            if selected_eols is not None:
                 break
-        if selected is not None:
+        if selected_eols is not None:
             break
-    if selected is None:
-        candidates = {
-            "lf_final": git_blob_sha(candidate(b"\n", True, b"")),
-            "crlf_final": git_blob_sha(candidate(b"\r\n", True, b"")),
-            "lf_no_final": git_blob_sha(candidate(b"\n", False, b"")),
-            "crlf_no_final": git_blob_sha(candidate(b"\r\n", False, b"")),
-            "bom_lf_final": git_blob_sha(candidate(b"\n", True, b"\xef\xbb\xbf")),
-            "bom_crlf_final": git_blob_sha(candidate(b"\r\n", True, b"\xef\xbb\xbf")),
-        }
+    if selected_eols is None:
+        lf_sha = git_blob_sha(candidate([b"\n"] * len(records), True, b""))
+        crlf_sha = git_blob_sha(candidate([b"\r\n"] * len(records), True, b""))
         raise RuntimeError(
             f"cannot reconstruct new-file blob {path}: expected={expected_new}, "
-            f"candidates={candidates}"
+            f"LF={lf_sha}, CRLF={crlf_sha}"
         )
 
     out: list[bytes] = []
@@ -151,16 +163,18 @@ def normalize_new_file_section(
             if is_final and not record["no_newline"] and not selected_final_newline:
                 out.append(b"\\ No newline at end of file\n")
         else:
-            out.append(body + selected)
-            if selected != record["patch_eol"]:
+            chosen_eol = selected_eols[line_index]
+            out.append(body + chosen_eol)
+            if chosen_eol != record["patch_eol"]:
                 stats["normalized_hunk_lines"] += 1
         line_index += 1
 
     stats["hunks"] += hunk_count
     stats["new_files_normalized"] += 1
-    stats["new_files_crlf" if selected == b"\r\n" else "new_files_lf"] += 1
+    stats["new_files_mixed"] += int(len(set(selected_eols)) > 1)
     stats["new_files_no_final_newline"] += int(not selected_final_newline)
     stats["new_files_bom"] += int(bool(selected_bom))
+    stats["new_file_patterns"].append(f"{path}:{selected_pattern}")
     return out
 
 def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes]:
@@ -327,6 +341,8 @@ def main() -> int:
         "new_files_crlf": 0,
         "new_files_lf": 0,
         "new_files_no_final_newline": 0,
+        "new_files_mixed": 0,
+        "new_file_patterns": [],
         "new_files_bom": 0,
     }
     normalized = b"".join(
