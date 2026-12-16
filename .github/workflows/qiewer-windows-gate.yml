@@ -112,8 +112,8 @@ jobs:
           $auditDir = Join-Path $env:RUNNER_TEMP ("qiewer-ui-v21-" + $env:GITHUB_RUN_ID + "-" + $env:GITHUB_RUN_ATTEMPT)
           New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
           "QIEWER_UI_V21_AUDIT_DIR=$auditDir" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          python validation/audit_ui_v21_applied_patch.py $patch (Join-Path $auditDir 'ui-v21-integrity.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Independent original patch replay mismatch' }
+          python validation/audit_ui_v21_applied_patch.py $patch (Join-Path $auditDir 'ui-v21-integrity.log') build/ui-v2.1-normalized.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Independent original replay or corrected metadata audit failed' }
           $originalCandidateTree = (git write-tree).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Original candidate tree fingerprint failed' }
           Write-Host "QIEWER_UI_V21_ORIGINAL_CANDIDATE_TREE=$originalCandidateTree"
@@ -145,7 +145,7 @@ jobs:
           Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($paths.Count)"
           Write-Host "QIEWER_UI_V21_ADDITIONS=$additions"
           Write-Host "QIEWER_UI_V21_DELETIONS=$deletions"
-          Write-Host 'QIEWER_UI_V21_PATCH_SHA256=39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'
+          Write-Host 'QIEWER_UI_V21_SOURCE_PATCH_SHA256=39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'
 
       - name: Validate installer script BOM and Windows PowerShell AST
         shell: powershell
@@ -522,7 +522,7 @@ jobs:
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-corrected.patch
           if-no-files-found: ignore
 
-      - name: Final original attachment integrity (separate from diagnostic compilation)
+      - name: Final corrected-candidate integrity (original attachment provenance retained)
         if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
         shell: powershell
         run: |
@@ -531,7 +531,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $auditPath)) { throw 'Original attachment audit did not complete' }
           $audit = Get-Content -Raw -LiteralPath $auditPath | ConvertFrom-Json
           if (-not $audit.reference_text_pass -or -not $audit.exact_advertised_blob_pass) {
-            throw "Original attachment integrity unresolved: $($audit.original_hash_mismatch_count) advertised postimage mismatch(es). See separate diagnostic build and reconstructed patch."
+            throw "Corrected candidate integrity unresolved: $($audit.corrected_hash_mismatch_count) corrected postimage mismatch(es). Original attachment provenance and metadata corrections are recorded in the audit artifact."
           }
 
       - name: Upload test logs on failure
