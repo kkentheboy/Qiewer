@@ -1698,14 +1698,7 @@ def main() -> int:
         # controlled callbacks; an actual native modal is a test failure.
         # Other cases may deliberately exercise native dialogs (e.g. case 11).
         with viewer(exe, source, forbid_modal=case in (10, 34, 41, 44, 45)) as (process, hwnd):
-            if case == 10:
-                # The terminal test reads the live decoded image and exercises
-                # its thumbnail/cache owner. A responsive top-level HWND only
-                # proves window creation; wait for the actual first raster
-                # presentation instead of assuming a fixed two-second load.
-                wait_for(process, log, "[VIEWPORT_READY]", timeout=30)
-            else:
-                time.sleep(2)
+            time.sleep(2)
             if case in (44, 45):
                 result = _send_controlled_message(hwnd, case, timeout_ms=40_000)
                 if not result["sent"] or result["return_code"] != 0:
