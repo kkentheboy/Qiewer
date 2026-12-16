@@ -1698,7 +1698,19 @@ def main() -> int:
         # controlled callbacks; an actual native modal is a test failure.
         # Other cases may deliberately exercise native dialogs (e.g. case 11).
         with viewer(exe, source, forbid_modal=case in (10, 34, 41, 44, 45)) as (process, hwnd):
-            time.sleep(2)
+            if case == 10:
+                # This test reads currentImage_ and exercises its thumbnail/cache
+                # owner. It needs the first committed raster, not the later and
+                # stricter ViewportReady quality upgrade. Cold startup may
+                # intentionally present a bounded first-frame draft first.
+                # NAV_FIRST_PRESENT is emitted after currentImage_ is committed;
+                # VIEWPORT_READY is conditional on meeting the Fit-quality target.
+                _wait_for_log_line(
+                    process, log, "first raster presentation",
+                    lambda line: "[NAV_FIRST_PRESENT]" in line,
+                    timeout=30.0)
+            else:
+                time.sleep(2)
             if case in (44, 45):
                 result = _send_controlled_message(hwnd, case, timeout_ms=40_000)
                 if not result["sent"] or result["return_code"] != 0:
