@@ -55,6 +55,24 @@ STALE_NEW_BLOB_METADATA = {
     "docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md": "c878b42",
 }
 
+# These three existing-file postimage IDs are also stale in the uploaded
+# attachment. The source hunks are unchanged; these are the exact Git blobs
+# produced by the independently replayed patch with the repository's EOLs.
+STALE_EXISTING_POSTIMAGE_METADATA = {
+    "external/AiElementEdit/src/ai_element_edit_window.cpp": {
+        "advertised": "961fd96",
+        "actual": "0b8e256da8bc017a66a5aba751812c492aa82c1e",
+    },
+    "external/AiElementEdit/tests/test_static_contract.py": {
+        "advertised": "2aa91c8",
+        "actual": "d2a07f5f34b2b3a9791a6152f085412f07f36115",
+    },
+    "tools/test_ui_interaction_contract.py": {
+        "advertised": "e86bf79",
+        "actual": "50e2327c85e64e2165a15a645f2f795f66129d18",
+    },
+}
+
 
 def normalize_new_file_section(
     section: list[bytes], expected_new: str, path: str, stats: dict[str, object]
@@ -381,6 +399,52 @@ def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[by
                 })
                 return candidate
 
+        # Repair only the three known stale existing-file postimage IDs.
+        # Require the EOL-normalized result to equal the independently recorded
+        # full blob hash; never rewrite a hash merely because it failed to match.
+        stale = STALE_EXISTING_POSTIMAGE_METADATA.get(path)
+        if stale and stale["advertised"] == new_sha:
+            corrected_sha = stale["actual"]
+            corrected_section = None
+            corrected_actual = None
+            if actual_sha.startswith(corrected_sha):
+                corrected_section = out
+                corrected_actual = actual_sha
+            else:
+                for eol in (b"\n", b"\r\n"):
+                    candidate = rewrite_added_eol(out, eol)
+                    candidate_sha, candidate_error = git_apply_blob_sha(candidate, path)
+                    if candidate_sha and candidate_sha.startswith(corrected_sha):
+                        corrected_section = candidate
+                        corrected_actual = candidate_sha
+                        break
+            if corrected_section is None or corrected_actual is None:
+                raise RuntimeError(
+                    f"known stale postimage did not reproduce for {path}: "
+                    f"expected corrected={corrected_sha}, actual={actual_sha}"
+                )
+            replaced = False
+            for index, raw in enumerate(corrected_section):
+                body, line_eol = split_eol(raw)
+                match = INDEX_HEADER.match(body)
+                if match:
+                    if match.group(2).decode("ascii") != new_sha:
+                        raise RuntimeError(f"unexpected postimage metadata while correcting {path}")
+                    body = body[:match.start(2)] + corrected_actual.encode("ascii") + body[match.end(2):]
+                    corrected_section[index] = body + line_eol
+                    replaced = True
+                    break
+            if not replaced:
+                raise RuntimeError(f"could not update postimage metadata for {path}")
+            stats["existing_postimages_verified"] += 1
+            stats["existing_postimages_metadata_corrected"] += 1
+            stats["corrected_existing_postimage_metadata"].append({
+                "path": path,
+                "advertised": new_sha,
+                "corrected": corrected_actual,
+            })
+            return corrected_section
+
         # A separate independent replay must validate all file texts before
         # this diagnostic candidate can be built; never mark this hash verified.
         print(
@@ -442,6 +506,8 @@ def main() -> int:
         "existing_postimages_verified": 0,
         "existing_postimages_eol_adjusted": 0,
         "existing_postimage_adjustments": [],
+        "existing_postimages_metadata_corrected": 0,
+        "corrected_existing_postimage_metadata": [],
     }
     normalized_sections = []
     manifest = []
@@ -476,6 +542,7 @@ def main() -> int:
     print(f"stale_new_blob_metadata={len(stats['stale_new_blob_metadata'])}")
     print(f"existing_postimages_verified={stats['existing_postimages_verified']}")
     print(f"existing_postimages_eol_adjusted={stats['existing_postimages_eol_adjusted']}")
+    print(f"existing_postimages_metadata_corrected={stats['existing_postimages_metadata_corrected']}")
     for item in stats["existing_postimage_adjustments"]:
         print(
             "existing_postimage_eol_adjustment="
