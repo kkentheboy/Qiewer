@@ -3103,8 +3103,11 @@ std::vector<std::string> layerEffectNames(const std::vector<uint8_t>& data) {
 }
 
 Document Document::load(const std::filesystem::path& path) {
+    return parseSerialized(readAll(path));
+}
+
+Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
     Document doc;
-    auto bytes = readAll(path);
     if (bytes.size() < 30 || !asciiAt(bytes, 0, "8BPS")) fail("Not a valid PSD/PSB file.");
     doc.version_ = be16(bytes, 4);
     doc.channels_ = be16(bytes, 12);
@@ -3876,6 +3879,166 @@ void Document::setTextColor(std::size_t index, double r, double g, double b) {
         std::clamp(r,0.0,1.0), std::clamp(g,0.0,1.0), std::clamp(b,0.0,1.0)};
 }
 
+std::optional<std::array<int32_t, 4>> Document::textLayerBounds(std::size_t index) const {
+    const auto& layer = layers_.at(text_layers_.at(index).layer_record_index);
+    if (layer.fixed_prefix.size() < 16) return std::nullopt;
+    std::array<int32_t, 4> bounds = {bei32(layer.fixed_prefix, 0), bei32(layer.fixed_prefix, 4),
+        bei32(layer.fixed_prefix, 8), bei32(layer.fixed_prefix, 12)};
+    if (bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) return std::nullopt;
+    return bounds;
+}
+
+bool Document::supportsTextTranslation(std::size_t index) const {
+    // Until a full Photoshop compositor is available, permit a single foreground
+    // text layer over one full-canvas ordinary pixel layer. Unknown effects,
+    // group structure and Txt2 placement metadata must not be silently changed.
+    if (index >= text_layers_.size() || !supportsCompositeRefresh() ||
+        static_cast<uint64_t>(width_) * height_ > 16000000ull) return false;
+    const auto& edit = text_layers_[index];
+    const auto& info = edit.info;
+    if (!info.visible || info.protection_flags & 0x80000004u || info.path_text ||
+        info.vertical_text || info.warped_text || info.rotated_or_skewed ||
+        info.has_pixel_mask || info.has_vector_mask || info.has_extra_channels || info.has_layer_effects)
+        return false;
+    for (const auto& block : document_blocks_) if (block.key == "Txt2") return false;
+    const auto bounds = textLayerBounds(index);
+    if (!bounds) return false;
+    for (auto v : *bounds) if (v < -1000000 || v > 1000000) return false;
+    if (static_cast<int64_t>((*bounds)[2]-(*bounds)[0])*((*bounds)[3]-(*bounds)[1]) > 16000000ll) return false;
+    const auto& target = layers_.at(edit.layer_record_index);
+    if (!target.text_block_index || target.blocks.at(*target.text_block_index).data.size() < 50) return false;
+    const auto& tysh = target.blocks.at(*target.text_block_index).data;
+    if (be16(tysh, 0) != 1) return false;
+    for (size_t p = 2; p < 50; p += 8) if (!std::isfinite(beDouble(tysh, p))) return false;
+    if (std::fabs(beDouble(tysh,34)) > 1000000 || std::fabs(beDouble(tysh,42)) > 1000000) return false;
+    size_t visibleCount = 0;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const auto& layer = layers_[i];
+        if (layerRecordInfo(i).section_type != LayerSectionType::Content) return false;
+        if (layer.flags & 2u) continue;
+        ++visibleCount;
+        if (layer.blend_mode != "norm" || layer.opacity != 255 || layer.clipping != 0 ||
+            layer.extra_prefix.size() < 8 || be32(layer.extra_prefix, 0) != 0 ||
+            be32(layer.extra_prefix, 4) != 0) return false;
+        for (const auto& block : layer.blocks) {
+            if (block.key == "luni" || block.key == "lyid" || block.key == "lspf" ||
+                (i == edit.layer_record_index && block.key == "TySh")) continue;
+            return false;
+        }
+        for (auto id : layer.channel_ids) if (id < -1 || id > 2) return false;
+        if (i == edit.layer_record_index) continue;
+        if (i <= edit.layer_record_index || !layer.public_image_index || layer.public_text_index) return false;
+        const auto& image = image_layers_.at(*layer.public_image_index).info;
+        if (image.smart_object || image.adjustment_or_fill || image.top != 0 || image.left != 0 ||
+            image.right != static_cast<int32_t>(width_) || image.bottom != static_cast<int32_t>(height_)) return false;
+    }
+    return visibleCount == 2;
+}
+
+void Document::setTextTranslation(std::size_t index, int32_t dx, int32_t dy) {
+    if (dx == 0 && dy == 0) { text_layers_.at(index).translation = {0, 0}; return; }
+    if (!supportsTextTranslation(index)) fail("Text translation is not supported for this PSD structure.");
+    if (dx < -1000000 || dx > 1000000 || dy < -1000000 || dy > 1000000)
+        fail("Text translation exceeds the coordinate safety budget.");
+    text_layers_.at(index).translation = {dx, dy};
+}
+
+static RgbRaster compositeTranslatedGlyph(
+    RgbRaster canvas, const PositionedImageRaster& glyph, int32_t dx, int32_t dy) {
+    for (uint32_t y = 0; y < glyph.raster.height; ++y) for (uint32_t x = 0; x < glyph.raster.width; ++x) {
+        const int64_t px = static_cast<int64_t>(glyph.left) + dx + x;
+        const int64_t py = static_cast<int64_t>(glyph.top) + dy + y;
+        if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) continue;
+        const size_t src = (static_cast<size_t>(y) * glyph.raster.width + x) * 4u;
+        const size_t dst = (static_cast<size_t>(py) * canvas.width + static_cast<size_t>(px)) * 3u;
+        const unsigned a = glyph.raster.rgba[src + 3u];
+        for (size_t c = 0; c < 3; ++c) canvas.rgb[dst+c] = static_cast<uint8_t>(
+            (glyph.raster.rgba[src+c] * a + canvas.rgb[dst+c] * (255u-a) + 127u) / 255u);
+    }
+    return canvas;
+}
+
+static void reduceTranslationPixels(std::vector<uint8_t>& pixels, uint32_t& width,
+                                    uint32_t& height, size_t stride, uint32_t maxEdge) {
+    if (!maxEdge || std::max(width, height) <= maxEdge) return;
+    const double scale = static_cast<double>(maxEdge) / std::max(width, height);
+    const uint32_t w = std::max(1u, static_cast<uint32_t>(std::lround(width * scale)));
+    const uint32_t h = std::max(1u, static_cast<uint32_t>(std::lround(height * scale)));
+    std::vector<uint8_t> reduced(static_cast<size_t>(w) * h * stride);
+    for (uint32_t y=0; y<h; ++y) for (uint32_t x=0; x<w; ++x) {
+        const auto sx = static_cast<uint32_t>(static_cast<uint64_t>(x) * width / w);
+        const auto sy = static_cast<uint32_t>(static_cast<uint64_t>(y) * height / h);
+        std::copy_n(pixels.data() + (static_cast<size_t>(sy) * width + sx) * stride,
+                    stride, reduced.data() + (static_cast<size_t>(y) * w + x) * stride);
+    }
+    pixels = std::move(reduced); width = w; height = h;
+}
+
+std::optional<TextTranslationProxy> Document::verifiedTextTranslationSource(
+    std::size_t index, std::string& note) const {
+    auto reject = [&](const char* why) -> std::optional<TextTranslationProxy> {
+        note = why; return std::nullopt;
+    };
+    if (!supportsTextTranslation(index)) return reject("Unsupported text translation structure.");
+    const auto& edit = text_layers_.at(index);
+    for (size_t i = 0; i < text_layers_.size(); ++i) {
+        const auto& other = text_layers_[i];
+        if (other.new_text_utf8 || other.new_font_postscript || other.new_font_size || other.new_fill_rgb ||
+            other.new_justification || other.rasterized || (i != index && other.translation != std::array<int32_t, 2>{0, 0}))
+            return reject("Text translation must be saved separately from other visual edits.");
+    }
+    for (const auto& image : image_layers_) if (image.raster_replaced)
+        return reject("Text translation cannot be combined with image changes.");
+    std::optional<ImageRaster> background;
+    for (size_t i = edit.layer_record_index + 1; i < layers_.size(); ++i) {
+        const auto& layer = layers_[i];
+        if (!(layer.flags & 2u) && layer.public_image_index) background = imageLayerRaster(*layer.public_image_index);
+    }
+    auto glyph = textLayerRaster(index);
+    if (!background || !glyph || background->width != width_ || background->height != height_ ||
+        background->rgba.size() != static_cast<size_t>(width_) * height_ * 4u ||
+        !glyph->raster.width || !glyph->raster.height ||
+        glyph->raster.rgba.size() != static_cast<size_t>(glyph->raster.width) * glyph->raster.height * 4u)
+        return reject("Cannot decode original text or background pixels.");
+    const size_t count = static_cast<size_t>(width_) * height_;
+    RgbRaster base; base.width = width_; base.height = height_; base.rgb.resize(count * 3);
+    for (size_t i = 0; i < count; ++i) {
+        if (background->rgba[i*4+3] != 255) return reject("Text translation requires an opaque background.");
+        std::copy_n(background->rgba.data()+i*4, 3, base.rgb.data()+i*3);
+    }
+    // A proxy and the exact compositor share the same native proof. A mismatch
+    // means unmodelled PSD semantics: do not admit a gesture or visual save.
+    const auto original = mergedCompositePreview(0, note);
+    if (!original || compositeTranslatedGlyph(base, *glyph, 0, 0).rgb != original->rgb)
+        return reject("Original layer composite mismatch; safe text translation unavailable.");
+    note = "Original glyph channels and opaque background verified.";
+    return TextTranslationProxy{std::move(base), std::move(*glyph)};
+}
+
+std::optional<TextTranslationProxy> Document::prepareTextTranslationProxy(
+    std::size_t index, uint32_t maxEdge, std::string& note) const {
+    auto source = verifiedTextTranslationSource(index, note);
+    if (!source) return std::nullopt;
+    maxEdge = std::clamp(maxEdge, 1u, 1024u);
+    reduceTranslationPixels(source->background.rgb, source->background.width,
+                            source->background.height, 3u, maxEdge);
+    auto& raster = source->glyph.raster;
+    reduceTranslationPixels(raster.rgba, raster.width, raster.height, 4u, maxEdge);
+    return source;
+}
+
+std::optional<RgbRaster> Document::translatedTextComposite(
+    std::size_t index, uint32_t maxEdge, std::string& note) const {
+    auto source = verifiedTextTranslationSource(index, note);
+    if (!source) return std::nullopt;
+    const auto& edit = text_layers_[index];
+    auto moved = compositeTranslatedGlyph(std::move(source->background), source->glyph,
+                                          edit.translation[0], edit.translation[1]);
+    reduceTranslationPixels(moved.rgb, moved.width, moved.height, 3u, maxEdge);
+    note = "Text translation from original glyph pixels and verified background.";
+    return moved;
+}
+
 void Document::setTextJustification(std::size_t index, int justification) {
     if (justification < 0 || justification > 6) fail("Text justification must be between 0 and 6.");
     text_layers_.at(index).new_justification = justification;
@@ -4384,6 +4547,10 @@ std::optional<RgbRaster> Document::mergedCompositePreview(
 std::optional<RgbRaster> Document::editedTextCompositePreview(
     uint32_t maxEdge,
     std::string& note) const {
+    for (size_t i = 0; i < text_layers_.size(); ++i) {
+        if (text_layers_[i].translation != std::array<int32_t, 2>{0, 0})
+            return translatedTextComposite(i, maxEdge, note);
+    }
     bool hasPreparedTextEdit = false;
     for (const auto& edit : text_layers_) {
         if (edit.rasterized && edit.original_raster) {
@@ -4881,6 +5048,17 @@ std::vector<uint8_t> Document::buildFile() {
     // cannot map a TySh to its TextObject, abort rather than deliberately
     // producing a file that asks the user to update text layers.
     for (auto& edit : text_layers_) {
+        if (edit.translation != std::array<int32_t, 2>{0, 0}) {
+            auto& layer = layers_.at(edit.layer_record_index);
+            auto& tysh = layer.blocks.at(*layer.text_block_index).data;
+            patchDouble(tysh, 34, beDouble(tysh, 34) + edit.translation[0]);
+            patchDouble(tysh, 42, beDouble(tysh, 42) + edit.translation[1]);
+            for (size_t p = 0; p < 16; p += 4) {
+                const int32_t delta = edit.translation[(p == 0 || p == 8) ? 1 : 0];
+                patch32(layer.fixed_prefix, p, static_cast<uint32_t>(bei32(layer.fixed_prefix, p) + delta));
+            }
+            // The local TySh bounds and original encoded channel bytes remain unchanged.
+        }
         if (!edit.new_text_utf8 && !edit.new_font_postscript && !edit.new_font_size && !edit.new_fill_rgb &&
             !edit.new_justification && !edit.new_name_utf8 && !edit.rasterized) continue;
 
@@ -5142,17 +5320,103 @@ std::vector<uint8_t> Document::buildFile() {
     return out;
 }
 
+bool Document::supportsCompositeRefresh() const noexcept {
+    if (depth_ != 8 || color_mode_ != 3 || channels_ < 3 || negative_layer_count_ ||
+        width_ == 0 || height_ == 0 || file_suffix_after_layer_mask_.size() < 2) return false;
+    // A negative layer count identifies a merged transparency channel. The
+    // current preview decoder does not reconstruct that channel losslessly.
+    const auto compression = be16(file_suffix_after_layer_mask_, 0);
+    return compression == 0 || compression == 1;
+}
+
+std::vector<uint8_t> Document::encodeRefreshedComposite(const RgbRaster& raster) const {
+    if (!supportsCompositeRefresh()) fail("PSD merged composite format is not supported for safe refresh.");
+    const uint64_t pixelCount = static_cast<uint64_t>(width_) * height_;
+    if (pixelCount > std::numeric_limits<std::size_t>::max() / 3u ||
+        raster.width != width_ || raster.height != height_ || raster.rgb.size() != pixelCount * 3u)
+        fail("Refusing to save a non-native or incomplete merged composite.");
+    if (!raster.alpha.empty() && (raster.alpha.size() != pixelCount ||
+        std::any_of(raster.alpha.begin(), raster.alpha.end(), [](uint8_t a) { return a != 255; })))
+        fail("Refusing to save merged transparency that cannot be represented safely.");
+    const auto& original = file_suffix_after_layer_mask_;
+    const auto pixels = static_cast<std::size_t>(pixelCount);
+    std::vector<uint8_t> result;
+    const auto compression = be16(original, 0);
+    append16(result, compression);
+    if (compression == 0) {
+        if (pixelCount > (original.size() - 2u) / channels_ ||
+            original.size() - 2u != pixelCount * channels_)
+            fail("Invalid raw merged composite channel lengths.");
+        result.reserve(original.size());
+        for (std::size_t c = 0; c < 3; ++c)
+            for (std::size_t i = 0; i < pixels; ++i) result.push_back(raster.rgb[i * 3u + c]);
+        // Positive layer count: preserve all auxiliary channels verbatim.
+        result.insert(result.end(), original.begin() + 2 + pixels * 3u, original.end());
+        return result;
+    }
+    const std::size_t lenBytes = version_ == 2 ? 4u : 2u;
+    const uint64_t rows64 = static_cast<uint64_t>(channels_) * height_;
+    if (rows64 > (original.size() - 2u) / lenBytes) fail("Invalid merged RLE table.");
+    const auto rows = static_cast<std::size_t>(rows64);
+    const auto rgbRows = static_cast<std::size_t>(height_) * 3u;
+    const auto dataStart = 2u + rows * lenBytes;
+    std::size_t cursor = dataStart, extraStart = dataStart;
+    for (std::size_t i = 0; i < rows; ++i) {
+        if (i == rgbRows) extraStart = cursor;
+        const auto len = version_ == 2 ? be32(original, 2 + i * lenBytes) : be16(original, 2 + i * lenBytes);
+        if (len > original.size() - cursor) fail("Truncated merged RLE channel.");
+        cursor += len;
+    }
+    if (cursor != original.size()) fail("Unexpected trailing merged RLE data.");
+    if (rgbRows == rows) extraStart = cursor;
+    std::vector<uint8_t> encoded;
+    std::vector<uint8_t> row(width_);
+    for (std::size_t c = 0; c < 3; ++c) {
+        for (uint32_t y = 0; y < height_; ++y) {
+            for (uint32_t x = 0; x < width_; ++x)
+                row[x] = raster.rgb[(static_cast<std::size_t>(y) * width_ + x) * 3u + c];
+            auto packed = packBitsRow(row.data(), row.size());
+            if ((version_ != 2 && packed.size() > 0xffffu) || packed.size() > 0xffffffffull)
+                fail("Merged RLE row exceeds PSD/PSB length field.");
+            if (version_ == 2) append32(result, static_cast<uint32_t>(packed.size()));
+            else append16(result, static_cast<uint16_t>(packed.size()));
+            encoded.insert(encoded.end(), packed.begin(), packed.end());
+        }
+    }
+    // Retain the original auxiliary row table and compressed bytes exactly.
+    result.insert(result.end(), original.begin() + 2 + rgbRows * lenBytes, original.begin() + dataStart);
+    result.insert(result.end(), encoded.begin(), encoded.end());
+    result.insert(result.end(), original.begin() + extraStart, original.end());
+    return result;
+}
+
 SaveReport Document::saveAs(
     const std::filesystem::path& path,
     const JpegEncoder& jpegEncoder,
-    bool createNew) {
+    bool createNew,
+    const RgbRaster* refreshedComposite) {
+    // Prepare the native merged bytes before any file creation. A failed
+    // refresh must not leave a seemingly successful stale visual save.
+    for (size_t i = 0; i < text_layers_.size(); ++i) {
+        if (text_layers_[i].translation == std::array<int32_t, 2>{0, 0}) continue;
+        std::string note;
+        const auto exact = translatedTextComposite(i, 0, note);
+        if (!exact || !refreshedComposite || exact->rgb != refreshedComposite->rgb)
+            fail("Text translation requires a matching exact merged composite: " + note);
+    }
+    std::vector<uint8_t> refreshedBytes;
+    if (refreshedComposite) refreshedBytes = encodeRefreshedComposite(*refreshedComposite);
     const auto serializeContext = PsdCoreMetricsContext(
         width_, height_, layers_.size(), 0);
     std::vector<uint8_t> out;
+    // buildFile mutates layer records (including TySh translation). Keep those
+    // mutations on a private serialization copy until encoding and write succeed.
+    std::optional<Document> staging;
     try {
         fasticc::ScopedPerformanceStage timing(
             fasticc::PerformanceStage::PsdSaveSerialize, serializeContext);
-        out = buildFile();
+        staging.emplace(*this);
+        out = staging->buildFile();
     } catch (...) {
         fasticc::PerformanceMetrics::Global().EmitEvent(
             fasticc::PerformanceStage::PsdSaveSerialize,
@@ -5168,14 +5432,39 @@ SaveReport Document::saveAs(
     SaveReport report;
     bool hasImageReplacement = false;
     for (const auto& e : image_layers_) if (e.raster_replaced) { hasImageReplacement = true; break; }
-    if (hasImageReplacement) {
+    if (refreshedComposite) {
+        if (!jpegEncoder) fail("Visual PSD save requires a thumbnail encoder.");
+        // The serialized suffix is exactly the original merged image. Replace
+        // it before rebuilding image resources; keep layer/mask bytes unchanged.
+        out.resize(out.size() - file_suffix_after_layer_mask_.size());
+        out.insert(out.end(), refreshedBytes.begin(), refreshedBytes.end());
+        const auto& full = *refreshedComposite;
+        const double scale = std::min(1.0, 512.0 / std::max(full.width, full.height));
+        const uint32_t w = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(full.width * scale)));
+        const uint32_t h = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(full.height * scale)));
+        std::vector<uint8_t> rgb(static_cast<std::size_t>(w) * h * 3u);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const auto sy = static_cast<uint64_t>(y) * full.height / h;
+                const auto sx = static_cast<uint64_t>(x) * full.width / w;
+                const auto src = (sy * full.width + sx) * 3u;
+                const auto dst = (static_cast<std::size_t>(y) * w + x) * 3u;
+                std::copy_n(full.rgb.data() + src, 3, rgb.data() + dst);
+            }
+        }
+        const auto jpeg = jpegEncoder(rgb, w, h);
+        if (jpeg.empty()) fail("Visual PSD save thumbnail encoder returned no data.");
+        report.thumbnail_refreshed = replaceEmbeddedThumbnail(out, jpeg, w, h, report.thumbnail_note);
+        if (!report.thumbnail_refreshed) fail("Visual PSD save thumbnail refresh failed: " + report.thumbnail_note);
+        report.merged_composite_refreshed = true;
+    } else if (hasImageReplacement) {
         // Full merged-composite reconstruction would require Photoshop blend,
         // adjustment, smart-object and effect rendering. Keep the old embedded
         // thumbnail rather than publishing a misleading preview.
         report.thumbnail_note = "image layer replaced; embedded thumbnail kept because full PSD compositing is intentionally not implemented";
     } else if (jpegEncoder) {
         std::string renderNote;
-        auto thumb = renderSimpleThumbnail(512, renderNote);
+        auto thumb = staging->renderSimpleThumbnail(512, renderNote);
         if (thumb) {
             try {
                 auto jpeg = jpegEncoder(thumb->rgb, thumb->width, thumb->height);
@@ -5198,20 +5487,13 @@ SaveReport Document::saveAs(
         report.thumbnail_note = "thumbnail encoder not supplied";
     }
 
+    // Reparse the exact bytes to refresh all in-memory baseline metadata,
+    // merged planes, resources and original glyph channels. Do this before
+    // writing so parse/allocation failure never reports a partial success.
+    staging.reset();
+    auto committed = parseSerialized(out);
     report.stagedIdentity = writeAll(path, out, createNew);
-    for (auto& e : text_layers_) {
-        e.new_text_utf8.reset();
-        e.new_font_postscript.reset();
-        e.new_font_size.reset();
-        e.new_fill_rgb.reset();
-        e.new_justification.reset();
-        e.new_name_utf8.reset();
-        e.rasterized.reset();
-    }
-    for (auto& e : image_layers_) {
-        e.new_name_utf8.reset();
-        e.raster_replaced = false;
-    }
+    *this = std::move(committed);
     return report;
 }
 

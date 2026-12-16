@@ -308,6 +308,13 @@ try {
     Assert-True (@($script:nativeNames | Where-Object { $_ -eq "Tool behavior: tools/test_release_validation_target_coverage.py" }).Count -eq 1) `
         "Python tooling behavior test mapping was not executed"
 
+    # PSD contract changes must execute the contract, not merely compile Python.
+    $script:nativeNames = @()
+    $script:pythonCalls = @()
+    Invoke-ToolingValidation -Files @('tools/test_psd_unified_edit_workspace_contract.py')
+    Assert-True (@($script:nativeNames | Where-Object { $_ -eq 'Tool behavior: tools/test_psd_unified_edit_workspace_contract.py' }).Count -eq 1) `
+        'PSD workspace contract tooling mapping was not executed'
+
     # Editing the manual conversion GUI harness must not launch its windows
     # from Auto. Exercise the actual tooling dispatcher with recorded commands.
     $script:nativeNames = @()
