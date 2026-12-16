@@ -35,11 +35,13 @@ def main() -> int:
     newline = b"\r\n" if data.count(b"\r\n") > data.count(b"\n") // 2 else b"\n"
     block = (
         MARKER + "\n"
-        "if(MSVC)\n"
-        + "".join(f"    target_compile_options({target} PRIVATE /UNDEBUG)\n" for target in TARGETS)
-        + "else()\n"
-        + "".join(f"    target_compile_options({target} PRIVATE -UNDEBUG)\n" for target in TARGETS)
-        + "endif()\n"
+        "if(BUILD_TESTING)\n"
+        "    if(MSVC)\n"
+        + "".join(f"        target_compile_options({target} PRIVATE /UNDEBUG)\n" for target in TARGETS)
+        + "    else()\n"
+        + "".join(f"        target_compile_options({target} PRIVATE -UNDEBUG)\n" for target in TARGETS)
+        + "    endif()\n"
+        "endif()\n"
     ).encode("utf-8").replace(b"\n", newline)
     cmake_path.write_bytes(data.rstrip(b"\r\n") + newline + newline + block)
     print("assertions_enabled_for=" + ",".join(TARGETS))
