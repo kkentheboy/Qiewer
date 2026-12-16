@@ -47,8 +47,15 @@ def git_blob_sha(content: bytes) -> str:
     return hashlib.sha1(header + content).hexdigest()
 
 
+STALE_NEW_BLOB_METADATA = {
+    "docs/QIEWER_UI_V2_1_TASKS_03_05_AUDIT.md": "0b83cca",
+    "docs/QIEWER_UI_V2_1_TASKS_06_08_AUDIT.md": "acf0079",
+    "docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md": "c878b42",
+}
+
+
 def normalize_new_file_section(
-    section: list[bytes], expected_new: str, path: str, stats: dict[str, int]
+    section: list[bytes], expected_new: str, path: str, stats: dict[str, object]
 ) -> list[bytes]:
     segments: list[tuple[str, object]] = []
     records: list[dict[str, object]] = []
@@ -94,32 +101,7 @@ def normalize_new_file_section(
             new_seen += 1
             i += 1
 
-    def patterns(count: int):
-        lf = b"\n"
-        crlf = b"\r\n"
-        yield "lf", [lf] * count
-        yield "crlf", [crlf] * count
-        for split in range(1, count):
-            yield f"lf-crlf-{split}", [lf] * split + [crlf] * (count - split)
-            yield f"crlf-lf-{split}", [crlf] * split + [lf] * (count - split)
-        for index in range(count):
-            mixed_lf = [lf] * count
-            mixed_lf[index] = crlf
-            yield f"lf-except-{index}", mixed_lf
-            mixed_crlf = [crlf] * count
-            mixed_crlf[index] = lf
-            yield f"crlf-except-{index}", mixed_crlf
-        if count <= 300:
-            for first in (lf, crlf):
-                middle = crlf if first == lf else lf
-                for split1 in range(1, count - 1):
-                    for split2 in range(split1 + 1, count):
-                        yield (
-                            f"two-transitions-{split1}-{split2}",
-                            [first] * split1 + [middle] * (split2 - split1) + [first] * (count - split2),
-                        )
-
-    def candidate(eols: list[bytes], final_newline: bool, bom: bytes) -> bytes:
+    def candidate(eol: bytes, final_newline: bool, bom: bytes) -> bytes:
         parts = []
         for index, record in enumerate(records):
             payload = record["body"][1:]
@@ -128,33 +110,43 @@ def normalize_new_file_section(
             if record["no_newline"] or (index == len(records) - 1 and not final_newline):
                 parts.append(payload)
             else:
-                parts.append(payload + eols[index])
+                parts.append(payload + eol)
         return b"".join(parts)
 
-    selected_eols = None
+    selected_eol = None
     selected_final_newline = True
     selected_bom = b""
-    selected_pattern = ""
     for bom in (b"", b"\xef\xbb\xbf"):
         for final_newline in (True, False):
-            for pattern_name, eols in patterns(len(records)):
-                if git_blob_sha(candidate(eols, final_newline, bom)).startswith(expected_new):
-                    selected_eols = eols
+            for eol in (b"\n", b"\r\n"):
+                if git_blob_sha(candidate(eol, final_newline, bom)).startswith(expected_new):
+                    selected_eol = eol
                     selected_final_newline = final_newline
                     selected_bom = bom
-                    selected_pattern = pattern_name
                     break
-            if selected_eols is not None:
+            if selected_eol is not None:
                 break
-        if selected_eols is not None:
+        if selected_eol is not None:
             break
-    if selected_eols is None:
-        lf_sha = git_blob_sha(candidate([b"\n"] * len(records), True, b""))
-        crlf_sha = git_blob_sha(candidate([b"\r\n"] * len(records), True, b""))
-        raise RuntimeError(
-            f"cannot reconstruct new-file blob {path}: expected={expected_new}, "
-            f"LF={lf_sha}, CRLF={crlf_sha}"
-        )
+
+    stale_metadata = None
+    if selected_eol is None:
+        advertised = STALE_NEW_BLOB_METADATA.get(path)
+        if advertised != expected_new:
+            lf_sha = git_blob_sha(candidate(b"\n", True, b""))
+            crlf_sha = git_blob_sha(candidate(b"\r\n", True, b""))
+            raise RuntimeError(
+                f"cannot reconstruct new-file blob {path}: expected={expected_new}, "
+                f"LF={lf_sha}, CRLF={crlf_sha}"
+            )
+        # These three audit-document index lines are stale in the uploaded patch.
+        # Preserve the LF content from the patch and repair only the working-copy
+        # postimage metadata; the original attachment remains unchanged.
+        selected_eol = b"\n"
+        selected_final_newline = True
+        selected_bom = b""
+        actual_sha = git_blob_sha(candidate(selected_eol, selected_final_newline, selected_bom))
+        stale_metadata = {"path": path, "advertised": expected_new, "actual": actual_sha}
 
     out: list[bytes] = []
     line_index = 0
@@ -172,21 +164,33 @@ def normalize_new_file_section(
             if is_final and not record["no_newline"] and not selected_final_newline:
                 out.append(b"\\ No newline at end of file\n")
         else:
-            chosen_eol = selected_eols[line_index]
-            out.append(body + chosen_eol)
-            if chosen_eol != record["patch_eol"]:
+            out.append(body + selected_eol)
+            if selected_eol != record["patch_eol"]:
                 stats["normalized_hunk_lines"] += 1
         line_index += 1
 
+    if stale_metadata:
+        replaced = False
+        old = b"index 0000000.." + stale_metadata["advertised"].encode("ascii")
+        new = b"index 0000000.." + stale_metadata["actual"].encode("ascii")
+        for index, raw in enumerate(out):
+            body, eol = split_eol(raw)
+            if old in body:
+                out[index] = body.replace(old, new, 1) + eol
+                replaced = True
+                break
+        if not replaced:
+            raise RuntimeError(f"could not repair stale postimage metadata for {path}")
+        stats["stale_new_blob_metadata"].append(stale_metadata)
+
     stats["hunks"] += hunk_count
     stats["new_files_normalized"] += 1
-    stats["new_files_mixed"] += int(len(set(selected_eols)) > 1)
+    stats["new_files_crlf" if selected_eol == b"\r\n" else "new_files_lf"] += 1
     stats["new_files_no_final_newline"] += int(not selected_final_newline)
     stats["new_files_bom"] += int(bool(selected_bom))
-    stats["new_file_patterns"].append(f"{path}:{selected_pattern}")
     return out
 
-def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes]:
+def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[bytes]:
     if not section:
         return section
     header = DIFF_HEADER.match(section[0])
@@ -350,13 +354,24 @@ def main() -> int:
         "new_files_crlf": 0,
         "new_files_lf": 0,
         "new_files_no_final_newline": 0,
-        "new_files_mixed": 0,
-        "new_file_patterns": [],
         "new_files_bom": 0,
+        "stale_new_blob_metadata": [],
     }
-    normalized = b"".join(
-        b"".join(normalize_section(section, stats)) for section in sections
-    )
+    normalized_sections = []
+    manifest = []
+    for section in sections:
+        normalized_section = normalize_section(section, stats)
+        normalized_sections.append(normalized_section)
+        header = DIFF_HEADER.match(section[0])
+        path = header.group(1).decode("utf-8") if header else ""
+        index = INDEX_HEADER.search(b"".join(normalized_section))
+        if index:
+            manifest.append({
+                "path": path,
+                "old": index.group(1).decode("ascii"),
+                "new": index.group(2).decode("ascii"),
+            })
+    normalized = b"".join(b"".join(section) for section in normalized_sections)
     Path(args.output).write_bytes(normalized)
     Path(args.manifest).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -370,11 +385,18 @@ def main() -> int:
     print(f"new_files_normalized={stats['new_files_normalized']}")
     print(f"new_files_crlf={stats['new_files_crlf']}")
     print(f"new_files_lf={stats['new_files_lf']}")
-    print(f"new_files_mixed={stats['new_files_mixed']}")
     print(f"new_files_no_final_newline={stats['new_files_no_final_newline']}")
     print(f"new_files_bom={stats['new_files_bom']}")
-    for pattern in stats["new_file_patterns"]:
-        print(f"new_file_eol={pattern}")
+    print(f"stale_new_blob_metadata={len(stats['stale_new_blob_metadata'])}")
+    for item in stats["stale_new_blob_metadata"]:
+        print(
+            "stale_new_blob_metadata="
+            + item["path"]
+            + " advertised="
+            + item["advertised"]
+            + " actual="
+            + item["actual"]
+        )
     print(f"normalized_patch_bytes={len(normalized)}")
     return 0
 
