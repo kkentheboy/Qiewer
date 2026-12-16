@@ -859,6 +859,8 @@ bool runPsdQuickEditUiHistoryRegression() {
         if (!GetScrollInfo(propertyScroll, SB_CTL, &initialScroll) ||
             initialScroll.nMax <= initialScroll.nMin || initialScroll.nPage == 0)
             throw std::runtime_error("PSD Inspector scrollbar has no low-height scroll range");
+        if (initialScroll.nPos != initialScroll.nMin)
+            throw std::runtime_error("PSD Inspector did not start at its top scroll position");
         const int expectedScrollMaximum = std::max<int>(
             initialScroll.nMin,
             initialScroll.nMax - static_cast<int>(initialScroll.nPage) + 1);

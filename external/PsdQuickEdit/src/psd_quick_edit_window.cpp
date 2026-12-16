@@ -9952,13 +9952,19 @@ void Layout(HWND hwnd) {
     std::vector<std::pair<HWND, int>> propertyRows;
     const auto row = [&](HWND control, int height = 28) { if (control) propertyRows.emplace_back(control, height); };
     setVisible(g_imagePreviewHint, false);
+    setVisible(g_layerAliasEdit, false);
+    // Keep the editable PSD layer name at the top of the text inspector. At
+    // compact heights, transient preview/status and presentation-alias rows
+    // must not push this primary field below the initial viewport.
+    if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
+        row(g_textNameLabel, 18); row(g_layerNameEdit);
+    }
     if (!batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos)
         row(g_imagePreviewHint, 40);
     if (!batch) row(g_infoLabel, 44);
-    setVisible(g_layerAliasEdit, false);
     if (!batch && CurrentUnifiedSelectionRef()) row(g_layerAliasEdit);
     if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
-        row(g_textNameLabel, 18); row(g_layerNameEdit); row(g_textFontLabel, 18); row(g_fontCombo);
+        row(g_textFontLabel, 18); row(g_fontCombo);
         row(g_fontSizeLabel, 18); row(g_fontSizeEdit); row(g_textColorButton, 32); row(g_textAlignCombo);
         row(g_textContentLabel, 18); row(g_textEdit, 80); row(g_textCancelButton); row(g_textConfirmButton);
         row(g_layerFeatureStatus, 64); row(g_fontStatus, 64);
