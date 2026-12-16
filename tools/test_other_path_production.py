@@ -19,6 +19,30 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
+# src/main.cpp: kMessageQueryStartupInitialImage = WM_APP + 28.
+# This asks the UI thread for the actual first-image-paint state; it does not
+# depend on verbose log text remaining in the current (rotating) log file.
+QUERY_STARTUP_INITIAL_IMAGE = 0x8000 + 28
+
+
+def _wait_for_startup_initial_image(process, hwnd: int, log: Path, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(
+                f"Viewer exited {process.returncode} before its initial image was painted; "
+                f"log={_read_log(log)[-5000:]}")
+        result = gui.ULONG_PTR()
+        if gui.user32.SendMessageTimeoutW(
+                hwnd, QUERY_STARTUP_INITIAL_IMAGE, 0, 0,
+                gui.SMTO_ABORTIFHUNG, 500, ctypes.byref(result)) and result.value == 1:
+            return
+        time.sleep(0.05)
+    raise AssertionError(
+        f"timeout waiting for the actual startup image paint state; "
+        f"log={_read_log(log)[-5000:]}")
+
+
 STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd", 37: "psd"}
 STRUCTURED_EXTENSIONS = {
     "psd": {".psd", ".psb"},
@@ -1700,15 +1724,11 @@ def main() -> int:
         with viewer(exe, source, forbid_modal=case in (10, 34, 41, 44, 45)) as (process, hwnd):
             if case == 10:
                 # This test reads currentImage_ and exercises its thumbnail/cache
-                # owner. It needs the first committed raster, not the later and
-                # stricter ViewportReady quality upgrade. Cold startup may
-                # intentionally present a bounded first-frame draft first.
-                # NAV_FIRST_PRESENT is emitted after currentImage_ is committed;
-                # VIEWPORT_READY is conditional on meeting the Fit-quality target.
-                _wait_for_log_line(
-                    process, log, "first raster presentation",
-                    lambda line: "[NAV_FIRST_PRESENT]" in line,
-                    timeout=30.0)
+                # owner. Wait for the first image to be painted, not the later
+                # ViewportReady quality upgrade. Query the Viewer state directly:
+                # NAV_FIRST_PRESENT is a diagnostic and may be rotated out of
+                # Qiewer.log before this harness polls it.
+                _wait_for_startup_initial_image(process, hwnd, log, timeout=30.0)
             else:
                 time.sleep(2)
             if case in (44, 45):
