@@ -69,7 +69,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
         shell: powershell
         env:
-          QIEWER_PATCH_BASE: \${{ github.event.pull_request.base.sha }}
+          QIEWER_PATCH_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if ($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') { throw 'Patch base changed; rebase required' }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
@@ -96,7 +96,7 @@ jobs:
           $additions = 0
           $deletions = 0
           foreach ($line in $stats) {
-            $parts = $line -split "\`t", 3
+            $parts = [regex]::Split($line, "\t", 3)
             if ($parts.Count -ne 3 -or $parts[0] -eq '-' -or $parts[1] -eq '-') { throw "Unexpected binary or malformed patch stat: $line" }
             $additions += [int]$parts[0]
             $deletions += [int]$parts[1]
