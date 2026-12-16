@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -17,6 +18,7 @@ from pathlib import Path
 EXPECTED_PATCH_SHA256 = "39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646"
 DIFF_HEADER = re.compile(rb"^diff --git a/(.*?) b/(.*?)\r?\n?$")
 HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+INDEX_HEADER = re.compile(rb"^index ([0-9a-f]+)\.\.([0-9a-f]+)", re.MULTILINE)
 
 
 def split_eol(line: bytes) -> tuple[bytes, bytes]:
@@ -48,6 +50,23 @@ def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes
         raise RuntimeError(f"invalid diff header: {section[0]!r}")
     path = header.group(1).decode("utf-8")
     source = git_blob(path)
+
+    index = INDEX_HEADER.search(b"".join(section))
+    if index:
+        old_sha = index.group(1).decode("ascii")
+        if old_sha == "0000000":
+            if source is not None:
+                raise RuntimeError(f"new-file patch target already exists at base: {path}")
+        else:
+            if source is None:
+                raise RuntimeError(f"patch expects an existing base file: {path}")
+            actual_sha = subprocess.check_output(
+                ["git", "rev-parse", f"HEAD:{path}"], text=True
+            ).strip()
+            if not actual_sha.startswith(old_sha):
+                raise RuntimeError(
+                    f"base blob mismatch for {path}: patch={old_sha}, HEAD={actual_sha}"
+                )
     if source is None:
         return section
 
@@ -135,7 +154,7 @@ def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes
                 stats["normalized_hunk_lines"] += 1
             out.append(record["body"] + chosen)
 
-        stats["files_with_hunks"] += 1
+        stats["hunks"] += 1
     return out
 
 
@@ -143,6 +162,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("input")
     parser.add_argument("output")
+    parser.add_argument("manifest")
     args = parser.parse_args()
     source = Path(args.input).read_bytes()
     actual_sha = hashlib.sha256(source).hexdigest()
@@ -164,14 +184,31 @@ def main() -> int:
     if len(sections) != 62:
         raise RuntimeError(f"expected 62 patch sections, found {len(sections)}")
 
-    stats = {"files_with_hunks": 0, "normalized_hunk_lines": 0}
+    manifest = []
+    for section in sections:
+        header = DIFF_HEADER.match(section[0])
+        path = header.group(1).decode("utf-8") if header else ""
+        index = INDEX_HEADER.search(b"".join(section))
+        if index:
+            manifest.append({
+                "path": path,
+                "old": index.group(1).decode("ascii"),
+                "new": index.group(2).decode("ascii"),
+            })
+
+    stats = {"hunks": 0, "normalized_hunk_lines": 0}
     normalized = b"".join(
         b"".join(normalize_section(section, stats)) for section in sections
     )
     Path(args.output).write_bytes(normalized)
+    Path(args.manifest).write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     print(f"patch_sha256={actual_sha}")
     print(f"patch_sections={len(sections)}")
-    print(f"files_with_hunks={stats['files_with_hunks']}")
+    print(f"indexed_files={len(manifest)}")
+    print(f"hunks={stats['hunks']}")
     print(f"normalized_hunk_lines={stats['normalized_hunk_lines']}")
     print(f"normalized_patch_bytes={len(normalized)}")
     return 0
