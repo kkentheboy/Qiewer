@@ -534,6 +534,21 @@ Shutdown
 
 The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but the responsibilities must exist and have one owner.
 
+### PSD QuickEdit unified preview operation
+
+`PsdQuickEdit` remains the sole owner of the PSD document, edit history, preview generation and compositor cache. `PreviewOperation` is a value descriptor carried by the existing preview job; it is not a second document, Preview Manager or state owner. It classifies text edits, image replacement, image-content transform, image-container transform and mixed operations. Pure text translation uses the existing text operation kind and immutable snapshot, with a separate capability check from glyph raster changes. While dragging, paint draws the translated metadata bounds only; after commit the worker reconstructs the verified opaque background and original glyph channels. A mismatch against the original merged RGB fails closed, with the existing history Undo available to recover from degraded preview. This is not full live GPU glyph movement.
+
+- The exact-preview worker receives an immutable document snapshot plus the operation descriptor. It does not read or mutate the live UI document.
+- Image replacement, content transform, container transform and text edits enter the same latest-only exact-preview queue. Image edits are composed against the merged composite using the union of each layer's original and current bounds, so moving/resizing a layer restores its old footprint before drawing its new contribution.
+- UI delivery validates session generation, document generation, request generation, document revision and operation kind. A stale or mismatched result is discarded; it cannot replace the current preview.
+- Text draft scheduling retires the previous preview generation before the debounce; the exact worker derives overflow warning rectangles from its already-rendered text raster. The UI caches only the accepted warning bounds keyed by session/document/revision/generation. Paint and status refresh read that projection without copying a document or rasterizing text. History restoration preserves the accepted original composite and schedules edited text on the same worker.
+- A one-shot process-scope font catalog task enumerates DirectWrite faces in its own COM apartment, returns a private vector and captures no HWND or document. The workspace polls completion and publishes the immutable catalog/lookup indexes on the UI thread before admitting text-pixel mutations. Closing the workspace kills its polling timer; reopening reuses the pending or completed catalog; native execution shutdown waits for the task. Failure leaves text-pixel operations disabled with a reason, not a blocking selection dialog. Metadata-only rename remains available.
+- The existing layer-thumbnail worker may prepare a bounded (maximum 1024-pixel edge) original-layer proxy for interactive D2D feedback. This proxy is presentation-only: it is excluded from Dirty comparison, Undo/Redo state and PSD serialization. Full-resolution source decoding and exact composition remain on the preview worker.
+- Capability checks reject transform/replacement paths whose group membership, masks, effects, clipping, blend mode, adjustment structure or document color/depth cannot be represented safely by the merged-delta compositor. The same capability is rechecked by PSD save before writing any image replacement/content/container transform. Unsupported layers remain in the PSD and are exposed read-only with a reason; the preview must not silently approximate an unsupported edit.
+
+- Gesture drafts keep the last admitted frame when the bounded GPU overlay is unsafe; committing/canceling or reverting to baseline retires obsolete preview generations. Mixed text/image edits settle on the existing exact worker. A detected approximation or composition failure is not an admitted exact preview and must not be exported or flattened for image editing.
+- Queue publication requires the existing recovery timer to be armed; drag/scale frame timer failure applies the pending frame immediately. A canceled close request must retain preview and font recovery; only an accepted close invalidates them. A dirty degraded workspace may be explicitly discarded or retained, but cannot bypass the visual-write gate.
+
 Recipe disk saves serialize cancellation and acquisition of commit ownership
 inside `RecipeSaveRuntime`. Rendering and verified staging precede
 `ReadyToCommit`; only `TryBeginCommit` may enter `Committing`. Cancellation
@@ -1571,16 +1586,40 @@ Before merge, document:
 
 PSD initial/exact preview jobs capture the existing host composite decode
 execution callback and source path by value. Decoder source-identity checks and
-caller cancellation precede result delivery; native PSD generation/session
-checks remain the only admission to preview state. The callback has no ViewerApp
-capture and owns no UI, session, history, save, or generation state.
-The initial open runs at below-normal thread priority. Once parsing delivers
-the layer list, the child can reveal a retained frame and accept close while
-the exact preview finishes. The editor guards document mutations and save
-until the preview terminal is admitted by the current session.
-The PSD host ready handler rejects an already accepted close even while the
-child HWND remains alive for its reverse animation. A queued ready notification
-cannot reveal or focus that closing workspace again.
+caller cancellation precede result delivery; native PSD generation/session,
+document and revision checks remain the only admission to preview state. The
+callback has no ViewerApp capture and owns no UI, session, history, save, or
+generation state.
+The initial open runs at below-normal thread priority. Before publishing the
+live parsed model to the UI, the worker creates an `ITextDocument::snapshot()`
+and uses that private snapshot for the initial merged-preview read; the preview
+worker never reads the mutable UI-owned document after publication. Once
+parsing and layer indexing complete, `PsdWorkspaceReadiness` makes search,
+layer-list browsing, tool selection and canvas selection available while the
+initial preview is pending. Visual mutations, history changes and save remain
+gated until the exact preview is admitted for the current document revision.
+A degraded initial preview remains browse-only and does not authorize a visual
+write. Failed `PostMessage` delivery and worker exceptions are retained in
+failure slots owned by the existing PSD open/preview workers. The existing UI
+recovery timer consumes them only when session, document, request/generation and
+revision still match; open delivery failure transitions to `Failed`, while an
+initial/exact preview delivery failure transitions to browse-only
+`PreviewDegraded`. If a previously editable document still has a valid base
+preview and an existing history/draft snapshot, Undo can restore a committed
+baseline and Cancel (or Undo/Esc) can discard a failed unconfirmed text draft.
+Recovery installs the snapshot before re-requesting its normal preview; a
+subsequent failure again disables mutations and save. An initial preview
+failure without such a baseline never enables editing. Exact-preview pending state is retired on current success,
+current failure, supersession or close, so stale failures cannot leave the
+recovery timer or workspace permanently pending. Host-ready notification first
+uses the existing asynchronous message and a bounded synchronous fallback;
+if both fail, the same timer retries the asynchronous notification without
+blocking the UI thread. Closing transitions the same workspace owner to
+`Closing`, invalidates pending work and prevents late results from re-enabling
+controls or revealing the child again. The PSD host ready handler rejects an
+already accepted close even while the child HWND remains alive for its reverse
+animation. A queued ready notification cannot reveal or focus that closing
+workspace again.
 
 Folder viewport speculation and idle native promotion skip PSD/PSB files above
 128 MiB when the folder snapshot has their size. The selected file is still

@@ -118,6 +118,22 @@ fixtures remain tracked in `tools/test_assets/` or the owning module.
 - Verify AI page navigation, Single Color/Color Cluster, scrollable properties and 1x/2x/4x export scale remain reachable. Indexing/count text observes the current page's adopted snapshot and cannot claim complete indexing from selection count.
 - Repeat enter/exit and resize/DPI changes; check for blank canvas, stale child windows, residual controls or crashes.
 
+### PSD Quick Edit repair plan v1.1 — phase 7 acceptance matrix
+
+Run the existing Windows validation entry in Auto mode for the affected PSD inputs; run `QiewerPsdQuickEditTests --core` and the registered PSD GUI test (`QiewerPsdQuickEditTests --gui`) on an interactive Windows desktop. Static checks are not substitutes for these runs. Record build/configuration, sample name and hash, OS/DPI/GPU/driver, exact steps, expected/actual result, log/screenshot and PASS/FAIL/NOT RUN for each row.
+
+| Samples / action | Required observation |
+| --- | --- |
+| Ordinary RGB 8-bit PSD; slow or failed initial preview; close/reopen | Browse while model-ready; visual edits gated; only current session/revision admitted; failure and cancel never leave a permanent wait. |
+| Ordinary image layers, overlapping layers and transparent edges | Drag, no-op click, Esc, lost capture, keyboard, slider, wheel, reset to original; one history entry per real operation, correct Dirty and no stale frame. |
+| Mixed text and image edits; rapid Undo/Redo and repeated changes | Last accepted frame remains until exact result; new revision wins; no approximation silently published. |
+| Dirty workspace with failed exact preview; cancel or discard close | Cancel retains workspace and outstanding work; explicit discard closes; failed preview cannot authorize save/export. |
+| Chinese/English text, missing font, complex/vertical/warped text | Nonblocking font catalog, overflow after accepted result, protected text unchanged, reason visible. Verify text positioning in the restricted ordinary two-layer fixture; complex/Txt2 documents must explain the restriction. |
+| 100+ layers, deep groups, duplicate names, locked layers | Quick/all filter, alias/search/canvas selection agree; filtering never alters source layer visibility or history. |
+| PSD/PSB, RGB/CMYK, differing depth, smart object, clipping, masks, effects | Compare export and saved/reopened layer data, merged composite and embedded thumbnail in Qiewer and Photoshop; unsupported operations must fail safely. |
+
+Source review: QuickEdit visual saves supply native composite pixels to the serializer, which replaces merged RGB data and refreshes the embedded thumbnail before stage creation. Add raw/RLE RGB fixtures with auxiliary channels, a failed thumbnail encoder, and a negative layer count/transparent result refusal. Compare reopened native merged pixels with the accepted preview; decode the real WIC JPEG thumbnail and compare the appropriately downsampled composite within JPEG tolerance. Verify text translation independently with no-op click, Esc, capture loss, grouped arrows (including Shift), Undo/Redo, original glyph pixels, TySh tx/ty and reopened RGB equality. Drag feedback is currently outline-only until the exact worker completes. Real Photoshop visual parity and broader positioning support remain open; do not accept release readiness before real acceptance. Template mapping is the separate phase 5 milestone. Windows compilation, GPU measurements, real PSD/Photoshop comparison and the above GUI acceptance are NOT RUN in the source-only phase 6 review.
+
 ## H. OCR
 
 - OCR on ordinary raster content.

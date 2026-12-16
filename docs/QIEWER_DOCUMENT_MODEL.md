@@ -697,12 +697,52 @@ PSD file
 
 This seam is structural/read-only. Existing PsdQuickEdit model/UI retains production selection/edit/render/save authority. The adapter does not own Undo/Redo, dirty state, save, worker lifetime or UI state.
 
+The native PSD workspace derives its Quick (default), Complete and typed layer
+views from the same complete `UnifiedLayerRef` index. Quick classification is
+conservative and uses existing image capabilities and text feature metadata;
+visibility of a row is not edit permission. Search matches current text, layer
+names and session aliases and bypasses tree collapse. Canvas hit testing uses the
+complete index and temporarily reveals a filtered hit in the current view. The
+session's layer aliases, manual include/exclude overrides, collapse state and
+explicit reveal are presentation-only: they are keyed by the current document's
+stack indices, reset on document open, not persisted, never serialized to PSD,
+and are excluded from Undo/Redo and Dirty. A pending text transaction retains
+its selected row while filters change. Empty search results clear the active
+inspector instead of leaving a hidden mutation target. No second writable PSD
+model or history is introduced. Persisted template mapping is a separate future
+configuration feature.
+
+
 PsdQuickEdit restores text cancellation and Undo/Redo from its existing document
-snapshots. During snapshot restoration, native text/image form collection is
-suppressed: reselecting and repopulating controls must not write the old form
-values into the restored document. Restoration uses the existing unified-layer
-selection path so the list highlight and Inspector refer to the same layer.
-Normal user edits resume after rehydration.
+snapshots. Image pointer drag, keyboard nudge, wheel, scale-trackbar and property
+input use one baseline/commit boundary owned by the same native session. A real
+change creates one history node and advances the existing revision; returning to
+the baseline creates no node, does not clear Redo and does not change Dirty. The
+image gesture commits on release/capture loss, while Escape/`WM_CANCELMODE`
+restores its baseline. Tool/layer changes, Undo/Redo, save and export finish an
+active image gesture before operating on the document. During snapshot
+restoration, native text/image form collection is suppressed: reselecting and
+repopulating controls must not write the old form values into the restored
+document. Restoration uses the existing unified-layer selection path so the
+list highlight and Inspector refer to the same layer. Normal user edits resume
+after rehydration.
+
+The existing latest-only PSD preview lane carries a `PreviewOperation` value
+describing text, image replacement, image-content transform, image-container
+transform or mixed work. It does not introduce a second preview owner. The
+immutable worker snapshot and operation descriptor are committed only when the
+existing session/document/request generations, document revision and operation
+kind still match. Image composition restores the union of the original and
+current layer bounds before applying the transformed contribution. A bounded
+worker-prepared source proxy (maximum 1024-pixel edge, up to eight overlapping
+layers plus the selected layer) may feed interactive D2D feedback only when a
+single edited image layer is topmost in the visible PSD stack. Upper-layer
+occlusion or multiple edited image layers keeps the last settled frame during the
+gesture and queues one exact worker result after release. The proxy is
+presentation cache only and is excluded from history, Dirty comparison
+and PSD serialization. Unsupported group/mask/effect/clipping/blend/depth structures remain
+read-only with an explicit capability reason rather than receiving an
+inaccurate preview, and the same capability is rechecked before PSD save.
 
 PSD history nodes use the native session's monotonic `g_revisionSequence`.
 Undo/Redo restore the selected node's revision but never rewind this allocator;
@@ -713,6 +753,10 @@ revision differences are not displayed as an operation count.
 PhotoshopAPI is not present as an adopted Final HEAD backend. A future backend must enter through `IPsdBackend`, run Shadow/Parity Gate, and switch Save Authority separately.
 
 Unsupported PSD features keep metadata/fallback evidence; they are not silently rewritten into a lossy new authority.
+
+Text visual edits use a shared `HasVisualTextChange` predicate for text, font, size, fill color and justification. Text-only metadata rename is not a visual edit. `TextVisualEditCapability` is shared by the inspector, search/replace, batch, preview and PSD save. The current text composite implementation accepts visible, unlocked, ordinary 8-bit RGB text without unsupported layout, effects, masks, clipping, blend or opacity; other text is viewable and its visual properties are read-only with a reason. Layer renaming remains a metadata-only path. 16-bit RGB text pixel edits are not exposed because the current exact text composite implementation is 8-bit only. The font catalog must be ready before visual mutation; installed font and glyph checks remain required before saving. Real PSD/Photoshop visual equivalence and Windows behavior require the final acceptance phase.
+
+QuickEdit visual PSD Save/Save Copy now prepares a native-resolution composite from the same prepared text raster and existing exact image compositor before creating the owned stage. `Document::saveAs` accepts that raster explicitly, replaces the original RGB merged planes and refreshes the embedded JPEG thumbnail from the same raster before write; positive-count auxiliary channels retain their exact bytes (raw or RLE). Visual save refuses unsupported depth/mode, negative layer count (merged transparency), unsupported compression, non-native or transparent results, and failed thumbnail encoding/resource replacement. The existing staging/publication and dirty/history authority is unchanged. Metadata-only saves retain original composite/resources. The core serializer's legacy non-composite path remains for metadata/low-level callers, not QuickEdit visual saves. This is internal consistency, not proof of Photoshop visual parity.
 
 ## 6. AI import and neutral content
 
@@ -979,6 +1023,14 @@ history or persistent-document owner.
 PSD/PSB 属性控件的格式化显示不能回写成用户未请求的编辑：原始字号
 显示未变化时保留文档完整精度，实际输入变化才进入原文字编辑路径。
 CMYK 文字像素编辑继续安全拒绝；仅层名编辑使用原层数据保存。
+
+PSD 纯文字平移扩展现有工作区手势快照和 Revision，不引入新历史。
+整数文档像素偏移同时进入 Dirty 比较、Undo/Redo、精确预览和保存。
+当前仅开放一个普通前景文字层加一个全画布普通不透明像素背景的可验证结构；
+含 Txt2、分组、未知图层块、保护位置、复杂混合或合成不一致时拒绝。
+原文字通道字节与局部文字描述保留，写盘只平移 TySh 的 tx/ty 及主图层矩形；
+必须同步写入与重建结果一致的合并 RGB 及缩略图，不依赖重新栅格化或字体枚举。
+纯平移不能与其他尚未保存重开的视觉操作混用，防止近似合成覆盖精确结果。
 
 Recovery classification distinguishes durable prepared intent whose original still
 matches at its source from an original moved into recovery. Missing staging alone

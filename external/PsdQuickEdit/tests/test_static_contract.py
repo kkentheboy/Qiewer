@@ -77,10 +77,16 @@ check('g_documentGeneration' in ui and
       'LayerThumbKey(ref, revision, documentGeneration)' in ui,
       'PSD layer thumbnails are not protected against stale results after document replacement')
 
-check('if (!g_fonts.empty()) PopulateFontCombo();' in ui and
-      'if (g_fonts.empty()) {' in ui and
-      'Font enumeration can be surprisingly expensive' in ui,
-      'PSD entry still blocks WM_CREATE on full system-font enumeration')
+catalog_start = ui.index('std::vector<InstalledFont> EnumerateInstalledFonts()')
+catalog_end = ui.index('std::optional<std::wstring> FindInstalledPostScript', catalog_start)
+catalog = ui[catalog_start:catalog_end]
+check('std::async(std::launch::async' in catalog and
+      'return EnumerateInstalledFonts();' in catalog and
+      'wait_for(std::chrono::seconds(0))' in catalog and
+      'g_fonts = std::move(fonts);' in catalog and
+      'IDT_PSD_FONT_CATALOG' in ui and 'StartFontCatalogLoad(hwnd);' in ui and
+      'if (g_fontCatalogTask.valid()) g_fontCatalogTask.wait();' in ui,
+      'PSD system-font catalog is not prepared independently and published on UI poll')
 check('WM_APP_PSD_OPEN_READY' in ui and
       'PsdOpenWorkerMain' in ui and 'QueuePsdOpenJob' in ui and
       ('THREAD_MODE_BACKGROUND_BEGIN' in ui or 'THREAD_PRIORITY_LOWEST' in ui) and
@@ -89,13 +95,74 @@ check('WM_APP_PSD_OPEN_READY' in ui and
       'PSD document parsing is not routed through a bounded latest-wins worker')
 check('WM_APP_PSD_PREVIEW_READY' in ui and
       'PostPsdOpenResultIfCurrent(job, std::move(openResult))' in ui and
-      'auto base = document->mergedPreview(job.previewEdge, note);' in ui and
+      'const std::shared_ptr<ITextDocument> previewDocument = document->snapshot();' in ui and
+      'auto base = previewDocument->mergedPreview(job.previewEdge, note);' in ui and
+      ui.index('const std::shared_ptr<ITextDocument> previewDocument = document->snapshot();') <
       ui.index('PostPsdOpenResultIfCurrent(job, std::move(openResult))') <
-      ui.index('auto base = document->mergedPreview(job.previewEdge, note);') and
+      ui.index('auto base = previewDocument->mergedPreview(job.previewEdge, note);') and
       'g_allUnifiedLayers = std::move(result->unifiedLayers);' in ui and
       'ApplyLayerFilterPreserveSelection(false);' in ui and
       '正在解析 PSD / PSB' in ui,
-      'PSD document/layer UI is not committed before merged-preview hydration')
+      'PSD document/layer UI is not committed before merged-preview hydration on an immutable snapshot')
+
+readiness_helpers = ui[ui.index('bool PsdCanBrowse()'):ui.index('struct PsdOpenAsyncResult')]
+readiness_ui = ui[ui.index('void UpdatePsdWorkspaceReadinessUiState()'):ui.index('void SetPsdOperationStatus(const std::wstring& text) {')]
+tool_switch_start = ui.index('void SetWorkspaceTool(PsdWorkspaceTool tool) {')
+tool_switch = ui[tool_switch_start:ui.index('bool ScrollPropertyWheel(WPARAM', tool_switch_start)]
+load_layer_ui_start = ui.index('void LoadLayerIntoUi(int idx) {')
+load_layer_ui = ui[load_layer_ui_start:ui.index('void RefreshTextOverflowWarningUi()', load_layer_ui_start)]
+wndproc = ui.index('LRESULT CALLBACK WndProc')
+preview_handler = ui[ui.index('case WM_APP_PSD_PREVIEW_READY:', wndproc):
+                    ui.index('case WM_APP_LAYER_THUMB_READY:', wndproc)]
+image_start = ui.index('LRESULT CALLBACK ImagePreviewSubclassProc')
+image_end = ui.index('void BeginPsdExitAnimation', image_start)
+image_input = ui[image_start:image_end]
+check('enum class PsdWorkspaceReadiness' in ui and
+      all(state in ui for state in ['Parsing', 'ModelReady', 'PreviewPending', 'PreviewReady',
+                                    'PreviewDegraded', 'Failed', 'Closing']) and
+      'g_psdInitialPreviewPending' not in ui and
+      'return g_doc && g_psdReadiness == PsdWorkspaceReadiness::PreviewReady &&' in readiness_helpers and
+      'g_psdDocumentViewportReady;' in readiness_helpers and
+      'case PsdWorkspaceReadiness::PreviewPending:' in readiness_helpers and
+      'case PsdWorkspaceReadiness::PreviewDegraded:' in readiness_helpers,
+      'PSD workspace still couples model readiness to initial preview completion')
+check('const BOOL browseReady = PsdCanBrowse() ? TRUE : FALSE;' in readiness_ui and
+      'const BOOL editReady = PsdCanMutate() ? TRUE : FALSE;' in readiness_ui and
+      'g_layerList' in readiness_ui and 'g_layerSearchEdit' in readiness_ui and
+      'g_toolSelectMoveButton' in readiness_ui and
+      'if (!editReady)' in readiness_ui,
+      'PSD readiness UI does not separate browse/select controls from edit controls')
+check('const BOOL batchReady = (tool == PsdWorkspaceTool::Batch && PsdCanMutate()) ? TRUE : FALSE;' in tool_switch and
+      'EnableWindow(control, batchReady);' in tool_switch,
+      'PSD batch controls do not recover correctly when the user switches tools after preview readiness')
+check('EnumerateInstalledFonts()' not in load_layer_ui and
+      'PollFontCatalog()' in load_layer_ui and
+      'StartFontCatalogLoad(g_hwnd)' in load_layer_ui and
+      'const BOOL visualEdit = canEdit && g_fontCatalogReady && capability;' in load_layer_ui and
+      'EnableWindow(g_layerNameEdit, canEdit)' in load_layer_ui,
+      'PSD selection must not enumerate fonts synchronously or enable visual edits before the catalog')
+check('const bool browseCommand = id == IDC_CLOSE_BUTTON' in ui and
+      'id == IDC_LAYER_LIST' in ui and 'id == IDC_LAYER_SEARCH_EDIT' in ui and
+      'id == IDC_TOOL_BATCH' in ui and
+      'if (!PsdCanMutate() && !browseCommand && !recoveryCommand) return 0;' in ui and
+      'id == IDC_UNDO && CanRecoverFailedPreview()' in ui and
+      'id == IDC_TEXT_CANCEL && CanCancelFailedTextEdit()' in ui,
+      'PSD command routing does not allow browse-only interaction while preview is pending')
+check('if (!PsdCanBrowse() || !g_doc) return 0;' in image_input and
+      'if (PsdCanMutate() && g_selectedImageLayer >= 0 &&' in image_input and
+      'if (!PsdCanMutate() || !g_doc) return 0;' in image_input,
+      'PSD canvas selection and transform drag are not independently gated')
+check('result->revision != g_currentRevision' in preview_handler and
+      preview_handler.index('result->revision != g_currentRevision') <
+      preview_handler.index('g_psdReadiness = (previewReady && g_psdDocumentViewportReady)') and
+      preview_handler.index('g_psdReadiness = (previewReady && g_psdDocumentViewportReady)') <
+      preview_handler.index('UpdatePsdWorkspaceReadinessUiState();'),
+      'PSD initial preview readiness is published before final document/revision validation')
+check('job.revision = 0;' in ui and
+      'g_psdReadiness = PsdWorkspaceReadiness::Failed;' in ui and
+      'g_psdReadiness = PsdWorkspaceReadiness::Closing;' in ui,
+      'PSD workspace readiness state lacks terminal open-failure/close transitions')
+
 check('result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);' in ui and
       ui.index('result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);') <
       ui.index('PostPsdOpenResultIfCurrent(job, std::move(openResult))'),
@@ -107,13 +174,21 @@ check('g_hostEntryPreviewBgra.assign' in ui and
 check('g_psdOpenBusy = true;' in ui and 'g_psdOpenBusy = false;' in ui and
       'g_openBusy' not in ui,
       'PSD async-open busy state contains a stale/undeclared flag name')
-check('g_doc->mergedPreview(previewEdge, note)' in ui and
-      'g_doc->editedTextPreview(previewEdge, note)' in ui,
-      'PSD UI-thread base preview can still request a full-resolution composite')
-check('if (!job.document || stale()) continue;' in ui and
-      'if (!hydratedNativeBase)' in ui and
-      'exactResult->nativeBase' in ui,
-      'PSD exact worker cannot lazily hydrate/reuse native merged truth')
+base_refresh_start = ui.index('void RefreshImageBasePreview(bool includeCurrentTextEdits) {')
+base_refresh = ui[base_refresh_start:ui.index('void UpdateImageTransformUi()', base_refresh_start)]
+check('mergedPreview(' not in base_refresh and 'editedTextPreview(' not in base_refresh and
+      'g_imageNativeBasePreview =' not in base_refresh and 'g_imageBasePreview =' not in base_refresh and
+      'ScheduleExactPreviewAsync();' in base_refresh and 'RebuildImagePreviewCache();' in base_refresh,
+      'PSD history refresh must preserve the original composite and use the exact worker for edited text')
+preview_worker_start = ui.index('void PreviewWorkerMain()')
+preview_worker_end = ui.index('bool EnsurePreviewWorkerStarted()', preview_worker_start)
+preview_worker_for_snapshot = ui[preview_worker_start:preview_worker_end]
+check('if (staleBeforeStart)' in preview_worker_for_snapshot and
+      'if (!job.document)' in preview_worker_for_snapshot and
+      'RecordPreviewDeliveryFailure(job' in preview_worker_for_snapshot and
+      'if (!hydratedNativeBase)' in preview_worker_for_snapshot and
+      'exactResult->nativeBase' in preview_worker_for_snapshot,
+      'PSD exact worker does not reject stale work and report missing snapshots/preview failures')
 
 check('constexpr size_t kWorkerCount = 2;' in ui and
       'g_layerThumbQueue' in ui and 'g_layerThumbQueue.push_front' in ui and
@@ -123,14 +198,15 @@ check('void StopPreviewWorker()' in ui and
       'g_previewPendingJob.reset();' in ui[ui.rindex('void StopPreviewWorker()'):ui.index('void ShutdownPreviewWorker()', ui.rindex('void StopPreviewWorker()'))] and
       '.join()' not in ui[ui.rindex('void StopPreviewWorker()'):ui.index('void ShutdownPreviewWorker()', ui.rindex('void StopPreviewWorker()'))],
       'PSD workspace close can still join a heavy exact-preview worker on the UI thread')
-preview_worker = ui[ui.index('void PreviewWorkerMain()'):ui.index('void EnsurePreviewWorkerStarted()', ui.index('void PreviewWorkerMain()'))]
+preview_worker = ui[ui.index('void PreviewWorkerMain()'):ui.index('bool EnsurePreviewWorkerStarted()', ui.index('void PreviewWorkerMain()'))]
 check('std::lock_guard<std::mutex> postLock(g_previewWorkerMutex);' in preview_worker and
       'g_previewGeneration.load(std::memory_order_relaxed) == job.generation' in preview_worker and
-      'PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));' in preview_worker,
-      'PSD exact-preview final stale check and PostMessage are not linearized with StopPreviewWorker')
+      'const bool posted = PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));' in preview_worker and
+      'StorePreviewDeliveryFailureLocked(' in preview_worker and 'job, L"PSD' in preview_worker,
+      'PSD exact-preview final stale check, failed-post receipt and PostMessage are not linearized with StopPreviewWorker')
 check('PostPsdOpenResultIfCurrent' in ui and
       'PostPsdInitialPreviewIfCurrent' in ui and
-      'std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);' in ui[ui.index('bool PostPsdOpenResultIfCurrent'):ui.index('void NotifyHostPsdReady')],
+      'std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);' in ui[ui.index('PsdAsyncPostStatus PostPsdOpenResultIfCurrent'):ui.index('void NotifyHostPsdReady')],
       'PSD open/initial-preview producers can post after open-generation invalidation')
 layer_worker = ui[ui.index('void LayerThumbWorkerMain()'):ui.index('void EnsureLayerThumbWorkers()', ui.index('void LayerThumbWorkerMain()'))]
 check('std::lock_guard<std::mutex> postLock(g_layerThumbQueueMutex);' in layer_worker and
@@ -194,6 +270,230 @@ check('RunControlledExportFeedback(HWND workspace)' in read(ROOT / 'src' / 'psd_
       'controlled_export_feedback_complete' in ui and
       'source_identity_preserved' in ui,
       'PSD controlled export feedback seam does not cover transformed non-text PSD copies')
+
+# Async failures are retained by the existing PSD owner and consumed on its UI timer.
+check('PsdAsyncPostStatus::DeliveryFailed' in ui and
+      'StorePsdOpenDeliveryFailureLocked' in ui and
+      'RecordPsdOpenDeliveryFailure' in ui and
+      'HandlePsdAsyncDeliveryRecovery()' in ui and
+      'if (wParam == IDT_PSD_ASYNC_RECOVERY)' in ui and
+      'g_previewAsyncPending' in ui,
+      'PSD async open/preview post failures do not have a currentness-checked UI recovery path')
+check('g_readyNotificationPending' in ui and
+      'SendMessageTimeoutW(g_parentHwnd' in ui and
+      'NotifyHostPsdReady(g_readyNotificationSuccess, false)' in ui,
+      'PSD host-ready post failure has no nonblocking retry path')
+
+# Phase 1 image transactions share one baseline/commit boundary. A no-op
+# must restore the baseline and leave both Revision and Dirty unchanged.
+commit_start = ui.index('bool CommitOperationFromBaseline(std::shared_ptr<ITextDocument> baseline, const wchar_t* label) {')
+commit_end = ui.index('void ConfirmPendingTextEdit();', commit_start)
+commit = ui[commit_start:commit_end]
+check('PsdDocumentEditableStateEqual(*baseline, *g_doc)' in commit and
+      commit.index('return false;') < commit.index('g_undoHistory.push_back') and
+      'g_currentRevision = ++g_revisionSequence;' in commit and
+      'return true;' in commit and
+      'CancelExactPreviewWork();' in ui[ui.index('void ScheduleExactPreviewAsync() {'):ui.index('void StopPreviewWorker() {')] and
+      'ScheduleExactPreviewAsync();' in commit,
+      'PSD operation commit does not suppress no-op history/Dirty changes or retire transient preview work')
+check('bool BeginPsdImageInteractionTransaction()' in ui and
+      'g_imageInteractionLayer == g_selectedImageLayer' in ui and
+      'g_imageInteractionLayer = -1;' in ui and
+      'changed = CommitOperationFromBaseline' in ui,
+      'PSD image inputs do not share a selection-bound transaction baseline')
+image_input_start = ui.index('LRESULT CALLBACK ImagePreviewSubclassProc')
+image_input_end = ui.index('bool ConfirmPsdOutputTarget', image_input_start)
+image_input = ui[image_input_start:image_input_end]
+check('case WM_CAPTURECHANGED:' in image_input and
+      'FinishPsdImageInteraction();' in image_input and
+      'case WM_CANCELMODE:' in image_input and
+      'CancelPsdImageInteraction();' in image_input,
+      'PSD image interaction does not commit capture loss and roll back cancel mode')
+check('if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction)' in ui and
+      'CancelPsdImageInteraction();' in ui,
+      'Esc does not cancel an active PSD image transaction before closing the workspace')
+select_start = ui.index('void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {')
+select_end = ui.index('std::optional<UnifiedLayerRef> HitTestWorkspaceLayer', select_start)
+check('FinishPsdImageInteraction();' in ui[select_start:select_end],
+      'PSD layer selection can leave an image transaction open')
+tool_start = ui.index('void SetWorkspaceTool(PsdWorkspaceTool tool) {')
+tool_end = ui.index('bool ScrollPropertyWheel', tool_start)
+check('FinishPsdImageInteraction();' in ui[tool_start:tool_end],
+      'PSD tool switching can leave an image transaction open')
+check('IDT_IMAGE_PREVIEW_SETTLE_BASE' in ui and
+      'g_imagePreviewSettleTimerId && wParam == g_imagePreviewSettleTimerId' in ui and
+      'if (!SetTimer(g_hwnd, timerId' in ui,
+      'PSD settle timer can let a queued old WM_TIMER commit a newer gesture or leave it open on timer creation failure')
+check('ImageScaleTrackSubclassProc' in ui and
+      'SetWindowSubclass(g_imageScaleTrack, ImageScaleTrackSubclassProc, 1, 0)' in ui and
+      'case WM_CAPTURECHANGED:' in ui[ui.index('LRESULT CALLBACK ImageScaleTrackSubclassProc'):ui.index('bool ConfirmPsdOutputTarget')] and
+      'case WM_CANCELMODE:' in ui[ui.index('LRESULT CALLBACK ImageScaleTrackSubclassProc'):ui.index('bool ConfirmPsdOutputTarget')] and
+      'scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION' in ui,
+      'PSD scale slider does not keep thumb tracking in one capture-aware transaction')
+for operation_name in ('UndoPsdOperation', 'RedoPsdOperation', 'SaveDocument', 'SaveOriginalDocument', 'ExportImageModulePreview'):
+    operation_start = ui.index('void ' + operation_name + '()')
+    operation_end = ui.find('\n}', operation_start)
+    check('FinishPsdImageInteraction();' in ui[operation_start:operation_end],
+          'PSD ' + operation_name + ' can run before the active image transaction is committed')
+core_selftest = read(ROOT / 'tests' / 'core_selftest.cpp')
+check('runPsdQuickEditImageTransactionRegression' in core_selftest and
+      'no-op image click created a dirty history node' in core_selftest and
+      'Esc did not cancel the active image transaction' in core_selftest and
+      'capture loss did not commit the active image transaction' in core_selftest and
+      'Select/Move arrow key did not create an edit transaction' in core_selftest and
+      'scale thumb tracking committed before the gesture ended' in core_selftest and
+      'scale capture loss did not commit one image transaction' in core_selftest and
+      'scale WM_CANCELMODE did not restore its baseline' in core_selftest and
+      'grouped Select/Move arrow-key edit' in core_selftest and
+      'grouped Transform wheel edit' in core_selftest,
+      'PSD GUI regression does not cover no-op/cancel/capture/keyboard/wheel/slider transaction paths')
+
+# Exact-preview failure recovery must be independent of the edited layer kind.
+check('bool CanRecoverFailedPreview()' in ui and
+      'if (CanCancelFailedTextEdit())' in ui and
+      'RestoreReadinessForPreviewRecovery();' in ui and
+      'injectCurrentPreviewFailure();' in ui,
+      'PSD failed draft/committed edit cannot be recovered through existing history')
+check(image_input.count('if (GetCapture() != hwnd)') >= 3 and
+      'Both image and text transactions must include its position.' in image_input,
+      'PSD mouse release loses final displacement or leaves a gesture without capture')
+
+# Phase 2: all visual edit classes share one immutable preview operation descriptor.
+check('enum class PreviewOperationKind' in ui and
+      'struct PreviewOperation' in ui and
+      'PreviewOperation DescribePreviewOperation(const ITextDocument& doc)' in ui and
+      'operation.hasImageReplacement' in ui and
+      'operation.hasImageContentTransform' in ui and
+      'operation.hasImageContainerTransform' in ui and
+      'operation.hasTextEdit' in ui,
+      'PSD preview operations do not classify text, replacement, content and container edits')
+check('job.operation = operation;' in ui and
+      'if (job.operation.hasTextEdit)' in ui and
+      'if (job.operation.hasImageEdits())' in ui and
+      'result->operationKind != DescribePreviewOperation(*g_doc).kind' in ui,
+      'PSD exact preview worker does not carry and validate the operation identity')
+check('DocumentHasPendingImagePreviewEdit' in ui and
+      'ImageContentTransformChanged(image)' in ui and
+      'ImageContainerChanged(image)' in ui and
+      'HasPendingImagePreviewEdit()' in ui,
+      'PSD preview scheduling still ignores source-less image transforms')
+check('CollectImagePreviewNativeRois' in ui and
+      'oldLeft = ii.originalContainer.x' in ui and
+      'newRight = static_cast<double>(target.right)' in ui and
+      'const bool oldInside' in ui and 'const bool newInside' in ui,
+      'PSD transform preview does not restore/sample the union of original and current image bounds')
+check('useInteractionSourcePreview' in ui and
+      'ii.interactionSourcePreview' in ui and
+      'RequestLayerThumbAsync(sourceRef, true)' in ui and
+      'worker-prepared original-layer preview did not enable image transforms' in core_selftest,
+      'PSD original-layer live preview does not use a bounded worker-prepared source')
+check('supportsMergedDeltaTransform' in ui and
+      '暂不支持安全容器变换' in ui and
+      '暂不支持安全内容变换' in ui and
+      'target.hasVectorMask' in ui and 'target.hasLayerEffects' in ui,
+      'PSD transform capability gate does not reject complex/masked layer structures')
+check('PreviewHashDouble(ii.imageRotation)' in ui and
+      'PreviewHashDouble(ii.currentContainer.rotation)' in ui and
+      'PreviewHashDouble(target.originalContainer.width)' in ui,
+      'PSD compositor caches do not include image/container transform geometry')
+check('if (!sourceIdentity || (!selected.originalRaster && !selected.interactionSourcePreview)) return false;' in ui and
+      'if (!effectiveSource && useInteractionSourcePreview)' in ui and
+      'if (useInteractionSourcePreview) return nullptr;' in ui,
+      'PSD fast preview can decode a full original layer synchronously on the UI thread')
+check('supportsMergedDeltaReplacement' in ui and
+      'imageSourceReplacementCapability(size_t i) const override' in ui and
+      '暂不开放安全替换' in ui and
+      '目标图层位于组内，或当前 PSD 可见合成结构不支持安全内容变换' in ui,
+      'PSD image replacement/content transforms do not gate unsupported adjacent composition structures')
+check('bool isLayerInsideGroup(size_t targetStackIndex) const' in ui and
+      'raw.section_type == psdtext::LayerSectionType::GroupEnd' in ui and
+      'if (isLayerInsideGroup(target.stackIndex)) return false;' in ui,
+      'PSD image edits are not gated when the target is nested inside a group')
+check('requireImageCapability(imageSourceReplacementCapability(i), "image replacement")' in ui and
+      'requireImageCapability(imageContentTransformCapability(i), "image content transform")' in ui and
+      'requireImageCapability(imageContainerTransformCapability(i), "image container transform")' in ui,
+      'PSD save can serialize an image operation that the preview capability gate rejected')
+check('if (useInteractionSourcePreview) {' in ui and
+      'else if (ii.originalRaster)' in ui and
+      'currentImage[index] = *ii.originalRaster;' in ui and
+      'image.right <= roiLeft || image.left >= roiRight' in ui,
+      'PSD fast compositor can fall back to full-resolution decoding for an unchanged off-ROI image layer')
+check('contentTransformReason' in ui and 'containerTransformReason' in ui and
+      '内容变换只读：' in ui and '容器变换只读：' in ui,
+      'PSD Inspector does not explain why unsupported transform controls are disabled')
+equality_start = ui.index('bool PsdDocumentEditableStateEqual(const ITextDocument& a, const ITextDocument& b) {')
+equality_end = ui.index('bool CommitOperationFromBaseline', equality_start)
+check('interactionSourcePreview' not in ui[equality_start:equality_end],
+      'PSD interaction-source presentation cache incorrectly participates in Dirty/Undo equality')
+snapshot_start = ui.index('std::shared_ptr<ITextDocument> snapshot() const override {')
+snapshot_end = ui.index('bool hasVisualTextEdit() const override', snapshot_start)
+check('image.interactionSourcePreview.reset();' in ui[snapshot_start:snapshot_end],
+      'PSD interaction-source presentation cache is retained by history/worker snapshots')
+check('ready->revision != g_currentRevision' in ui and
+      'result->revision != g_currentRevision' in ui and
+      'result->operationKind != DescribePreviewOperation(*g_doc).kind' in ui,
+      'PSD preview and interaction-source deliveries do not validate revision/operation currentness')
+check('kMaxOverlappingSourcePrefetch = 8' in ui and
+      'image.interactionSourcePreview.reset();' in ui and
+      'cachedOverlappingSources >= 8' in ui,
+      'PSD interactive source proxy cache is not bounded to the selected overlap region')
+check('multi-image edits settle through the exact worker' in ui and
+      'RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui,
+      'PSD fast overlay does not prefetch overlap sources or fall back safely for multi-image edits')
+check('InvalidateFastInteractionBackdrop();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
+      'PSD rebuild can reuse a stale fast backdrop after a document transform changes')
+check('if (!composed || !fastNote.empty())' in ui and
+      'never show an approximate backdrop as a live transform preview' in ui,
+      'PSD fast D2D preview accepts an approximate or failed backdrop')
+check('raw.visible && raw.stack_index > selected.stackIndex' in ui and
+      '保持遮挡关系' in ui,
+      'PSD D2D fast overlay can draw above an upper PSD layer and violate occlusion')
+drag_frame_start = ui.index('void ApplyPendingImageDragFrame(HWND hwnd) {')
+drag_frame_end = ui.index('void FinishPsdImageInteraction() {', drag_frame_start)
+scale_frame_start = ui.index('void ApplyPendingImageScaleFrame(bool deferExactPreview = false) {')
+scale_frame_end = ui.index('void RebuildImagePreviewCache() {', scale_frame_start)
+check('RebuildImagePreviewCache' not in ui[drag_frame_start:drag_frame_end] and
+      'deferExactPreview' in ui[scale_frame_start:scale_frame_end] and
+      'ApplyPendingImageScaleFrame(true);' in ui,
+      'PSD unsafe drag/slider gestures enqueue exact preview work every frame instead of once on release')
+check('hasOtherImageContainerTransform' in ui and 'hasOtherImagePreviewEdit' in ui and
+      '其他图层已有容器变换' in ui and '其他图层已有图片修改' in ui,
+      'PSD capability controls do not prevent incompatible cross-layer container operations')
+
+
+# Phase 6: fail closed and retain the last accepted raster on preview failure.
+rebuild = ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')]
+check(rebuild.index('if (g_imageInteractionBaseline)') < rebuild.index('CancelExactPreviewWork();') and
+      'CompositeImageEditsInto(' not in rebuild and 'QueueExactPreviewAsync();' in rebuild,
+      'PSD draft or committed edits can publish an unaccepted UI-thread composite')
+check('bool CompositeImageEditsInto(' in ui and 'return composed;' in ui and
+      'return !cancelled() && !approximate;' in ui and
+      ui.count('if (!CompositeImageEditsInto(*full))') == 2,
+      'PSD failed or approximate image composite can escape into exported output')
+close_request = ui[ui.index('void PreparePsdCloseInteraction(HWND hwnd) {'):ui.index('void DiscardPsdAsyncMessage(')]
+check('FinishPsdImageInteraction();' in close_request and
+      'IDT_PSD_ASYNC_RECOVERY' not in close_request and 'IDT_PSD_FONT_CATALOG' not in close_request and
+      'CancelExactPreviewWork' not in close_request and
+      'if (answer != IDOK) return 0;' in ui and 'MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2' in ui,
+      'PSD canceled close retires live work or degraded dirty workspace cannot exit safely')
+check('SetTimer(g_hwnd, IDT_IMAGE_SCALE_FRAME, IMAGE_DRAG_FRAME_MS, nullptr) != 0' in ui and
+      'SetTimer(hwnd, IDT_IMAGE_DRAG_FRAME, IMAGE_DRAG_FRAME_MS, nullptr) != 0' in ui,
+      'PSD frame timer failure is not observed')
+
+# Visual Save/Save Copy must use the native composite, not the legacy metadata path.
+core = read(ROOT / 'src' / 'psd_text_core.cpp')
+save_impl = ui[ui.index('psdtext::SaveReport saveAs(const std::wstring& path) const override'):ui.index('std::shared_ptr<ITextDocument> snapshot() const override')]
+check('working.editedTextCompositePreview(0, note)' in save_impl and
+      'ComposeImageEditsForSave(*this, *refreshedComposite, imageNote)' in save_impl and
+      'refreshedComposite ? &*refreshedComposite : nullptr' in save_impl and
+      'if (!supportsCompositeRefresh())' in save_impl,
+      'PSD visual save can bypass native composite preparation')
+strict_save = core[core.index('SaveReport Document::saveAs('):]
+check(strict_save.index('encodeRefreshedComposite(*refreshedComposite)') < strict_save.index('out = buildFile()') and
+      strict_save.index('report.thumbnail_refreshed = replaceEmbeddedThumbnail') < strict_save.index('report.stagedIdentity = writeAll') and
+      'if (!report.thumbnail_refreshed) fail(' in strict_save and
+      'report.merged_composite_refreshed = true;' in strict_save,
+      'PSD visual save can publish stale merged pixels or thumbnail on refresh failure')
 
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')

@@ -1,6 +1,7 @@
 #include "psd_quick_edit.h"
 #include "psd_text_core.h"
 #include "../../../src/performance_metrics.h"
+#include "../../../src/editor_shell_theme.h"
 
 #include <algorithm>
 #include <atomic>
@@ -290,19 +291,156 @@ std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, 
     return b;
 }
 
+// An exact two-layer RGB fixture, with a nonuniform background and glyph RGB.
+std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked = false) {
+    constexpr int w=32, h=24, tw=8, th=4;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0);
+    a16(b,3); a32(b,h); a32(b,w); a16(b,8); a16(b,3); a32(b,0); a32(b,0);
+    auto tysh=makeTySh(u"Move",u"ArialMT",0,true); tysh[1]=1;
+    auto text=makeRasterLayerRecord("MoveText",tysh,tw,th);
+    auto bg=makePlainRasterLayerRecord("Background",w,h);
+    // Replace the fixture helper's offset rectangle with the full canvas.
+    std::fill_n(bg.begin(),16,0); bg[11]=h; bg[15]=w;
+    std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),text.begin(),text.end()); li.insert(li.end(),bg.begin(),bg.end());
+    auto glyph=[](int c,int x,int y)->uint8_t { return c==0 ? (x>=1 && x<=6 && y>=1 && y<=2 ? 255 : 0) : static_cast<uint8_t>(20+c*30+x*7+y); };
+    auto background=[](int c,int x,int y)->uint8_t { return c==0 ? 255 : static_cast<uint8_t>((c*20+x*3+y*7)&255); };
+    for(int c=0;c<4;++c) { a16(li,0); for(int y=0;y<th;++y) for(int x=0;x<tw;++x) li.push_back(glyph(c,x,y)); }
+    for(int c=0;c<4;++c) { a16(li,0); for(int y=0;y<h;++y) for(int x=0;x<w;++x) li.push_back(background(c,x,y)); }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    if(locked) block(lm,"Txt2",makeTxt2(),4); // unsynchronized document text metadata must gate movement
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end()); a16(b,0);
+    for(int c=1;c<=3;++c) for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+        const int gx=x-20, gy=y-10;
+        uint8_t value=background(c,x,y);
+        if(gx>=0 && gx<tw && gy>=0 && gy<th && glyph(0,gx,gy)) value=glyph(c,gx,gy);
+        if(mismatch && c==1 && x==0 && y==0) value^=1;
+        b.push_back(value);
+    }
+    return b;
+}
+
 void write(const std::filesystem::path&p,const std::vector<uint8_t>&d){std::ofstream f(p,std::ios::binary);f.write(reinterpret_cast<const char*>(d.data()),d.size());}
 std::vector<uint8_t> read(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
 bool contains(const std::vector<uint8_t>&d,const std::string&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
 bool containsBytes(const std::vector<uint8_t>&d,const std::vector<uint8_t>&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
 
+// Full-resolution visual save uses one RGB raster for both merged pixels and
+// thumbnail input. Verify raw/RLE files independently of the Win32 renderer.
+void testRefreshedMergedComposite(const std::filesystem::path& in,
+                                  const std::filesystem::path& out) {
+    const auto originalBytes = read(in);
+    auto document = psdtext::Document::load(in);
+    assert(document.supportsCompositeRefresh());
+    std::string note;
+    auto full = document.mergedCompositePreview(0, note);
+    assert(full && full->width == 20 && full->height == 20);
+    const auto originalLayer = document.imageLayerRaster(0);
+    assert(originalLayer);
+    auto replacement = *originalLayer;
+    for (size_t i = 0; i < replacement.rgba.size(); i += 4) {
+        replacement.rgba[i] = 210;
+        replacement.rgba[i + 1] = 31;
+        replacement.rgba[i + 2] = 89;
+    }
+    document.setImageRaster(0, replacement);
+    // Nonuniform full raster exercises PackBits literal and repeated rows.
+    for (size_t i = 0; i < full->rgb.size(); ++i)
+        full->rgb[i] = static_cast<uint8_t>((i * 17u + 29u) & 255u);
+    const auto expected = full->rgb;
+    bool encoded = false;
+    const psdtext::JpegEncoder encoder = [&](const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
+        assert(w == full->width && h == full->height && rgb == expected);
+        encoded = true;
+        return std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9}; // stub; WIC JPEG exercised on Windows
+    };
+    const auto report = document.saveAs(out, encoder, false, &*full);
+    assert(encoded && report.merged_composite_refreshed && report.thumbnail_refreshed);
+    auto reopened = psdtext::Document::load(out);
+    const auto actual = reopened.mergedCompositePreview(0, note);
+    assert(actual && actual->rgb == expected);
+    const auto savedLayer = reopened.imageLayerRaster(0);
+    assert(savedLayer && savedLayer->rgba == replacement.rgba);
+    const auto savedBytes = read(out);
+    assert(containsBytes(savedBytes, {'8','B','I','M',0x04,0x0c}));
+    // Preserve the exact original auxiliary plane (raw bytes or compressed rows).
+    const size_t extraBytes = in.filename().wstring().find(L"rle") != std::wstring::npos ? 40u : 400u;
+    assert(std::equal(originalBytes.end() - extraBytes, originalBytes.end(), savedBytes.end() - extraBytes));
+
+    // Refuse non-native or transparent output and encoder failure before file creation.
+    const auto rejectPath = out.parent_path() / (out.stem().wstring() + L"-reject.psd");
+    std::filesystem::remove(rejectPath);
+    auto expectRejected = [&](const psdtext::RgbRaster& raster, const psdtext::JpegEncoder& enc) {
+        auto fresh = psdtext::Document::load(in);
+        fresh.setImageRaster(0, replacement);
+        bool rejected = false;
+        try { fresh.saveAs(rejectPath, enc, false, &raster); }
+        catch (const std::exception&) { rejected = true; }
+        assert(rejected && !std::filesystem::exists(rejectPath));
+    };
+    auto invalid = *full;
+    --invalid.width;
+    expectRejected(invalid, encoder);
+    invalid = *full;
+    invalid.alpha.assign(static_cast<size_t>(full->width) * full->height, 255);
+    invalid.alpha[0] = 0;
+    expectRejected(invalid, encoder);
+    expectRejected(*full, [](const auto&, uint32_t, uint32_t) { return std::vector<uint8_t>{}; });
+    expectRejected(*full, {});
+    std::filesystem::remove(out);
+}
+
+void testTextTranslation() {
+    const auto dir=std::filesystem::temp_directory_path();
+    const auto in=dir/"qiewer_text_translation_in.psd", out=dir/"qiewer_text_translation_out.psd";
+    const auto refused=dir/"qiewer_text_translation_refused.psd";
+    std::filesystem::remove(refused);
+    write(in,makeTextTranslationPsd());
+    auto doc=psdtext::Document::load(in);
+    assert(doc.supportsTextTranslation(0));
+    const auto glyph=doc.textLayerRaster(0); assert(glyph);
+    const auto spec=doc.renderSpec(0);
+    std::string note;
+    auto original=doc.mergedCompositePreview(0,note); assert(original);
+    doc.setTextTranslation(0,-4,3);
+    auto moved=doc.editedTextCompositePreview(0,note); assert(moved);
+    auto pixel=[](const psdtext::RgbRaster& r,int x,int y,int c) {return r.rgb[(y*r.width+x)*3+c];};
+    assert(pixel(*moved,21,11,0)==static_cast<uint8_t>(20+21*3+11*7));
+    assert(pixel(*moved,17,14,0)==pixel(*original,21,11,0));
+    auto small=doc.editedTextCompositePreview(16,note); assert(small && small->width==16 && small->height==12);
+    bool rejected=false;
+    const psdtext::JpegEncoder encoder=[](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};};
+    try {doc.saveAs(refused,encoder,false,&*original);} catch(const std::exception&) {rejected=true;}
+    assert(rejected && !std::filesystem::exists(refused));
+    auto report=doc.saveAs(out,encoder,false,&*moved); assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+    auto reopened=psdtext::Document::load(out);
+    const auto after=reopened.textLayerRaster(0); assert(after);
+    assert(after->left==glyph->left-4 && after->top==glyph->top+3 && after->raster.rgba==glyph->raster.rgba);
+    const auto afterSpec=reopened.renderSpec(0);
+    assert(afterSpec.origin_x==spec.origin_x-4 && afterSpec.origin_y==spec.origin_y+3);
+    assert(afterSpec.text_utf8==spec.text_utf8 && afterSpec.transform_xx==spec.transform_xx);
+    const auto saved=reopened.mergedCompositePreview(0,note); assert(saved && saved->rgb==moved->rgb);
+    write(in,makeTextTranslationPsd(true)); doc=psdtext::Document::load(in);
+    doc.setTextTranslation(0,1,0); assert(!doc.editedTextCompositePreview(0,note));
+    write(in,makeTextTranslationPsd(false,true)); doc=psdtext::Document::load(in);
+    assert(!doc.supportsTextTranslation(0));
+    std::filesystem::remove(in); std::filesystem::remove(out);
+}
+
 // These IDs intentionally mirror the production controls. The regression must
 // enter the real WndProc WM_COMMAND path, rather than introduce a test-only
 // edit/undo API or call the internal handlers directly.
 constexpr int kLayerListControlId = 1001;
+constexpr int kLayerSearchControlId = 1201;
+constexpr int kLayerViewFilterControlId = 1212;
 constexpr int kTextEditControlId = 1002;
 constexpr int kLayerNameControlId = 1008;
 constexpr int kImagePreviewControlId = 1107;
+constexpr int kImageScaleTrackControlId = 1108;
 constexpr int kToolTextControlId = 1302;
+constexpr int kToolSelectMoveControlId = 1301;
+constexpr int kToolTransformControlId = 1304;
 constexpr int kTextCancelControlId = 1310;
 constexpr int kTextConfirmControlId = 1311;
 constexpr int kUndoControlId = 1312;
@@ -340,6 +478,15 @@ bool hasVisibleStyle(HWND hwnd) {
 void sendCommand(HWND workspace, int controlId, int code, HWND control) {
     SendMessageW(workspace, WM_COMMAND, MAKEWPARAM(controlId, code),
                  reinterpret_cast<LPARAM>(control));
+}
+
+void selectCompleteLayerView(HWND workspace) {
+    const HWND filter = GetDlgItem(workspace, kLayerViewFilterControlId);
+    if (!filter || !IsWindowEnabled(filter)) throw std::runtime_error("PSD layer view filter is unavailable");
+    if (SendMessageW(filter, CB_GETCURSEL, 0, 0) != 0)
+        throw std::runtime_error("PSD did not default to Quick layer view");
+    SendMessageW(filter, CB_SETCURSEL, 1, 0);
+    sendCommand(workspace, kLayerViewFilterControlId, CBN_SELCHANGE, filter);
 }
 
 void setTextThroughProductionCommand(HWND, HWND edit, const std::wstring& value) {
@@ -473,10 +620,12 @@ bool runPsdQuickEditUiHistoryRegression() {
             layerList = GetDlgItem(session.workspace, kLayerListControlId);
             textEdit = GetDlgItem(session.workspace, kTextEditControlId);
             return layerList && textEdit &&
-                   IsWindowEnabled(layerList) != FALSE &&
-                   SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+                   IsWindowEnabled(layerList) != FALSE;
         }, std::chrono::seconds(5));
         if (!listReady) throw std::runtime_error("PSD layer list was not ready within 5 seconds");
+        selectCompleteLayerView(session.workspace);
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) < 2)
+            throw std::runtime_error("Complete PSD layer view omitted fixture layers");
 
         // Select a real text-layer row before arming the close-race seam. The
         // production EN_CHANGE path only admits exact preview work when the
@@ -536,11 +685,11 @@ bool runPsdQuickEditUiHistoryRegression() {
                 layerList = GetDlgItem(session.workspace, kLayerListControlId);
                 textEdit = GetDlgItem(session.workspace, kTextEditControlId);
                 return layerList && textEdit &&
-                    IsWindowEnabled(layerList) != FALSE &&
-                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+                    IsWindowEnabled(layerList) != FALSE;
             }, std::chrono::seconds(5))) {
             throw std::runtime_error("PSD workspace reopen after close race was not ready");
         }
+        selectCompleteLayerView(session.workspace);
 
         HWND more = GetDlgItem(session.workspace,1491);
         RECT moreRect{};
@@ -834,6 +983,309 @@ LRESULT CALLBACK PendingPreviewParentProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+bool runPsdQuickEditTextTranslationRegression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" /
+        "psd_quick_edit_text_translation_regression.psd";
+    TestFixtureCleanup fixtureCleanup{fixture};
+    PsdQuickEditUiSession session;
+
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        if (ec) throw std::runtime_error("cannot create text-translation fixture directory");
+        write(fixture, makeTextTranslationPsd());
+
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(
+            0, L"STATIC", L"Qiewer PSD text translation self-test parent",
+            WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("text-translation parent creation failed");
+        ShowWindow(session.parent, SW_HIDE);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("text-translation workspace Open failed");
+
+        HWND layerList = nullptr;
+        HWND preview = nullptr;
+        HWND moreCommands = nullptr;
+        HWND undo = nullptr;
+        HWND redo = nullptr;
+        const bool ready = pumpUntil([&]() {
+            layerList = GetDlgItem(session.workspace, kLayerListControlId);
+            preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+            moreCommands = GetDlgItem(session.workspace, 1491);
+            undo = GetDlgItem(session.workspace, kUndoControlId);
+            redo = GetDlgItem(session.workspace, kRedoControlId);
+            return layerList && preview && moreCommands && undo && redo &&
+                SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 1 &&
+                IsWindowEnabled(moreCommands) != FALSE;
+        }, std::chrono::seconds(5));
+        if (!ready) throw std::runtime_error("text-translation PSD did not reach PreviewReady");
+
+        int textRow = -1;
+        for (int row=0; row<SendMessageW(layerList, LB_GETCOUNT, 0, 0); ++row)
+            if (listBoxText(layerList, row).find(L"MoveText") != std::wstring::npos) { textRow=row; break; }
+        if (textRow < 0) throw std::runtime_error("text move fixture not found");
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        SendMessageW(preview, WM_KEYDOWN, VK_DOWN, 0);
+        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); }, std::chrono::seconds(2)))
+            throw std::runtime_error("text move keys did not enter history");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text move did not undo as one gesture");
+        sendCommand(session.workspace, kRedoControlId, BN_CLICKED, redo);
+        if (!qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text move redo failed");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text move undo did not restore clean revision");
+        // Test pointer selection with the actual canvas fit geometry.
+        RECT rc{}; GetClientRect(preview, &rc);
+        const int dpi=static_cast<int>(GetDpiForWindow(session.workspace));
+        const int lw=MulDiv(rc.right,96,dpi), lh=MulDiv(rc.bottom,96,dpi);
+        const int rail=qiewer::editorshell::kRailWidth;
+        const int inspector=std::min(qiewer::editorshell::kInspectorWidth,std::max(160,lw-rail-1));
+        const int left=MulDiv(rail,dpi,96), right=MulDiv(std::max(rail+1,lw-inspector),dpi,96);
+        const int cw=right-left, ch=MulDiv(std::max(0,lh-qiewer::editorshell::kBottomPanelHeight),dpi,96);
+        const double scale=std::min(std::max(1,cw-16)/32.0,std::max(1,ch-16)/24.0);
+        const int dw=std::max(1,static_cast<int>(std::lround(32*scale))), dh=std::max(1,static_cast<int>(std::lround(24*scale)));
+        const int x=left+(cw-dw)/2+static_cast<int>(std::lround(23.5*dw/32.0));
+        const int y=(ch-dh)/2+static_cast<int>(std::lround(11.5*dh/24.0));
+        const LPARAM hit=MAKELPARAM(x,y), moved=MAKELPARAM(x+std::max(1,dw/8),y);
+        SendMessageW(preview,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+        SendMessageW(preview,WM_LBUTTONUP,0,hit);
+        if (qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text click dirtied session");
+        SendMessageW(preview,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+        SendMessageW(preview,WM_MOUSEMOVE,MK_LBUTTON,moved);
+        SendMessageW(preview,WM_KEYDOWN,VK_ESCAPE,0);
+        if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text Esc rollback failed");
+        SendMessageW(preview,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+        SendMessageW(preview,WM_LBUTTONUP,0,moved);
+        if (!qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text drag did not commit final pointer");
+        sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
+        if (qiewer::psdedit::IsDirty(session.workspace)) throw std::runtime_error("text drag Undo failed");
+        if (!qiewer::psdedit::RequestClose(session.workspace,false) || IsWindow(session.workspace))
+            throw std::runtime_error("text-translation workspace did not close cleanly");
+        session.workspace=nullptr;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "PSD text translation GUI regression failed: " << e.what() << '\n';
+        return false;
+    }
+}
+
+bool runPsdQuickEditImageTransactionRegression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" /
+        "psd_quick_edit_image_transaction_regression.psd";
+    TestFixtureCleanup fixtureCleanup{fixture};
+    PsdQuickEditUiSession session;
+
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        if (ec) throw std::runtime_error("cannot create image-transaction fixture directory");
+        write(fixture, makePlainRasterPsd());
+
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(
+            0, L"STATIC", L"Qiewer PSD image transaction self-test parent",
+            WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("image-transaction parent creation failed");
+        ShowWindow(session.parent, SW_HIDE);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("image-transaction workspace Open failed");
+
+        HWND layerList = nullptr;
+        HWND preview = nullptr;
+        HWND moreCommands = nullptr;
+        HWND undo = nullptr;
+        HWND redo = nullptr;
+        const bool ready = pumpUntil([&]() {
+            layerList = GetDlgItem(session.workspace, kLayerListControlId);
+            preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+            moreCommands = GetDlgItem(session.workspace, 1491);
+            undo = GetDlgItem(session.workspace, kUndoControlId);
+            redo = GetDlgItem(session.workspace, kRedoControlId);
+            return layerList && preview && moreCommands && undo && redo &&
+                SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 1 &&
+                IsWindowEnabled(moreCommands) != FALSE;
+        }, std::chrono::seconds(5));
+        if (!ready) throw std::runtime_error("image-transaction PSD did not reach PreviewReady");
+
+        int imageRow = -1;
+        const int rowCount = static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0));
+        for (int row = 0; row < rowCount; ++row) {
+            if (listBoxText(layerList, row).find(L"[图像]") != std::wstring::npos) {
+                imageRow = row;
+                break;
+            }
+        }
+        if (imageRow < 0) throw std::runtime_error("image-transaction fixture has no editable image layer");
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(imageRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+
+        RECT previewClient{};
+        if (!GetClientRect(preview, &previewClient) ||
+            previewClient.right <= 0 || previewClient.bottom <= 0)
+            throw std::runtime_error("image preview client rectangle is invalid");
+        // The fixture's single image layer occupies document bounds x=[6,10), y=[5,8).
+        // Target its interior rather than the document center so the real canvas hit-test is exercised.
+        // Layout's canvas excludes the tool rail and Inspector; use the same
+        // DPI-scaled shell dimensions, not the entire preview child rectangle.
+        const int dpi = static_cast<int>(GetDpiForWindow(session.workspace));
+        const int logicalW = MulDiv(previewClient.right, 96, dpi);
+        const int logicalH = MulDiv(previewClient.bottom, 96, dpi);
+        const int rail = qiewer::editorshell::kRailWidth;
+        const int inspector = std::min(qiewer::editorshell::kInspectorWidth, std::max(160, logicalW - rail - 1));
+        const int canvasLeft = MulDiv(rail, dpi, 96);
+        const int canvasRight = MulDiv(std::max(rail + 1, logicalW - inspector), dpi, 96);
+        const int canvasHeight = MulDiv(std::max(0, logicalH - qiewer::editorshell::kBottomPanelHeight), dpi, 96);
+        const int canvasWidth = canvasRight - canvasLeft;
+        const double previewScale = std::min(
+            static_cast<double>(std::max(1, canvasWidth - 16)) / 20.0,
+            static_cast<double>(std::max(1, canvasHeight - 16)) / 20.0);
+        const int drawSize = std::max(1, static_cast<int>(std::lround(20.0 * previewScale)));
+        const POINT center{
+            canvasLeft + (canvasWidth - drawSize) / 2 + static_cast<LONG>(std::lround(8.0 * drawSize / 20.0)),
+            (canvasHeight - drawSize) / 2 + static_cast<LONG>(std::lround(6.5 * drawSize / 20.0))};
+        const LPARAM centerPoint = MAKELPARAM(center.x, center.y);
+
+        // Hide the layer by search, then click the actual canvas object. The
+        // same native layer row must be revealed and selected with no mutation.
+        const HWND search = GetDlgItem(session.workspace, kLayerSearchControlId);
+        if (!search) throw std::runtime_error("PSD layer search control unavailable");
+        setTextThroughProductionCommand(session.workspace, search, L"__Qiewer_No_Match_Phase3__");
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) != 0 ||
+            SendMessageW(layerList, LB_GETCURSEL, 0, 0) != LB_ERR)
+            throw std::runtime_error("PSD empty search left a selected hidden target");
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, centerPoint);
+        SendMessageW(preview, WM_LBUTTONUP, 0, centerPoint);
+        const int revealed = static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0));
+        if (revealed < 0 || listBoxText(layerList, revealed).find(L"[图像]") == std::wstring::npos ||
+            listBoxText(layerList, revealed).find(L"[定位]") == std::wstring::npos)
+            throw std::runtime_error("canvas click did not reveal filtered image layer");
+        setTextThroughProductionCommand(session.workspace, search, L"");
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("no-op image click created a dirty history node");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo after no-op image click changed the document");
+
+        // WM_LBUTTONUP can arrive at a new position without a final WM_MOUSEMOVE.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, centerPoint);
+        SendMessageW(preview, WM_LBUTTONUP, 0, MAKELPARAM(center.x + 12, center.y + 6));
+        if (!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("image mouse release lost its final displacement");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not restore the mouse-release baseline");
+
+        // Esc cancels a partially applied drag and restores its exact baseline.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, centerPoint);
+        SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON,
+            MAKELPARAM(center.x + 12, center.y + 6));
+        SendMessageW(preview, WM_KEYDOWN, VK_ESCAPE, 0);
+        if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Esc did not cancel the active image transaction");
+
+        // Losing capture commits the actual delta once; Undo/Redo must traverse that node.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, centerPoint);
+        SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON,
+            MAKELPARAM(center.x + 10, center.y + 4));
+        SendMessageW(preview, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
+        if (!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("capture loss did not commit the active image transaction");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not restore the capture-loss baseline");
+        sendCommand(session.workspace, kRedoControlId, BN_CLICKED, redo);
+        if (!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Redo did not restore the capture-loss edit");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("final Undo did not restore the clean revision");
+
+        // Select/Move auto-repeat remains one operation until the settle timer fires.
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); },
+                std::chrono::seconds(2)))
+            throw std::runtime_error("Select/Move arrow key did not create an edit transaction");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not revert the grouped Select/Move arrow-key edit");
+
+        // Wheel zoom in Transform mode also groups consecutive input into one operation.
+        HWND transformTool = GetDlgItem(session.workspace, kToolTransformControlId);
+        if (!transformTool) throw std::runtime_error("Transform tool button was not created");
+        sendCommand(session.workspace, kToolTransformControlId, BN_CLICKED, transformTool);
+        POINT wheelPoint{previewClient.right / 2, previewClient.bottom / 2};
+        if (!ClientToScreen(preview, &wheelPoint))
+            throw std::runtime_error("could not resolve the PSD preview wheel position");
+        const LPARAM wheelPosition = MAKELPARAM(wheelPoint.x, wheelPoint.y);
+        SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
+        SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
+        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); },
+                std::chrono::seconds(2)))
+            throw std::runtime_error("Transform wheel input did not create an edit transaction");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not revert the grouped Transform wheel edit");
+        HWND selectMoveTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        if (selectMoveTool)
+            sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, selectMoveTool);
+
+        // Multiple thumb notifications remain one transaction until capture ends.
+        HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId);
+        if (!scaleTrack) throw std::runtime_error("image scale trackbar was not created");
+        if (!pumpUntil([&]() { return IsWindowEnabled(scaleTrack) != FALSE; }, std::chrono::seconds(5)))
+            throw std::runtime_error("worker-prepared original-layer preview did not enable image transforms");
+        SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 125);
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBPOSITION, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("scale thumb tracking committed before the gesture ended");
+        SendMessageW(scaleTrack, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
+        if (!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("scale capture loss did not commit one image transaction");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not restore the scale gesture baseline");
+
+        // WM_CANCELMODE rolls back a pending slider gesture rather than committing it.
+        SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 145);
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        SendMessageW(scaleTrack, WM_CANCELMODE, 0, 0);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("scale WM_CANCELMODE did not restore its baseline");
+
+        if (!qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
+            throw std::runtime_error("image-transaction workspace did not close cleanly");
+        session.workspace = nullptr;
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD quick-edit image transaction regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
 bool runPsdQuickEditInitialPreviewPendingRegression() {
     const std::filesystem::path fixture =
         std::filesystem::current_path() / "test_artifacts" /
@@ -966,8 +1418,7 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
             return parentState.readyCount.load() >= 1 &&
                    layerList && infoLabel && searchEdit && closeButton &&
                    moreCommands && toolSelectMove && toolText && toolImage &&
-                   toolTransform && toolBatch && textEdit &&
-                   SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+                   toolTransform && toolBatch && textEdit && IsWindowEnabled(layerList) != FALSE;
         }, std::chrono::seconds(5));
         if (!openReady || !parentState.readyOk.load())
             throw std::runtime_error("PSD workspace did not reach early OPEN_READY reveal state");
@@ -975,12 +1426,13 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
         if (!hasVisibleStyle(session.workspace) ||
             (IsWindowVisible(session.parent) && !IsWindowVisible(session.workspace)))
             throw std::runtime_error("PSD workspace was not revealed on early OPEN_READY");
-        if (IsWindowEnabled(layerList) || IsWindowEnabled(moreCommands) ||
-            IsWindowEnabled(toolSelectMove) || IsWindowEnabled(toolText) ||
-            IsWindowEnabled(toolImage) || IsWindowEnabled(toolTransform) ||
-            IsWindowEnabled(toolBatch)) {
-            throw std::runtime_error("Pending PSD workspace left interactive controls enabled");
+        if (!IsWindowEnabled(layerList) || !IsWindowEnabled(searchEdit) || IsWindowEnabled(moreCommands) ||
+            !IsWindowEnabled(toolSelectMove) || !IsWindowEnabled(toolText) ||
+            !IsWindowEnabled(toolImage) || !IsWindowEnabled(toolTransform) ||
+            !IsWindowEnabled(toolBatch) || IsWindowEnabled(textEdit)) {
+            throw std::runtime_error("Pending PSD workspace did not separate browse controls from edit controls");
         }
+        selectCompleteLayerView(session.workspace);
         if (!IsWindowEnabled(closeButton))
             throw std::runtime_error("Pending PSD workspace disabled Exit button");
         if (windowText(infoLabel).find(L"\u6b63\u5728\u751f\u6210\u7f16\u8f91\u9884\u89c8") == std::wstring::npos)
@@ -995,8 +1447,8 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
 
         SendMessageW(layerList, LB_SETCURSEL, 0, 0);
         sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, toolText);
-        if (hasVisibleStyle(textEdit))
-            throw std::runtime_error("Tool command while initial preview pending was not ignored");
+        if (IsWindowEnabled(textEdit) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Text tool during pending preview permitted mutation");
 
         gateRelease.release();
         const bool previewReady = pumpUntil([&]() {
@@ -1204,12 +1656,17 @@ int RunCoreSelfTest(bool includeGui){
         0,0,255,255,0,0
     };
     rd.setRasterizedText(0,std::move(rr));
-    auto rasterReport = rd.saveAs(rout, [](const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
-        assert(!rgb.empty() && w > 0 && h > 0);
+    std::string textCompositeNote;
+    auto textComposite = rd.editedTextCompositePreview(0, textCompositeNote);
+    assert(textComposite && rd.supportsCompositeRefresh());
+    auto rasterReport = rd.saveAs(rout, [&](const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
+        assert(w == textComposite->width && h == textComposite->height && rgb == textComposite->rgb);
         return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};
-    });
-    assert(rasterReport.thumbnail_refreshed);
+    }, false, &*textComposite);
+    assert(rasterReport.thumbnail_refreshed && rasterReport.merged_composite_refreshed);
     auto rd2=psdtext::Document::load(rout);
+    const auto reopenedTextComposite = rd2.mergedCompositePreview(0, textCompositeNote);
+    assert(reopenedTextComposite && reopenedTextComposite->rgb == textComposite->rgb);
     assert(rd2.textLayerCount()==1 && rd2.textLayer(0).text_utf8=="Raster");
     auto savedSpec=rd2.renderSpec(0);
     assert(savedSpec.has_reference_raster_ink);
@@ -1246,6 +1703,7 @@ int RunCoreSelfTest(bool includeGui){
         0,0,255,255,0,0
     };
     rd16.setRasterizedText(0,std::move(rr16));
+    assert(!rd16.supportsCompositeRefresh());
     auto report16=rd16.saveAs(r16out);
     assert(!report16.thumbnail_refreshed);
     auto rd16b=psdtext::Document::load(r16out);
@@ -1307,6 +1765,20 @@ int RunCoreSelfTest(bool includeGui){
     assert(imgDoc2.imageLayerCount()==1);
     assert(imgDoc2.imageLayer(0).name_utf8=="Replaced Photo");
 
+    // Negative layer count identifies merged transparency, which must not be
+    // silently converted into an opaque or auxiliary channel by this writer.
+    const auto transparentIn = imageOut.parent_path() / "psd_composite_transparent_in.psd";
+    auto transparentBytes = makePlainRasterPsd();
+    transparentBytes[42] = 0xff; transparentBytes[43] = 0xff;
+    write(transparentIn, transparentBytes);
+    auto transparentDoc = psdtext::Document::load(transparentIn);
+    assert(!transparentDoc.supportsCompositeRefresh());
+    std::filesystem::remove(transparentIn);
+    testTextTranslation();
+    testRefreshedMergedComposite(imageIn, imageOut.parent_path() / "psd_composite_raw_out.psd");
+    testRefreshedMergedComposite(imageRleIn, imageOut.parent_path() / "psd_composite_rle_out.psd");
+    std::filesystem::remove(imageRleIn);
+
     auto smartIn=std::filesystem::temp_directory_path()/"psd_image_smart_in.psd";
     write(smartIn,makePlainRasterPsd(true));
     auto smartDoc=psdtext::Document::load(smartIn);
@@ -1338,6 +1810,8 @@ int RunCoreSelfTest(bool includeGui){
 
 int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditUiHistoryRegression()) return 1;
+    if (!runPsdQuickEditImageTransactionRegression()) return 1;
+    if (!runPsdQuickEditTextTranslationRegression()) return 1;
     if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
     std::cout << "psd_text_core UI lifecycle self-test OK\n";
     return 0;

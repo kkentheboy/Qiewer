@@ -24,6 +24,24 @@ checks = {
         'DrawPsdWorkspaceChromeGdi' in ui,
     'five PSD tools': all(x in ui for x in ('选择/移动','文字','图片替换','变换','批量修改')),
     'right layer search/tree': 'g_layerSearchEdit' in ui and 'g_layerList' in ui and 'g_collapsedGroupStackIndices' in ui,
+    'quick/complete view is session-owned and reset on open':
+        'LayerViewFilter g_layerView = LayerViewFilter::Quick' in ui and 'ResetLayerViewState();' in ui and
+        all(x in ui for x in ('LayerViewFilter::All', 'LayerViewFilter::Text', 'LayerViewFilter::Image', 'LayerViewFilter::Smart', 'LayerViewFilter::Restricted', 'LayerViewFilter::Protected')),
+    'search traverses collapsed groups and matches actual text and alias':
+        'g_layerView == LayerViewFilter::All && query.empty()' in ui and 'li.editedText' in ui[ui.index('bool UnifiedLayerMatchesSearch'):ui.index('std::optional<UnifiedLayerRef> CurrentUnifiedSelectionRef()')] and
+        'g_layerAliases.find(ref.stackIndex)' in ui[ui.index('bool UnifiedLayerMatchesSearch'):ui.index('std::optional<UnifiedLayerRef> CurrentUnifiedSelectionRef()')],
+    'canvas uses complete layer index and reveals filtered hits':
+        'for (const auto& ref : g_allUnifiedLayers)' in ui[ui.index('std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canvasY) {'):ui.index('void PopulateLayerList(')] and
+        'g_revealedLayerStack = ref.stackIndex;' in ui and 'LB_SETTOPINDEX' in ui,
+    'view changes preserve pending text selection and clear stale inspector on empty search':
+        'if (!pending && !revealed' in ui and 'if (pending || (!g_textEditPending' in ui and '没有匹配的图层' in ui,
+    'manual target and alias editing are wired to native controls':
+        'IDC_LAYER_TARGET_MENU && code == BN_CLICKED' in ui and 'IDC_LAYER_ALIAS_EDIT && code == EN_CHANGE' in ui and
+        'SetQuickLayerTarget(*ref' in ui and 'g_layerAliases[ref->stackIndex] = alias;' in ui,
+    'existing controlled GUI regression exercises filter/alias/selection without dirty state':
+        'Qiewer_Phase3_NoMatch_4e10f9' in ui and 'Qiewer_Phase3_Alias_4e10f9' in ui and 'Qiewer_Phase3_Pending_NoMatch' in ui and
+        'g_undoHistory.size() != initialUndoHistory.size()' in ui,
+
     'unsupported layers stay visible read-only': '[只读]' in ui and 'UnifiedLayerKind::Other' in ui,
     'lazy layer thumbnails': 'RequestLayerThumbAsync' in ui and 'g_layerThumbCache' in ui and '64' in ui,
     'PSD preview helper declared before early reload use': ui.find('void RefreshImageBasePreview(bool includeCurrentTextEdits);') < ui.find('void ReloadWorkspaceAfterSnapshot('),
@@ -34,11 +52,35 @@ checks = {
     'pending text blocks layer switch': 'g_textEditPending' in ui and 'g_pendingTextLayerIndex' in ui and 'SetFocus(g_textEdit)' in ui,
     'text confirm is one operation': 'ConfirmPendingTextEdit' in ui and 'CommitOperationFromBaseline' in ui,
     'restoring PSD history cannot write stale native form values back':
-        'if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedLayer < 0 ||' in ui and
-        'if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedImageLayer < 0 ||' in ui and
+        'if (!PsdCanMutate() || g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedLayer < 0 ||' in ui and
+        'if (!PsdCanMutate() || g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedImageLayer < 0 ||' in ui and
         ui.index('g_historyRestoreInProgress = true;', ui.index('void ReloadWorkspaceAfterSnapshot(')) <
         ui.index('PopulateLayerList();', ui.index('void ReloadWorkspaceAfterSnapshot(')),
-    'text overflow red warning': 'textWouldOverflow' in ui and '超出原框' in ui and '0.92f, 0.18f, 0.16f' in ui,
+    'text overflow red warning is derived on the exact worker and cached by identity':
+        'textWouldOverflow' not in ui and 'MeasurePsdTextOverflow' not in ui and
+        'editedTextPreview(0, textNote, &overflowWarnings)' in ui and
+        'g_textOverflowWarnings = std::move(result->overflowWarnings)' in ui and
+        all(x in ui[ui.index('std::optional<RECT> CachedTextOverflowBounds'):ui.index('bool DocumentHasPendingImageReplacement')] for x in
+            ('g_textOverflowGeneration', 'g_textOverflowSession', 'g_textOverflowDocument', 'g_textOverflowRevision')) and
+        '超出原框' in ui and '0.92f, 0.18f, 0.16f' in ui,
+    'text visual change predicate covers all five properties and is shared by save/preview/dirty':
+        all(x in ui[ui.index('bool HasTextRasterChange'):ui.index('using TextOverflowWarnings')] for x in
+            ('editedText', 'fontChanged', 'fontSizeChanged', 'colorChanged', 'alignmentChanged')) and
+        'const bool visualDirty = HasTextRasterChange(li);' in ui and
+        'li.dirty = li.nameChanged || HasVisualTextChange(li);' in ui and
+        'const bool visualChanged = HasTextRasterChange(e);' in ui,
+    'text capability is checked by inspector, mutation, preview, batch and save':
+        all(x in ui for x in ('TextVisualEditCapability(*this, i)',
+            'TextVisualEditCapability(doc, i)', 'TextVisualEditCapability(*g_doc, edit.sourceIndex)',
+            'TextVisualEditCapability(*g_doc, static_cast<size_t>(idx))',
+            'TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer))',
+            'TextVisualEditCapability(*g_doc, i)')) and
+        'doc.colorMode() != 3 || doc.depth() != 8' in ui and
+        'IsWindowEnabled(g_fontSizeEdit)' in ui and 'invalid.editedFontSize = invalid.originalFontSize + 1.0;' in ui,
+    'text draft invalidates older exact result before the debounce':
+        'CancelExactPreviewWork();' in ui[ui.index('void ScheduleExactPreviewAsync() {'):ui.index('void StopPreviewWorker() {')] and
+        ui.index('CancelExactPreviewWork();', ui.index('void ScheduleExactPreviewAsync() {')) <
+        ui.index('SetTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE', ui.index('void ScheduleExactPreviewAsync() {')),
     'text color metadata persistence': 'setTextColor' in core_h and 'mutateTyShTextColor' in core,
     'text alignment metadata persistence': 'setTextJustification' in core_h and 'mutateTyShTextJustification' in core,
     'image content/container separated': all(x in ui for x in ('imageRotation','originalContainer','currentContainer','ContainerMode')),
