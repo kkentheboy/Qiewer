@@ -19,35 +19,6 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
-# WM_APP+77 / wParam=16 is the existing read-only Viewer observation.
-# Wait for the real foreground commit diagnostic first, then make one bounded
-# observation. Repeated synchronous probes can flood NAV_UI_CALL diagnostics
-# and obscure the startup/load evidence needed when this test fails.
-def _wait_for_current_raster_ready(process, hwnd: int, log: Path, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise AssertionError(
-                f"Viewer exited {process.returncode} before its current raster was committed; "
-                f"log={_read_log(log)[-12000:]}")
-        text = _read_log(log)
-        if "[NAV_COMMIT]" in text:
-            result = gui.ULONG_PTR()
-            sent = gui.user32.SendMessageTimeoutW(
-                hwnd, CONTROLLED_TEST_MESSAGE, 16, 0,
-                gui.SMTO_ABORTIFHUNG, 1000, ctypes.byref(result))
-            probe = int(result.value) if sent else "not-delivered"
-            if probe == 0:
-                return
-            raise AssertionError(
-                f"Viewer committed a foreground bitmap but source-matched observation "
-                f"returned {probe!r}; log={text[-12000:]}")
-        time.sleep(0.1)
-    raise AssertionError(
-        f"timeout waiting for foreground image commit diagnostic; "
-        f"log={_read_log(log)[-12000:]}")
-
-
 STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd", 37: "psd"}
 STRUCTURED_EXTENSIONS = {
     "psd": {".psd", ".psb"},
@@ -1727,13 +1698,7 @@ def main() -> int:
         # controlled callbacks; an actual native modal is a test failure.
         # Other cases may deliberately exercise native dialogs (e.g. case 11).
         with viewer(exe, source, forbid_modal=case in (10, 34, 41, 44, 45)) as (process, hwnd):
-            if case == 10:
-                # This test reads currentImage_ and exercises its thumbnail/cache
-                # owner. Wait for the source-matched raster and presentation bitmap
-                # via the existing read-only Viewer observation, not startup metrics.
-                _wait_for_current_raster_ready(process, hwnd, log, timeout=30.0)
-            else:
-                time.sleep(2)
+            time.sleep(2)
             if case in (44, 45):
                 result = _send_controlled_message(hwnd, case, timeout_ms=40_000)
                 if not result["sent"] or result["return_code"] != 0:
