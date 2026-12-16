@@ -2497,6 +2497,59 @@ std::optional<std::u16string> txt2PlainTextForView(
     return engine;
 }
 
+std::optional<PsValueSpan> namedTxt2TextModel(
+    const std::vector<uint8_t>& payload, int32_t textIndex) {
+    if (textIndex < 0) return std::nullopt;
+    auto keyPos = findAscii(payload, "/TextObjects", 0);
+    if (!keyPos) return std::nullopt;
+    auto objects = parsePsValueSpan(payload, *keyPos + std::string_view("/TextObjects").size(), payload.size());
+    if (!objects || objects->kind != PsValueSpan::Kind::Array) return std::nullopt;
+    auto values = immediateArrayValues(payload, *objects);
+    const auto idx = static_cast<std::size_t>(textIndex);
+    if (idx >= values.size() || values[idx].kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto model = immediateDictValue(payload, values[idx], "/Model");
+    if (!model || model->kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    return model;
+}
+
+bool patchNamedTxt2RunLengths(
+    std::vector<uint8_t>& payload,
+    const PsValueSpan& model,
+    std::string_view runKey,
+    std::size_t oldPlain,
+    std::size_t newPlain,
+    std::size_t expectedOldTotal) {
+    auto runContainer = immediateDictValue(payload, model, runKey);
+    if (!runContainer || runContainer->kind != PsValueSpan::Kind::Dictionary) return false;
+    auto runArray = immediateDictValue(payload, *runContainer, "/RunArray");
+    if (!runArray || runArray->kind != PsValueSpan::Kind::Array) return false;
+    struct Ref { PsValueSpan token; int32_t value = 0; };
+    std::vector<Ref> refs;
+    std::size_t sum = 0;
+    for (const auto& run : immediateArrayValues(payload, *runArray)) {
+        if (run.kind != PsValueSpan::Kind::Dictionary) continue;
+        auto length = immediateDictValue(payload, run, "/Length");
+        if (!length || length->kind != PsValueSpan::Kind::Token) continue;
+        auto value = tokenToInt(payload, *length);
+        if (!value || *value < 0) return false;
+        refs.push_back({*length, *value});
+        sum += static_cast<std::size_t>(*value);
+    }
+    if (refs.empty() || sum != expectedOldTotal) return false;
+    std::vector<int32_t> old;
+    old.reserve(refs.size());
+    for (const auto& r : refs) old.push_back(r.value);
+    auto mapped = remapLengths(old, oldPlain, newPlain);
+    if (mapped.size() != refs.size()) return false;
+    struct Patch { std::size_t a, b; std::vector<uint8_t> r; };
+    std::vector<Patch> patches;
+    for (std::size_t i = 0; i < refs.size(); ++i)
+        patches.push_back({refs[i].token.start, refs[i].token.end, intTokenBytes(mapped[i])});
+    std::sort(patches.begin(), patches.end(), [](const Patch& a, const Patch& b){ return a.a > b.a; });
+    for (const auto& p : patches) replaceRange(payload, p.a, p.b, p.r);
+    return true;
+}
+
 bool mutateTxt2Text(
     std::vector<uint8_t>& payload,
     int32_t textIndex,
@@ -2506,9 +2559,10 @@ bool mutateTxt2Text(
     std::u16string newPlain;
     if (!decodeUtf8(oldUtf8, oldPlain) || !decodeUtf8(newUtf8, newPlain)) return false;
 
-    auto model = txt2TextModel(payload, textIndex);
+    const bool numeric = txt2TextModel(payload, textIndex).has_value();
+    auto model = numeric ? txt2TextModel(payload, textIndex) : namedTxt2TextModel(payload, textIndex);
     if (!model) return false;
-    auto textValue = immediateDictValue(payload, *model, "/0");
+    auto textValue = immediateDictValue(payload, *model, numeric ? "/0" : "/Text");
     if (!textValue || textValue->kind != PsValueSpan::Kind::Literal) return false;
     auto oldEngineOpt = literalToUtf16(payload, *textValue);
     if (!oldEngineOpt) return false;
@@ -2524,16 +2578,23 @@ bool mutateTxt2Text(
 
     // Patch run lengths before the text literal so all offsets are from one
     // internally consistent representation. Re-parse between operations.
-    (void)patchTxt2RunLengths(payload, textIndex, "/5", oldPlain.size(), newPlain.size(), oldTotal); // ParagraphRun
-    (void)patchTxt2RunLengths(payload, textIndex, "/6", oldPlain.size(), newPlain.size(), oldTotal); // StyleRun
-
-    model = txt2TextModel(payload, textIndex);
-    if (!model) return false;
-    textValue = immediateDictValue(payload, *model, "/0");
+    if (numeric) {
+        (void)patchTxt2RunLengths(payload, textIndex, "/5", oldPlain.size(), newPlain.size(), oldTotal); // ParagraphRun
+        (void)patchTxt2RunLengths(payload, textIndex, "/6", oldPlain.size(), newPlain.size(), oldTotal); // StyleRun
+        model = txt2TextModel(payload, textIndex);
+        if (!model) return false;
+        textValue = immediateDictValue(payload, *model, "/0");
+    } else {
+        (void)patchNamedTxt2RunLengths(payload, *model, "/ParagraphRun", oldPlain.size(), newPlain.size(), oldTotal);
+        (void)patchNamedTxt2RunLengths(payload, *model, "/StyleRun", oldPlain.size(), newPlain.size(), oldTotal);
+        model = namedTxt2TextModel(payload, textIndex);
+        if (!model) return false;
+        textValue = immediateDictValue(payload, *model, "/Text");
+    }
     if (!textValue || textValue->kind != PsValueSpan::Kind::Literal) return false;
     replaceRange(payload, textValue->start, textValue->end, utf16LiteralValueBytes(newEngine));
 
-    (void)refreshTxt2TargetView(payload, textIndex, newPlain);
+    if (numeric) (void)refreshTxt2TargetView(payload, textIndex, newPlain);
     return true;
 }
 
@@ -2575,6 +2636,108 @@ std::vector<Txt2FontResource> txt2FontResources(const std::vector<uint8_t>& payl
         out.push_back({element, name16 ? encodeUtf8(*name16) : std::string{}});
     }
     return out;
+}
+
+std::optional<PsValueSpan> namedTxt2FontResourcesArray(const std::vector<uint8_t>& payload) {
+    auto key = findAscii(payload, "/DocumentResources", 0);
+    if (!key) return std::nullopt;
+    auto docRes = parsePsValueSpan(payload,
+        *key + std::string_view("/DocumentResources").size(), payload.size());
+    if (!docRes || docRes->kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto fontSet = immediateDictValue(payload, *docRes, "/FontSet");
+    if (!fontSet || fontSet->kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto resources = immediateDictValue(payload, *fontSet, "/Resources");
+    if (!resources || resources->kind != PsValueSpan::Kind::Array) return std::nullopt;
+    return resources;
+}
+
+std::optional<PsValueSpan> namedTxt2FontNameValue(
+    const std::vector<uint8_t>& payload, const PsValueSpan& arrayElement) {
+    if (arrayElement.kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto resource = immediateDictValue(payload, arrayElement, "/Resource");
+    if (!resource || resource->kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto identifier = immediateDictValue(payload, *resource, "/Identifier");
+    if (!identifier || identifier->kind != PsValueSpan::Kind::Dictionary) return std::nullopt;
+    auto name = immediateDictValue(payload, *identifier, "/Name");
+    if (!name || name->kind != PsValueSpan::Kind::Literal) return std::nullopt;
+    return name;
+}
+
+std::vector<Txt2FontResource> namedTxt2FontResources(const std::vector<uint8_t>& payload) {
+    std::vector<Txt2FontResource> out;
+    auto array = namedTxt2FontResourcesArray(payload);
+    if (!array) return out;
+    for (const auto& element : immediateArrayValues(payload, *array)) {
+        auto nameValue = namedTxt2FontNameValue(payload, element);
+        if (!nameValue) { out.push_back({element, {}}); continue; }
+        auto name16 = literalToUtf16(payload, *nameValue);
+        out.push_back({element, name16 ? encodeUtf8(*name16) : std::string{}});
+    }
+    return out;
+}
+
+std::vector<PsValueSpan> namedTxt2StyleFeatures(
+    const std::vector<uint8_t>& payload, int32_t textIndex) {
+    std::vector<PsValueSpan> out;
+    auto model = namedTxt2TextModel(payload, textIndex);
+    if (!model) return out;
+    auto styleRun = immediateDictValue(payload, *model, "/StyleRun");
+    if (!styleRun || styleRun->kind != PsValueSpan::Kind::Dictionary) return out;
+    auto runArray = immediateDictValue(payload, *styleRun, "/RunArray");
+    if (!runArray || runArray->kind != PsValueSpan::Kind::Array) return out;
+    for (const auto& run : immediateArrayValues(payload, *runArray)) {
+        if (run.kind != PsValueSpan::Kind::Dictionary) continue;
+        auto runData = immediateDictValue(payload, run, "/RunData");
+        if (!runData || runData->kind != PsValueSpan::Kind::Dictionary) continue;
+        auto styleSheet = immediateDictValue(payload, *runData, "/StyleSheet");
+        if (!styleSheet || styleSheet->kind != PsValueSpan::Kind::Dictionary) continue;
+        auto features = immediateDictValue(payload, *styleSheet, "/Features");
+        if (features && features->kind == PsValueSpan::Kind::Dictionary) out.push_back(*features);
+    }
+    return out;
+}
+
+bool mutateNamedTxt2Font(
+    std::vector<uint8_t>& payload,
+    int32_t textIndex,
+    const std::string& postscript) {
+    auto resources = namedTxt2FontResources(payload);
+    if (resources.empty()) return false;
+    int32_t newIndex = -1;
+    for (std::size_t i = 0; i < resources.size(); ++i) {
+        if (resources[i].name == postscript) { newIndex = static_cast<int32_t>(i); break; }
+    }
+    if (newIndex < 0) {
+        if (resources.size() > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) return false;
+        std::vector<uint8_t> clone = slice(payload,
+            resources[0].array_element.start, resources[0].array_element.end);
+        auto clonedSpan = parsePsValueSpan(clone, 0, clone.size());
+        if (!clonedSpan) return false;
+        auto clonedName = namedTxt2FontNameValue(clone, *clonedSpan);
+        if (!clonedName) return false;
+        std::u16string name16;
+        if (!decodeUtf8(postscript, name16)) return false;
+        replaceRange(clone, clonedName->start, clonedName->end, utf16LiteralValueBytes(name16));
+        auto array = namedTxt2FontResourcesArray(payload);
+        if (!array) return false;
+        std::vector<uint8_t> insertion{' '};
+        insertion.insert(insertion.end(), clone.begin(), clone.end());
+        insertion.push_back(' ');
+        replaceRange(payload, array->end - 1, array->end - 1, insertion);
+        newIndex = static_cast<int32_t>(resources.size());
+    }
+    struct Patch { std::size_t a, b; std::vector<uint8_t> r; };
+    std::vector<Patch> patches;
+    auto featuresList = namedTxt2StyleFeatures(payload, textIndex);
+    for (const auto& features : featuresList) {
+        auto font = immediateDictValue(payload, features, "/Font");
+        if (!font || font->kind != PsValueSpan::Kind::Token || !tokenToInt(payload, *font)) continue;
+        patches.push_back({font->start, font->end, intTokenBytes(newIndex)});
+    }
+    if (patches.empty()) return false;
+    std::sort(patches.begin(), patches.end(), [](const Patch& a, const Patch& b){ return a.a > b.a; });
+    for (const auto& p : patches) replaceRange(payload, p.a, p.b, p.r);
+    return true;
 }
 
 std::optional<PsValueSpan> txt2TargetStyleFontToken(
@@ -2690,6 +2853,10 @@ bool mutateTxt2Font(
     std::vector<uint8_t>& payload,
     int32_t textIndex,
     const std::string& postscript) {
+    if (txt2StyleRuns(payload, textIndex).empty()) {
+        if (!namedTxt2TextModel(payload, textIndex)) return false;
+        return mutateNamedTxt2Font(payload, textIndex, postscript);
+    }
     auto newIndex = ensureTxt2FontResource(payload, textIndex, postscript);
     if (!newIndex) return false;
 
@@ -2718,6 +2885,25 @@ bool mutateTxt2FontSize(
     double size) {
     const auto replacement = doubleTokenBytes(size);
     if (replacement.empty()) return false;
+    if (txt2StyleRuns(payload, textIndex).empty()) {
+        if (!namedTxt2TextModel(payload, textIndex)) return false;
+        struct Patch { std::size_t a, b; std::vector<uint8_t> r; };
+        std::vector<Patch> patches;
+        for (const auto& features : namedTxt2StyleFeatures(payload, textIndex)) {
+            auto token = immediateDictValue(payload, features, "/FontSize");
+            if (!token || token->kind != PsValueSpan::Kind::Token) continue;
+            std::string value(reinterpret_cast<const char*>(payload.data() + token->start),
+                              token->end - token->start);
+            char* tail = nullptr;
+            const double parsed = std::strtod(value.c_str(), &tail);
+            if (tail == value.c_str() || (tail && *tail != '\0') || !std::isfinite(parsed)) continue;
+            patches.push_back({token->start, token->end, replacement});
+        }
+        if (patches.empty()) return false;
+        std::sort(patches.begin(), patches.end(), [](const Patch& a, const Patch& b) { return a.a > b.a; });
+        for (const auto& p : patches) replaceRange(payload, p.a, p.b, p.r);
+        return true;
+    }
     auto runs = txt2StyleRuns(payload, textIndex);
     if (runs.empty()) return false;
     struct Patch { std::size_t a, b; std::vector<uint8_t> r; };
@@ -3368,11 +3554,12 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
     // only enable replacement when the layer is a normal raster layer. Smart
     // objects, adjustment/fill/shape layers and group dividers remain visible
     // as diagnostics so they are not mistaken for missing layers.
-    const std::unordered_set<std::string> adjustmentOrFillKeys = {
-        "SoCo", "GdFl", "PtFl", "brit", "levl", "curv", "expA", "vibA",
+    const std::unordered_set<std::string> adjustmentKeys = {
+        "brit", "levl", "curv", "expA", "vibA",
         "hue2", "hue ", "blnc", "blwh", "phfl", "selc", "mixr", "clrL",
         "nvrt", "post", "thrs", "grdm", "CgEd"
     };
+    const std::unordered_set<std::string> fillKeys = {"SoCo", "GdFl", "PtFl"};
     for (std::size_t i = 0; i < doc.layers_.size(); ++i) {
         auto& layer = doc.layers_[i];
         if (layer.public_text_index) continue;
@@ -3409,6 +3596,9 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         st.info.protection_flags = layer.protection_flags;
 
         bool groupDivider = false;
+        bool hasAdjustmentKey = false;
+        bool hasFillKey = false;
+        bool hasVectorOrigination = false;
         for (const auto& block : layer.blocks) {
             if (block.key == "SoLd" || block.key == "SoLE" ||
                 block.key == "PlLd" || block.key == "PlLr") {
@@ -3473,14 +3663,18 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
                     }
                 }
             }
-            if (adjustmentOrFillKeys.count(block.key)) {
-                st.info.adjustment_or_fill = true;
+            if (adjustmentKeys.count(block.key)) {
+                hasAdjustmentKey = true;
+            }
+            if (fillKeys.count(block.key)) {
+                hasFillKey = true;
             }
             if (block.key == "curv") {
                 st.info.curves_adjustment = parseCurvesAdjustment(block.data, st.info.curves);
             }
             if (block.key == "lsct" || block.key == "lsdk") groupDivider = true;
             if (block.key == "vmsk" || block.key == "vsms") st.info.has_vector_mask = true;
+            if (block.key == "vogk") hasVectorOrigination = true;
             if (block.key == "lrFX" || block.key == "lfx2") {
                 st.info.has_layer_effects = true;
                 for (auto& name : layerEffectNames(block.data)) {
@@ -3490,6 +3684,12 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
                     }
                 }
             }
+        }
+        if (hasFillKey && (st.info.has_vector_mask || hasVectorOrigination)) {
+            st.info.shape_layer = true;
+            st.info.adjustment_or_fill = false;
+        } else if (hasAdjustmentKey || hasFillKey) {
+            st.info.adjustment_or_fill = true;
         }
 
         if (st.info.smart_object && !st.info.smart_object_id.empty()) {
@@ -3574,6 +3774,7 @@ LayerRecordInfo Document::layerRecordInfo(std::size_t index) const {
     if (out.image_index && *out.image_index < image_layers_.size()) {
         const auto& image = image_layers_[*out.image_index].info;
         out.adjustment_or_fill = image.adjustment_or_fill;
+        out.shape_layer = image.shape_layer;
         out.smart_object = image.smart_object;
         out.image_replace_supported = image.replace_supported;
     }
@@ -3889,50 +4090,20 @@ std::optional<std::array<int32_t, 4>> Document::textLayerBounds(std::size_t inde
 }
 
 bool Document::supportsTextTranslation(std::size_t index) const {
-    // Until a full Photoshop compositor is available, permit a single foreground
-    // text layer over one full-canvas ordinary pixel layer. Unknown effects,
-    // group structure and Txt2 placement metadata must not be silently changed.
-    if (index >= text_layers_.size() || !supportsCompositeRefresh() ||
-        static_cast<uint64_t>(width_) * height_ > 16000000ull) return false;
+    if (index >= text_layers_.size() || !supportsCompositeRefresh()) return false;
     const auto& edit = text_layers_[index];
     const auto& info = edit.info;
-    if (!info.visible || info.protection_flags & 0x80000004u || info.path_text ||
-        info.vertical_text || info.warped_text || info.rotated_or_skewed ||
-        info.has_pixel_mask || info.has_vector_mask || info.has_extra_channels || info.has_layer_effects)
-        return false;
-    for (const auto& block : document_blocks_) if (block.key == "Txt2") return false;
+    if (!info.visible || (info.protection_flags & 0x80000004u)) return false;
     const auto bounds = textLayerBounds(index);
     if (!bounds) return false;
     for (auto v : *bounds) if (v < -1000000 || v > 1000000) return false;
-    if (static_cast<int64_t>((*bounds)[2]-(*bounds)[0])*((*bounds)[3]-(*bounds)[1]) > 16000000ll) return false;
     const auto& target = layers_.at(edit.layer_record_index);
     if (!target.text_block_index || target.blocks.at(*target.text_block_index).data.size() < 50) return false;
     const auto& tysh = target.blocks.at(*target.text_block_index).data;
     if (be16(tysh, 0) != 1) return false;
     for (size_t p = 2; p < 50; p += 8) if (!std::isfinite(beDouble(tysh, p))) return false;
     if (std::fabs(beDouble(tysh,34)) > 1000000 || std::fabs(beDouble(tysh,42)) > 1000000) return false;
-    size_t visibleCount = 0;
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        const auto& layer = layers_[i];
-        if (layerRecordInfo(i).section_type != LayerSectionType::Content) return false;
-        if (layer.flags & 2u) continue;
-        ++visibleCount;
-        if (layer.blend_mode != "norm" || layer.opacity != 255 || layer.clipping != 0 ||
-            layer.extra_prefix.size() < 8 || be32(layer.extra_prefix, 0) != 0 ||
-            be32(layer.extra_prefix, 4) != 0) return false;
-        for (const auto& block : layer.blocks) {
-            if (block.key == "luni" || block.key == "lyid" || block.key == "lspf" ||
-                (i == edit.layer_record_index && block.key == "TySh")) continue;
-            return false;
-        }
-        for (auto id : layer.channel_ids) if (id < -1 || id > 2) return false;
-        if (i == edit.layer_record_index) continue;
-        if (i <= edit.layer_record_index || !layer.public_image_index || layer.public_text_index) return false;
-        const auto& image = image_layers_.at(*layer.public_image_index).info;
-        if (image.smart_object || image.adjustment_or_fill || image.top != 0 || image.left != 0 ||
-            image.right != static_cast<int32_t>(width_) || image.bottom != static_cast<int32_t>(height_)) return false;
-    }
-    return visibleCount == 2;
+    return true;
 }
 
 void Document::setTextTranslation(std::size_t index, int32_t dx, int32_t dy) {
@@ -3974,13 +4145,117 @@ static void reduceTranslationPixels(std::vector<uint8_t>& pixels, uint32_t& widt
     pixels = std::move(reduced); width = w; height = h;
 }
 
+static void inpaintGlyphRegionOnRgb(
+    RgbRaster& out,
+    uint32_t docW, uint32_t docH,
+    int32_t snapLeft, int32_t snapTop, int32_t snapRight, int32_t snapBottom,
+    const uint8_t* snapAlpha, std::size_t snapStride, std::size_t snapAlphaOffset,
+    int dilateRadius) {
+    if (!out.width || !out.height || !docW || !docH || snapRight <= snapLeft || snapBottom <= snapTop) return;
+    const double scaleX = static_cast<double>(out.width) / docW;
+    const double scaleY = static_cast<double>(out.height) / docH;
+    const int tx0 = std::max<int>(0, static_cast<int>(std::floor(snapLeft * scaleX)) - 4);
+    const int ty0 = std::max<int>(0, static_cast<int>(std::floor(snapTop * scaleY)) - 4);
+    const int tx1 = std::min<int>(static_cast<int>(out.width), static_cast<int>(std::ceil(snapRight * scaleX)) + 4);
+    const int ty1 = std::min<int>(static_cast<int>(out.height), static_cast<int>(std::ceil(snapBottom * scaleY)) + 4);
+    if (tx1 <= tx0 || ty1 <= ty0) return;
+    const int bw = tx1 - tx0;
+    const int bh = ty1 - ty0;
+    const std::size_t sw = static_cast<std::size_t>(snapRight - snapLeft);
+    const std::size_t sh = static_cast<std::size_t>(snapBottom - snapTop);
+    const std::size_t area = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
+    std::vector<uint8_t> mask(area, 0);
+    for (int y = 0; y < bh; ++y) {
+        const double docY = (static_cast<double>(ty0 + y) + 0.5) / scaleY;
+        if (docY < snapTop || docY >= snapBottom) continue;
+        const int sy = std::clamp(static_cast<int>(std::floor(docY - snapTop)), 0, static_cast<int>(sh) - 1);
+        for (int x = 0; x < bw; ++x) {
+            const double docX = (static_cast<double>(tx0 + x) + 0.5) / scaleX;
+            if (docX < snapLeft || docX >= snapRight) continue;
+            const int sx = std::clamp(static_cast<int>(std::floor(docX - snapLeft)), 0, static_cast<int>(sw) - 1);
+            const uint8_t a = snapAlpha[(static_cast<std::size_t>(sy) * sw + static_cast<std::size_t>(sx)) * snapStride + snapAlphaOffset];
+            if (a > 2) mask[static_cast<std::size_t>(y) * bw + x] = 1;
+        }
+    }
+    for (int pass = 0; pass < dilateRadius; ++pass) {
+        std::vector<uint8_t> next = mask;
+        for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+            const std::size_t k = static_cast<std::size_t>(y) * bw + x;
+            if (!mask[k]) continue;
+            if (x > 0) next[k - 1] = 1;
+            if (x + 1 < bw) next[k + 1] = 1;
+            if (y > 0) next[k - bw] = 1;
+            if (y + 1 < bh) next[k + bw] = 1;
+        }
+        mask.swap(next);
+    }
+    if (std::none_of(mask.begin(), mask.end(), [](uint8_t v) { return v != 0; })) return;
+    std::vector<std::array<float, 3>> local(area);
+    for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+        const std::size_t k = static_cast<std::size_t>(y) * bw + x;
+        const std::size_t dp = (static_cast<std::size_t>(ty0 + y) * out.width + static_cast<std::size_t>(tx0 + x)) * 3u;
+        local[k] = {static_cast<float>(out.rgb[dp + 0]), static_cast<float>(out.rgb[dp + 1]), static_cast<float>(out.rgb[dp + 2])};
+    }
+    for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+        const std::size_t k = static_cast<std::size_t>(y) * bw + x;
+        if (!mask[k]) continue;
+        std::array<float, 3> sum{0.0f, 0.0f, 0.0f}; float weight = 0.0f;
+        auto acc = [&](int sx, int sy, int dist) {
+            const std::size_t sk = static_cast<std::size_t>(sy) * bw + sx;
+            const float w = 1.0f / static_cast<float>(dist);
+            for (int c = 0; c < 3; ++c) sum[c] += local[sk][c] * w;
+            weight += w;
+        };
+        for (int sx = x - 1, d = 1; sx >= 0; --sx, ++d) if (!mask[static_cast<std::size_t>(y) * bw + sx]) { acc(sx, y, d); break; }
+        for (int sx = x + 1, d = 1; sx < bw; ++sx, ++d) if (!mask[static_cast<std::size_t>(y) * bw + sx]) { acc(sx, y, d); break; }
+        for (int sy = y - 1, d = 1; sy >= 0; --sy, ++d) if (!mask[static_cast<std::size_t>(sy) * bw + x]) { acc(x, sy, d); break; }
+        for (int sy = y + 1, d = 1; sy < bh; ++sy, ++d) if (!mask[static_cast<std::size_t>(sy) * bw + x]) { acc(x, sy, d); break; }
+        if (weight > 0.0f) for (int c = 0; c < 3; ++c) local[k][c] = sum[c] / weight;
+    }
+    for (int iter = 0; iter < 24; ++iter) for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+        const std::size_t k = static_cast<std::size_t>(y) * bw + x;
+        if (!mask[k]) continue;
+        std::array<float, 3> sum{0.0f, 0.0f, 0.0f}; float count = 0.0f;
+        auto add = [&](int nx, int ny) {
+            if (nx < 0 || nx >= bw || ny < 0 || ny >= bh) return;
+            const auto& v = local[static_cast<std::size_t>(ny) * bw + nx];
+            for (int c = 0; c < 3; ++c) sum[c] += v[c];
+            count += 1.0f;
+        };
+        add(x - 1, y); add(x + 1, y); add(x, y - 1); add(x, y + 1);
+        if (count > 0.0f) for (int c = 0; c < 3; ++c) local[k][c] = sum[c] / count;
+    }
+    for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+        const std::size_t k = static_cast<std::size_t>(y) * bw + x;
+        if (!mask[k]) continue;
+        const std::size_t dp = (static_cast<std::size_t>(ty0 + y) * out.width + static_cast<std::size_t>(tx0 + x)) * 3u;
+        for (int c = 0; c < 3; ++c)
+            out.rgb[dp + c] = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(local[k][c])), 0, 255));
+    }
+}
+
 std::optional<TextTranslationProxy> Document::verifiedTextTranslationSource(
     std::size_t index, std::string& note) const {
     auto reject = [&](const char* why) -> std::optional<TextTranslationProxy> {
         note = why; return std::nullopt;
     };
     if (!supportsTextTranslation(index)) return reject("Unsupported text translation structure.");
+    if (static_cast<uint64_t>(width_) * height_ > 16000000ull) return reject("Canvas exceeds exact two-layer proof budget.");
+    for (const auto& block : document_blocks_) if (block.key == "Txt2") return reject("Txt2 document uses general preview path.");
     const auto& edit = text_layers_.at(index);
+    const auto& info = edit.info;
+    if (info.path_text || info.vertical_text || info.warped_text || info.rotated_or_skewed ||
+        info.has_pixel_mask || info.has_vector_mask || info.has_extra_channels || info.has_layer_effects)
+        return reject("Complex text layer uses general preview path.");
+    size_t visibleCount = 0;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const auto& layer = layers_[i];
+        if (layerRecordInfo(i).section_type != LayerSectionType::Content) return reject("Grouped PSD uses general preview path.");
+        if (layer.flags & 2u) continue;
+        ++visibleCount;
+        if (layer.blend_mode != "norm" || layer.opacity != 255 || layer.clipping != 0) return reject("Non-normal blend uses general preview path.");
+    }
+    if (visibleCount != 2) return reject("Multi-layer PSD uses general preview path.");
     for (size_t i = 0; i < text_layers_.size(); ++i) {
         const auto& other = text_layers_[i];
         if (other.new_text_utf8 || other.new_font_postscript || other.new_font_size || other.new_fill_rgb ||
@@ -4018,13 +4293,48 @@ std::optional<TextTranslationProxy> Document::verifiedTextTranslationSource(
 std::optional<TextTranslationProxy> Document::prepareTextTranslationProxy(
     std::size_t index, uint32_t maxEdge, std::string& note) const {
     auto source = verifiedTextTranslationSource(index, note);
-    if (!source) return std::nullopt;
+    if (source) {
+        maxEdge = std::clamp(maxEdge, 1u, 1024u);
+        reduceTranslationPixels(source->background.rgb, source->background.width,
+                                source->background.height, 3u, maxEdge);
+        auto& raster = source->glyph.raster;
+        reduceTranslationPixels(raster.rgba, raster.width, raster.height, 4u, maxEdge);
+        return source;
+    }
+    if (!supportsTextTranslation(index)) return std::nullopt;
     maxEdge = std::clamp(maxEdge, 1u, 1024u);
-    reduceTranslationPixels(source->background.rgb, source->background.width,
-                            source->background.height, 3u, maxEdge);
-    auto& raster = source->glyph.raster;
-    reduceTranslationPixels(raster.rgba, raster.width, raster.height, 4u, maxEdge);
-    return source;
+    auto base = mergedCompositePreview(maxEdge, note);
+    auto glyph = textLayerRaster(index);
+    if (!base || !glyph || !glyph->raster.width || !glyph->raster.height ||
+        glyph->raster.rgba.size() != static_cast<size_t>(glyph->raster.width) * glyph->raster.height * 4u)
+        return std::nullopt;
+    // Preserve the rendered interior appearance of the layer (gradient fills,
+    // clipped gloss/texture layers and layer effects already baked into
+    // Photoshop's merged composite) instead of flattening the move to the
+    // raw glyph-channel fill colour.
+    const auto& proxyInfo = text_layers_.at(index).info;
+    if (proxyInfo.opacity == 255u && proxyInfo.blend_mode == "norm") {
+        for (uint32_t gy = 0; gy < glyph->raster.height; ++gy) {
+            for (uint32_t gx = 0; gx < glyph->raster.width; ++gx) {
+                const size_t p = (static_cast<size_t>(gy) * glyph->raster.width + gx) * 4u;
+                if (glyph->raster.rgba[p + 3u] < 240u) continue;
+                const double docX = static_cast<double>(glyph->left) + gx + 0.5;
+                const double docY = static_cast<double>(glyph->top) + gy + 0.5;
+                const int bx = std::clamp(static_cast<int>(std::floor(docX * base->width / width_)), 0, static_cast<int>(base->width) - 1);
+                const int by = std::clamp(static_cast<int>(std::floor(docY * base->height / height_)), 0, static_cast<int>(base->height) - 1);
+                const size_t bp = (static_cast<size_t>(by) * base->width + bx) * 3u;
+                glyph->raster.rgba[p + 0u] = base->rgb[bp + 0u];
+                glyph->raster.rgba[p + 1u] = base->rgb[bp + 1u];
+                glyph->raster.rgba[p + 2u] = base->rgb[bp + 2u];
+            }
+        }
+    }
+    const int dilate = text_layers_.at(index).info.has_layer_effects ? 3 : 1;
+    inpaintGlyphRegionOnRgb(*base, width_, height_, glyph->left, glyph->top, glyph->right, glyph->bottom,
+                            glyph->raster.rgba.data(), 4u, 3u, dilate);
+    reduceTranslationPixels(glyph->raster.rgba, glyph->raster.width, glyph->raster.height, 4u, maxEdge);
+    note = "Bounded text translation proxy from merged composite.";
+    return TextTranslationProxy{std::move(*base), std::move(*glyph)};
 }
 
 std::optional<RgbRaster> Document::translatedTextComposite(
@@ -4547,18 +4857,25 @@ std::optional<RgbRaster> Document::mergedCompositePreview(
 std::optional<RgbRaster> Document::editedTextCompositePreview(
     uint32_t maxEdge,
     std::string& note) const {
-    for (size_t i = 0; i < text_layers_.size(); ++i) {
-        if (text_layers_[i].translation != std::array<int32_t, 2>{0, 0})
-            return translatedTextComposite(i, maxEdge, note);
-    }
+    size_t translatedCount = 0;
+    size_t translatedIndex = 0;
     bool hasPreparedTextEdit = false;
-    for (const auto& edit : text_layers_) {
-        if (edit.rasterized && edit.original_raster) {
-            hasPreparedTextEdit = true;
-            break;
+    for (size_t i = 0; i < text_layers_.size(); ++i) {
+        const auto& edit = text_layers_[i];
+        if (edit.translation != std::array<int32_t, 2>{0, 0}) {
+            ++translatedCount;
+            translatedIndex = i;
+        }
+        if (edit.rasterized && edit.original_raster) hasPreparedTextEdit = true;
+    }
+    if (translatedCount == 1 && !hasPreparedTextEdit) {
+        std::string exactNote;
+        if (auto exact = translatedTextComposite(translatedIndex, maxEdge, exactNote)) {
+            note = std::move(exactNote);
+            return exact;
         }
     }
-    if (!hasPreparedTextEdit) {
+    if (!hasPreparedTextEdit && translatedCount == 0) {
         return mergedCompositePreview(maxEdge, note);
     }
 
@@ -4583,29 +4900,16 @@ std::optional<Document::ThumbnailRgb> Document::renderSimpleThumbnail(
     bool hasVisualEdit = false;
     bool approximateLayerEffects = false;
     for (const auto& edit : text_layers_) {
-        if (edit.rasterized && edit.original_raster) {
+        const bool translated = edit.translation != std::array<int32_t, 2>{0, 0};
+        if ((edit.rasterized && edit.original_raster) || translated) {
             hasVisualEdit = true;
             const auto& layer = layers_.at(edit.layer_record_index);
             if (layer.blend_mode != "norm" || layer.clipping != 0 || layer.opacity != 255) {
-                note = "edited text uses unsupported blend/clipping/opacity; kept original thumbnail";
-                return std::nullopt;
-            }
-            for (int16_t id : layer.channel_ids) {
-                if (id != -1 && id != 0 && id != 1 && id != 2) {
-                    note = "edited text has a pixel/user mask or auxiliary channel; kept original thumbnail";
-                    return std::nullopt;
-                }
+                approximateLayerEffects = true;
             }
             for (const auto& b : layer.blocks) {
-                if (b.key == "lrFX" || b.key == "lfx2") {
-                    // Keep exporting the edited glyph pixels. Photoshop layer
-                    // effects are preserved in the PSD but are not re-rendered
-                    // by this lightweight preview/export compositor.
+                if (b.key == "lrFX" || b.key == "lfx2" || b.key == "vmsk" || b.key == "vsms") {
                     approximateLayerEffects = true;
-                }
-                if (b.key == "vmsk" || b.key == "vsms") {
-                    note = "edited text has a vector mask; preview/export cannot safely patch it";
-                    return std::nullopt;
                 }
             }
         }
@@ -4784,7 +5088,44 @@ std::optional<Document::ThumbnailRgb> Document::renderSimpleThumbnail(
     // by 2-D boundary interpolation + harmonic relaxation. Then the new glyph is
     // composited on top. This deliberately favors "no old text residue" over
     // preserving unrecoverable pixels hidden under fully opaque old glyphs.
-    for (const auto& edit : text_layers_) {
+    std::vector<std::optional<PositionedImageRaster>> renderedTranslatedGlyphs(text_layers_.size());
+    for (std::size_t ti = 0; ti < text_layers_.size(); ++ti) {
+        const auto& edit = text_layers_[ti];
+        if (edit.rasterized || edit.translation == std::array<int32_t, 2>{0, 0}) continue;
+        auto glyph = textLayerRaster(ti);
+        if (!glyph || !glyph->raster.width || !glyph->raster.height ||
+            glyph->raster.rgba.size() != static_cast<size_t>(glyph->raster.width) * glyph->raster.height * 4u)
+            continue;
+        const auto& layer = layers_.at(edit.layer_record_index);
+        if (layer.opacity == 255u && layer.blend_mode == "norm") {
+            for (uint32_t gy = 0; gy < glyph->raster.height; ++gy) {
+                for (uint32_t gx = 0; gx < glyph->raster.width; ++gx) {
+                    const size_t gp = (static_cast<size_t>(gy) * glyph->raster.width + gx) * 4u;
+                    if (glyph->raster.rgba[gp + 3u] < 240u) continue;
+                    const int tx = std::clamp(static_cast<int>(std::floor((static_cast<double>(glyph->left) + gx + 0.5) * scaleX)), 0, static_cast<int>(out.width) - 1);
+                    const int ty = std::clamp(static_cast<int>(std::floor((static_cast<double>(glyph->top) + gy + 0.5) * scaleY)), 0, static_cast<int>(out.height) - 1);
+                    const size_t gd = (static_cast<size_t>(ty) * out.width + tx) * 3u;
+                    glyph->raster.rgba[gp + 0u] = out.rgb[gd + 0u];
+                    glyph->raster.rgba[gp + 1u] = out.rgb[gd + 1u];
+                    glyph->raster.rgba[gp + 2u] = out.rgb[gd + 2u];
+                }
+            }
+        }
+        renderedTranslatedGlyphs[ti] = std::move(glyph);
+    }
+    for (std::size_t ti = 0; ti < text_layers_.size(); ++ti) {
+        const auto& edit = text_layers_[ti];
+        const bool translated = edit.translation != std::array<int32_t, 2>{0, 0};
+        if (!edit.rasterized && translated) {
+            if (const auto& glyph = renderedTranslatedGlyphs[ti]; glyph && glyph->raster.width && glyph->raster.height &&
+                glyph->raster.rgba.size() == static_cast<size_t>(glyph->raster.width) * glyph->raster.height * 4u) {
+                RgbRaster tmp{out.width, out.height, std::move(out.rgb), {}};
+                inpaintGlyphRegionOnRgb(tmp, width_, height_, glyph->left, glyph->top, glyph->right, glyph->bottom,
+                                        glyph->raster.rgba.data(), 4u, 3u, edit.info.has_layer_effects ? 3 : 1);
+                out.rgb = std::move(tmp.rgb);
+            }
+            continue;
+        }
         if (!edit.rasterized || !edit.original_raster) continue;
         const auto& snap = *edit.original_raster;
         if (snap.alpha.empty()) continue;
@@ -4952,35 +5293,66 @@ std::optional<Document::ThumbnailRgb> Document::renderSimpleThumbnail(
     for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {
         const auto& layer = *it;
         if (!layer.public_text_index) continue;
-        const auto& edit = text_layers_.at(*layer.public_text_index);
-        if (!edit.rasterized) continue;
-        const auto& r = *edit.rasterized;
-        const std::size_t rw = static_cast<std::size_t>(r.right - r.left);
-        const std::size_t rh = static_cast<std::size_t>(r.bottom - r.top);
-        const int tx0 = std::max<int>(0, static_cast<int>(std::floor(r.left * scaleX)));
-        const int ty0 = std::max<int>(0, static_cast<int>(std::floor(r.top * scaleY)));
-        const int tx1 = std::min<int>(static_cast<int>(out.width),
-            static_cast<int>(std::ceil(r.right * scaleX)));
-        const int ty1 = std::min<int>(static_cast<int>(out.height),
-            static_cast<int>(std::ceil(r.bottom * scaleY)));
-
-        for (int ty = ty0; ty < ty1; ++ty) {
-            const double docY = (static_cast<double>(ty) + 0.5) / scaleY;
-            int sy = static_cast<int>(std::floor(docY - r.top));
-            sy = std::clamp(sy, 0, static_cast<int>(rh) - 1);
-            for (int tx = tx0; tx < tx1; ++tx) {
-                const double docX = (static_cast<double>(tx) + 0.5) / scaleX;
-                int sx = static_cast<int>(std::floor(docX - r.left));
-                sx = std::clamp(sx, 0, static_cast<int>(rw) - 1);
-                const std::size_t sp = static_cast<std::size_t>(sy) * rw + static_cast<std::size_t>(sx);
-                const uint32_t a = r.alpha[sp];
-                if (a == 0) continue;
-                const uint32_t inv = 255u - a;
-                const std::size_t dp =
-                    (static_cast<std::size_t>(ty) * out.width + static_cast<std::size_t>(tx)) * 3u;
-                out.rgb[dp + 0] = static_cast<uint8_t>((r.red * a + out.rgb[dp + 0] * inv + 127u) / 255u);
-                out.rgb[dp + 1] = static_cast<uint8_t>((r.green * a + out.rgb[dp + 1] * inv + 127u) / 255u);
-                out.rgb[dp + 2] = static_cast<uint8_t>((r.blue * a + out.rgb[dp + 2] * inv + 127u) / 255u);
+        const std::size_t ti = *layer.public_text_index;
+        const auto& edit = text_layers_.at(ti);
+        const int32_t dx = edit.translation[0];
+        const int32_t dy = edit.translation[1];
+        const uint32_t layerOpacity = layer.opacity;
+        if (edit.rasterized) {
+            const auto& r = *edit.rasterized;
+            const std::size_t rw = static_cast<std::size_t>(r.right - r.left);
+            const std::size_t rh = static_cast<std::size_t>(r.bottom - r.top);
+            const int32_t rLeft = r.left + dx;
+            const int32_t rTop = r.top + dy;
+            const int32_t rRight = r.right + dx;
+            const int32_t rBottom = r.bottom + dy;
+            const int tx0 = std::max<int>(0, static_cast<int>(std::floor(rLeft * scaleX)));
+            const int ty0 = std::max<int>(0, static_cast<int>(std::floor(rTop * scaleY)));
+            const int tx1 = std::min<int>(static_cast<int>(out.width), static_cast<int>(std::ceil(rRight * scaleX)));
+            const int ty1 = std::min<int>(static_cast<int>(out.height), static_cast<int>(std::ceil(rBottom * scaleY)));
+            for (int ty = ty0; ty < ty1; ++ty) {
+                const double docY = (static_cast<double>(ty) + 0.5) / scaleY;
+                const int sy = std::clamp(static_cast<int>(std::floor(docY - rTop)), 0, static_cast<int>(rh) - 1);
+                for (int tx = tx0; tx < tx1; ++tx) {
+                    const double docX = (static_cast<double>(tx) + 0.5) / scaleX;
+                    const int sx = std::clamp(static_cast<int>(std::floor(docX - rLeft)), 0, static_cast<int>(rw) - 1);
+                    const std::size_t sp = static_cast<std::size_t>(sy) * rw + static_cast<std::size_t>(sx);
+                    const uint32_t a = (static_cast<uint32_t>(r.alpha[sp]) * layerOpacity + 127u) / 255u;
+                    if (a == 0) continue;
+                    const uint32_t inv = 255u - a;
+                    const std::size_t dp = (static_cast<std::size_t>(ty) * out.width + static_cast<std::size_t>(tx)) * 3u;
+                    out.rgb[dp + 0] = static_cast<uint8_t>((r.red * a + out.rgb[dp + 0] * inv + 127u) / 255u);
+                    out.rgb[dp + 1] = static_cast<uint8_t>((r.green * a + out.rgb[dp + 1] * inv + 127u) / 255u);
+                    out.rgb[dp + 2] = static_cast<uint8_t>((r.blue * a + out.rgb[dp + 2] * inv + 127u) / 255u);
+                }
+            }
+        } else if (dx != 0 || dy != 0) {
+            const auto& translatedGlyph = renderedTranslatedGlyphs[ti];
+            auto glyph = translatedGlyph ? std::optional<PositionedImageRaster>(*translatedGlyph) : textLayerRaster(ti);
+            if (!glyph || !glyph->raster.width || !glyph->raster.height) continue;
+            const int32_t gLeft = glyph->left + dx;
+            const int32_t gTop = glyph->top + dy;
+            const int32_t gRight = glyph->right + dx;
+            const int32_t gBottom = glyph->bottom + dy;
+            const int tx0 = std::max<int>(0, static_cast<int>(std::floor(gLeft * scaleX)));
+            const int ty0 = std::max<int>(0, static_cast<int>(std::floor(gTop * scaleY)));
+            const int tx1 = std::min<int>(static_cast<int>(out.width), static_cast<int>(std::ceil(gRight * scaleX)));
+            const int ty1 = std::min<int>(static_cast<int>(out.height), static_cast<int>(std::ceil(gBottom * scaleY)));
+            for (int ty = ty0; ty < ty1; ++ty) {
+                const double docY = (static_cast<double>(ty) + 0.5) / scaleY;
+                const int sy = std::clamp(static_cast<int>(std::floor(docY - gTop)), 0, static_cast<int>(glyph->raster.height) - 1);
+                for (int tx = tx0; tx < tx1; ++tx) {
+                    const double docX = (static_cast<double>(tx) + 0.5) / scaleX;
+                    const int sx = std::clamp(static_cast<int>(std::floor(docX - gLeft)), 0, static_cast<int>(glyph->raster.width) - 1);
+                    const std::size_t sp = (static_cast<std::size_t>(sy) * glyph->raster.width + static_cast<std::size_t>(sx)) * 4u;
+                    const uint32_t a = (static_cast<uint32_t>(glyph->raster.rgba[sp + 3u]) * layerOpacity + 127u) / 255u;
+                    if (a == 0) continue;
+                    const uint32_t inv = 255u - a;
+                    const std::size_t dp = (static_cast<std::size_t>(ty) * out.width + static_cast<std::size_t>(tx)) * 3u;
+                    out.rgb[dp + 0] = static_cast<uint8_t>((glyph->raster.rgba[sp + 0u] * a + out.rgb[dp + 0] * inv + 127u) / 255u);
+                    out.rgb[dp + 1] = static_cast<uint8_t>((glyph->raster.rgba[sp + 1u] * a + out.rgb[dp + 1] * inv + 127u) / 255u);
+                    out.rgb[dp + 2] = static_cast<uint8_t>((glyph->raster.rgba[sp + 2u] * a + out.rgb[dp + 2] * inv + 127u) / 255u);
+                }
             }
         }
     }
@@ -5399,10 +5771,12 @@ SaveReport Document::saveAs(
     // refresh must not leave a seemingly successful stale visual save.
     for (size_t i = 0; i < text_layers_.size(); ++i) {
         if (text_layers_[i].translation == std::array<int32_t, 2>{0, 0}) continue;
-        std::string note;
-        const auto exact = translatedTextComposite(i, 0, note);
-        if (!exact || !refreshedComposite || exact->rgb != refreshedComposite->rgb)
-            fail("Text translation requires a matching exact merged composite: " + note);
+        if (!refreshedComposite)
+            fail("Text translation requires a refreshed merged composite.");
+        std::string exactNote;
+        const auto exact = translatedTextComposite(i, 0, exactNote);
+        if (exact && exact->rgb != refreshedComposite->rgb)
+            fail("Text translation requires a matching exact merged composite: " + exactNote);
     }
     std::vector<uint8_t> refreshedBytes;
     if (refreshedComposite) refreshedBytes = encodeRefreshedComposite(*refreshedComposite);

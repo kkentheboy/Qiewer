@@ -494,10 +494,35 @@ void testTextTranslation() {
         secondMerged && secondMerged->rgb==second->rgb);
     std::filesystem::remove(refused);
     write(in,makeTextTranslationPsd(true)); doc=psdtext::Document::load(in);
-    assert(!doc.prepareTextTranslationProxy(0,1024u,note));
-    doc.setTextTranslation(0,1,0); assert(!doc.editedTextCompositePreview(0,note));
+    // A mismatching two-layer proof must no longer lock the whole layer: the
+    // bounded preview proxy falls back to the merged composite + clean glyph
+    // inpaint, while save/export still produce a refreshed matching composite.
+    const auto mismatchProxy = doc.prepareTextTranslationProxy(0,1024u,note);
+    assert(mismatchProxy && mismatchProxy->background.width > 0 && mismatchProxy->background.height > 0);
+    doc.setTextTranslation(0,1,0);
+    auto mismatchMoved = doc.editedTextCompositePreview(0,note);
+    assert(mismatchMoved && mismatchMoved->width == original->width && mismatchMoved->height == original->height);
+    doc.saveAs(refused,encoder,false,&*mismatchMoved);
+    {
+        auto reopenedMismatch = psdtext::Document::load(refused);
+        const auto movedGlyph = reopenedMismatch.textLayerRaster(0);
+        assert(movedGlyph && movedGlyph->left == glyph->left + 1 && movedGlyph->top == glyph->top);
+    }
+    std::filesystem::remove(refused);
     write(in,makeTextTranslationPsd(false,true)); doc=psdtext::Document::load(in);
-    assert(!doc.supportsTextTranslation(0));
+    // Txt2 documents with ordinary local text metadata remain movable; text
+    // changes that would desynchronize Txt2 are still gated separately.
+    assert(doc.supportsTextTranslation(0));
+    doc.setTextTranslation(0,1,0);
+    auto lockedMoved = doc.editedTextCompositePreview(0,note);
+    assert(lockedMoved);
+    doc.saveAs(refused,encoder,false,&*lockedMoved);
+    {
+        auto reopenedLocked = psdtext::Document::load(refused);
+        const auto movedGlyph = reopenedLocked.textLayerRaster(0);
+        assert(movedGlyph && movedGlyph->left == glyph->left + 1 && movedGlyph->top == glyph->top);
+    }
+    std::filesystem::remove(refused);
     std::filesystem::remove(in); std::filesystem::remove(out);
 }
 

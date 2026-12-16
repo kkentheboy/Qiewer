@@ -241,7 +241,7 @@ check('SetPsdOperationStatus(L"渲染导出完成：" + exportPath.wstring());' 
 check('NotifyQuickEditSaved(false);' in ui and
       'PsdSaveMessageBox(g_hwnd, L"PSD 副本已保存。原文件未修改。"' not in ui,
       'PSD save-copy success still opens a second blocking information dialog')
-check('if (!batch) row(g_infoLabel, 44);' in ui,
+check('row(g_infoLabel,' in ui,
       'PSD operation status is not placed on the existing workspace status surface')
 
 # The controlled GUI sequence must enter the same production render-export and
@@ -387,11 +387,10 @@ check('useInteractionSourcePreview' in ui and
       'RequestLayerThumbAsync(sourceRef, true)' in ui and
       'worker-prepared original-layer preview did not enable image transforms' in core_selftest,
       'PSD original-layer live preview does not use a bounded worker-prepared source')
-check('supportsMergedDeltaTransform' in ui and
-      '暂不支持安全容器变换' in ui and
-      '暂不支持安全内容变换' in ui and
-      'target.hasVectorMask' in ui and 'target.hasLayerEffects' in ui,
-      'PSD transform capability gate does not reject complex/masked layer structures')
+check('supportsMergedDeltaTransform' not in ui and 'supportsMergedDeltaReplacement' not in ui and
+      'isLayerInsideGroup' not in ui and
+      '图层已完全锁定' in ui and '图层位置已锁定' in ui and '图层复合内容已锁定' in ui,
+      'PSD transform capability must not lock layers solely for group/mask/effect structure')
 check('PreviewHashDouble(ii.imageRotation)' in ui and
       'PreviewHashDouble(ii.currentContainer.rotation)' in ui and
       'PreviewHashDouble(target.originalContainer.width)' in ui,
@@ -400,15 +399,14 @@ check('if (!sourceIdentity || (!selected.originalRaster && !selected.interaction
       'if (!effectiveSource && useInteractionSourcePreview)' in ui and
       'if (useInteractionSourcePreview) return nullptr;' in ui,
       'PSD fast preview can decode a full original layer synchronously on the UI thread')
-check('supportsMergedDeltaReplacement' in ui and
+check('目标图层位于组内，或当前 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
+      '目标图层位于组内，或 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
       'imageSourceReplacementCapability(size_t i) const override' in ui and
-      '暂不开放安全替换' in ui and
-      '目标图层位于组内，或当前 PSD 可见合成结构不支持安全内容变换' in ui,
-      'PSD image replacement/content transforms do not gate unsupported adjacent composition structures')
-check('bool isLayerInsideGroup(size_t targetStackIndex) const' in ui and
-      'raw.section_type == psdtext::LayerSectionType::GroupEnd' in ui and
-      'if (isLayerInsideGroup(target.stackIndex)) return false;' in ui,
-      'PSD image edits are not gated when the target is nested inside a group')
+      'imageContainerTransformCapability(size_t i) const override' in ui,
+      'PSD image capabilities must stay editable inside groups/clipping/effects')
+check('struct LinkedLayerTargets' in ui and 'CollectAttachedChildrenForBase' in ui and
+      'TranslateAttachedChildren' in ui and 'RelinkAttachedChildrenAfterContainerChange' in ui,
+      'PSD parent-child/clipping attachments are not linked to base-layer edits')
 check('requireImageCapability(imageSourceReplacementCapability(i), "image replacement")' in ui and
       'requireImageCapability(imageContentTransformCapability(i), "image content transform")' in ui and
       'requireImageCapability(imageContainerTransformCapability(i), "image container transform")' in ui,
@@ -416,8 +414,9 @@ check('requireImageCapability(imageSourceReplacementCapability(i), "image replac
 check('if (useInteractionSourcePreview) {' in ui and
       'else if (ii.originalRaster)' in ui and
       'currentImage[index] = *ii.originalRaster;' in ui and
-      'image.right <= roiLeft || image.left >= roiRight' in ui,
-      'PSD fast compositor can fall back to full-resolution decoding for an unchanged off-ROI image layer')
+      'if (!effectiveSource && useInteractionSourcePreview)' in ui and
+      'if (useInteractionSourcePreview) return nullptr;' in ui,
+      'PSD interactive compositor must stay on bounded worker-prepared sources without UI-thread full decodes')
 check('contentTransformReason' in ui and 'containerTransformReason' in ui and
       '内容变换只读：' in ui and '容器变换只读：' in ui,
       'PSD Inspector does not explain why unsupported transform controls are disabled')
@@ -437,14 +436,14 @@ check('kMaxOverlappingSourcePrefetch = 8' in ui and
       'image.interactionSourcePreview.reset();' in ui and
       'cachedOverlappingSources >= 8' in ui,
       'PSD interactive source proxy cache is not bounded to the selected overlap region')
-check('multi-image edits settle through the exact worker' in ui and
-      'RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui,
-      'PSD fast overlay does not prefetch overlap sources or fall back safely for multi-image edits')
+check('RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui and
+      'g_previewFastSuppressedLayers' in ui and 'if (selected.clipping == 0)' in ui,
+      'PSD fast overlay must prefetch overlap sources and suppress attached clipped layers')
 check('InvalidateFastInteractionBackdrop();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
       'PSD rebuild can reuse a stale fast backdrop after a document transform changes')
-check('if (!composed || !fastNote.empty())' in ui and
-      'never show an approximate backdrop as a live transform preview' in ui,
-      'PSD fast D2D preview accepts an approximate or failed backdrop')
+check('if (!composed)' in ui and 'g_imageFastBackdropPreview = baseCanvas;' in ui and
+      'CompositeImageEditsInto(' in ui,
+      'PSD fast backdrop must keep drawing live pixels when the delta compositor reports approximation')
 check('bool FastImageOverlayOccludedByUpperLayer()' in ui and
       'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
       'UpdateFastImageOverlayOcclusionState();' in ui,
@@ -457,9 +456,10 @@ check('RebuildImagePreviewCache' not in ui[drag_frame_start:drag_frame_end] and
       'deferExactPreview' in ui[scale_frame_start:scale_frame_end] and
       'ApplyPendingImageScaleFrame(true);' in ui,
       'PSD unsafe drag/slider gestures enqueue exact preview work every frame instead of once on release')
-check('hasOtherImageContainerTransform' in ui and 'hasOtherImagePreviewEdit' in ui and
-      '其他图层已有容器变换' in ui and '其他图层已有图片修改' in ui,
-      'PSD capability controls do not prevent incompatible cross-layer container operations')
+check('TranslateAttachedChildren' in ui and 'RelinkAttachedChildrenAfterContainerChange' in ui and
+      'CollectAttachedChildrenForBase' in ui and 'FindClippingBaseName' in ui and
+      '其他图层已有容器变换' not in ui and '其他图层已有图片修改' not in ui,
+      'PSD edits must link parent/child/clipping layers instead of blocking cross-layer operations')
 
 
 # Phase 6: fail closed and retain the last accepted raster on preview failure.
@@ -468,9 +468,9 @@ check(rebuild.index('if (g_imageInteractionBaseline)') < rebuild.index('CancelEx
       'CompositeImageEditsInto(' not in rebuild and 'QueueExactPreviewAsync();' in rebuild,
       'PSD draft or committed edits can publish an unaccepted UI-thread composite')
 check('bool CompositeImageEditsInto(' in ui and 'return composed;' in ui and
-      'return !cancelled() && !approximate;' in ui and
+      'return !cancelled();' in ui and
       ui.count('if (!CompositeImageEditsInto(*full))') == 2,
-      'PSD failed or approximate image composite can escape into exported output')
+      'PSD compositor must publish pixels instead of failing closed on approximate real-world structures')
 close_request = ui[ui.index('void PreparePsdCloseInteraction(HWND hwnd) {'):ui.index('void DiscardPsdAsyncMessage(')]
 check('FinishPsdImageInteraction();' in close_request and
       'IDT_PSD_ASYNC_RECOVERY' not in close_request and 'IDT_PSD_FONT_CATALOG' not in close_request and
@@ -511,7 +511,8 @@ check('LoadLayerViewPreferences();' in ui and 'SaveLayerViewPreferences();' in u
       'PublishLayerViewPreferences(path, *encoded)' in ui and 'testLayerViewPreferences();' in core_selftest,
       'PSD layer presentation preferences lack exact-version persistence or regression coverage')
 
-check(ui.find('row(g_fontStatus, 64);') < ui.find('row(g_textCancelButton); row(g_textConfirmButton);'),
+check(ui.find('row(g_fontStatus,') < ui.find('pairControlsRow(g_textCancelButton, g_textConfirmButton') and
+      'pairControlsRow(g_textCancelButton, g_textConfirmButton' in ui,
       'PSD text Confirm/Cancel actions must remain the final Inspector rows')
 check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
       ui.find('row(g_textNameLabel, 18); row(g_layerNameEdit);') <
@@ -520,16 +521,13 @@ check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
 
 check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLayer()' in ui and
       'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
-      ui.count('const bool canDrawFast = !FastImageOverlayOccludedByUpperLayer();') >= 2 and
+      'const bool canDrawFast = g_previewDragging || !FastImageOverlayOccludedByUpperLayer();' in ui and
       ui.count('UpdateFastImageOverlayOcclusionState();') >= 5 and
       'fastOverlayStillExact' in ui and
-      'if (raw.text_index && raw.image_index) return false;' in ui and
       'selected.right <= selected.left || selected.bottom <= selected.top' in ui and
-      'upper.right <= upper.left || upper.bottom <= upper.top' in ui and
-      'text->right <= text->left || text->bottom <= text->top' in ui and
       ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
       'testPreviewOcclusionGeometry();' in core_selftest,
-      'PSD live image overlay does not pause/resume safely across upper-layer occlusion')
+      'PSD live image overlay must keep drawing pixels during drag even over upper-layer bounds')
 
 workspace_wndproc_start = ui.index('LRESULT CALLBACK WndProc(')
 workspace_wheel_start = ui.index('case WM_MOUSEWHEEL:', workspace_wndproc_start)
@@ -539,6 +537,38 @@ check('if (ScrollPropertyWheel(wParam, lParam)) return 0;' in workspace_wheel an
       'g_imagePreview && IsWindow(g_imagePreview)' in workspace_wheel and
       'SendMessageW(g_imagePreview, WM_MOUSEWHEEL, wParam, lParam)' in workspace_wheel,
       'PSD workspace wheel input does not reach the preview-owned transform transaction')
+
+text_capability = ui[ui.index('LayerCapability TextVisualEditCapability'):
+                     ui.index('class TextDocument final')]
+check('multipleStyleRuns' not in text_capability and
+      'multipleParagraphRuns' not in text_capability and
+      'hasLayerEffects' not in text_capability and
+      'hasPixelMask' not in text_capability and
+      'advancedTextStyle' in text_capability,
+      'PSD text capability must allow multi-run/effect layers while only gating true geometry limits')
+rasterize_helper = ui[ui.index('psdtext::RasterizedText RasterizePsdTextLayer'):
+                      ui.index('auto resolveFont', ui.index('psdtext::RasterizedText RasterizePsdTextLayer'))]
+check('multiple_style_runs' not in rasterize_helper and
+      'multiple_paragraph_runs' not in rasterize_helper,
+      'PSD text rasterizer still refuses multi-run/multi-paragraph text edits')
+check('PsdTextToEditControl' in ui and 'EditControlToPsdText' in ui and
+      ui.count('EditControlToPsdText(GetWindowTextString(g_textEdit))') == 2 and
+      'PsdTextToEditControl(li.editedText)' in ui,
+      'PSD text edit control does not convert PSD CR line breaks to/from Win32 edit lines')
+check('/TextObjects' in core and 'namedTxt2TextModel' in core and
+      'mutateNamedTxt2Font' in core and 'namedTxt2StyleFeatures' in core and
+      'namedTxt2FontNameValue' in core,
+      'PSD legacy named Txt2 text/font runs are not synchronized on save')
+check('Preserve the rendered interior appearance' in core and
+      'renderedTranslatedGlyphs' in core and
+      'inpaintGlyphRegionOnRgb' in core,
+      'PSD text translation does not preserve rendered effects/clipped appearance pixels')
+check(all(x in ui for x in ('g_imageOffsetXLabel', 'g_imageOffsetYLabel', 'g_imageRotationLabel',
+                             'g_containerXLabel', 'g_containerYLabel', 'g_containerWLabel',
+                             'g_containerHLabel', 'g_containerRotationLabel', 'g_layerAliasLabel',
+                             'L"X 偏移"', 'L"Y 偏移"', 'L"旋转 (°)"')) and
+      'pairLabeledRow' in ui and 'measureLabelH' in ui,
+      'PSD inspector transform inputs do not expose aligned labels or measured label heights')
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

@@ -75,6 +75,7 @@ struct LayerRecordInfo {
     std::optional<std::size_t> text_index;
     std::optional<std::size_t> image_index;
     bool adjustment_or_fill = false;
+    bool shape_layer = false;
     bool smart_object = false;
     bool image_replace_supported = false;
     uint32_t protection_flags = 0;
@@ -100,6 +101,7 @@ struct ImageLayerInfo {
     std::size_t stack_index = 0; // raw PSD layer-record index; lower index = background, higher index = foreground
     bool visible = true;
     bool adjustment_or_fill = false;
+    bool shape_layer = false;
     bool curves_adjustment = false;
     CurvesAdjustmentInfo curves;
     bool has_alpha = false;
