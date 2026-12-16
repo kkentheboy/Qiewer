@@ -74,8 +74,8 @@ jobs:
           if ($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') { throw 'Patch base changed; rebase required' }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          python -m py_compile validation/normalize_ui_v21_patch_eol.py
-          if ($LASTEXITCODE -ne 0) { throw 'Patch EOL normalizer syntax check failed' }
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py
+          if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
           New-Item -ItemType Directory -Path build -Force | Out-Null
           $patch = 'build/ui-v2.1-exact.patch'
           # Reconstruct the uploaded attachment byte-for-byte before any EOL-aware transformation.
@@ -89,8 +89,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Normalized patch apply failed' }
           $paths = @(git diff --cached --name-only)
           if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 62) { throw 'Unexpected candidate path count' }
-          git diff --cached --check
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate has whitespace errors' }
+          git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol diff --cached --check
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate has whitespace errors after CRLF-aware check' }
           $stats = @(git diff --cached --numstat)
           if ($LASTEXITCODE -ne 0) { throw 'Candidate numstat failed' }
           $additions = 0
@@ -111,6 +111,15 @@ jobs:
           }
           git checkout-index -a -f
           if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
+          # The Release configuration defines NDEBUG; keep assert-based regression checks live.
+          python validation/enable_ui_v21_test_assertions.py
+          if ($LASTEXITCODE -ne 0) { throw 'Could not enable assertions in the four affected C++ test targets' }
+          git add -- CMakeLists.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage the test-assertion overlay' }
+          git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol diff --cached --check
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate plus test overlay has whitespace errors' }
+          $unstaged = @(git diff --name-only)
+          if ($LASTEXITCODE -ne 0 -or $unstaged.Count -ne 0) { throw 'Candidate has unstaged tracked changes after test overlay' }
           git diff --quiet
           if ($LASTEXITCODE -ne 0) { throw 'Candidate index/worktree mismatch' }
           $candidateTree = (git write-tree).Trim()
