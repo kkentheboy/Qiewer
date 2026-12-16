@@ -307,7 +307,7 @@ std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked =
     auto text=makeRasterLayerRecord("MoveText",tysh,tw,th);
     auto bg=makePlainRasterLayerRecord("Background",w,h);
     // Replace the fixture helper's offset rectangle with the full canvas.
-    std::fill_n(bg.begin(),16,0); bg[11]=h; bg[15]=w;
+    std::fill_n(bg.begin(),16,uint8_t{0}); bg[11]=h; bg[15]=w;
     std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),text.begin(),text.end()); li.insert(li.end(),bg.begin(),bg.end());
     auto glyph=[](int c,int x,int y)->uint8_t { return c==0 ? (x>=1 && x<=6 && y>=1 && y<=2 ? 255 : 0) : static_cast<uint8_t>(20+c*30+x*7+y); };
     auto background=[](int c,int x,int y)->uint8_t { return c==0 ? 255 : static_cast<uint8_t>((c*20+x*3+y*7)&255); };
