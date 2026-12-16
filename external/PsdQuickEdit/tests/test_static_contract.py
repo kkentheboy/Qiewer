@@ -517,6 +517,16 @@ check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
       ui.find('row(g_imagePreviewHint, 40);'),
       'PSD text layer-name field is not prioritized above transient inspector rows')
 
+check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLayer()' in ui and
+      'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
+      ui.count('const bool canDrawFast = !FastImageOverlayOccludedByUpperLayer();') >= 2 and
+      ui.count('UpdateFastImageOverlayOcclusionState();') >= 5 and
+      'fastOverlayStillExact' in ui and
+      'if (raw.text_index && raw.image_index) return false;' in ui and
+      ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
+      'testPreviewOcclusionGeometry();' in core_selftest,
+      'PSD live image overlay does not pause/resume safely across upper-layer occlusion')
+
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

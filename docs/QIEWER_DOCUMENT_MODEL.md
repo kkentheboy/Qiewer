@@ -721,6 +721,17 @@ active inspector instead of leaving a hidden mutation target. No second
 writable PSD model or history is introduced. Cross-version template mapping
 remains a separate future configuration feature.
 
+Fast image transform feedback (pointer drag, wheel, keyboard nudge and scale
+trackbar) uses a bounded D2D overlay only for a single ordinary target with
+supported upper raster/text layers. Their visible bounds are tracked after each
+transform frame: the overlay is paused while the moving target intersects an
+upper layer and resumes only after it leaves; the last accepted composite stays
+visible during the pause and while the exact result settles after release. Groups,
+adjustment/fill layers, unsupported blends, masks, effects, clipping and shared
+Smart Object instances remain on the exact-preview worker path. This is a
+conservative presentation fallback, not an approximation of Photoshop
+occlusion.
+
 
 PsdQuickEdit restores text cancellation and Undo/Redo from its existing document
 snapshots. Image pointer drag, keyboard nudge, wheel, scale-trackbar and property

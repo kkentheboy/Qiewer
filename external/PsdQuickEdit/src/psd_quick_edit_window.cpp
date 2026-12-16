@@ -51,6 +51,7 @@
 
 #include "psd_text_core.h"
 #include "psd_layer_view_preferences.h"
+#include "psd_preview_occlusion.h"
 #include "text_rasterizer_win.h"
 #include "thumbnail_encoder_win.h"
 #include "image_replace_win.h"
@@ -504,6 +505,7 @@ int g_previewFastBackdropLayer = -1;
 psdtext::RgbRaster g_imageFastBackdropPreview;
 std::vector<uint8_t> g_imageFastBackdropBgra;
 std::vector<size_t> g_previewFastSuppressedLayers;
+std::vector<qiewer::psdedit::PreviewLayerBounds> g_previewFastOccluderBounds;
 ULONGLONG g_previewTransformUiTick = 0;
 
 void SetFontSearchButtonsEnabled(bool enabled);
@@ -6747,6 +6749,7 @@ void InvalidateFastInteractionBackdrop() {
     g_imageFastBackdropPreview = {};
     g_imageFastBackdropBgra.clear();
     g_previewFastSuppressedLayers.clear();
+    g_previewFastOccluderBounds.clear();
     g_previewBackdropBitmapDirty = true;
     g_previewD2dBackdropBitmap.Reset();
 }
@@ -6758,19 +6761,57 @@ bool BuildFastInteractionBackdrop() {
         return false;
     }
     const auto& selected = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    if (selected.right <= selected.left || selected.bottom <= selected.top) return false;
     const auto sourceIdentity = selected.sourceImage
         ? selected.sourceImage.get() : selected.interactionSourcePreview.get();
     if (!sourceIdentity || (!selected.originalRaster && !selected.interactionSourcePreview)) return false;
     const auto operation = DescribePreviewOperation(*g_doc);
-    if (!operation.supported || operation.hasTextEdit) return false;
-    // The D2D overlay is drawn above the merged backdrop. Without a per-pixel
-    // occlusion mask it is exact only when this is the topmost visible PSD layer.
+    if (!operation.supported || operation.hasTextEdit ||
+        selected.blendMode != "norm" || selected.hasLayerEffects ||
+        selected.hasVectorMask || selected.hasPixelMask || selected.clipping != 0 ||
+        std::fabs(selected.currentContainer.rotation) > 1e-6 ||
+        std::fabs(selected.imageRotation) > 1e-6) return false;
+
+    // The D2D overlay is above the merged backdrop. It is safe around ordinary
+    // upper layers only while the moving target does not intersect their bounds.
+    g_previewFastOccluderBounds.clear();
     for (size_t i = 0; i < g_doc->rawLayerCount(); ++i) {
         const auto raw = g_doc->rawLayerInfo(i);
-        if (raw.visible && raw.stack_index > selected.stackIndex) {
-            SetPsdOperationStatus(L"目标图层上方存在可见图层；为保持遮挡关系，正在改用后台精确预览。");
-            return false;
+        if (!raw.visible || raw.stack_index <= selected.stackIndex) continue;
+        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) continue;
+        if (raw.section_type == psdtext::LayerSectionType::GroupOpen ||
+            raw.section_type == psdtext::LayerSectionType::GroupClosed || raw.adjustment_or_fill) return false;
+        if (raw.text_index && raw.image_index) return false;
+        if (raw.text_index) {
+            if (*raw.text_index >= g_doc->layerCount()) return false;
+            const auto& upper = g_doc->info(*raw.text_index);
+            if (!upper.visible || upper.opacity == 0) continue;
+            if (upper.blendMode != "norm" || upper.hasLayerEffects ||
+                upper.hasVectorMask || upper.hasPixelMask || upper.hasExtraChannels ||
+                upper.clipping != 0 || upper.pathText || upper.verticalText ||
+                upper.warpedText || upper.nontrivialTransform || upper.rotatedOrSkewed) return false;
+            const auto text = g_doc->currentTextRaster(*raw.text_index);
+            if (!text) {
+                if (!upper.originalText.empty() || !upper.editedText.empty()) return false;
+                continue;
+            }
+            if (text->right <= text->left || text->bottom <= text->top) return false;
+            g_previewFastOccluderBounds.push_back({text->left, text->top, text->right, text->bottom});
+            continue;
         }
+        if (raw.image_index) {
+            if (*raw.image_index >= g_doc->imageLayerCount()) return false;
+            const auto& upper = g_doc->imageInfo(*raw.image_index);
+            if (!upper.visible || upper.opacity == 0) continue;
+            if (upper.blendMode != "norm" || upper.hasLayerEffects ||
+                upper.hasVectorMask || upper.hasPixelMask || upper.clipping != 0 ||
+                std::fabs(upper.currentContainer.rotation) > 1e-6 ||
+                std::fabs(upper.imageRotation) > 1e-6) return false;
+            if (upper.right <= upper.left || upper.bottom <= upper.top) return false;
+            g_previewFastOccluderBounds.push_back({upper.left, upper.top, upper.right, upper.bottom});
+            continue;
+        }
+        return false;
     }
 
     // A fast backdrop is allowed to consume only the bounded source proxy that
@@ -6802,6 +6843,7 @@ bool BuildFastInteractionBackdrop() {
         selected.smartObjectEmbedded && !selected.smartObjectId.empty()
             ? SharedEmbeddedSmartObjectInstances(static_cast<size_t>(g_selectedImageLayer))
             : std::vector<size_t>{static_cast<size_t>(g_selectedImageLayer)};
+    if (g_previewFastSuppressedLayers.size() != 1u) return false;
     std::unordered_set<size_t> suppressed(
         g_previewFastSuppressedLayers.begin(), g_previewFastSuppressedLayers.end());
 
@@ -6824,6 +6866,30 @@ bool BuildFastInteractionBackdrop() {
     g_previewBackdropBitmapDirty = true;
     g_previewD2dBackdropBitmap.Reset();
     return !g_imageFastBackdropBgra.empty();
+}
+
+// Determine whether the current image target intersects any supported upper-layer bounds.
+bool FastImageOverlayOccludedByUpperLayer() {
+    if (!g_doc || g_selectedImageLayer < 0 ||
+        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return true;
+    const auto& target = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    const qiewer::psdedit::PreviewLayerBounds targetBounds{
+        target.left, target.top, target.right, target.bottom};
+    return std::any_of(g_previewFastOccluderBounds.begin(), g_previewFastOccluderBounds.end(),
+        [&](const auto& upper) {
+            return qiewer::psdedit::PreviewLayerBoundsOverlap(targetBounds, upper);
+        });
+}
+
+void UpdateFastImageOverlayOcclusionState() {
+    if (g_previewFastBackdropLayer != g_selectedImageLayer) return;
+    const bool canDrawFast = !FastImageOverlayOccludedByUpperLayer();
+    if (canDrawFast == g_previewFastInteraction) return;
+    g_previewFastInteraction = canDrawFast;
+    g_previewGpuLive = canDrawFast;
+    SetPsdOperationStatus(canDrawFast
+        ? L"目标图层已离开遮挡区，恢复实时预览。"
+        : L"目标图层进入上方图层遮挡区；重叠期间显示最近一次精确预览。");
 }
 
 // The existing gesture snapshot owns both image and text moves. Negative
@@ -6890,19 +6956,31 @@ bool BeginPsdImageInteractionTransaction() {
 bool BeginFastImageInteraction() {
     if (!BeginPsdImageInteractionTransaction()) return false;
     if (g_hwnd) KillImagePreviewSettleTimer(g_hwnd);
-    if (g_previewFastInteraction) {
-        return true;
-    }
-    // A new interaction invalidates any exact frame being calculated for the
-    // previous transform. Cancellation is generation-based and never blocks UI.
+    if (g_previewFastInteraction) return true;
     CancelExactPreviewWork();
     g_previewGpuLive = false;
-    if (!g_imagePreview || !EnsurePreviewD2DTarget(g_imagePreview)) return false;
-    if (!EnsurePreviewSourceBitmap()) return false;
-    if (!BuildFastInteractionBackdrop()) return false;
-    if (!EnsurePreviewBackdropBitmap()) return false;
-    g_previewFastInteraction = true;
-    g_previewGpuLive = true;
+    if (!g_imagePreview || !EnsurePreviewD2DTarget(g_imagePreview)) {
+        InvalidateFastInteractionBackdrop();
+        return false;
+    }
+    if (!EnsurePreviewSourceBitmap()) {
+        InvalidateFastInteractionBackdrop();
+        return false;
+    }
+    if (!BuildFastInteractionBackdrop()) {
+        InvalidateFastInteractionBackdrop();
+        SetPsdOperationStatus(L"当前图层无法安全使用实时覆盖预览；将使用后台精确预览。");
+        return false;
+    }
+    if (!EnsurePreviewBackdropBitmap()) {
+        InvalidateFastInteractionBackdrop();
+        return false;
+    }
+    const bool canDrawFast = !FastImageOverlayOccludedByUpperLayer();
+    g_previewFastInteraction = canDrawFast;
+    g_previewGpuLive = canDrawFast;
+    if (!canDrawFast)
+        SetPsdOperationStatus(L"目标图层处于上方图层遮挡区；重叠期间显示最近一次精确预览，离开后恢复实时预览。");
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
     return true;
 }
@@ -6920,9 +6998,11 @@ void EndFastImageInteraction(bool rebuildExact) {
         if (textMove && g_selectedLayer >= 0) LoadLayerIntoUi(g_selectedLayer);
     }
     if (changed) {
-        // Even a change back to the original transform must restore the base
-        // frame. The committed revision, not the gesture draft, owns the job.
-        g_previewGpuLive = rebuildExact && HasPendingImagePreviewEdit();
+        // Keep the D2D overlay only while it cannot cover an upper layer.
+        const bool fastOverlayStillExact = !textMove &&
+            g_previewFastBackdropLayer == g_selectedImageLayer &&
+            !FastImageOverlayOccludedByUpperLayer();
+        g_previewGpuLive = rebuildExact && HasPendingImagePreviewEdit() && fastOverlayStillExact;
         ScheduleExactPreviewAsync();
         // Keep the worker-proved bounded text frame until the exact revision
         // arrives. A no-op, cancellation or other edit retires it.
@@ -6994,6 +7074,7 @@ void ApplyPendingImageScaleFrame(bool deferExactPreview = false) {
     if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
         PropagateSharedSmartObjectTransformFast(static_cast<size_t>(g_selectedImageLayer));
     }
+    UpdateFastImageOverlayOcclusionState();
     UpdateImageTransformTextOnly();
     if (g_previewFastInteraction || deferExactPreview) {
         if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
@@ -7595,11 +7676,11 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
             PropagateSharedSmartObjectTransformFast(static_cast<size_t>(g_selectedImageLayer));
         }
     }
+    UpdateFastImageOverlayOcclusionState();
     g_previewDragLast = now;
     UpdateImageTransformTextOnly();
-    // If the conservative D2D overlay is unavailable, keep the last settled
-    // frame during the gesture. EndFastImageInteraction queues one exact result
-    // after release; rebuilding on every timer tick would starve that worker.
+    // Pause the overlay before it can paint over an upper layer; retain the
+    // last accepted composite and resume only after the target leaves the bound.
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -7844,6 +7925,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                         PropagateSharedSmartObjectTransformFast(
                             static_cast<size_t>(g_selectedImageLayer));
                     }
+                    UpdateFastImageOverlayOcclusionState();
                     UpdateImageTransformUi();
                     if (fast) {
                         InvalidateRect(hwnd, nullptr, FALSE);
@@ -7916,6 +7998,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                         ii.containerMode = ContainerMode::Adjusted;
                     ii.pendingRaster.reset();
                     ii.dirty = true;
+                    UpdateFastImageOverlayOcclusionState();
                     UpdateImageTransformUi();
                     LoadContainerControls();
                     if (fast) {
@@ -7949,6 +8032,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
                     PropagateSharedSmartObjectTransformFast(imageIndex);
                 }
+                UpdateFastImageOverlayOcclusionState();
                 UpdateImageTransformUi();
                 if (fast) {
                     InvalidateRect(hwnd, nullptr, FALSE);

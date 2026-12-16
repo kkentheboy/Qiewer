@@ -6,6 +6,7 @@
 #include "psd_quick_edit.h"
 #include "psd_text_core.h"
 #include "psd_layer_view_preferences.h"
+#include "psd_preview_occlusion.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
 #include <commctrl.h>
@@ -411,6 +412,17 @@ void testLayerViewPreferences() {
     assert(!EncodeLayerViewPreferences("id", 8, {{8, {1, "x"}}}));
     assert(!EncodeLayerViewPreferences("id", 8, {{0, {2, "x"}}}));
     assert(!EncodeLayerViewPreferences("id", 8, {{0, {1, std::string(513, 'x')}}}));
+}
+
+void testPreviewOcclusionGeometry() {
+    using namespace qiewer::psdedit;
+    const PreviewLayerBounds target{0, 0, 100, 100};
+    assert(PreviewLayerBoundsOverlap(target, {50, 50, 150, 150}));
+    assert(PreviewLayerBoundsOverlap(target, {-10, -10, 10, 10}));
+    assert(!PreviewLayerBoundsOverlap(target, {100, 0, 200, 100}));
+    assert(!PreviewLayerBoundsOverlap(target, {0, 100, 100, 200}));
+    assert(!PreviewLayerBoundsOverlap(target, {10, 10, 10, 20}));
+    assert(!PreviewLayerBoundsOverlap(target, {10, 10, 20, 10}));
 }
 
 void testTextTranslation() {
@@ -1846,6 +1858,7 @@ int RunCoreSelfTest(bool includeGui){
     assert(!transparentDoc.supportsCompositeRefresh());
     std::filesystem::remove(transparentIn);
     testLayerViewPreferences();
+    testPreviewOcclusionGeometry();
     testTextTranslation();
     testRefreshedMergedComposite(imageIn, imageOut.parent_path() / "psd_composite_raw_out.psd");
     testRefreshedMergedComposite(imageRleIn, imageOut.parent_path() / "psd_composite_rle_out.psd");

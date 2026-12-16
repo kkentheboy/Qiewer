@@ -125,7 +125,7 @@ Run the existing Windows validation entry in Auto mode for the affected PSD inpu
 | Samples / action | Required observation |
 | --- | --- |
 | Ordinary RGB 8-bit PSD; slow or failed initial preview; close/reopen | Browse while model-ready; visual edits gated; only current session/revision admitted; failure and cancel never leave a permanent wait. |
-| Ordinary image layers, overlapping layers and transparent edges | Drag, no-op click, Esc, lost capture, keyboard, slider, wheel, reset to original; one history entry per real operation, correct Dirty and no stale frame. |
+| Ordinary image layers, overlapping layers and transparent edges | Drag, no-op click, Esc, lost capture, keyboard, slider, wheel, reset to original; one history entry per real operation, correct Dirty and no stale frame. During drag, wheel, keyboard nudge and scale-trackbar changes, verify the D2D overlay pauses before crossing a visible upper image/text layer, never paints over it, resumes after leaving its bounds, and retains the guard until exact settle; complex groups/effects/masks remain on the exact-worker path. |
 | Mixed text and image edits; rapid Undo/Redo and repeated changes | Last accepted frame remains until exact result; new revision wins; no approximation silently published. |
 | Dirty workspace with failed exact preview; cancel or discard close | Cancel retains workspace and outstanding work; explicit discard closes; failed preview cannot authorize save/export. |
 | Chinese/English text, missing font, complex/vertical/warped text | Nonblocking font catalog, overflow after accepted result, protected text unchanged, reason visible. Verify text positioning in the restricted ordinary two-layer fixture; complex/Txt2 documents must explain the restriction. |
