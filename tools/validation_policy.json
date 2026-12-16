@@ -151,6 +151,10 @@
       "tests": ["tools/test_pdf_zoom_sync_contract.py"]
     },
     {
+      "paths": ["tools/test_psd_unified_edit_workspace_contract.py"],
+      "tests": ["tools/test_psd_unified_edit_workspace_contract.py"]
+    },
+    {
       "paths": ["tools/local_test_corpus.py", "tools/test_user_corpus_browse.py"],
       "reason": "Auto checks corpus path selection without opening windows. Controlled browsing requires an interactive desktop and the real corpus.",
       "tests": [
