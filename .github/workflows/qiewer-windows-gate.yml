@@ -105,13 +105,17 @@ jobs:
           Write-Host "QIEWER_UI_V21_GIT_DIFF_ADDITIONS=$additions"
           Write-Host "QIEWER_UI_V21_GIT_DIFF_DELETIONS=$deletions"
           foreach ($line in $stats) { Write-Host "QIEWER_UI_V21_NUMSTAT=$line" }
-          $expectedBlobs = @(Get-Content -LiteralPath build/ui-v21-blob-manifest.json -Raw | ConvertFrom-Json)
+          $expectedBlobs = Get-Content -LiteralPath build/ui-v21-blob-manifest.json -Raw | ConvertFrom-Json
+          if ($expectedBlobs.Count -ne 58) { throw "Unexpected indexed blob manifest count: $($expectedBlobs.Count)" }
+          $verifiedBlobs = 0
           foreach ($entry in $expectedBlobs) {
             $actual = (git rev-parse ":$($entry.path)").Trim()
             if ($LASTEXITCODE -ne 0 -or -not $actual.StartsWith($entry.new)) {
               throw "Applied blob mismatch for $($entry.path): expected $($entry.new), got $actual"
             }
+            $verifiedBlobs++
           }
+          Write-Host "QIEWER_UI_V21_VERIFIED_BLOBS=$verifiedBlobs"
           git checkout-index -a -f
           if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
           # The Release configuration defines NDEBUG; keep assert-based regression checks live.
