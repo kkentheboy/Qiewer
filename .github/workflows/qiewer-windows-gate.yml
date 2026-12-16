@@ -71,7 +71,11 @@ jobs:
         env:
           QIEWER_PATCH_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') { throw 'Patch base changed; rebase required' }
+          # ed7d6b5 is a revert-only main commit whose tree is identical to the pinned 89d9757 baseline.
+          if (($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') -and
+              ($env:QIEWER_PATCH_BASE -ne 'ed7d6b5b4ecaddfab1b85e2fc22cf9e602fce420')) {
+            throw "Patch base changed unexpectedly: $env:QIEWER_PATCH_BASE"
+          }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
           python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py
