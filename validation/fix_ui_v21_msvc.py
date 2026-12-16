@@ -74,6 +74,45 @@ def panel_text(data):
         raise RuntimeError(f"expected exactly two panel-label fixes, got {count}")
     return new
 
+
+def toolbar_scope(data):
+    # The adaptive toolbar uses several block-local groupGap values. Keep the
+    # outer default distinct and reference it from the helper so /W4 does not
+    # report either C4456 shadowing or C4189 unused-local diagnostics.
+    data = replace(data, b"const int groupGap = gap;", b"const int baseGroupGap = gap;")
+    data = replace(data, b"return gap + (groupCount > 0 ?", b"return baseGroupGap + (groupCount > 0 ?")
+
+    # The metadata card now owns shared trimming/ellipsis objects. Give the
+    # shooting-text layout its own explicit names instead of shadowing them.
+    pattern = re.compile(
+        rb"(?m)^([ ]*)DWRITE_TRIMMING trimming\{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u\};\r?\n"
+        rb"([ ]*)Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;\r?\n"
+        rb"([ ]*)if \(SUCCEEDED\(dwriteFactory_->CreateEllipsisTrimmingSign\(imageInfoTextFormat_, &ellipsis\)\)\)\r?\n"
+        rb"([ ]*)shootingLayout->SetTrimming\(&trimming, ellipsis.Get\(\)\);"
+    )
+    def rename_shooting_trimming(match):
+        eol = b"\r\n" if b"\r\n" in match[0] else b"\n"
+        indent1, indent2, indent3, indent4 = match.groups()
+        lines = [
+            indent1 + b"DWRITE_TRIMMING shootingTrimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};",
+            indent2 + b"Microsoft::WRL::ComPtr<IDWriteInlineObject> shootingEllipsis;",
+            indent3 + b"if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &shootingEllipsis)))",
+            indent4 + b"shootingLayout->SetTrimming(&shootingTrimming, shootingEllipsis.Get());",
+        ]
+        return eol.join(lines)
+
+    new, count = pattern.subn(rename_shooting_trimming, data)
+    if count != 1:
+        raise RuntimeError(f"expected exactly one shooting-layout trimming block, got {count}")
+    if b"const int groupGap = gap;" in new or b"return gap + (groupCount > 0 ?" in new:
+        raise RuntimeError("adaptive toolbar base-gap rename incomplete")
+    if b"DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};" in new and b"shootingLayout->SetTrimming(&trimming, ellipsis.Get())" in new:
+        raise RuntimeError("shooting-layout trimming shadow remains")
+    return new
+
+def main_source(data):
+    return toolbar_scope(panel_text(data))
+
 def compare_tests(data):
     # Pane zero is a valid result, so never test the new integer API as bool.
     data = replace(data, b"!IsPathDisplayedInOtherComparePane(0, a)", b"OtherComparePaneForDisplayedPath(0, a) == -1")
@@ -85,7 +124,7 @@ def compare_tests(data):
 
 def main():
     change("src/settings.cpp", settings)
-    change("src/main.cpp", panel_text)
+    change("src/main.cpp", main_source)
     change("src/viewer_app_input_tests.inc", compare_tests)
 
 if __name__ == "__main__":
