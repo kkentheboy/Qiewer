@@ -14,13 +14,7 @@ ASSERT_SOURCES = (
     "tools/tests/test_image_cache_missing_marker.cpp",
     "tools/tests/test_overlay_placement.cpp",
 )
-
-
-def replace_once(data: bytes, old: bytes, new: bytes, label: str) -> bytes:
-    count = data.count(old)
-    if count != 1:
-        raise RuntimeError(f"expected exactly one {label} entry, found {count}")
-    return data.replace(old, new, 1)
+MARKER = "# UI v2.1 validation overlay: keep assert-based regression tests active."
 
 
 def main() -> int:
@@ -31,17 +25,23 @@ def main() -> int:
 
     cmake_path = Path("CMakeLists.txt")
     data = cmake_path.read_bytes()
+    text = data.decode("utf-8")
+    if MARKER in text:
+        raise RuntimeError("test assertion overlay was already applied")
     for target in TARGETS:
-        msvc = (
-            f"target_compile_options({target} PRIVATE /W4 /WX /permissive- /utf-8)"
-        ).encode("ascii")
-        gcc = (
-            f"target_compile_options({target} PRIVATE -Wall -Wextra -Wpedantic -Werror)"
-        ).encode("ascii")
-        data = replace_once(data, msvc, msvc[:-1] + b" /UNDEBUG)", f"{target} MSVC flags")
-        data = replace_once(data, gcc, gcc[:-1] + b" -UNDEBUG)", f"{target} non-MSVC flags")
+        if f"add_executable({target}" not in text:
+            raise RuntimeError(f"missing CMake test executable: {target}")
 
-    cmake_path.write_bytes(data)
+    newline = b"\r\n" if data.count(b"\r\n") > data.count(b"\n") // 2 else b"\n"
+    block = (
+        MARKER + "\n"
+        "if(MSVC)\n"
+        + "".join(f"    target_compile_options({target} PRIVATE /UNDEBUG)\n" for target in TARGETS)
+        + "else()\n"
+        + "".join(f"    target_compile_options({target} PRIVATE -UNDEBUG)\n" for target in TARGETS)
+        + "endif()\n"
+    ).encode("utf-8").replace(b"\n", newline)
+    cmake_path.write_bytes(data.rstrip(b"\r\n") + newline + newline + block)
     print("assertions_enabled_for=" + ",".join(TARGETS))
     print("release_assert_policy=/UNDEBUG,-UNDEBUG")
     return 0
