@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Normalize unified-patch hunk line endings to the exact Git base blobs.
+"""Normalize unified-patch hunk line endings to the exact Git base/new blobs.
 
-The uploaded patch is LF-delimited, while several tracked Windows sources are
-stored with CRLF (and a few are mixed). Rewriting hunk lines to match the
-corresponding base-blob line endings keeps the patch content intact and avoids
-introducing mixed-EOL lines into the resulting source files.
+The uploaded patch is LF-delimited, while tracked Windows sources and several
+new files retain CRLF. Existing-file hunks inherit the exact base-blob EOL at
+each matching source line. New-file EOL is selected by verifying its resulting
+Git blob hash against the patch's advertised postimage hash.
 """
 from __future__ import annotations
 
@@ -42,6 +42,92 @@ def git_blob(path: str) -> bytes | None:
     return subprocess.check_output(["git", "show", f"HEAD:{path}"])
 
 
+def git_blob_sha(content: bytes) -> str:
+    header = b"blob " + str(len(content)).encode("ascii") + b"\0"
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def normalize_new_file_section(
+    section: list[bytes], expected_new: str, path: str, stats: dict[str, int]
+) -> list[bytes]:
+    records: list[dict[str, object]] = []
+    out: list[bytes] = []
+    i = 0
+    while i < len(section):
+        match = HUNK_HEADER.match(split_eol(section[i])[0])
+        if not match:
+            out.append(section[i])
+            i += 1
+            continue
+        old_count = int(match.group(2) or b"1")
+        new_count = int(match.group(4) or b"1")
+        if old_count != 0:
+            raise RuntimeError(f"new-file patch has old-side lines: {path}")
+        out.append(section[i])
+        i += 1
+        new_seen = 0
+        hunk_records: list[dict[str, object]] = []
+        while new_seen < new_count:
+            if i >= len(section):
+                raise RuntimeError(f"truncated new-file hunk in {path}")
+            raw = section[i]
+            body, patch_eol = split_eol(raw)
+            if body.startswith(b"\\"):
+                if not hunk_records or hunk_records[-1].get("kind") != "line":
+                    raise RuntimeError(f"misplaced no-newline marker in {path}")
+                hunk_records[-1]["no_newline"] = True
+                hunk_records.append({"kind": "marker", "raw": raw})
+                i += 1
+                continue
+            if not body.startswith(b"+"):
+                raise RuntimeError(f"unexpected new-file hunk line in {path}: {raw!r}")
+            hunk_records.append({
+                "kind": "line",
+                "body": body,
+                "patch_eol": patch_eol,
+                "no_newline": False,
+            })
+            new_seen += 1
+            i += 1
+        records.extend(hunk_records)
+
+    def candidate(eol: bytes) -> bytes:
+        return b"".join(
+            record["body"][1:] + (b"" if record["no_newline"] else eol)
+            for record in records
+            if record["kind"] == "line"
+        )
+
+    selected = None
+    for eol in (b"\n", b"\r\n"):
+        digest = git_blob_sha(candidate(eol))
+        if digest.startswith(expected_new):
+            selected = eol
+            break
+    if selected is None:
+        lf_sha = git_blob_sha(candidate(b"\n"))
+        crlf_sha = git_blob_sha(candidate(b"\r\n"))
+        raise RuntimeError(
+            f"cannot reconstruct new-file blob {path}: expected={expected_new}, "
+            f"LF={lf_sha}, CRLF={crlf_sha}"
+        )
+
+    for record in records:
+        if record["kind"] == "marker":
+            out.append(record["raw"])
+        elif record["no_newline"]:
+            # Keep a patch-line delimiter; the marker tells git apply to omit
+            # the final newline from the resulting file.
+            out.append(record["body"] + (record["patch_eol"] or b"\n"))
+        else:
+            out.append(record["body"] + selected)
+            if selected != record["patch_eol"]:
+                stats["normalized_hunk_lines"] += 1
+    stats["new_files_normalized"] += 1
+    stats["new_files_crlf" if selected == b"\r\n" else "new_files_lf"] += 1
+    return out
+
+
 def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes]:
     if not section:
         return section
@@ -52,21 +138,24 @@ def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes
     source = git_blob(path)
 
     index = INDEX_HEADER.search(b"".join(section))
-    if index:
-        old_sha = index.group(1).decode("ascii")
-        if old_sha == "0000000":
-            if source is not None:
-                raise RuntimeError(f"new-file patch target already exists at base: {path}")
-        else:
-            if source is None:
-                raise RuntimeError(f"patch expects an existing base file: {path}")
-            actual_sha = subprocess.check_output(
-                ["git", "rev-parse", f"HEAD:{path}"], text=True
-            ).strip()
-            if not actual_sha.startswith(old_sha):
-                raise RuntimeError(
-                    f"base blob mismatch for {path}: patch={old_sha}, HEAD={actual_sha}"
-                )
+    old_sha = index.group(1).decode("ascii") if index else None
+    new_sha = index.group(2).decode("ascii") if index else None
+    if old_sha == "0000000":
+        if source is not None:
+            raise RuntimeError(f"new-file patch target already exists at base: {path}")
+        if new_sha:
+            return normalize_new_file_section(section, new_sha, path, stats)
+        return section
+    if old_sha:
+        if source is None:
+            raise RuntimeError(f"patch expects an existing base file: {path}")
+        actual_sha = subprocess.check_output(
+            ["git", "rev-parse", f"HEAD:{path}"], text=True
+        ).strip()
+        if not actual_sha.startswith(old_sha):
+            raise RuntimeError(
+                f"base blob mismatch for {path}: patch={old_sha}, HEAD={actual_sha}"
+            )
     if source is None:
         return section
 
@@ -196,7 +285,13 @@ def main() -> int:
                 "new": index.group(2).decode("ascii"),
             })
 
-    stats = {"hunks": 0, "normalized_hunk_lines": 0}
+    stats = {
+        "hunks": 0,
+        "normalized_hunk_lines": 0,
+        "new_files_normalized": 0,
+        "new_files_crlf": 0,
+        "new_files_lf": 0,
+    }
     normalized = b"".join(
         b"".join(normalize_section(section, stats)) for section in sections
     )
@@ -210,6 +305,9 @@ def main() -> int:
     print(f"indexed_files={len(manifest)}")
     print(f"hunks={stats['hunks']}")
     print(f"normalized_hunk_lines={stats['normalized_hunk_lines']}")
+    print(f"new_files_normalized={stats['new_files_normalized']}")
+    print(f"new_files_crlf={stats['new_files_crlf']}")
+    print(f"new_files_lf={stats['new_files_lf']}")
     print(f"normalized_patch_bytes={len(normalized)}")
     return 0
 
