@@ -50,8 +50,8 @@
       "QiewerCoreThreadPoolTests": ["src/thread_pool.*","tools/tests/test_core.cpp","src/file_identity.*","src/path_utils.*","src/performance_metrics.*","src/image_scale.*","src/chroma_key.*"],
       "QiewerCoreColorUiTests": ["src/oklch_preview.*", "src/ui/numeric_scrub_edit.h", "src/ui/popup_toggle_guard.h", "src/ui/hsl_color_picker_popup.*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
       "QiewerCorePngTests": ["src/png_*", "tools/tests/test_core.cpp", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*"],
-      "QiewerPsdQuickEditTests": ["external/PsdQuickEdit/CMakeLists.txt", "external/PsdQuickEdit/tests/core_selftest.cpp", "external/PsdQuickEdit/src/psd_backend.*", "external/PsdQuickEdit/src/psd_document_adapter.*", "external/PsdQuickEdit/src/psd_text_core.*", "external/PsdQuickEdit/src/psd_output_stage.h", "external/PsdQuickEdit/src/text_rasterizer_win.*", "external/PsdQuickEdit/src/thumbnail_encoder_win.*", "external/PsdQuickEdit/src/image_replace_win.*", "src/file_commit_transaction.*", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*", "src/diagnostics.*", "external/PsdQuickEdit/src/psd_quick_edit.h"],
-      "QiewerPsdQuickEditGuiTests": ["external/PsdQuickEdit/tests/core_selftest.cpp","external/PsdQuickEdit/src/psd_quick_edit_window.*","src/viewer_app_edit.inc","external/PsdQuickEdit/src/psd_quick_edit.h"],
+      "QiewerPsdQuickEditTests": ["external/PsdQuickEdit/CMakeLists.txt", "external/PsdQuickEdit/tests/core_selftest.cpp", "external/PsdQuickEdit/src/psd_backend.*", "external/PsdQuickEdit/src/psd_document_adapter.*", "external/PsdQuickEdit/src/psd_text_core.*", "external/PsdQuickEdit/src/psd_output_stage.h", "external/PsdQuickEdit/src/psd_layer_view_preferences.h", "external/PsdQuickEdit/src/psd_preview_occlusion.h", "external/PsdQuickEdit/src/text_rasterizer_win.*", "external/PsdQuickEdit/src/thumbnail_encoder_win.*", "external/PsdQuickEdit/src/image_replace_win.*", "src/file_commit_transaction.*", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*", "src/diagnostics.*", "external/PsdQuickEdit/src/psd_quick_edit.h"],
+      "QiewerPsdQuickEditGuiTests": ["external/PsdQuickEdit/tests/core_selftest.cpp","external/PsdQuickEdit/src/psd_quick_edit_window.*","external/PsdQuickEdit/src/psd_layer_view_preferences.h","external/PsdQuickEdit/src/psd_preview_occlusion.h","src/viewer_app_edit.inc","external/PsdQuickEdit/src/psd_quick_edit.h"],
       "QiewerPsdBackendBoundaryTests": ["external/PsdQuickEdit/CMakeLists.txt", "external/PsdQuickEdit/tests/backend_boundary_selftest.cpp", "external/PsdQuickEdit/src/psd_backend.*", "external/PsdQuickEdit/src/psd_document_adapter.*"],
       "QiewerAiElementEditTests": ["external/AiElementEdit/CMakeLists.txt", "external/AiElementEdit/tests/core_selftest.cpp", "external/AiElementEdit/src/ai_document_source.*", "external/AiElementEdit/src/ai_native_pdf_bridge.*", "external/AiElementEdit/src/ai_pdfium_runtime.*", "external/AiElementEdit/src/ai_element_document.*", "external/AiElementEdit/src/ai_neutral_*", "external/AiElementEdit/src/ai_retained_*", "external/AiElementEdit/src/ai_element_worker.*", "src/pdf_*", "src/embedded_preview_decode.*", "src/ipc/pdf_worker_*", "src/file_commit_transaction.*", "src/file_identity.*", "src/path_utils.*", "src/performance_metrics.*", "src/diagnostics.*", "external/AiElementEdit/src/ai_element_edit.h", "external/AiElementEdit/src/ai_element_model.*"],
       "QiewerAiElementEditGuiTests": ["external/AiElementEdit/tests/core_selftest.cpp","external/AiElementEdit/src/ai_element_edit_window.*","src/viewer_app_edit.inc","external/AiElementEdit/src/ai_element_edit.h"],
@@ -149,6 +149,10 @@
     {
       "paths": ["tools/test_pdf_zoom_sync_contract.py"],
       "tests": ["tools/test_pdf_zoom_sync_contract.py"]
+    },
+    {
+      "paths": ["tools/test_psd_unified_edit_workspace_contract.py"],
+      "tests": ["tools/test_psd_unified_edit_workspace_contract.py"]
     },
     {
       "paths": ["tools/local_test_corpus.py", "tools/test_user_corpus_browse.py"],

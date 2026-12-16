@@ -138,9 +138,17 @@ struct RgbRaster {
     std::vector<uint8_t> alpha;
 };
 
+// Read-only source proxy for the verified ordinary two-layer text move path.
+// The glyph bounds remain in native document coordinates when its pixels are reduced.
+struct TextTranslationProxy {
+    RgbRaster background;
+    PositionedImageRaster glyph;
+};
+
 struct SaveReport {
     fasticc::FileIdentityRecord stagedIdentity{};
     bool thumbnail_refreshed = false;
+    bool merged_composite_refreshed = false;
     std::string thumbnail_note;
 };
 
@@ -247,6 +255,13 @@ public:
     std::optional<AlphaMaskRaster> imageLayerMask(std::size_t index) const;
     std::optional<PositionedImageRaster> textLayerRaster(std::size_t index) const;
 
+    // Integer document-pixel translation of existing glyph channels (no font rasterization).
+    std::optional<std::array<int32_t, 4>> textLayerBounds(std::size_t index) const;
+    bool supportsTextTranslation(std::size_t index) const;
+    // Worker-only bounded proxy. No proxy is returned without native composite proof.
+    std::optional<TextTranslationProxy> prepareTextTranslationProxy(
+        std::size_t index, uint32_t maxEdge, std::string& note) const;
+    void setTextTranslation(std::size_t index, int32_t dx, int32_t dy);
     void setText(std::size_t index, const std::string& utf8);
     void setFont(std::size_t index, const std::string& postscriptName);
     void setFontSize(std::size_t index, double size);
@@ -286,7 +301,12 @@ public:
     SaveReport saveAs(
         const std::filesystem::path& path,
         const JpegEncoder& jpegEncoder = {},
-        bool createNew = false);
+        bool createNew = false,
+        const RgbRaster* refreshedComposite = nullptr);
+
+    // QuickEdit only writes composites whose RGB planes can be replaced
+    // without changing the meaning of merged transparency or auxiliary channels.
+    bool supportsCompositeRefresh() const noexcept;
 
     uint16_t version() const noexcept { return version_; }
     uint16_t depth() const noexcept { return depth_; }
@@ -347,6 +367,7 @@ private:
         std::optional<int32_t> txt2_text_index;
         std::optional<TextRasterSnapshot> original_raster;
         std::optional<RasterizedText> rasterized;
+        std::array<int32_t, 2> translation = {0, 0};
     };
 
 
@@ -381,7 +402,12 @@ private:
         std::vector<uint8_t> rgb;
     };
 
+    static Document parseSerialized(const std::vector<uint8_t>& bytes);
     std::vector<uint8_t> buildFile();
+    std::optional<TextTranslationProxy> verifiedTextTranslationSource(
+        std::size_t index, std::string& note) const;
+    std::vector<uint8_t> encodeRefreshedComposite(const RgbRaster& raster) const;
+    std::optional<RgbRaster> translatedTextComposite(std::size_t index, uint32_t maxEdge, std::string& note) const;
     std::optional<ThumbnailRgb> renderSimpleThumbnail(
         uint32_t maxEdge,
         std::string& note) const;
