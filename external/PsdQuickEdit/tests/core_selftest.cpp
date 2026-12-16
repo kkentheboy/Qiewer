@@ -5,6 +5,7 @@
 
 #include "psd_quick_edit.h"
 #include "psd_text_core.h"
+#include "psd_layer_view_preferences.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
 #include <commctrl.h>
@@ -395,6 +396,21 @@ void testRefreshedMergedComposite(const std::filesystem::path& in,
     expectRejected(*full, [](const auto&, uint32_t, uint32_t) { return std::vector<uint8_t>{}; });
     expectRejected(*full, {});
     std::filesystem::remove(out);
+}
+
+void testLayerViewPreferences() {
+    using namespace qiewer::psdedit;
+    const LayerViewPreferences prefs{{0, {1, "price \"label\""}}, {4, {0, ""}}, {7, {-1, "产品\\名称"}}};
+    const auto encoded = EncodeLayerViewPreferences("volume:object:version", 8, prefs);
+    assert(encoded);
+    assert(DecodeLayerViewPreferences(*encoded, "volume:object:version", 8) == prefs);
+    assert(!DecodeLayerViewPreferences(*encoded, "changed", 8));
+    assert(!DecodeLayerViewPreferences(*encoded, "volume:object:version", 9));
+    assert(!DecodeLayerViewPreferences(*encoded + "garbage", "volume:object:version", 8));
+    assert(!DecodeLayerViewPreferences("QiewerPsdLayerView1 \"id\" 8 2\n0 1 \"a\"\n0 0 \"b\"\n", "id", 8));
+    assert(!EncodeLayerViewPreferences("id", 8, {{8, {1, "x"}}}));
+    assert(!EncodeLayerViewPreferences("id", 8, {{0, {2, "x"}}}));
+    assert(!EncodeLayerViewPreferences("id", 8, {{0, {1, std::string(513, 'x')}}}));
 }
 
 void testTextTranslation() {
@@ -1824,6 +1840,7 @@ int RunCoreSelfTest(bool includeGui){
     auto transparentDoc = psdtext::Document::load(transparentIn);
     assert(!transparentDoc.supportsCompositeRefresh());
     std::filesystem::remove(transparentIn);
+    testLayerViewPreferences();
     testTextTranslation();
     testRefreshedMergedComposite(imageIn, imageOut.parent_path() / "psd_composite_raw_out.psd");
     testRefreshedMergedComposite(imageRleIn, imageOut.parent_path() / "psd_composite_rle_out.psd");

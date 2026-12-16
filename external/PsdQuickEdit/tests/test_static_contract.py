@@ -505,6 +505,11 @@ check('verifiedTextTranslationSource(index, note)' in core and 'prepareTextTrans
       'worker-verified text move proxy did not become ready' in core_selftest,
       'PSD text move lacks worker-proved pixel proxy or controlled regression')
 
+check('LoadLayerViewPreferences();' in ui and 'SaveLayerViewPreferences();' in ui and
+      'g_openIdentity.hasChangeTime' in ui and 'DecodeLayerViewPreferences(bytes, identity, g_doc->rawLayerCount())' in ui and
+      'PublishLayerViewPreferences(path, *encoded)' in ui and 'testLayerViewPreferences();' in core_selftest,
+      'PSD layer presentation preferences lack exact-version persistence or regression coverage')
+
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

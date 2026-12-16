@@ -701,16 +701,25 @@ The native PSD workspace derives its Quick (default), Complete and typed layer
 views from the same complete `UnifiedLayerRef` index. Quick classification is
 conservative and uses existing image capabilities and text feature metadata;
 visibility of a row is not edit permission. Search matches current text, layer
-names and session aliases and bypasses tree collapse. Canvas hit testing uses the
+names and aliases and bypasses tree collapse. Canvas hit testing uses the
 complete index and temporarily reveals a filtered hit in the current view. The
 session's layer aliases, manual include/exclude overrides, collapse state and
-explicit reveal are presentation-only: they are keyed by the current document's
-stack indices, reset on document open, not persisted, never serialized to PSD,
-and are excluded from Undo/Redo and Dirty. A pending text transaction retains
-its selected row while filters change. Empty search results clear the active
-inspector instead of leaving a hidden mutation target. No second writable PSD
-model or history is introduced. Persisted template mapping is a separate future
-configuration feature.
+explicit reveal are presentation-only, never serialized to PSD, and excluded
+from Undo/Redo and Dirty. Aliases and manual overrides are persisted in bounded
+per-file-version configuration under LocalAppData/Qiewer/PsdQuickEditLayerViews.
+The record requires the exact stable file identity/content version and raw
+layer count; externally modified/replaced files or unverifiable identities
+never inherit raw-index preferences. The workspace loads the record before
+filtering, saves it at classification change, alias focus loss or session close,
+and transfers preferences to a newly confirmed in-place PSD publication.
+Configuration publication uses the existing FileCommitTransaction authority;
+failure leaves the current presentation state intact and does not affect PSD
+save status. Collapse and explicit reveal reset on open. Controlled GUI tests
+do not write actual user-profile configuration. A pending text transaction
+retains its selected row while filters change. Empty search results clear the
+active inspector instead of leaving a hidden mutation target. No second
+writable PSD model or history is introduced. Cross-version template mapping
+remains a separate future configuration feature.
 
 
 PsdQuickEdit restores text cancellation and Undo/Redo from its existing document

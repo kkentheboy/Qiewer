@@ -33,6 +33,7 @@
 #include <iterator>
 #include <limits>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <chrono>
@@ -49,6 +50,7 @@
 #include <vector>
 
 #include "psd_text_core.h"
+#include "psd_layer_view_preferences.h"
 #include "text_rasterizer_win.h"
 #include "thumbnail_encoder_win.h"
 #include "image_replace_win.h"
@@ -1582,17 +1584,19 @@ std::vector<UnifiedLayerRef> g_unifiedLayers;
 std::vector<UnifiedLayerRef> g_allUnifiedLayers;
 std::unordered_set<size_t> g_collapsedGroupStackIndices;
 // Presentation-only state owned by this open PSD session. Stack identities are
-// stable within this document; never serialize these as PSD layer metadata.
+// persisted only for a confirmed exact file version; never as PSD metadata.
 enum class LayerViewFilter : int { Quick, All, Text, Image, Smart, Restricted, Protected };
 LayerViewFilter g_layerView = LayerViewFilter::Quick;
 std::unordered_map<size_t, bool> g_quickTargetOverrides;
 std::unordered_map<size_t, std::wstring> g_layerAliases;
+bool g_layerViewPreferencesDirty = false;
 std::optional<size_t> g_revealedLayerStack;
 
 void ResetLayerViewState() {
     g_layerView = LayerViewFilter::Quick;
     g_quickTargetOverrides.clear();
     g_layerAliases.clear();
+    g_layerViewPreferencesDirty = false;
     g_revealedLayerStack.reset();
     g_collapsedGroupStackIndices.clear();
     if (g_layerViewFilter) SendMessageW(g_layerViewFilter, CB_SETCURSEL, 0, 0);
@@ -3473,12 +3477,136 @@ void ApplyLayerFilterPreserveSelection(bool activateFallback = true) {
     }
 }
 
+// Persist only presentation state and only for the exact source file version.
+// An externally changed or replaced PSD never inherits a raw-index mapping.
+std::string LayerViewPreferenceIdentity() {
+    if (!g_openIdentity.valid || !g_openIdentity.hasStableFileId ||
+        !g_openIdentity.hasChangeTime) return {};
+    return fasticc::FileIdentityFingerprintString(g_openIdentity) + ":" +
+        std::to_string(g_openIdentity.changeTime);
+}
+
+std::filesystem::path LayerViewPreferencePath(const std::string& identity) {
+    if (identity.empty() || identity.size() > 256u) return {};
+    std::wstring name(identity.begin(), identity.end());
+    for (auto& c : name) {
+        if (c == L':') c = L'_';
+        else if ((c < L'0' || c > L'9') && c != L'-') return {};
+    }
+    wchar_t local[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local)))
+        return {};
+    return std::filesystem::path(local) / L"Qiewer" / L"PsdQuickEditLayerViews" / (name + L".view");
+}
+
+void LoadLayerViewPreferences() {
+    if (!g_doc || PsdControlledGuiValidationMode()) return;
+    try {
+        const auto identity = LayerViewPreferenceIdentity();
+        const auto path = LayerViewPreferencePath(identity);
+        if (path.empty()) return;
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) return;
+        const auto size = static_cast<std::streamoff>(file.tellg());
+        if (size < 0 || size > static_cast<std::streamoff>(qiewer::psdedit::kLayerPreferenceMaxBytes))
+            return;
+        std::string bytes(static_cast<size_t>(size), '\0');
+        file.seekg(0);
+        if (!bytes.empty() && !file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return;
+        const auto prefs = qiewer::psdedit::DecodeLayerViewPreferences(bytes, identity, g_doc->rawLayerCount());
+        if (!prefs) {
+            fasticc::AppendDiagnosticLog(L"PSD_LAYER_VIEW", L"Stored layer view configuration rejected.");
+            return;
+        }
+        std::unordered_map<size_t, bool> overrides;
+        std::unordered_map<size_t, std::wstring> aliases;
+        for (const auto& [index, pref] : *prefs) {
+            if (pref.target != -1) overrides.emplace(index, pref.target == 1);
+            if (!pref.alias.empty()) {
+                auto alias = Utf8ToWide(pref.alias);
+                if (alias.size() > 128u || WideToUtf8(alias) != pref.alias) return;
+                aliases.emplace(index, std::move(alias));
+            }
+        }
+        g_quickTargetOverrides = std::move(overrides);
+        g_layerAliases = std::move(aliases);
+        g_layerViewPreferencesDirty = false;
+    } catch (...) {
+        fasticc::AppendDiagnosticLog(L"PSD_LAYER_VIEW", L"Unable to restore layer view configuration.");
+    }
+}
+
+// Use the existing file publication authority. A path is never sufficient
+// permission to delete a stage or overwrite a concurrently replaced record.
+bool PublishLayerViewPreferences(const std::filesystem::path& path, const std::string& bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+    const auto expected = fasticc::QueryFileIdentity(path.wstring(), false);
+    const auto stage = path.wstring() + L".stage-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    HANDLE file = CreateFileW(stage.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const DWORD count = static_cast<DWORD>(bytes.size());
+    const bool complete = WriteFile(file, bytes.data(), count, &written, nullptr) &&
+        written == count && FlushFileBuffers(file);
+    const auto identity = complete ? fasticc::QueryFileHandleIdentity(file) : fasticc::FileIdentityRecord{};
+    if (!complete || !identity.valid || !identity.hasStableFileId || identity.fileSize != bytes.size()) {
+        FILE_DISPOSITION_INFO remove{};
+        remove.DeleteFile = TRUE;
+        SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+        CloseHandle(file);
+        return false;
+    }
+    CloseHandle(file);
+    const auto published = expected.valid
+        ? fasticc::FileCommitTransaction::ReplaceSource(path.wstring(), stage, &expected, false, &identity)
+        : fasticc::FileCommitTransaction::PublishNew(stage, path.wstring(), &identity);
+    if (published.committed && !published.publicationUnknown) return true;
+    if (!published.publicationUnknown && published.recoveryPath.empty()) {
+        const auto& retained = published.retainedStagedIdentity.valid
+            ? published.retainedStagedIdentity : identity;
+        fasticc::FileCommitTransaction::DeleteOwnedFile(stage, retained);
+    }
+    return false;
+}
+
+void SaveLayerViewPreferences() {
+    if (!g_layerViewPreferencesDirty || !g_doc) return;
+    if (PsdControlledGuiValidationMode()) {
+        // Controlled GUI tests must not write to the actual user's profile.
+        g_layerViewPreferencesDirty = false;
+        return;
+    }
+    try {
+        const auto identity = LayerViewPreferenceIdentity();
+        const auto path = LayerViewPreferencePath(identity);
+        qiewer::psdedit::LayerViewPreferences prefs;
+        for (const auto& [index, include] : g_quickTargetOverrides)
+            prefs[index].target = include ? 1 : 0;
+        for (const auto& [index, alias] : g_layerAliases)
+            prefs[index].alias = WideToUtf8(alias);
+        const auto encoded = qiewer::psdedit::EncodeLayerViewPreferences(
+            identity, g_doc->rawLayerCount(), prefs);
+        if (!path.empty() && encoded && PublishLayerViewPreferences(path, *encoded)) {
+            g_layerViewPreferencesDirty = false;
+            return;
+        }
+    } catch (...) {}
+    fasticc::AppendDiagnosticLog(L"PSD_LAYER_VIEW", L"Layer view configuration could not be saved.");
+    SetPsdOperationStatus(L"图层别名/分类未能保存到本地配置；当前会话仍保留，PSD 内容不受影响。");
+}
+
 void SetQuickLayerTarget(const UnifiedLayerRef& ref, std::optional<bool> include) {
     if (!PsdCanBrowse() || g_textEditPending) return;
     if (include) g_quickTargetOverrides[ref.stackIndex] = *include;
     else g_quickTargetOverrides.erase(ref.stackIndex);
+    g_layerViewPreferencesDirty = true;
     g_revealedLayerStack.reset();
     ApplyLayerFilterPreserveSelection(true);
+    SaveLayerViewPreferences();
 }
 
 size_t ReplaceLiteralAll(std::wstring& value, const std::wstring& needle, const std::wstring& replacement) {
@@ -8842,6 +8970,7 @@ void ShutdownPsdOpenWorker() {
 }
 
 void OpenPsd(const std::wstring& path, bool retainHostEntryPreview = false) {
+    SaveLayerViewPreferences();
     if (PsdCanMutate()) StoreCurrentLayerEdits();
     FinishPsdImageInteraction();
     CancelExactPreviewWork();
@@ -9448,6 +9577,12 @@ void SaveOriginalDocument() {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
         g_openVersion = committedVersion;
         g_openIdentity = published.committedIdentity;
+        // Our own confirmed publication preserves stack order; carry the
+        // presentation configuration to the newly admitted file version.
+        if (g_layerViewPreferencesDirty || !g_layerAliases.empty() || !g_quickTargetOverrides.empty()) {
+            g_layerViewPreferencesDirty = true;
+            SaveLayerViewPreferences();
+        }
         if (!published.error.empty()) {
             fasticc::AppendDiagnosticLog(L"PSD_RECOVERY", published.error);
             PsdSaveMessageBox(g_hwnd, published.error.c_str(),
@@ -10037,6 +10172,7 @@ void DrainPsdAsyncMessages(HWND hwnd) noexcept {
 
 void BeginPsdExitAnimation(HWND hwnd) {
     if (g_closing || !hwnd || !IsWindow(hwnd)) return;
+    SaveLayerViewPreferences();
     g_psdReadiness = PsdWorkspaceReadiness::Closing;
 
     RECT currentPreviewRect{};
@@ -10668,6 +10804,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Font catalog loading is independent of document-open completion.
             // Selection and layer browsing remain available while it runs.
             g_allUnifiedLayers = std::move(result->unifiedLayers);
+            LoadLayerViewPreferences();
             ApplyLayerFilterPreserveSelection(false);
             const size_t editableCount = static_cast<size_t>(std::count_if(
                 g_allUnifiedLayers.begin(), g_allUnifiedLayers.end(),
@@ -11194,8 +11331,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const auto alias = GetWindowTextString(g_layerAliasEdit);
                     if (alias.empty()) g_layerAliases.erase(ref->stackIndex);
                     else g_layerAliases[ref->stackIndex] = alias;
+                    g_layerViewPreferencesDirty = true;
                     RefreshUnifiedLayerRow(ref->kind, ref->sourceIndex);
                 }
+                return 0;
+            }
+            if (id == IDC_LAYER_ALIAS_EDIT && code == EN_KILLFOCUS && !g_loadingUi) {
+                SaveLayerViewPreferences();
                 return 0;
             }
             if (id == IDC_REPLACE_CURRENT_BUTTON && code == BN_CLICKED) {
@@ -11604,6 +11746,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY: {
+            SaveLayerViewPreferences();
             KillTimer(hwnd, IDT_PSD_FONT_CATALOG);
             g_psdReadiness = PsdWorkspaceReadiness::Closing;
             CancelPsdImageInteraction();
