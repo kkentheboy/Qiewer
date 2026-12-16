@@ -1031,6 +1031,11 @@ PSD 纯文字平移扩展现有工作区手势快照和 Revision，不引入新�
 原文字通道字节与局部文字描述保留，写盘只平移 TySh 的 tx/ty 及主图层矩形；
 必须同步写入与重建结果一致的合并 RGB 及缩略图，不依赖重新栅格化或字体枚举。
 纯平移不能与其他尚未保存重开的视觉操作混用，防止近似合成覆盖精确结果。
+文字移动的原始合成验证和最大 1024 像素边长背景/字形代理由既有缩略图 worker 准备；
+验证失败时禁止平移。Direct2D 使用已验证的有界代理提供拖动反馈，提交后仍以精确
+worker 的结果为准。代理仅属于工作区表现缓存，不进入 PSD、文档快照或历史。
+Core 序列化在私有副本上执行，缩略图编码和写盘失败不改变调用者原有编辑；
+成功时用已序列化字节预解析的文档更新内存基线，避免同一对象重试时重复平移。
 
 Recovery classification distinguishes durable prepared intent whose original still
 matches at its source from an original moved into recovery. Missing staging alone

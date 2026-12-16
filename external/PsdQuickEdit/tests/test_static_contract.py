@@ -489,11 +489,21 @@ check('working.editedTextCompositePreview(0, note)' in save_impl and
       'if (!supportsCompositeRefresh())' in save_impl,
       'PSD visual save can bypass native composite preparation')
 strict_save = core[core.index('SaveReport Document::saveAs('):]
-check(strict_save.index('encodeRefreshedComposite(*refreshedComposite)') < strict_save.index('out = buildFile()') and
+check(strict_save.index('encodeRefreshedComposite(*refreshedComposite)') < strict_save.index('out = staging->buildFile()') and
       strict_save.index('report.thumbnail_refreshed = replaceEmbeddedThumbnail') < strict_save.index('report.stagedIdentity = writeAll') and
       'if (!report.thumbnail_refreshed) fail(' in strict_save and
       'report.merged_composite_refreshed = true;' in strict_save,
       'PSD visual save can publish stale merged pixels or thumbnail on refresh failure')
+check(strict_save.index('staging.emplace(*this)') < strict_save.index('out = staging->buildFile()') and
+      strict_save.index('auto committed = parseSerialized(out)') < strict_save.index('report.stagedIdentity = writeAll') <
+      strict_save.index('*this = std::move(committed)') and
+      'retryPreview->rgb==moved->rgb' in core_selftest and 'secondMerged->rgb==second->rgb' in core_selftest,
+      'PSD failed serialization can mutate the live core or leave a stale retry baseline')
+check('verifiedTextTranslationSource(index, note)' in core and 'prepareTextTranslationProxy' in core and
+      'ready->textMoveProxyOnly' in ui and 'g_textMoveProxyLive = true;' in ui and
+      'DrawPreviewBitmapD2D(g_textMoveGlyphBitmap.Get()' in ui and
+      'worker-verified text move proxy did not become ready' in core_selftest,
+      'PSD text move lacks worker-proved pixel proxy or controlled regression')
 
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')

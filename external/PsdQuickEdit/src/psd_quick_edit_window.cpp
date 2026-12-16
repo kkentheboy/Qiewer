@@ -345,6 +345,22 @@ std::shared_ptr<class ITextDocument> g_imageInteractionBaseline;
 int g_imageInteractionLayer = -1;
 std::shared_ptr<class ITextDocument> g_imageNameBaseline;
 struct LayerThumbBitmap { uint32_t width=0, height=0; std::vector<uint8_t> bgra; };
+struct TextMoveProxyBitmap {
+    uint32_t width = 0, height = 0, glyphWidth = 0, glyphHeight = 0;
+    int32_t left = 0, top = 0, right = 0, bottom = 0;
+    std::vector<uint8_t> backgroundBgra, glyphBgra;
+};
+// Presentation-only cache, owned by the existing native session. Neither
+// the document snapshots nor the history include this worker result.
+std::shared_ptr<TextMoveProxyBitmap> g_textMoveProxy;
+uint64_t g_textMoveProxyDocument = 0;
+int g_textMoveProxyLayer = -1;
+bool g_textMoveProxyLive = false;
+bool TextMoveProxyCurrent(size_t index) noexcept {
+    return g_textMoveProxyDocument == g_documentGeneration &&
+        g_textMoveProxyLayer >= 0 && static_cast<size_t>(g_textMoveProxyLayer) == index;
+}
+
 struct LayerThumbReady {
     uint64_t key = 0;
     uint64_t sessionGeneration = 0;
@@ -352,6 +368,8 @@ struct LayerThumbReady {
     uint64_t revision = 0;
     size_t sourceIndex = 0;
     bool interactionSourceOnly = false;
+    bool textMoveProxyOnly = false;
+    std::shared_ptr<TextMoveProxyBitmap> textMoveProxy;
     std::shared_ptr<LayerThumbBitmap> bitmap;
     std::shared_ptr<DecodedReplacementImage> interactionSource;
 };
@@ -469,6 +487,8 @@ ComPtr<IDWriteTextFormat> g_previewHistoryTextFormat;
 ComPtr<ID2D1Bitmap> g_previewD2dExactBitmap;
 ComPtr<ID2D1Bitmap> g_previewD2dBackdropBitmap;
 ComPtr<ID2D1Bitmap> g_previewD2dSourceBitmap;
+ComPtr<ID2D1Bitmap> g_textMoveBackgroundBitmap;
+ComPtr<ID2D1Bitmap> g_textMoveGlyphBitmap;
 ComPtr<ID2D1SolidColorBrush> g_previewD2dOutlineBrush;
 const DecodedReplacementImage* g_previewD2dSourceIdentity = nullptr;
 bool g_previewD2dHardware = false;
@@ -1503,6 +1523,7 @@ void SetPsdOperationStatus(const std::wstring& text);
 void UpdateImageTransformTextOnly(bool force = false);
 void InvalidateFastInteractionBackdrop();
 void ReleasePreviewD2DTarget();
+void RequestTextMoveProxy(size_t index);
 void SelectFontInCombo(const std::wstring& ps);
 int PsdSaveMessageBox(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
 bool PsdControlledGuiValidationMode() noexcept;
@@ -1613,6 +1634,7 @@ public:
     virtual std::optional<psdtext::ImageRaster> originalImageRaster(size_t i) const = 0;
     virtual std::optional<psdtext::AlphaMaskRaster> originalImageMask(size_t i) const = 0;
     virtual std::optional<psdtext::PositionedImageRaster> currentTextRaster(size_t i) const = 0;
+    virtual std::optional<psdtext::TextTranslationProxy> prepareTextTranslationProxy(size_t i) const = 0;
     virtual std::optional<psdtext::RgbRaster> mergedPreview(uint32_t maxEdge, std::string& note) const = 0;
     virtual std::optional<psdtext::RgbRaster> editedTextPreview(uint32_t maxEdge, std::string& note,
         TextOverflowWarnings* overflow = nullptr) const = 0;
@@ -1775,6 +1797,11 @@ public:
             raster->top += e.translationY; raster->bottom += e.translationY;
         }
         return raster;
+    }
+    std::optional<psdtext::TextTranslationProxy> prepareTextTranslationProxy(size_t i) const override {
+        if (!textContainerTransformCapability(i)) return std::nullopt;
+        std::string note;
+        return doc_->prepareTextTranslationProxy(i, 1024u, note);
     }
     std::optional<psdtext::RgbRaster> mergedPreview(uint32_t maxEdge, std::string& note) const override {
         return doc_->mergedCompositePreview(maxEdge, note);
@@ -3095,7 +3122,16 @@ void LoadLayerIntoUi(int idx) {
     if (!capability) featureSummary += L" · 内容：" + capability.reason;
     const auto moveCapability = g_doc->textContainerTransformCapability(static_cast<size_t>(idx));
     if (!moveCapability) featureSummary += L" · 移动：" + moveCapability.reason;
-    else featureSummary += L" · 可移动文字（整数像素；拖动时显示边界，松开后精确预览）";
+    else {
+        const size_t moveIndex = static_cast<size_t>(idx);
+        RequestTextMoveProxy(moveIndex);
+        if (!TextMoveProxyCurrent(moveIndex))
+            featureSummary += L" · 正在后台验证文字移动预览";
+        else if (!g_textMoveProxy)
+            featureSummary += L" · 移动：原始合成验证失败，需使用 Photoshop";
+        else
+            featureSummary += L" · 可移动文字（拖动像素预览；松开后精确合成）";
+    }
     SetWindowTextW(g_layerFeatureStatus, featureSummary.c_str());
     const BOOL canEdit = PsdCanMutate() ? TRUE : FALSE;
     const BOOL visualEdit = canEdit && g_fontCatalogReady && capability;
@@ -3694,6 +3730,27 @@ std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canv
             if (ref.sourceIndex >= g_doc->layerCount()) continue;
             const auto& li = g_doc->info(ref.sourceIndex);
             if (!li.visible) continue;
+            // Use the verified bounded alpha projection for a movable text
+            // layer; do not decode the full glyph channels on each canvas click.
+            if (TextMoveProxyCurrent(ref.sourceIndex) && g_textMoveProxy && !HasTextRasterChange(li)) {
+                const auto& proxy = *g_textMoveProxy;
+                const double px = canvasX - proxy.left - li.translationX;
+                const double py = canvasY - proxy.top - li.translationY;
+                const double width = static_cast<double>(proxy.right) - proxy.left;
+                const double height = static_cast<double>(proxy.bottom) - proxy.top;
+                if (px >= 0 && py >= 0 && px < width && py < height && proxy.glyphWidth && proxy.glyphHeight) {
+                    const auto x = std::min(proxy.glyphWidth-1u, static_cast<uint32_t>(px * proxy.glyphWidth / width));
+                    const auto y = std::min(proxy.glyphHeight-1u, static_cast<uint32_t>(py * proxy.glyphHeight / height));
+                    const size_t alpha = (static_cast<size_t>(y)*proxy.glyphWidth+x)*4u+3u;
+                    if (alpha < proxy.glyphBgra.size() && proxy.glyphBgra[alpha] >= 10u) return ref;
+                }
+                continue;
+            }
+            if (li.originalBounds && !HasTextRasterChange(li)) {
+                const auto& b = *li.originalBounds;
+                if (canvasX < b[1]+li.translationX || canvasX >= b[3]+li.translationX ||
+                    canvasY < b[0]+li.translationY || canvasY >= b[2]+li.translationY) continue;
+            }
             const auto textRaster = g_doc->currentTextRaster(ref.sourceIndex);
             if (textRaster.has_value()) {
                 const int ix = static_cast<int>(std::floor(canvasX));
@@ -4036,10 +4093,40 @@ void LayerThumbWorkerMain() {
         ready->revision = job.revision;
         ready->sourceIndex = job.ref.sourceIndex;
         ready->interactionSourceOnly = job.includeInteractionSource;
+        ready->textMoveProxyOnly = job.includeInteractionSource && job.ref.kind == UnifiedLayerKind::Text;
         try {
-            ready->bitmap = BuildLayerThumb(
-                *job.document, job.ref,
-                job.includeInteractionSource ? &ready->interactionSource : nullptr);
+            if (ready->textMoveProxyOnly) {
+                if (auto source = job.document->prepareTextTranslationProxy(job.ref.sourceIndex)) {
+                    auto proxy = std::make_shared<TextMoveProxyBitmap>();
+                    const auto& bg = source->background;
+                    const auto& glyph = source->glyph;
+                    proxy->width = bg.width; proxy->height = bg.height;
+                    proxy->glyphWidth = glyph.raster.width; proxy->glyphHeight = glyph.raster.height;
+                    proxy->left = glyph.left; proxy->top = glyph.top;
+                    proxy->right = glyph.right; proxy->bottom = glyph.bottom;
+                    proxy->backgroundBgra.resize(static_cast<size_t>(bg.width) * bg.height * 4u);
+                    for (size_t i = 0, j = 0; i < bg.rgb.size(); i += 3u, j += 4u) {
+                        proxy->backgroundBgra[j] = bg.rgb[i+2u];
+                        proxy->backgroundBgra[j+1u] = bg.rgb[i+1u];
+                        proxy->backgroundBgra[j+2u] = bg.rgb[i];
+                        proxy->backgroundBgra[j+3u] = 255u;
+                    }
+                    const auto& rgba = glyph.raster.rgba;
+                    proxy->glyphBgra.resize(rgba.size());
+                    for (size_t i = 0; i < rgba.size(); i += 4u) {
+                        const unsigned a = rgba[i+3u];
+                        proxy->glyphBgra[i] = static_cast<uint8_t>((rgba[i+2u]*a+127u)/255u);
+                        proxy->glyphBgra[i+1u] = static_cast<uint8_t>((rgba[i+1u]*a+127u)/255u);
+                        proxy->glyphBgra[i+2u] = static_cast<uint8_t>((rgba[i]*a+127u)/255u);
+                        proxy->glyphBgra[i+3u] = rgba[i+3u];
+                    }
+                    ready->textMoveProxy = std::move(proxy);
+                }
+            } else {
+                ready->bitmap = BuildLayerThumb(
+                    *job.document, job.ref,
+                    job.includeInteractionSource ? &ready->interactionSource : nullptr);
+            }
         } catch (...) {}
         bool posted = false;
         {
@@ -4074,6 +4161,12 @@ void EnsureLayerThumbWorkers() {
 }
 
 void CancelLayerThumbWork() {
+    g_textMoveProxyLive = false;
+    g_textMoveProxy.reset();
+    g_textMoveProxyDocument = 0;
+    g_textMoveProxyLayer = -1;
+    g_textMoveBackgroundBitmap.Reset();
+    g_textMoveGlyphBitmap.Reset();
     std::vector<uint64_t> cancelledKeys;
     {
         std::lock_guard<std::mutex> lock(g_layerThumbQueueMutex);
@@ -4150,6 +4243,15 @@ void RequestLayerThumbAsync(const UnifiedLayerRef& ref, bool includeInteractionS
         }
     }
     g_layerThumbQueueCv.notify_one();
+}
+
+void RequestTextMoveProxy(size_t index) {
+    if (!g_doc || index >= g_doc->layerCount() || TextMoveProxyCurrent(index)) return;
+    const auto found = std::find_if(g_allUnifiedLayers.begin(), g_allUnifiedLayers.end(),
+        [index](const UnifiedLayerRef& ref) {
+            return ref.kind == UnifiedLayerKind::Text && ref.sourceIndex == index;
+        });
+    if (found != g_allUnifiedLayers.end()) RequestLayerThumbAsync(*found, true);
 }
 
 void RequestImageInteractionSourcesForRegion(size_t selectedIndex) {
@@ -6009,6 +6111,7 @@ bool EnsurePreviewWorkerStarted() {
 }
 
 void CancelExactPreviewWork() {
+    g_textMoveProxyLive = false;
     if (g_hwnd) {
         KillTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
         if (!g_readyNotificationPending) KillTimer(g_hwnd, IDT_PSD_ASYNC_RECOVERY);
@@ -6215,6 +6318,8 @@ void ReleasePreviewD2DTarget() {
     g_previewD2dExactBitmap.Reset();
     g_previewD2dBackdropBitmap.Reset();
     g_previewD2dSourceBitmap.Reset();
+    g_textMoveBackgroundBitmap.Reset();
+    g_textMoveGlyphBitmap.Reset();
     g_previewD2dTarget.Reset();
     g_previewD2dSourceIdentity = nullptr;
     g_previewExactBitmapDirty = true;
@@ -6310,6 +6415,21 @@ HRESULT CreatePreviewD2DBitmap(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode));
     return g_previewD2dTarget->CreateBitmap(
         D2D1::SizeU(width, height), bgra.data(), width * 4u, props, out.ReleaseAndGetAddressOf());
+}
+
+bool EnsureTextMoveProxyBitmaps() {
+    if (!g_textMoveProxy || !g_previewD2dTarget) return false;
+    if (g_textMoveBackgroundBitmap && g_textMoveGlyphBitmap) return true;
+    const auto& proxy = *g_textMoveProxy;
+    if (FAILED(CreatePreviewD2DBitmap(proxy.backgroundBgra, proxy.width, proxy.height,
+            D2D1_ALPHA_MODE_IGNORE, g_textMoveBackgroundBitmap)) ||
+        FAILED(CreatePreviewD2DBitmap(proxy.glyphBgra, proxy.glyphWidth, proxy.glyphHeight,
+            D2D1_ALPHA_MODE_PREMULTIPLIED, g_textMoveGlyphBitmap))) {
+        g_textMoveBackgroundBitmap.Reset();
+        g_textMoveGlyphBitmap.Reset();
+        return false;
+    }
+    return true;
 }
 
 bool EnsurePreviewExactBitmap() {
@@ -6586,6 +6706,16 @@ bool BeginPsdTextMoveTransaction() {
     if (!PsdCanMutate() || !g_doc || g_selectedLayer < 0 || g_textEditPending) return false;
     const auto capability = g_doc->textContainerTransformCapability(static_cast<size_t>(g_selectedLayer));
     if (!capability) { SetPsdOperationStatus(capability.reason); return false; }
+    const size_t index = static_cast<size_t>(g_selectedLayer);
+    if (!TextMoveProxyCurrent(index)) {
+        RequestTextMoveProxy(index);
+        SetPsdOperationStatus(L"正在后台验证文字与背景合成；完成后可移动文字。");
+        return false;
+    }
+    if (!g_textMoveProxy) {
+        SetPsdOperationStatus(L"原始文字合成无法安全验证，请使用 Photoshop 移动。");
+        return false;
+    }
     const int identity = TextInteractionIdentity(g_selectedLayer);
     if (g_imageInteractionBaseline && g_imageInteractionLayer == identity) {
         KillImagePreviewSettleTimer(g_hwnd);
@@ -6597,6 +6727,7 @@ bool BeginPsdTextMoveTransaction() {
     g_imageInteractionBaseline = std::move(baseline);
     g_imageInteractionLayer = identity;
     CancelExactPreviewWork();
+    g_textMoveProxyLive = true;
     return true;
 }
 
@@ -6653,9 +6784,9 @@ void EndFastImageInteraction(bool rebuildExact) {
     g_previewFastInteraction = false;
     KillImagePreviewSettleTimer(g_hwnd);
     bool changed = false;
+    const bool textMove = g_imageInteractionLayer < -1;
     if (g_imageInteractionBaseline) {
         auto baseline = std::move(g_imageInteractionBaseline);
-        const bool textMove = g_imageInteractionLayer < -1;
         g_imageInteractionLayer = -1;
         changed = CommitOperationFromBaseline(std::move(baseline), textMove ? L"移动文字" : L"调整图片");
         if (textMove && g_selectedLayer >= 0) LoadLayerIntoUi(g_selectedLayer);
@@ -6665,8 +6796,14 @@ void EndFastImageInteraction(bool rebuildExact) {
         // frame. The committed revision, not the gesture draft, owns the job.
         g_previewGpuLive = rebuildExact && HasPendingImagePreviewEdit();
         ScheduleExactPreviewAsync();
+        // Keep the worker-proved bounded text frame until the exact revision
+        // arrives. A no-op, cancellation or other edit retires it.
+        g_textMoveProxyLive = textMove && PsdCanMutate() && g_selectedLayer >= 0 &&
+            TextMoveProxyCurrent(static_cast<size_t>(g_selectedLayer)) && g_textMoveProxy &&
+            HasTextTranslation(g_doc->info(static_cast<size_t>(g_selectedLayer)));
     } else {
         g_previewGpuLive = false;
+        g_textMoveProxyLive = false;
     }
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
 }
@@ -7051,14 +7188,31 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
     bool useFast = (g_previewFastInteraction || g_previewGpuLive) &&
                    EnsurePreviewBackdropBitmap() &&
                    EnsurePreviewSourceBitmap();
-    if (!hasExact && !useFast) return false;
+    const bool useTextMove = g_textMoveProxyLive && PsdCanMutate() && g_doc &&
+        g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+        TextMoveProxyCurrent(static_cast<size_t>(g_selectedLayer)) && g_doc->documentWidth() &&
+        g_doc->documentHeight() && EnsureTextMoveProxyBitmaps();
+    if (!hasExact && !useFast && !useTextMove) return false;
 
     const RECT dr = ImagePreviewDrawRect(hwnd);
     g_previewD2dTarget->BeginDraw();
     g_previewD2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
     g_previewD2dTarget->Clear(D2D1::ColorF(0.84f, 0.84f, 0.84f));
 
-    if (useFast) {
+    if (useTextMove) {
+        const auto& proxy = *g_textMoveProxy;
+        const auto& layer = g_doc->info(static_cast<size_t>(g_selectedLayer));
+        const float sx = static_cast<float>(dr.right-dr.left) / g_doc->documentWidth();
+        const float sy = static_cast<float>(dr.bottom-dr.top) / g_doc->documentHeight();
+        DrawPreviewBitmapD2D(g_textMoveBackgroundBitmap.Get(), PreviewRectF(dr), 1.0f, true);
+        g_previewD2dTarget->PushAxisAlignedClip(PreviewRectF(dr), D2D1_ANTIALIAS_MODE_ALIASED);
+        DrawPreviewBitmapD2D(g_textMoveGlyphBitmap.Get(), D2D1::RectF(
+            dr.left + (proxy.left + layer.translationX)*sx,
+            dr.top + (proxy.top + layer.translationY)*sy,
+            dr.left + (proxy.right + layer.translationX)*sx,
+            dr.top + (proxy.bottom + layer.translationY)*sy), 1.0f, true);
+        g_previewD2dTarget->PopAxisAlignedClip();
+    } else if (useFast) {
         DrawPreviewBitmapD2D(g_previewD2dBackdropBitmap.Get(), PreviewRectF(dr), 1.0f, true);
 
         for (size_t index : g_previewFastSuppressedLayers) {
@@ -7398,6 +7552,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             const double canvasY = displayScaleY > 0.0 ? (pt.y - dr.top) / displayScaleY : 0.0;
 
             if (g_workspaceTool == PsdWorkspaceTool::SelectMove) {
+                if (!PtInRect(&dr, pt)) return 0;
                 const auto hit = HitTestWorkspaceLayer(canvasX, canvasY);
                 if (!hit || g_textEditPending) return 0;
                 SelectUnifiedLayerByRef(*hit);
@@ -10651,6 +10806,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_layerThumbCache.size() > 256) g_layerThumbCache.clear();
             }
             if (stale) return 0;
+            if (ready->textMoveProxyOnly) {
+                // The source is immutable for this document generation. Only
+                // the selected text target may replace its bounded cache.
+                if (g_doc && g_selectedLayer >= 0 &&
+                    ready->sourceIndex == static_cast<size_t>(g_selectedLayer)) {
+                    g_textMoveProxyDocument = g_documentGeneration;
+                    g_textMoveProxyLayer = g_selectedLayer;
+                    g_textMoveProxy = std::move(ready->textMoveProxy);
+                    g_textMoveBackgroundBitmap.Reset();
+                    g_textMoveGlyphBitmap.Reset();
+                    if (!g_textEditPending && !g_imageInteractionBaseline) LoadLayerIntoUi(g_selectedLayer);
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (ready->interactionSourceOnly) {
                 if (g_doc && ready->sourceIndex < g_doc->imageLayerCount() && ready->interactionSource) {
                     bool keepSource = g_selectedImageLayer == static_cast<int>(ready->sourceIndex);
@@ -10732,6 +10902,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, IDT_PSD_ASYNC_RECOVERY);
 
 
+            g_textMoveProxyLive = false;
             if (result->nativeBase) {
                 g_imageNativeBasePreview = std::move(result->nativeBase);
             }

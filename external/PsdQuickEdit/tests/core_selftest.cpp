@@ -409,6 +409,13 @@ void testTextTranslation() {
     const auto spec=doc.renderSpec(0);
     std::string note;
     auto original=doc.mergedCompositePreview(0,note); assert(original);
+    const auto proxy=doc.prepareTextTranslationProxy(0,1024u,note);
+    assert(proxy && proxy->background.width==original->width && proxy->background.height==original->height);
+    assert(proxy->glyph.left==glyph->left && proxy->glyph.top==glyph->top &&
+        proxy->glyph.raster.rgba==glyph->raster.rgba);
+    const auto reduced=doc.prepareTextTranslationProxy(0,16u,note);
+    assert(reduced && reduced->background.width==16u && reduced->background.height==12u &&
+        reduced->glyph.left==glyph->left && reduced->glyph.right==glyph->right);
     doc.setTextTranslation(0,-4,3);
     auto moved=doc.editedTextCompositePreview(0,note); assert(moved);
     auto pixel=[](const psdtext::RgbRaster& r,int x,int y,int c) {return r.rgb[(y*r.width+x)*3+c];};
@@ -419,6 +426,23 @@ void testTextTranslation() {
     const psdtext::JpegEncoder encoder=[](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};};
     try {doc.saveAs(refused,encoder,false,&*original);} catch(const std::exception&) {rejected=true;}
     assert(rejected && !std::filesystem::exists(refused));
+    // Encoder failure happens after the serializer has built the translated
+    // layer. The SAME Document must remain retryable without a double shift.
+    rejected=false;
+    try { doc.saveAs(refused,[](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{};},false,&*moved); }
+    catch(const std::exception&) { rejected=true; }
+    assert(rejected && !std::filesystem::exists(refused));
+    const auto retryGlyph=doc.textLayerRaster(0);
+    assert(retryGlyph && retryGlyph->left==glyph->left && retryGlyph->top==glyph->top);
+    const auto retryPreview=doc.editedTextCompositePreview(0,note);
+    assert(retryPreview && retryPreview->rgb==moved->rgb);
+    // An occupied owned-stage path fails at the write boundary, not encoding.
+    const std::vector<uint8_t> sentinel{0x51u,0x49u,0x45u};
+    write(refused,sentinel);
+    rejected=false;
+    try { doc.saveAs(refused,encoder,true,&*moved); } catch(const std::exception&) { rejected=true; }
+    assert(rejected && read(refused)==sentinel);
+    std::filesystem::remove(refused);
     auto report=doc.saveAs(out,encoder,false,&*moved); assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
     auto reopened=psdtext::Document::load(out);
     const auto after=reopened.textLayerRaster(0); assert(after);
@@ -427,7 +451,22 @@ void testTextTranslation() {
     assert(afterSpec.origin_x==spec.origin_x-4 && afterSpec.origin_y==spec.origin_y+3);
     assert(afterSpec.text_utf8==spec.text_utf8 && afterSpec.transform_xx==spec.transform_xx);
     const auto saved=reopened.mergedCompositePreview(0,note); assert(saved && saved->rgb==moved->rgb);
+    // Successful serialization must also rebase this core object's merged
+    // pixels and text records, without requiring callers to reload it manually.
+    const auto liveSaved=doc.mergedCompositePreview(0,note);
+    const auto liveGlyph=doc.textLayerRaster(0);
+    assert(liveSaved && liveSaved->rgb==saved->rgb && liveGlyph && liveGlyph->left==after->left);
+    doc.setTextTranslation(0,2,-1);
+    const auto second=doc.editedTextCompositePreview(0,note); assert(second);
+    doc.saveAs(refused,encoder,false,&*second);
+    const auto secondReopened=psdtext::Document::load(refused);
+    const auto secondGlyph=secondReopened.textLayerRaster(0);
+    const auto secondMerged=secondReopened.mergedCompositePreview(0,note);
+    assert(secondGlyph && secondGlyph->left==glyph->left-2 && secondGlyph->top==glyph->top+2 &&
+        secondMerged && secondMerged->rgb==second->rgb);
+    std::filesystem::remove(refused);
     write(in,makeTextTranslationPsd(true)); doc=psdtext::Document::load(in);
+    assert(!doc.prepareTextTranslationProxy(0,1024u,note));
     doc.setTextTranslation(0,1,0); assert(!doc.editedTextCompositePreview(0,note));
     write(in,makeTextTranslationPsd(false,true)); doc=psdtext::Document::load(in);
     assert(!doc.supportsTextTranslation(0));
@@ -1041,6 +1080,11 @@ bool runPsdQuickEditTextTranslationRegression() {
         if (textRow < 0) throw std::runtime_error("text move fixture not found");
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
         sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        const HWND feature = GetDlgItem(session.workspace, 1012);
+        if (!feature || !pumpUntil([&]() {
+                return windowText(feature).find(L"可移动文字") != std::wstring::npos;
+            }, std::chrono::seconds(5)))
+            throw std::runtime_error("worker-verified text move proxy did not become ready");
         SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
         SendMessageW(preview, WM_KEYDOWN, VK_DOWN, 0);
         if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); }, std::chrono::seconds(2)))
