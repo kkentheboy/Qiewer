@@ -109,6 +109,15 @@ def normalize_new_file_section(
             mixed_crlf = [crlf] * count
             mixed_crlf[index] = lf
             yield f"crlf-except-{index}", mixed_crlf
+        if count <= 300:
+            for first in (lf, crlf):
+                middle = crlf if first == lf else lf
+                for split1 in range(1, count - 1):
+                    for split2 in range(split1 + 1, count):
+                        yield (
+                            f"two-transitions-{split1}-{split2}",
+                            [first] * split1 + [middle] * (split2 - split1) + [first] * (count - split2),
+                        )
 
     def candidate(eols: list[bytes], final_newline: bool, bom: bytes) -> bytes:
         parts = []
@@ -361,6 +370,11 @@ def main() -> int:
     print(f"new_files_normalized={stats['new_files_normalized']}")
     print(f"new_files_crlf={stats['new_files_crlf']}")
     print(f"new_files_lf={stats['new_files_lf']}")
+    print(f"new_files_mixed={stats['new_files_mixed']}")
+    print(f"new_files_no_final_newline={stats['new_files_no_final_newline']}")
+    print(f"new_files_bom={stats['new_files_bom']}")
+    for pattern in stats["new_file_patterns"]:
+        print(f"new_file_eol={pattern}")
     print(f"normalized_patch_bytes={len(normalized)}")
     return 0
 
