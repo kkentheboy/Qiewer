@@ -50,58 +50,59 @@ def git_blob_sha(content: bytes) -> str:
 def normalize_new_file_section(
     section: list[bytes], expected_new: str, path: str, stats: dict[str, int]
 ) -> list[bytes]:
+    segments: list[tuple[str, object]] = []
     records: list[dict[str, object]] = []
-    out: list[bytes] = []
     i = 0
+    hunk_count = 0
     while i < len(section):
         match = HUNK_HEADER.match(split_eol(section[i])[0])
         if not match:
-            out.append(section[i])
+            segments.append(("raw", section[i]))
             i += 1
             continue
         old_count = int(match.group(2) or b"1")
         new_count = int(match.group(4) or b"1")
         if old_count != 0:
             raise RuntimeError(f"new-file patch has old-side lines: {path}")
-        out.append(section[i])
+        segments.append(("raw", section[i]))
         i += 1
+        hunk_count += 1
         new_seen = 0
-        hunk_records: list[dict[str, object]] = []
+        last_record = None
         while new_seen < new_count:
             if i >= len(section):
                 raise RuntimeError(f"truncated new-file hunk in {path}")
             raw = section[i]
             body, patch_eol = split_eol(raw)
             if body.startswith(b"\\"):
-                if not hunk_records or hunk_records[-1].get("kind") != "line":
+                if last_record is None:
                     raise RuntimeError(f"misplaced no-newline marker in {path}")
-                hunk_records[-1]["no_newline"] = True
-                hunk_records.append({"kind": "marker", "raw": raw})
+                last_record["no_newline"] = True
+                segments.append(("raw", raw))
                 i += 1
                 continue
             if not body.startswith(b"+"):
                 raise RuntimeError(f"unexpected new-file hunk line in {path}: {raw!r}")
-            hunk_records.append({
-                "kind": "line",
+            record = {
                 "body": body,
                 "patch_eol": patch_eol,
                 "no_newline": False,
-            })
+            }
+            records.append(record)
+            segments.append(("line", record))
+            last_record = record
             new_seen += 1
             i += 1
-        records.extend(hunk_records)
 
     def candidate(eol: bytes) -> bytes:
         return b"".join(
             record["body"][1:] + (b"" if record["no_newline"] else eol)
             for record in records
-            if record["kind"] == "line"
         )
 
     selected = None
     for eol in (b"\n", b"\r\n"):
-        digest = git_blob_sha(candidate(eol))
-        if digest.startswith(expected_new):
+        if git_blob_sha(candidate(eol)).startswith(expected_new):
             selected = eol
             break
     if selected is None:
@@ -112,10 +113,13 @@ def normalize_new_file_section(
             f"LF={lf_sha}, CRLF={crlf_sha}"
         )
 
-    for record in records:
-        if record["kind"] == "marker":
-            out.append(record["raw"])
-        elif record["no_newline"]:
+    out: list[bytes] = []
+    for kind, value in segments:
+        if kind == "raw":
+            out.append(value)
+            continue
+        record = value
+        if record["no_newline"]:
             # Keep a patch-line delimiter; the marker tells git apply to omit
             # the final newline from the resulting file.
             out.append(record["body"] + (record["patch_eol"] or b"\n"))
@@ -123,10 +127,10 @@ def normalize_new_file_section(
             out.append(record["body"] + selected)
             if selected != record["patch_eol"]:
                 stats["normalized_hunk_lines"] += 1
+    stats["hunks"] += hunk_count
     stats["new_files_normalized"] += 1
     stats["new_files_crlf" if selected == b"\r\n" else "new_files_lf"] += 1
     return out
-
 
 def normalize_section(section: list[bytes], stats: dict[str, int]) -> list[bytes]:
     if not section:
