@@ -56,39 +56,6 @@ jobs:
             throw "Repository workspace is not clean after reset/clean"
           }
 
-      # TEST ONLY: materialize the uploaded candidate before any source checks or build.
-      - name: Apply exact UI v2.1 non-PSD candidate (test only)
-        if: github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
-        shell: powershell
-        env:
-          QIEWER_PATCH_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if ($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') { throw 'Patch base changed; rebase required' }
-          $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
-          if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          New-Item -ItemType Directory -Path build -Force | Out-Null
-          $patch = 'build/ui-v2.1-exact.patch'
-          # The uploaded Git blob omitted exactly one terminal LF; reconstruct the original attachment byte-for-byte.
-          python -c "import pathlib,subprocess,hashlib; p=subprocess.check_output(['git','cat-file','blob','050fd69ba98f33909044a193c9fd27b069357b94'])+bytes([10]); assert hashlib.sha256(p).hexdigest()=='39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'; pathlib.Path('build/ui-v2.1-exact.patch').write_bytes(p)"
-          if ($LASTEXITCODE -ne 0) { throw 'Patch attachment reconstruction failed' }
-          git apply --cached --check -- $patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch does not apply cleanly to the exact baseline' }
-          git apply --cached -- $patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch apply failed' }
-          $paths = @(git diff --cached --name-only)
-          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 62) { throw 'Unexpected candidate path count' }
-          git checkout-index -a -f
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
-          git diff --quiet
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate index/worktree mismatch' }
-          git diff --cached --stat
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate diff failed' }
-          $candidateTree = (git write-tree).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate tree fingerprint failed' }
-          Write-Host "QIEWER_UI_V21_APPLIED_TREE=$candidateTree"
-          Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($paths.Count)"
-          Write-Host 'QIEWER_UI_V21_PATCH_SHA256=39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'
-
       - name: Verify runner Python 3.11
         shell: powershell
         run: |
@@ -96,6 +63,63 @@ jobs:
           python --version
           if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
           if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
+
+      # TEST ONLY: materialize the uploaded candidate after validating the pinned Python runtime.
+      - name: Apply exact UI v2.1 non-PSD candidate (test only)
+        if: github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        shell: powershell
+        env:
+          QIEWER_PATCH_BASE: \${{ github.event.pull_request.base.sha }}
+        run: |
+          if ($env:QIEWER_PATCH_BASE -ne '89d975796ebec5262aa534913a4aedc69a25d4ee') { throw 'Patch base changed; rebase required' }
+          $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
+          if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py
+          if ($LASTEXITCODE -ne 0) { throw 'Patch EOL normalizer syntax check failed' }
+          New-Item -ItemType Directory -Path build -Force | Out-Null
+          $patch = 'build/ui-v2.1-exact.patch'
+          # Reconstruct the uploaded attachment byte-for-byte before any EOL-aware transformation.
+          python -c "import pathlib,subprocess,hashlib; p=subprocess.check_output(['git','cat-file','blob','050fd69ba98f33909044a193c9fd27b069357b94'])+bytes([10]); assert hashlib.sha256(p).hexdigest()=='39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'; pathlib.Path('build/ui-v2.1-exact.patch').write_bytes(p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Patch attachment reconstruction failed' }
+          python validation/normalize_ui_v21_patch_eol.py $patch build/ui-v2.1-normalized.patch build/ui-v21-blob-manifest.json
+          if ($LASTEXITCODE -ne 0) { throw 'Patch EOL normalization or base-blob verification failed' }
+          git apply --cached --check --verbose -- build/ui-v2.1-normalized.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Normalized patch does not apply cleanly to the exact baseline' }
+          git apply --cached --verbose -- build/ui-v2.1-normalized.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Normalized patch apply failed' }
+          $paths = @(git diff --cached --name-only)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 62) { throw 'Unexpected candidate path count' }
+          git diff --cached --check
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate has whitespace errors' }
+          $stats = @(git diff --cached --numstat)
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate numstat failed' }
+          $additions = 0
+          $deletions = 0
+          foreach ($line in $stats) {
+            $parts = $line -split "\`t", 3
+            if ($parts.Count -ne 3 -or $parts[0] -eq '-' -or $parts[1] -eq '-') { throw "Unexpected binary or malformed patch stat: $line" }
+            $additions += [int]$parts[0]
+            $deletions += [int]$parts[1]
+          }
+          if ($additions -ne 6901 -or $deletions -ne 2382) { throw "Unexpected candidate diff totals: +$additions / -$deletions" }
+          $expectedBlobs = @(Get-Content -LiteralPath build/ui-v21-blob-manifest.json -Raw | ConvertFrom-Json)
+          foreach ($entry in $expectedBlobs) {
+            $actual = (git rev-parse ":$($entry.path)").Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $actual.StartsWith($entry.new)) {
+              throw "Applied blob mismatch for $($entry.path): expected $($entry.new), got $actual"
+            }
+          }
+          git checkout-index -a -f
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
+          git diff --quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate index/worktree mismatch' }
+          $candidateTree = (git write-tree).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate tree fingerprint failed' }
+          Write-Host "QIEWER_UI_V21_APPLIED_TREE=$candidateTree"
+          Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($paths.Count)"
+          Write-Host "QIEWER_UI_V21_ADDITIONS=$additions"
+          Write-Host "QIEWER_UI_V21_DELETIONS=$deletions"
+          Write-Host 'QIEWER_UI_V21_PATCH_SHA256=39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'
 
       - name: Validate installer script BOM and Windows PowerShell AST
         shell: powershell
