@@ -366,7 +366,7 @@ def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[by
             return out
 
         candidates = []
-        for eol in (b"\\n", b"\\r\\n"):
+        for eol in (b"\n", b"\r\n"):
             candidate = rewrite_added_eol(out, eol)
             candidate_sha, candidate_error = git_apply_blob_sha(candidate, path)
             candidates.append((eol, candidate_sha, candidate_error))
@@ -377,7 +377,7 @@ def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[by
                     "path": path,
                     "from": actual_sha,
                     "to": candidate_sha,
-                    "added_eol": "CRLF" if eol == b"\\r\\n" else "LF",
+                    "added_eol": "CRLF" if eol == b"\r\n" else "LF",
                 })
                 return candidate
 
