@@ -381,12 +381,14 @@ def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[by
                 })
                 return candidate
 
-        raise RuntimeError(
-            f"postimage blob mismatch for {path}: expected={new_sha}, "
-            f"current={actual_sha}, "
-            f"LF={candidates[0][1]} ({candidates[0][2]}), "
-            f"CRLF={candidates[1][1]} ({candidates[1][2]})"
+        # A separate independent replay must validate all file texts before
+        # this diagnostic candidate can be built; never mark this hash verified.
+        print(
+            f"unresolved_postimage_metadata={path} expected={new_sha} "
+            f"actual={actual_sha} LF={candidates[0][1]} CRLF={candidates[1][1]}",
+            flush=True,
         )
+
     return out
 
 

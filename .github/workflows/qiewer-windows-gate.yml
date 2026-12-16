@@ -78,7 +78,7 @@ jobs:
           }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py
           if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
           New-Item -ItemType Directory -Path build -Force | Out-Null
           $patch = 'build/ui-v2.1-exact.patch'
@@ -109,17 +109,11 @@ jobs:
           Write-Host "QIEWER_UI_V21_GIT_DIFF_ADDITIONS=$additions"
           Write-Host "QIEWER_UI_V21_GIT_DIFF_DELETIONS=$deletions"
           foreach ($line in $stats) { Write-Host "QIEWER_UI_V21_NUMSTAT=$line" }
-          $expectedBlobs = Get-Content -LiteralPath build/ui-v21-blob-manifest.json -Raw | ConvertFrom-Json
-          if ($expectedBlobs.Count -ne 58) { throw "Unexpected indexed blob manifest count: $($expectedBlobs.Count)" }
-          $verifiedBlobs = 0
-          foreach ($entry in $expectedBlobs) {
-            $actual = (git rev-parse ":$($entry.path)").Trim()
-            if ($LASTEXITCODE -ne 0 -or -not $actual.StartsWith($entry.new)) {
-              throw "Applied blob mismatch for $($entry.path): expected $($entry.new), got $actual"
-            }
-            $verifiedBlobs++
-          }
-          Write-Host "QIEWER_UI_V21_VERIFIED_BLOBS=$verifiedBlobs"
+          python validation/audit_ui_v21_applied_patch.py $patch build/ui-v21-integrity.log
+          if ($LASTEXITCODE -ne 0) { throw 'Independent original patch replay mismatch' }
+          $originalCandidateTree = (git write-tree).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Original candidate tree fingerprint failed' }
+          Write-Host "QIEWER_UI_V21_ORIGINAL_CANDIDATE_TREE=$originalCandidateTree"
           git checkout-index -a -f
           if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
           # The Release configuration defines NDEBUG; keep assert-based regression checks live.
@@ -504,6 +498,26 @@ jobs:
           $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
           if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -gt 0 -or
               '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure') { exit 1 }
+
+      - name: Preserve UI v2.1 integrity report and reconstructed candidate
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-v21-candidate-integrity
+          path: |
+            build/ui-v21-integrity.log
+            build/ui-v21-reconstructed.patch
+          if-no-files-found: ignore
+
+      - name: Final original attachment integrity (separate from diagnostic compilation)
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        shell: powershell
+        run: |
+          if (-not (Test-Path build/ui-v21-integrity.log)) { throw 'Original attachment audit did not complete' }
+          $audit = Get-Content -Raw build/ui-v21-integrity.log | ConvertFrom-Json
+          if (-not $audit.reference_text_pass -or -not $audit.exact_advertised_blob_pass) {
+            throw "Original attachment integrity unresolved: $($audit.original_hash_mismatch_count) advertised postimage mismatch(es). See separate diagnostic build and reconstructed patch."
+          }
 
       - name: Upload test logs on failure
         if: failure()
