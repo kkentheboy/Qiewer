@@ -78,7 +78,7 @@ jobs:
           }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py validation/fix_ui_v21_msvc.py
           if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
           New-Item -ItemType Directory -Path build -Force | Out-Null
           $patch = 'build/ui-v2.1-exact.patch'
@@ -119,6 +119,11 @@ jobs:
           Write-Host "QIEWER_UI_V21_ORIGINAL_CANDIDATE_TREE=$originalCandidateTree"
           git checkout-index -a -f
           if ($LASTEXITCODE -ne 0) { throw 'Candidate checkout failed' }
+          # Fix actual compiler failures identified in Windows Gate 49765862328.
+          python validation/fix_ui_v21_msvc.py
+          if ($LASTEXITCODE -ne 0) { throw 'Reviewed MSVC source fixes failed to apply' }
+          git add -- src/settings.cpp src/main.cpp src/viewer_app_input_tests.inc
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage reviewed MSVC fixes' }
           # The Release configuration defines NDEBUG; keep assert-based regression checks live.
           python validation/enable_ui_v21_test_assertions.py
           if ($LASTEXITCODE -ne 0) { throw 'Could not enable assertions in the four affected C++ test targets' }
@@ -132,6 +137,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Candidate index/worktree mismatch' }
           $candidateTree = (git write-tree).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Candidate tree fingerprint failed' }
+          # Export corrected candidate including all source and test fixes, but
+          # excluding the validation infrastructure already committed to HEAD.
+          python -c "import pathlib,subprocess,hashlib; p=pathlib.Path(r'$auditDir')/'ui-v21-corrected.patch'; p.write_bytes(subprocess.check_output(['git','diff','--cached','--binary','--full-index','--no-ext-diff'])); print('UI_V21_CORRECTED_PATCH_SHA256='+hashlib.sha256(p.read_bytes()).hexdigest())"
+          if ($LASTEXITCODE -ne 0) { throw 'Corrected patch export failed' }
           Write-Host "QIEWER_UI_V21_APPLIED_TREE=$candidateTree"
           Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($paths.Count)"
           Write-Host "QIEWER_UI_V21_ADDITIONS=$additions"
@@ -510,6 +519,7 @@ jobs:
           path: |
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-integrity.log
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-reconstructed.patch
+            ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-corrected.patch
           if-no-files-found: ignore
 
       - name: Final original attachment integrity (separate from diagnostic compilation)
