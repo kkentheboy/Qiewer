@@ -7,6 +7,7 @@
 #include "psd_text_core.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
+#include <commctrl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -413,7 +414,7 @@ void testTextTranslation() {
     auto pixel=[](const psdtext::RgbRaster& r,int x,int y,int c) {return r.rgb[(y*r.width+x)*3+c];};
     assert(pixel(*moved,21,11,0)==static_cast<uint8_t>(20+21*3+11*7));
     assert(pixel(*moved,17,14,0)==pixel(*original,21,11,0));
-    auto small=doc.editedTextCompositePreview(16,note); assert(small && small->width==16 && small->height==12);
+    auto downscaled=doc.editedTextCompositePreview(16,note); assert(downscaled && downscaled->width==16 && downscaled->height==12);
     bool rejected=false;
     const psdtext::JpegEncoder encoder=[](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};};
     try {doc.saveAs(refused,encoder,false,&*original);} catch(const std::exception&) {rejected=true;}
