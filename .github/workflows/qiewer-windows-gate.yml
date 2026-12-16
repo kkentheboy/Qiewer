@@ -78,7 +78,7 @@ jobs:
           }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py validation/fix_ui_v21_msvc.py
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py validation/fix_ui_v21_msvc.py validation/apply_ui_v21_review_fixes.py
           if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
           New-Item -ItemType Directory -Path build -Force | Out-Null
           $patch = 'build/ui-v2.1-exact.patch'
@@ -129,6 +129,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not enable assertions in the four affected C++ test targets' }
           git add -- CMakeLists.txt
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage the test-assertion overlay' }
+          # Apply the reviewed delta to the already independently audited candidate.
+          python validation/apply_ui_v21_review_fixes.py apply "$auditDir"
+          if ($LASTEXITCODE -ne 0) { throw 'Review repair patch failed to apply exactly' }
           git -c "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol" diff --cached --check
           if ($LASTEXITCODE -ne 0) { throw 'Candidate plus test overlay has whitespace errors' }
           $unstaged = @(git diff --name-only)
@@ -141,10 +144,14 @@ jobs:
           # excluding the validation infrastructure already committed to HEAD.
           python -c "import pathlib,subprocess,hashlib; p=pathlib.Path(r'$auditDir')/'ui-v21-corrected.patch'; p.write_bytes(subprocess.check_output(['git','diff','--cached','--binary','--full-index','--no-ext-diff'])); print('UI_V21_CORRECTED_PATCH_SHA256='+hashlib.sha256(p.read_bytes()).hexdigest())"
           if ($LASTEXITCODE -ne 0) { throw 'Corrected patch export failed' }
+          python validation/apply_ui_v21_review_fixes.py verify "$auditDir"
+          if ($LASTEXITCODE -ne 0) { throw 'Final review candidate replay failed' }
+          $finalPaths = @(git diff --cached --name-only)
+          if ($LASTEXITCODE -ne 0) { throw 'Final path census failed' }
           Write-Host "QIEWER_UI_V21_APPLIED_TREE=$candidateTree"
-          Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($paths.Count)"
-          Write-Host "QIEWER_UI_V21_ADDITIONS=$additions"
-          Write-Host "QIEWER_UI_V21_DELETIONS=$deletions"
+          Write-Host "QIEWER_UI_V21_APPLIED_FILES=$($finalPaths.Count)"
+          Write-Host "QIEWER_UI_V21_ORIGINAL_ADDITIONS=$additions"
+          Write-Host "QIEWER_UI_V21_ORIGINAL_DELETIONS=$deletions"
           Write-Host 'QIEWER_UI_V21_SOURCE_PATCH_SHA256=39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646'
 
       - name: Validate installer script BOM and Windows PowerShell AST
@@ -446,6 +453,20 @@ jobs:
         shell: powershell
         run: |
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and '${{ github.head_ref }}' -eq 'validation/qiewer-ui-v2.1-20261216') {
+            # Use only an explicit real Illustrator fixture or the known tracked sample paths.
+            if (-not $env:QIEWER_AI_EXPORT_FIXTURE) {
+              if ($env:QIEWER_AI_EXPORT_SAMPLE) {
+                $env:QIEWER_AI_EXPORT_FIXTURE = $env:QIEWER_AI_EXPORT_SAMPLE
+              } else {
+                foreach ($fixture in @('tools/test_assets/ai_export_real.ai','tools/test_assets/ai_export_sample.ai')) {
+                  if (Test-Path -LiteralPath $fixture -PathType Leaf) {
+                    $env:QIEWER_AI_EXPORT_FIXTURE = (Resolve-Path -LiteralPath $fixture).Path
+                    break
+                  }
+                }
+              }
+            }
+            if (-not $env:QIEWER_AI_EXPORT_FIXTURE) { Write-Host 'AI_EXPORT_REAL_FIXTURE=NOT_RUN (no explicit real Illustrator sample)' }
             powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Full -BuildDir build -Configuration Release -PreflightComplete
           } elseif ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
             git fetch --no-tags --unshallow origin main:refs/remotes/origin/main
@@ -458,7 +479,7 @@ jobs:
 
       - name: Annotation editor controlled GUI validation
         id: annotation_gui_validation
-        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
+        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && (github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208' || github.head_ref == 'validation/qiewer-ui-v2.1-20261216')
         continue-on-error: true
         shell: powershell
         run: |
@@ -469,11 +490,44 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload annotation GUI evidence
-        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
+        if: always() && github.event_name == 'pull_request' && (github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208' || github.head_ref == 'validation/qiewer-ui-v2.1-20261216')
         uses: actions/upload-artifact@v4
         with:
           name: qiewer-annotation-editor-gui-${{ github.sha }}
           path: artifacts/annotation-editor/**
+          if-no-files-found: ignore
+
+      - name: UI v2.1 controlled input and Compare regression
+        id: ui_v21_input
+        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        continue-on-error: true
+        timeout-minutes: 12
+        shell: powershell
+        run: |
+          $exe = Join-Path $PWD 'build\Qiewer.exe'
+          $artifacts = Join-Path $PWD 'artifacts\ui-v21-input'
+          python tools/test_input_routing.py $exe $artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: UI v2.1 AI controlled GUI regression
+        id: ui_v21_ai_gui
+        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path artifacts/ui-v21-ai -Force | Out-Null
+          ctest --test-dir build -C Release -R '^QiewerAiElementEditGuiTests$' --output-on-failure --no-tests=error --output-log artifacts/ui-v21-ai/ctest.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload UI v2.1 controlled GUI evidence
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-v21-controlled-gui
+          path: |
+            artifacts/ui-v21-input/**
+            artifacts/ui-v21-ai/**
           if-no-files-found: ignore
 
       - name: Build hook-free production binaries and compile installer (no GUI)
@@ -509,7 +563,9 @@ jobs:
           }
           $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
           if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -gt 0 -or
-              '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure') { exit 1 }
+              '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure' -or
+              '${{ steps.ui_v21_input.outcome }}' -eq 'failure' -or
+              '${{ steps.ui_v21_ai_gui.outcome }}' -eq 'failure') { exit 1 }
 
       - name: Preserve UI v2.1 integrity report and reconstructed candidate
         if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216' && env.QIEWER_UI_V21_AUDIT_DIR != ''
@@ -520,6 +576,7 @@ jobs:
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-integrity.log
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-reconstructed.patch
             ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-corrected.patch
+            ${{ env.QIEWER_UI_V21_AUDIT_DIR }}/ui-v21-review-roundtrip.json
           if-no-files-found: ignore
 
       - name: Final corrected-candidate integrity (original attachment provenance retained)
@@ -530,6 +587,10 @@ jobs:
           $auditPath = Join-Path $env:QIEWER_UI_V21_AUDIT_DIR 'ui-v21-integrity.log'
           if (-not (Test-Path -LiteralPath $auditPath)) { throw 'Original attachment audit did not complete' }
           $audit = Get-Content -Raw -LiteralPath $auditPath | ConvertFrom-Json
+          $reviewPath = Join-Path $env:QIEWER_UI_V21_AUDIT_DIR 'ui-v21-review-roundtrip.json'
+          if (-not (Test-Path -LiteralPath $reviewPath)) { throw 'Final review candidate replay did not complete' }
+          $review = Get-Content -Raw -LiteralPath $reviewPath | ConvertFrom-Json
+          if (-not $review.review_tree_pass) { throw 'Final review candidate tree mismatch' }
           if (-not $audit.reference_text_pass -or -not $audit.exact_advertised_blob_pass) {
             throw "Corrected candidate integrity unresolved: $($audit.corrected_hash_mismatch_count) corrected postimage mismatch(es). Original attachment provenance and metadata corrections are recorded in the audit artifact."
           }
