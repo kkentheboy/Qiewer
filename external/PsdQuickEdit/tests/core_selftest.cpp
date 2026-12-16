@@ -1,3 +1,8 @@
+// Match the production target: Win32 min/max macros must not shadow std::min/max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "psd_quick_edit.h"
 #include "psd_text_core.h"
 #include "../../../src/performance_metrics.h"
