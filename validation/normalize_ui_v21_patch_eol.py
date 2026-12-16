@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 EXPECTED_PATCH_SHA256 = "39622a7a95224c6cbe16721e47f02f442503c2f98f8f2bcede9f2cdff434d646"
@@ -190,6 +192,54 @@ def normalize_new_file_section(
     stats["new_files_bom"] += int(bool(selected_bom))
     return out
 
+def git_apply_blob_sha(section: list[bytes], path: str) -> tuple[str | None, str]:
+    with tempfile.TemporaryDirectory(prefix="qiewer-ui-v21-") as directory:
+        index_path = Path(directory) / "index"
+        patch_path = Path(directory) / "section.patch"
+        patch_path.write_bytes(b"".join(section))
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(index_path)
+        commands = [
+            ["git", "read-tree", "HEAD"],
+            ["git", "apply", "--cached", "--check", str(patch_path)],
+            ["git", "apply", "--cached", str(patch_path)],
+        ]
+        for command in commands:
+            result = subprocess.run(
+                command, env=env, capture_output=True, text=True
+            )
+            if result.returncode != 0:
+                return None, result.stderr.strip()
+        result = subprocess.run(
+            ["git", "rev-parse", f":{path}"],
+            env=env, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            return None, result.stderr.strip()
+        return result.stdout.strip(), ""
+
+
+def rewrite_added_eol(section: list[bytes], eol: bytes) -> list[bytes]:
+    out: list[bytes] = []
+    in_hunk = False
+    for raw in section:
+        body, old_eol = split_eol(raw)
+        if HUNK_HEADER.match(body):
+            in_hunk = True
+            out.append(raw)
+            continue
+        if in_hunk:
+            if body.startswith(b"+"):
+                out.append(body + eol)
+                continue
+            if body.startswith((b" ", b"-", b"\\")):
+                out.append(raw)
+                continue
+            in_hunk = False
+        out.append(raw)
+    return out
+
+
 def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[bytes]:
     if not section:
         return section
@@ -306,6 +356,37 @@ def normalize_section(section: list[bytes], stats: dict[str, object]) -> list[by
             out.append(record["body"] + chosen)
 
         stats["hunks"] += 1
+
+    if new_sha:
+        actual_sha, error = git_apply_blob_sha(out, path)
+        if actual_sha is None:
+            raise RuntimeError(f"cannot verify normalized postimage for {path}: {error}")
+        if actual_sha.startswith(new_sha):
+            stats["existing_postimages_verified"] += 1
+            return out
+
+        candidates = []
+        for eol in (b"\\n", b"\\r\\n"):
+            candidate = rewrite_added_eol(out, eol)
+            candidate_sha, candidate_error = git_apply_blob_sha(candidate, path)
+            candidates.append((eol, candidate_sha, candidate_error))
+            if candidate_sha and candidate_sha.startswith(new_sha):
+                stats["existing_postimages_verified"] += 1
+                stats["existing_postimages_eol_adjusted"] += 1
+                stats["existing_postimage_adjustments"].append({
+                    "path": path,
+                    "from": actual_sha,
+                    "to": candidate_sha,
+                    "added_eol": "CRLF" if eol == b"\\r\\n" else "LF",
+                })
+                return candidate
+
+        raise RuntimeError(
+            f"postimage blob mismatch for {path}: expected={new_sha}, "
+            f"current={actual_sha}, "
+            f"LF={candidates[0][1]} ({candidates[0][2]}), "
+            f"CRLF={candidates[1][1]} ({candidates[1][2]})"
+        )
     return out
 
 
@@ -356,6 +437,9 @@ def main() -> int:
         "new_files_no_final_newline": 0,
         "new_files_bom": 0,
         "stale_new_blob_metadata": [],
+        "existing_postimages_verified": 0,
+        "existing_postimages_eol_adjusted": 0,
+        "existing_postimage_adjustments": [],
     }
     normalized_sections = []
     manifest = []
@@ -388,6 +472,19 @@ def main() -> int:
     print(f"new_files_no_final_newline={stats['new_files_no_final_newline']}")
     print(f"new_files_bom={stats['new_files_bom']}")
     print(f"stale_new_blob_metadata={len(stats['stale_new_blob_metadata'])}")
+    print(f"existing_postimages_verified={stats['existing_postimages_verified']}")
+    print(f"existing_postimages_eol_adjusted={stats['existing_postimages_eol_adjusted']}")
+    for item in stats["existing_postimage_adjustments"]:
+        print(
+            "existing_postimage_eol_adjustment="
+            + item["path"]
+            + " from="
+            + item["from"]
+            + " to="
+            + item["to"]
+            + " added_eol="
+            + item["added_eol"]
+        )
     for item in stats["stale_new_blob_metadata"]:
         print(
             "stale_new_blob_metadata="
