@@ -705,8 +705,11 @@ bool runPsdQuickEditUiHistoryRegression() {
             throw std::runtime_error("PSD layer list has no text row for exact-preview race");
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(previewTextRow), 0);
         sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
-        if (windowText(textEdit).empty())
-            throw std::runtime_error("PSD exact-preview race text layer was not loaded");
+        if (!pumpUntil([&]() {
+                return IsWindowEnabled(textEdit) != FALSE && !windowText(textEdit).empty();
+            }, std::chrono::seconds(5))) {
+            throw std::runtime_error("PSD exact-preview race text layer did not become editable after preview readiness");
+        }
 
         // Pause the real exact-preview producer immediately before its final
         // stale check/PostMessage, close the workspace, and release it only
