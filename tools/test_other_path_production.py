@@ -20,26 +20,32 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
 # WM_APP+77 / wParam=16 is the existing read-only Viewer observation.
-# It succeeds only after currentImage_, bitmap_ and the displayed source identity agree.
+# Wait for the real foreground commit diagnostic first, then make one bounded
+# observation. Repeated synchronous probes can flood NAV_UI_CALL diagnostics
+# and obscure the startup/load evidence needed when this test fails.
 def _wait_for_current_raster_ready(process, hwnd: int, log: Path, timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
-    last_probe = "not-delivered"
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(
                 f"Viewer exited {process.returncode} before its current raster was committed; "
-                f"log={_read_log(log)[-5000:]}")
-        result = gui.ULONG_PTR()
-        if gui.user32.SendMessageTimeoutW(
+                f"log={_read_log(log)[-12000:]}")
+        text = _read_log(log)
+        if "[NAV_COMMIT]" in text:
+            result = gui.ULONG_PTR()
+            sent = gui.user32.SendMessageTimeoutW(
                 hwnd, CONTROLLED_TEST_MESSAGE, 16, 0,
-                gui.SMTO_ABORTIFHUNG, 500, ctypes.byref(result)):
-            last_probe = int(result.value)
-            if last_probe == 0:
+                gui.SMTO_ABORTIFHUNG, 1000, ctypes.byref(result))
+            probe = int(result.value) if sent else "not-delivered"
+            if probe == 0:
                 return
-        time.sleep(0.2)
+            raise AssertionError(
+                f"Viewer committed a foreground bitmap but source-matched observation "
+                f"returned {probe!r}; log={text[-12000:]}")
+        time.sleep(0.1)
     raise AssertionError(
-        f"timeout waiting for source-matched current raster readiness; "
-        f"last_probe={last_probe!r}; log={_read_log(log)[-5000:]}")
+        f"timeout waiting for foreground image commit diagnostic; "
+        f"log={_read_log(log)[-12000:]}")
 
 
 STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd", 37: "psd"}
