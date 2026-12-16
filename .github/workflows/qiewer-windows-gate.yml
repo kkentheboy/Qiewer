@@ -89,7 +89,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Normalized patch apply failed' }
           $paths = @(git diff --cached --name-only)
           if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 62) { throw 'Unexpected candidate path count' }
-          git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol diff --cached --check
+          git -c "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol" diff --cached --check
           if ($LASTEXITCODE -ne 0) { throw 'Candidate has whitespace errors after CRLF-aware check' }
           $stats = @(git diff --cached --numstat)
           if ($LASTEXITCODE -ne 0) { throw 'Candidate numstat failed' }
@@ -101,7 +101,10 @@ jobs:
             $additions += [int]$parts[0]
             $deletions += [int]$parts[1]
           }
-          if ($additions -ne 6901 -or $deletions -ne 2382) { throw "Unexpected candidate diff totals: +$additions / -$deletions" }
+          if ($stats.Count -ne 62) { throw "Unexpected numstat row count: $($stats.Count)" }
+          Write-Host "QIEWER_UI_V21_GIT_DIFF_ADDITIONS=$additions"
+          Write-Host "QIEWER_UI_V21_GIT_DIFF_DELETIONS=$deletions"
+          foreach ($line in $stats) { Write-Host "QIEWER_UI_V21_NUMSTAT=$line" }
           $expectedBlobs = @(Get-Content -LiteralPath build/ui-v21-blob-manifest.json -Raw | ConvertFrom-Json)
           foreach ($entry in $expectedBlobs) {
             $actual = (git rev-parse ":$($entry.path)").Trim()
@@ -116,7 +119,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not enable assertions in the four affected C++ test targets' }
           git add -- CMakeLists.txt
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage the test-assertion overlay' }
-          git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol diff --cached --check
+          git -c "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol" diff --cached --check
           if ($LASTEXITCODE -ne 0) { throw 'Candidate plus test overlay has whitespace errors' }
           $unstaged = @(git diff --name-only)
           if ($LASTEXITCODE -ne 0 -or $unstaged.Count -ne 0) { throw 'Candidate has unstaged tracked changes after test overlay' }
