@@ -523,6 +523,9 @@ check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLa
       ui.count('UpdateFastImageOverlayOcclusionState();') >= 5 and
       'fastOverlayStillExact' in ui and
       'if (raw.text_index && raw.image_index) return false;' in ui and
+      'selected.right <= selected.left || selected.bottom <= selected.top' in ui and
+      'upper.right <= upper.left || upper.bottom <= upper.top' in ui and
+      'text->right <= text->left || text->bottom <= text->top' in ui and
       ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
       'testPreviewOcclusionGeometry();' in core_selftest,
       'PSD live image overlay does not pause/resume safely across upper-layer occlusion')
