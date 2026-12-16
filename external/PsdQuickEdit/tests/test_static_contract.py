@@ -510,6 +510,8 @@ check('LoadLayerViewPreferences();' in ui and 'SaveLayerViewPreferences();' in u
       'PublishLayerViewPreferences(path, *encoded)' in ui and 'testLayerViewPreferences();' in core_selftest,
       'PSD layer presentation preferences lack exact-version persistence or regression coverage')
 
+check(ui.find('row(g_fontStatus, 64);') < ui.find('row(g_textCancelButton); row(g_textConfirmButton);'),
+      'PSD text Confirm/Cancel actions must remain the final Inspector rows')
 check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
       ui.find('row(g_textNameLabel, 18); row(g_layerNameEdit);') <
       ui.find('row(g_imagePreviewHint, 40);'),

@@ -9966,8 +9966,11 @@ void Layout(HWND hwnd) {
     if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
         row(g_textFontLabel, 18); row(g_fontCombo);
         row(g_fontSizeLabel, 18); row(g_fontSizeEdit); row(g_textColorButton, 32); row(g_textAlignCombo);
-        row(g_textContentLabel, 18); row(g_textEdit, 80); row(g_textCancelButton); row(g_textConfirmButton);
+        row(g_textContentLabel, 18); row(g_textEdit, 80);
         row(g_layerFeatureStatus, 64); row(g_fontStatus, 64);
+        // Keep the transaction actions last so the Inspector can always scroll
+        // to a reachable Confirm/Cancel pair, even with long status messages.
+        row(g_textCancelButton); row(g_textConfirmButton);
     } else if (!batch && g_workspaceTool == PsdWorkspaceTool::ImageReplace && g_editorMode == 1) {
         row(g_imageNameLabel, 18); row(g_imageNameEdit); row(g_imageChooseButton, 32); row(g_imageFitLabel, 18); row(g_imageFitCombo);
         row(g_imageScaleTrack, 30); row(g_imageOffsetXEdit); row(g_imageOffsetYEdit); row(g_imageRotationEdit);
