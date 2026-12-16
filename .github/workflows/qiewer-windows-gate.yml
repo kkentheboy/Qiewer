@@ -78,7 +78,9 @@ jobs:
           }
           $blob = (git rev-parse HEAD:validation/qiewer-ui-v2.1-fullcheck.patch).Trim()
           if ($LASTEXITCODE -ne 0 -or $blob -ne '050fd69ba98f33909044a193c9fd27b069357b94') { throw 'Unexpected patch blob' }
-          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py validation/fix_ui_v21_msvc.py validation/apply_ui_v21_review_fixes.py
+          python -m py_compile validation/normalize_ui_v21_patch_eol.py validation/enable_ui_v21_test_assertions.py validation/audit_ui_v21_applied_patch.py validation/fix_ui_v21_msvc.py validation/apply_ui_v21_review_fixes.py validation/run_ui_v21_interactive.py
+          if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
+          python validation/run_ui_v21_interactive.py --self-test
           if ($LASTEXITCODE -ne 0) { throw 'Patch validation helper syntax check failed' }
           New-Item -ItemType Directory -Path build -Force | Out-Null
           $patch = 'build/ui-v2.1-exact.patch'
@@ -479,7 +481,7 @@ jobs:
 
       - name: Annotation editor controlled GUI validation
         id: annotation_gui_validation
-        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && (github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208' || github.head_ref == 'validation/qiewer-ui-v2.1-20261216')
+        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
         continue-on-error: true
         shell: powershell
         run: |
@@ -490,23 +492,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload annotation GUI evidence
-        if: always() && github.event_name == 'pull_request' && (github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208' || github.head_ref == 'validation/qiewer-ui-v2.1-20261216')
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
         uses: actions/upload-artifact@v4
         with:
           name: qiewer-annotation-editor-gui-${{ github.sha }}
           path: artifacts/annotation-editor/**
           if-no-files-found: ignore
 
-      - name: UI v2.1 controlled input and Compare regression
-        id: ui_v21_input
+      - name: UI v2.1 real-desktop annotation and input regression
+        id: ui_v21_raster_gui
         if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 20
         shell: powershell
         run: |
           $exe = Join-Path $PWD 'build\Qiewer.exe'
-          $artifacts = Join-Path $PWD 'artifacts\ui-v21-input'
-          python tools/test_input_routing.py $exe $artifacts
+          $artifacts = Join-Path $PWD 'artifacts\ui-v21-raster'
+          python validation/run_ui_v21_interactive.py $exe $artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: UI v2.1 AI controlled GUI regression
@@ -526,7 +528,7 @@ jobs:
         with:
           name: ui-v21-controlled-gui
           path: |
-            artifacts/ui-v21-input/**
+            artifacts/ui-v21-raster/**
             artifacts/ui-v21-ai/**
           if-no-files-found: ignore
 
@@ -561,11 +563,24 @@ jobs:
             CTest = '${{ steps.ctest.outcome }}'
             ProductionPackage = '${{ steps.production_package.outcome }}'
           }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and '${{ github.head_ref }}' -eq 'validation/qiewer-ui-v2.1-20261216') {
+            $results['RasterGui'] = '${{ steps.ui_v21_raster_gui.outcome }}'
+            $results['AiGui'] = '${{ steps.ui_v21_ai_gui.outcome }}'
+            $manifest = 'artifacts/ui-v21-raster/acceptance.json'
+            if (Test-Path -LiteralPath $manifest) {
+              $guiReport = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+              Write-Host "UI_V21_RASTER_GUI_FINAL=$($guiReport.status)"
+              if ($guiReport.status -ne 'PASS') {
+                Write-Host '::error::Real raster GUI acceptance is blocked or failed. The gate remains failed; do not infer product-renderer failure or GUI PASS.'
+              }
+            } else {
+              Write-Host '::error::Real raster GUI evidence was not produced.'
+              $results['RasterGuiEvidence'] = 'missing'
+            }
+          }
           $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
           if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -gt 0 -or
-              '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure' -or
-              '${{ steps.ui_v21_input.outcome }}' -eq 'failure' -or
-              '${{ steps.ui_v21_ai_gui.outcome }}' -eq 'failure') { exit 1 }
+              '${{ steps.annotation_gui_validation.outcome }}' -eq 'failure') { exit 1 }
 
       - name: Preserve UI v2.1 integrity report and reconstructed candidate
         if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216' && env.QIEWER_UI_V21_AUDIT_DIR != ''

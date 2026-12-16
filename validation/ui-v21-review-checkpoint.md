@@ -68,3 +68,47 @@ Real Windows DPI 100/125/150/175/200, visual recordings, complete per-control
 Census, actual composited contrast and real AI samples are not established
 by green static or controlled tests. No display setting changes, registry,
 Explorer integration, deployment or installation from this test-only PR.
+
+## 2026-12-16 — follow-up to Windows Gate 49821609402
+
+Candidate 40150a87c7041e0b243703d8f7b188285a31d363:
+final patch/index replay, MSVC Release, Source/Architecture, 93 executed Full
+CTest tests and hook-free production/installer all PASS; one AI export test
+SKIP (real sample not supplied). AI GUI CTest PASS. The annotation raster and
+input/Compare suites both failed **before** their production assertions:
+`0x887A0022 (DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)`, harness and Viewer Session 0,
+active console Session 1, invisible service window station, inaccessible input
+desktop. This matches the already documented PR101 lesson. The artifacts for
+run 49821609402 are the evidence; do not classify this as a confirmed renderer bug.
+
+Follow-up:
+- NumericScrub owner callbacks copied before synchronous reentry. Check subclass
+  identity and live state after policy/getter/insert callbacks; avoid access
+  to retired state and stale input on capture loss.
+- Existing QiewerToolbarLayoutTests now includes 100/125/150/175/200% arithmetic
+  cases and Win32 non-raster subclass message tests for cancel, hide, disable,
+  destroy, commit and destruction inside policy/value callbacks. Gesture state
+  is explicitly seeded; this is NOT a real mouse/capture or screenshot test.
+  The original Viewer input suite remains intact for actual capture regression.
+- Real desktop readiness uses the existing read-only desktop probe and writes
+  an acceptance.json with BLOCKED/FAIL/PASS and actual per-suite exit codes.
+  A blocked desktop exits nonzero and **still fails the gate**. No GUI assertion
+  removed or fake rendering fallback introduced. Both original raster harnesses
+  execute on a verified interactive desktop. AI GUI remains independent.
+- Local self-test of the desktop classifier and classification of the actual
+  three snapshots from run 49821609402 passed; the new Windows C++ tests and
+  final candidate need the new run.
+
+Manual controlled acceptance (already built test-hook binary in the applied
+candidate checkout, actual interactive Windows desktop, project-local output):
+
+```powershell
+python validation/run_ui_v21_interactive.py build\Qiewer.exe artifacts\ui-v21-real-desktop
+```
+
+Use a new output directory on each run. The script does not switch desktops,
+change display scale, start/stop services, install software or modify registry.
+An authorized operator must restore an actual interactive runner/session for
+raster acceptance. Real AI fixture, five real DPI screenshots, 20-cycle
+animations, optical small-sample freeze and per-control semantic Census remain
+NOT RUN or incomplete. Do not reuse the previous PASS for this new candidate.
