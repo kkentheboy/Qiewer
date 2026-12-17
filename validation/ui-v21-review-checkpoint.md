@@ -1,6 +1,6 @@
 # UI v2.1 non-PSD review checkpoint — PR 111
 
-**Test-only PR. Do not merge or deploy it.** Original attachment and original
+**Formal integration PR; merge only after product source is materialized and all acceptance gates pass.** Original attachment and original
 provenance audit retained. Final full-index product patch includes reviewed MSVC
 fixes, assertion overlay and both review deltas, with independent index replay.
 PSD/PSB-specific source work excluded; AI included.
@@ -67,7 +67,7 @@ The new Windows run is needed for actual staged replay and MSVC.
 Real Windows DPI 100/125/150/175/200, visual recordings, complete per-control
 Census, actual composited contrast and real AI samples are not established
 by green static or controlled tests. No display setting changes, registry,
-Explorer integration, deployment or installation from this test-only PR.
+Explorer integration, deployment or installation before formal acceptance.
 
 ## 2026-12-16 — follow-up to Windows Gate 49821609402
 
@@ -132,3 +132,20 @@ numeric uniqueness, existing icon paths, and source/test context replay;
 existing interaction contract gains regression assertions. Windows compile,
 actual menu screenshots, native menu coverage and optical acceptance still
 require verification. The new candidate supersedes the older CI attempt.
+
+## Follow-up: Windows Gate 49952297745 (259ed73)
+
+Full CTest reported two failures: Viewer/UI source contract still matched the
+old CanInteract spelling; toolbar HWND cases failed Common Controls initialization
+and lifecycle assertions in the noninteractive service session. Real raster
+acceptance separately reported BLOCKED_NO_INTERACTIVE_DESKTOP.
+
+The corrective delta updates the semantic source contract to require the live
+policy, attachment and gesture guards, strengthens mouse-up against reentrant
+cancellation, and adds policy rejection/disable regression cases. The Windows
+HWND test now links the existing v6 Common Controls manifest and has its own
+required gui-interactive CTest entry. Geometry and five-scale scrub arithmetic
+remain in Full Fast. The existing real desktop acceptance script runs the HWND
+entry with --no-tests=error and requires it plus both existing raster suites to
+pass; BLOCKED is still a gate failure. No assertions are removed. Actual Windows
+execution, real visual/DPI coverage and formal integration remain pending.

@@ -78,7 +78,7 @@ def main():
         exe_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     report = dict(status="NOT_RUN", exe=str(exe), exe_sha256=exe_digest,
                   desktop=snapshot, blockers=desktop_blockers(snapshot),
-                  suites={"annotation": "NOT_RUN", "input_compare": "NOT_RUN"})
+                  suites={"numeric_scrub_hwnd": "NOT_RUN", "annotation": "NOT_RUN", "input_compare": "NOT_RUN"})
     report_path = output / "acceptance.json"
 
     def save():
@@ -90,6 +90,18 @@ def main():
         print("UI_V21_RASTER_GUI=BLOCKED_NO_INTERACTIVE_DESKTOP: " + "; ".join(report["blockers"]), flush=True)
         return 2
     report["status"] = "RUNNING"
+    save()
+    # Full Fast excludes gui-interactive; this required desktop gate owns the
+    # dedicated HWND test. A missing test, failure or blocked desktop is not PASS.
+    lifecycle = subprocess.run([
+        "ctest", "--test-dir", str(exe.parent), "-C", "Release",
+        "-R", "^QiewerNumericScrubHwndLifecycleTests$", "--output-on-failure",
+        "--no-tests=error", "--output-log", str(output / "numeric-scrub-hwnd.log"),
+    ], cwd=project, check=False)
+    report["suites"]["numeric_scrub_hwnd"] = {
+        "status": "PASS" if lifecycle.returncode == 0 else "FAIL",
+        "exit_code": lifecycle.returncode,
+    }
     save()
     for name, script in (("annotation", "test_stage3_production.py"),
                          ("input_compare", "test_input_routing.py")):
