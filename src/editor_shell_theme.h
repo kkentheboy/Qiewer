@@ -4,6 +4,7 @@
 // deliberately owns only shell chrome and common action placement; each editor
 // keeps its own document controls and HWND lifetime.
 #include <windows.h>
+#include <commctrl.h>
 #include <initializer_list>
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,9 @@ inline constexpr COLORREF kBrandLightFill = ToColorRef(fasticc::UiPalette::kBran
 inline constexpr COLORREF kBrandLightBorder = ToColorRef(fasticc::UiPalette::kBrandLightBorder);
 inline constexpr COLORREF kBrandLightText = ToColorRef(fasticc::UiPalette::kBrandLightText);
 inline constexpr COLORREF kSurfaceCard = ToColorRef(fasticc::UiPalette::kSurfaceCard);
+inline constexpr COLORREF kNeutralIcon = ToColorRef(fasticc::UiPalette::kNeutralIcon);
+inline constexpr COLORREF kBrandHoverFill = ToColorRef(fasticc::UiPalette::kBrandHoverFill);
+inline constexpr COLORREF kBrandPressedFill = ToColorRef(fasticc::UiPalette::kBrandPressedFill);
 inline constexpr COLORREF kTextPrimary = ToColorRef(fasticc::UiPalette::kTextPrimary);
 inline constexpr COLORREF kTextSecondary = ToColorRef(fasticc::UiPalette::kTextSecondary);
 inline constexpr COLORREF kTextMuted = ToColorRef(fasticc::UiPalette::kTextMuted);
@@ -40,6 +44,14 @@ inline constexpr COLORREF kGroupBg = ToColorRef(fasticc::UiPalette::kGroupBg);
 inline constexpr COLORREF kDividerColor = ToColorRef(fasticc::UiPalette::kDivider);
 inline constexpr COLORREF kFeedbackSuccess = ToColorRef(fasticc::UiPalette::kFeedbackSuccess);
 inline constexpr COLORREF kFeedbackError = ToColorRef(fasticc::UiPalette::kFeedbackError);
+
+// Icon ink is intentionally quieter than primary text. Active/selected/error
+// roles are preserved; only neutral text-role colors are projected to the
+// shared default-icon role when the same drawing path paints a glyph.
+inline constexpr COLORREF ResolveIconColor(COLORREF roleColor) noexcept {
+    return roleColor == kTextPrimary || roleColor == kTextSecondary || roleColor == kTextMuted
+        ? kNeutralIcon : roleColor;
+}
 
 inline constexpr int kMargin = 14;
 // Logical pixels; each HWND owner performs its single DPI conversion.
@@ -57,7 +69,7 @@ inline constexpr float kToolGlyphScale = 0.8f;
 inline constexpr int kControlGap = 6;
 inline constexpr int kPanelRadius = 18;
 inline constexpr int kButtonRadius = 10;
-inline constexpr int kBodyFontLogicalPx = 14;
+inline constexpr int kBodyFontLogicalPx = fasticc::UiTypography::body;
 inline constexpr int kPanelInset = 12;
 
 inline constexpr COLORREF kCanvasColor = RGB(214, 214, 214);
@@ -92,13 +104,13 @@ inline constexpr int kHistoryHeaderHeight = 38;
 inline constexpr int kHistoryDividerHeight = 6;
 struct InspectorSplit { RECT upper{}, divider{}, header{}, history{}; };
 inline InspectorSplit BuildInspectorSplit(const RECT& panel, int historyHeight,
-    bool collapsed, float scale = 1.0f) noexcept {
+    bool collapsed, float scale = 1.0f, int minimumUpper = 100) noexcept {
     const auto px = [scale](int value) { return static_cast<int>(std::lround(value * scale)); };
     const int height = std::max(0L, panel.bottom - panel.top);
     const int header = std::min(height, px(kHistoryHeaderHeight));
     const int divider = std::min(std::max(0, height - header), px(kHistoryDividerHeight));
     const int available = std::max(0, height - header - divider);
-    const int maximum = std::max(0, available - px(100));
+    const int maximum = std::max(0, available - px(minimumUpper));
     const int body = collapsed ? 0 : std::clamp(historyHeight, std::min(px(72), maximum), maximum);
     const LONG split = panel.bottom - header - divider - body;
     return {{panel.left, panel.top, panel.right, split},
@@ -161,7 +173,7 @@ inline void DrawHistoryPane(HDC dc, const InspectorSplit& split, HFONT font,
             if (i == current) {
                 HBRUSH selected = CreateSolidBrush(kSelectedColor); FillRect(dc, &row, selected); DeleteObject(selected);
             }
-            SetTextColor(dc, i == current ? kTextColor : RGB(108,108,108));
+            SetTextColor(dc, i == current ? kBrandLightText : kTextSecondary);
             row.left += px(8); const auto label = labelAt(i);
             DrawTextW(dc, label.c_str(), -1, &row, DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS);
         }
@@ -177,15 +189,19 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
     if (glyph == ToolGlyph::Actual) {
         const int prevMode = SetBkMode(target, TRANSPARENT);
         const COLORREF prevColor = SetTextColor(target, color);
-        const int fontHeight = std::clamp<int>(static_cast<int>(std::lround((rect.bottom - rect.top) * 0.44f)), 11, 16);
-        HFONT hFont = CreateFontW(-fontHeight, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        const int deviceDpi = GetDeviceCaps(target, LOGPIXELSY);
+        const int dpi = deviceDpi > 0 ? deviceDpi : 96;
+        const int roleHeight = std::max(1, MulDiv(fasticc::UiTypography::numeric, dpi, 96));
+        const int glyphHeight = std::max(1, static_cast<int>(std::lround((rect.bottom - rect.top) * 0.72f)));
+        const int fontHeight = std::min(roleHeight, glyphHeight);
+        HFONT hFont = CreateFontW(-fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HGDIOBJ prevFont = SelectObject(target, hFont);
+                                 DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+        HGDIOBJ prevFont = hFont ? SelectObject(target, hFont) : nullptr;
         RECT textRect = rect;
         DrawTextW(target, L"1:1", -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(target, prevFont);
-        DeleteObject(hFont);
+        if (prevFont && prevFont != HGDI_ERROR) SelectObject(target, prevFont);
+        if (hFont) DeleteObject(hFont);
         SetTextColor(target, prevColor);
         SetBkMode(target, prevMode);
         return;
@@ -226,7 +242,7 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
     const RECT iconRect{left, top, left + extent, top + extent};
     // The external editor shell keeps the stock Lucide stroke; the main
     // viewer toolbar uses the slightly lighter default Draw overload.
-    qiewer::lucide::Draw(target, iconRect, icon, color, qiewer::lucide::kDefaultStrokeWidth);
+    qiewer::lucide::Draw(target, iconRect, icon, ResolveIconColor(color), qiewer::lucide::kDefaultStrokeWidth);
 }
 
 struct ButtonVisual {
@@ -238,9 +254,9 @@ struct ButtonVisual {
 };
 
 // External editors use HWND owner-draw buttons, while the image editor owns
-// the equivalent drawing in main.cpp. Keep the dual-accent state palette
-// aligned: normal actions merge into the panel, selected tools use low-saturation
-// blue (#EDF3FA / #CADBEC / #365D86), and primary submit uses deep amber (#965B28).
+// the equivalent drawing in main.cpp. Keep the shared interaction roles aligned:
+// normal actions merge into the panel, selected tools use the low-saturation
+// brand-light amber palette, and primary submit uses deep amber (#965B28).
 constexpr ButtonVisual ResolveButtonVisual(
     bool enabled,
     bool pressed,
@@ -258,11 +274,11 @@ constexpr ButtonVisual ResolveButtonVisual(
         visual.drawSurface = true;
         visual.drawBorder = true;
     } else if (pressed) {
-        visual.background = exitAction ? RGB(212, 216, 220) : kBrandLightBorder;
+        visual.background = exitAction ? ToColorRef(fasticc::UiPalette::kGroupBg) : kBrandPressedFill;
         visual.text = exitAction ? kTextPrimary : kBrandLightText;
         visual.drawSurface = true;
     } else if (hovered) {
-        visual.background = exitAction ? RGB(224, 227, 230) : kBrandLightFill;
+        visual.background = exitAction ? ToColorRef(fasticc::UiPalette::kQuietControlFill) : kBrandHoverFill;
         visual.text = exitAction ? kTextPrimary : kBrandLightText;
         visual.drawSurface = true;
     }
@@ -621,6 +637,62 @@ inline void PaintSmoothCircle(
     if (oldBmp && oldBmp != HGDI_ERROR) SelectObject(memDc, oldBmp);
     if (dib) DeleteObject(dib);
     if (memDc) DeleteDC(memDc);
+}
+
+// Paint native property sliders without replacing their hit-test, range or
+// keyboard behavior. The native control remains the single value owner.
+inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi) noexcept {
+    if (!draw || draw->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON)) return CDRF_DODEFAULT;
+    const HWND control = draw->hdr.hwndFrom;
+    const auto px = [dpi](int v) { return std::max(1, MulDiv(v, dpi, 96)); };
+    RECT client{}, channel{}, thumb{};
+    GetClientRect(control, &client);
+    SendMessageW(control, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+    SendMessageW(control, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+    if (channel.right <= channel.left || thumb.right <= thumb.left) return CDRF_DODEFAULT;
+    const HDC dc = draw->hdc;
+    const int saved = SaveDC(dc);
+    if (!saved) return CDRF_DODEFAULT;
+    IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
+    const auto fill = [dc](const RECT& rect, COLORREF color) {
+        HBRUSH brush = CreateSolidBrush(color);
+        if (brush) { FillRect(dc, &rect, brush); DeleteObject(brush); }
+    };
+    fill(client, kPanelColor);
+    const LONG cx = (thumb.left + thumb.right) / 2;
+    const LONG cy = (thumb.top + thumb.bottom) / 2;
+    const LONG left = std::min(channel.left, cx), right = std::max(channel.right, cx);
+    const LONG half = px(1);
+    const RECT track{left, cy - half, right, cy + half};
+    const bool enabled = IsWindowEnabled(control) != FALSE;
+    fill(track, ToColorRef(fasticc::UiPalette::kProgressTrack));
+    const LONG minimum = static_cast<LONG>(SendMessageW(control, TBM_GETRANGEMIN, 0, 0));
+    const LONG maximum = static_cast<LONG>(SendMessageW(control, TBM_GETRANGEMAX, 0, 0));
+    LONG origin = left;
+    if (minimum < 0 && maximum > 0) origin = left + MulDiv(right - left, -minimum, maximum - minimum);
+    fill(RECT{std::min(origin, cx), track.top, std::max(origin, cx), track.bottom},
+        enabled ? kToolAccent : kTextDisabled);
+    POINT cursor{};
+    const bool pressed = enabled && GetCapture() == control;
+    const bool hovered = enabled && GetCursorPos(&cursor) && ScreenToClient(control, &cursor) && PtInRect(&client, cursor);
+    if (pressed || hovered) {
+        PaintSmoothCircle(dc, static_cast<float>(cx), static_cast<float>(cy),
+            static_cast<float>(px(14)) * 0.5f, pressed ? kBrandPressedFill : kBrandHoverFill);
+    }
+    PaintSmoothCircle(dc, static_cast<float>(cx), static_cast<float>(cy),
+        static_cast<float>(px(10)) * 0.5f,
+        enabled ? (pressed ? kPrimarySubmitPress : kBrandAccent) : kTextDisabled,
+        enabled, kPrimarySubmit);
+    if (enabled && GetFocus() == control) {
+        RECT focus = client;
+        InflateRect(&focus, -px(1), -px(1));
+        DrawFocusRect(dc, &focus);
+    }
+    RestoreDC(dc, saved);
+    return CDRF_SKIPDEFAULT;
 }
 
 inline void DrawButtonFrame(

@@ -33,10 +33,14 @@
     "test_check_inputs": {
       "QiewerTestReachabilityAudit": ["CMakeLists.txt", "**/CMakeLists.txt", ".github/workflows/**", "tools/*.py", "tools/*.ps1", "tools/*.bat"],
       "QiewerArchitectureContracts": ["src/main.cpp", "src/qiewer_document.h", "src/qiewer_layer*.h", "src/operation_gate.*", "src/file_commit_*", "src/edit_commit_*", "src/ui_async_gate.*", "src/image_cache_*", "src/image_load_*", "docs/QIEWER_*.md", "tools/run_contract_suite.py"],
+      "QiewerImageCacheMissingMarkerTests": ["src/image_cache_runtime.h", "src/file_identity.h", "src/path_utils.h", "tools/tests/test_image_cache_missing_marker.cpp", "CMakeLists.txt"],
       "QiewerThumbnailAndShellContracts": ["thumbnail/**", "src/thumbnail_*", "src/shell_integration/**", "src/file_associations.*", "src/image_format_policy.*", "tools/cmyk_thumbnail_fix/**", "installer/**", "external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h", "tools/generate_installer_registry_cleanup.py", "tools/run_contract_suite.py"],
-      "QiewerViewerAndUiContracts": ["src/viewer_app_browse_order.inc", "src/viewer_app_sequence.inc", "src/settings.*", "src/toolbar_layout.*", "src/context_popup_layout.*", "src/viewport_*", "src/input_route_*", "src/tooltip_catalog.*", "src/batch_conversion_ui.*", "src/ocr/**", "src/browse_*", "src/animation_*", "src/apng_*", "src/sequence_*", "src/temporary_group.*", "src/edit_control_centering.h", "src/operation_gate.*", "src/tiled_*", "resources/**", "tools/run_contract_suite.py"],
+      "QiewerViewerAndUiContracts": ["src/main.cpp", "src/ui_theme.h", "src/editor_shell_theme.h", "src/viewer_app_chrome.inc", "src/viewer_app_edit.inc", "src/viewer_app_pdf.inc", "src/ui/overlay_placement.h", "src/ui/toast_glyph.h", "src/ui/save_copy_dialog.*", "src/ui/hsl_color_picker_popup.*", "src/viewer_app_browse_order.inc", "src/viewer_app_sequence.inc", "src/settings.*", "src/toolbar_layout.*", "src/context_popup_layout.*", "src/viewport_*", "src/input_route_*", "src/tooltip_catalog.*", "src/batch_conversion_ui.*", "src/ocr/**", "src/browse_*", "src/animation_*", "src/apng_*", "src/sequence_*", "src/temporary_group.*", "src/edit_control_centering.h", "src/operation_gate.*", "src/tiled_*", "resources/**", "tools/run_contract_suite.py"],
+      "QiewerContextPopupLayoutTests": ["src/context_popup_layout.*", "tools/tests/test_context_popup_layout.cpp", "CMakeLists.txt"],
+      "QiewerToolbarLayoutTests": ["src/toolbar_layout.*", "tools/tests/test_toolbar_layout.cpp", "CMakeLists.txt"],
+      "QiewerOverlayPlacementTests": ["src/ui/overlay_placement.h", "tools/tests/test_overlay_placement.cpp", "CMakeLists.txt"],
       "QiewerCompareAndSplitContracts": ["src/compare_*", "src/split_*", "src/compression_runtime.*", "src/viewer_app_chrome.inc", "tools/run_contract_suite.py"],
-      "QiewerEditAndRestoreContracts": ["src/viewer_app_edit.inc", "src/edit_*", "src/editor_integration.*", "src/editor_preview_histogram.h", "src/editor_shell_theme.h", "src/ui/editor_*", "src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_contract_suite.py"],
+      "QiewerEditAndRestoreContracts": ["src/viewer_app_edit.inc", "src/edit_*", "src/editor_integration.*", "src/editor_preview_histogram.h", "src/ui_theme.h", "src/editor_shell_theme.h", "src/ui/editor_*", "src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_contract_suite.py"],
       "QiewerRawAndExrContracts": ["src/raw_*", "src/raw_core/**", "src/image_decode.*", "src/embedded_preview_decode.*", "src/advanced_preview_host.*", "external/QiewerAdvancedPreview/preview/src/preview_probe.cpp", "external/QiewerAdvancedPreview/preview/src/preview_session.cpp", "tools/run_contract_suite.py"],
       "QiewerPdfAiContracts": ["src/viewer_app_pdf.inc", "src/pdf_*", "src/ipc/pdf_worker_*", "tools/pdf_*", "external/AiElementEdit/**", "tools/run_contract_suite.py"],
       "QiewerPsdContracts": ["src/viewer_app_edit.inc", "external/PsdQuickEdit/**", "tools/test_psd_unified_edit_workspace_contract.py", "tools/run_contract_suite.py"],
@@ -296,6 +300,10 @@
     {
       "paths": ["installer/qiewer-dev-conversion.ps1", "tools/tests/test_dev_conversion_preview.ps1"],
       "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
+    },
+    {
+      "paths": ["tools/test_toolbar_mode_census_contract.py"],
+      "tests": ["tools/test_toolbar_mode_census_contract.py"]
     },
     {
       "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py"],

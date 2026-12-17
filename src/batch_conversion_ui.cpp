@@ -89,13 +89,13 @@ constexpr int kOutputActionButtonHeightLogical = 28;
 constexpr int kOutputActionColumnWidthLogical = 64;
 constexpr std::size_t kMaxDropFilesPerFolder = 2000u;
 
-// Unified dual-accent design tokens from editor_shell_theme.h / ui_theme.h.
+// Unified semantic presentation tokens from editor_shell_theme.h / ui_theme.h.
 constexpr COLORREF kCanvasColor = qiewer::editorshell::kPanelColor;
 constexpr COLORREF kCardColor = qiewer::editorshell::kSurfaceCard;
 constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
 constexpr COLORREF kControlBorderColor = qiewer::editorshell::kControlBorder;
 constexpr COLORREF kControlHoverBorderColor = qiewer::editorshell::kToolSelectedBorder;
-constexpr COLORREF kControlDisabledBgColor = RGB(248, 250, 252);
+constexpr COLORREF kControlDisabledBgColor = qiewer::editorshell::kPanelColor;
 constexpr COLORREF kTextColor = qiewer::editorshell::kTextPrimary;
 constexpr COLORREF kMutedTextColor = qiewer::editorshell::kTextMuted;
 constexpr COLORREF kDisabledTextColor = qiewer::editorshell::kTextDisabled;
@@ -112,7 +112,7 @@ constexpr COLORREF kSuccessColor = qiewer::editorshell::kFeedbackSuccess;
 constexpr COLORREF kSuccessBgColor = RGB(232, 244, 238);
 constexpr COLORREF kWorkingColor = qiewer::editorshell::kBrandLightText;
 constexpr COLORREF kWorkingBgColor = qiewer::editorshell::kBrandLightFill;
-constexpr COLORREF kNeutralBadgeBgColor = RGB(241, 245, 249);
+constexpr COLORREF kNeutralBadgeBgColor = qiewer::editorshell::kPanelColor;
 constexpr COLORREF kHeaderBgColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kTableHeaderBg);
 constexpr COLORREF kRowAltColor = RGB(255, 255, 255);
 constexpr COLORREF kRowSelectedColor = qiewer::editorshell::kToolSelectedFill;
@@ -970,7 +970,7 @@ LRESULT CALLBACK BatchEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
             const bool hovered = enabled && state->hoveredControl == hwnd;
             const bool valid = IsEditValid(*state, hwnd);
             const COLORREF fill = enabled ? kCardColor : kControlDisabledBgColor;
-            const COLORREF border = !enabled ? RGB(226, 230, 235)
+            const COLORREF border = !enabled ? qiewer::editorshell::kDividerColor
                 : !valid ? kErrorColor
                 : focused ? kFocusBorderColor
                 : hovered ? kControlHoverBorderColor : kControlBorderColor;
@@ -1044,7 +1044,7 @@ LRESULT CALLBACK BatchComboSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                 const bool focused = enabled && (GetFocus() == hwnd || dropped);
                 const bool hovered = enabled && state->hoveredControl == hwnd;
                 const COLORREF fill = enabled ? kCardColor : kControlDisabledBgColor;
-                const COLORREF border = !enabled ? RGB(226, 230, 235)
+                const COLORREF border = !enabled ? qiewer::editorshell::kDividerColor
                     : focused ? kFocusBorderColor
                     : hovered ? kControlHoverBorderColor : kControlBorderColor;
                 state->surfaceCache.Paint(
@@ -1077,7 +1077,7 @@ LRESULT CALLBACK BatchComboSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                 const int iconX = surface.right - Scale(*state, 7) - iconSize;
                 const int iconY = (surface.bottom - iconSize) / 2;
                 const RECT iconRc{iconX, iconY, iconX + iconSize, iconY + iconSize};
-                const COLORREF chevronColor = enabled ? kMutedTextColor : kDisabledTextColor;
+                const COLORREF chevronColor = enabled ? qiewer::editorshell::kNeutralIcon : kDisabledTextColor;
                 if (!state->glyphCache.Draw(targetDc, iconRc,
                         qiewer::lucide::Icon::ChevronDown, chevronColor)) {
                     qiewer::lucide::Draw(targetDc, iconRc,
@@ -1229,14 +1229,18 @@ LRESULT CALLBACK BatchProgressSubclassProc(HWND hwnd, UINT message, WPARAM wPara
                     else if (row.stage == RowStage::Failed) ++failed;
                     else if (row.stage == RowStage::Cancelled) ++cancelled;
                 }
-                const bool allDoneSuccess = !state->workerBusy && state->hasRun &&
-                    !state->rows.empty() && completed == state->rows.size() &&
-                    failed == 0u && cancelled == 0u;
+                // Project only existing terminal row states. Inspection alone is
+                // not a completed conversion and must keep the normal accent.
+                const bool settled = !state->workerBusy && state->hasRun &&
+                    !state->rows.empty() && completed + failed + cancelled == state->rows.size();
+                const COLORREF fill = !settled ? kAccentColor
+                    : failed > 0u ? kErrorColor
+                    : cancelled > 0u ? kMutedTextColor : kSuccessColor;
                 const float fraction = state->progressRange > 0
                     ? static_cast<float>(state->progressPos) / static_cast<float>(state->progressRange)
                     : 0.0f;
                 PaintSmoothProgressBar(dc, w, h, fraction, kCardColor, kProgressTrackColor,
-                    allDoneSuccess ? kSuccessColor : kAccentColor);
+                    fill);
             }
         }
         EndPaint(hwnd, &ps);
@@ -1611,7 +1615,8 @@ void DrawStatusBadgeCell(const DialogState& state, HDC dc, int rowIndex,
             break;
         case RowStage::Cancelled:
             pillFill = kNeutralBadgeBgColor;
-            textColor = kDisabledTextColor;
+            // Cancelled is a readable result, not a disabled control.
+            textColor = kMutedTextColor;
             break;
         case RowStage::WaitingInspection:
             pillFill = kNeutralBadgeBgColor;
@@ -1683,7 +1688,15 @@ void DrawOutputActionCell(const DialogState& state, HDC dc, int rowIndex,
 LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDRAW* cd) {
     if (!cd) return CDRF_DODEFAULT;
     if (cd->dwDrawStage == CDDS_PREPAINT) {
-        return CDRF_NOTIFYITEMDRAW;
+        return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    }
+    if (cd->dwDrawStage == CDDS_POSTPAINT) {
+        if (GetFocus() == state.qualitySlider && IsWindowEnabled(state.qualitySlider)) {
+            RECT focus{}; GetClientRect(state.qualitySlider, &focus);
+            InflateRect(&focus, -1, -1);
+            DrawFocusRect(cd->hdc, &focus);
+        }
+        return CDRF_DODEFAULT;
     }
     if (cd->dwDrawStage != CDDS_ITEMPREPAINT) {
         return CDRF_DODEFAULT;
@@ -1695,7 +1708,7 @@ LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDR
         FillRect(cd->hdc, &client, state.cardBackground);
 
         RECT ch = cd->rc;
-        const int trackH = std::max(3, Scale(state, 3));
+        const int trackH = std::max(2, Scale(state, 2));
         const int cy = (ch.top + ch.bottom) / 2;
         RECT track{ch.left, cy - trackH / 2, ch.right, cy + (trackH + 1) / 2};
         const float r = static_cast<float>(trackH) * 0.5f;
@@ -1710,25 +1723,22 @@ LRESULT HandleQualitySliderCustomDraw(const DialogState& state, const NMCUSTOMDR
             RECT active{track.left, track.top, std::min(track.right, thumbCenter), track.bottom};
             qiewer::editorshell::PaintSmoothRoundRect(
                 cd->hdc, active, r,
-                kCardColor, true, disabled ? RGB(205, 210, 216) : kAccentColor,
+                kCardColor, true, disabled ? qiewer::editorshell::kTextDisabled : kAccentColor,
                 false, 0, 0.0f);
         }
         return CDRF_SKIPDEFAULT;
     }
     if (cd->dwItemSpec == TBCD_THUMB) {
         RECT t = cd->rc;
-        const int size = std::min(t.right - t.left, t.bottom - t.top);
-        const int d = std::clamp(size, Scale(state, 10), Scale(state, 13));
-        const int cx = (t.left + t.right) / 2;
-        const int cy = (t.top + t.bottom) / 2;
-        RECT knob{cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d};
-        const COLORREF fill = disabled ? RGB(205, 210, 216)
+        const int d = std::min(std::max(1, static_cast<int>(std::min(t.right - t.left, t.bottom - t.top))), Scale(state, 10));
+        const float cx = static_cast<float>(t.left + t.right) * 0.5f;
+        const float cy = static_cast<float>(t.top + t.bottom) * 0.5f;
+        const COLORREF fill = disabled ? qiewer::editorshell::kTextDisabled
             : ((cd->uItemState & CDIS_SELECTED) ? kAccentPressedColor
                 : ((cd->uItemState & CDIS_HOT) ? kAccentHoverColor : kAccentColor));
-        qiewer::editorshell::PaintSmoothRoundRect(
-            cd->hdc, knob, static_cast<float>(d) * 0.5f,
-            kCardColor, true, fill,
-            true, RGB(255, 255, 255), std::max(1.0f, static_cast<float>(state.dpi) / 96.0f));
+        // Composite onto the actual channel, rather than erasing it with a square.
+        qiewer::editorshell::PaintSmoothCircle(cd->hdc, cx, cy,
+            static_cast<float>(d) * 0.5f, fill);
         return CDRF_SKIPDEFAULT;
     }
     return CDRF_DODEFAULT;
@@ -1796,7 +1806,8 @@ LRESULT HandleBatchCustomDraw(DialogState& state, NMHDR* notification) {
             SetTextColor(draw->hdc, kMutedTextColor);
             const HGDIOBJ oldFont = SelectObject(draw->hdc, state.font);
             const UINT align = (draw->dwItemSpec == kStatusColumn || draw->dwItemSpec == kOutputActionColumn)
-                ? DT_CENTER : DT_LEFT;
+                ? DT_CENTER : ((draw->dwItemSpec == 2 || draw->dwItemSpec == 3 ||
+                    draw->dwItemSpec == 5 || draw->dwItemSpec == 6) ? DT_RIGHT : DT_LEFT);
             DrawTextW(draw->hdc, text, -1, &textRect,
                 align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(draw->hdc, oldFont);
@@ -1876,6 +1887,9 @@ void AddListColumns(DialogState& state) {
         if (i == kStatusColumn || i == kOutputActionColumn) {
             column.mask |= LVCF_FMT;
             column.fmt = LVCFMT_CENTER;
+        } else if (i == 2 || i == 3 || i == 5 || i == 6) {
+            column.mask |= LVCF_FMT;
+            column.fmt = LVCFMT_RIGHT;
         }
         ListView_InsertColumn(state.fileList, i, &column);
     }
@@ -2034,6 +2048,9 @@ void UpdateSummary(DialogState& state) {
             SendMessageW(state.progress, PBM_SETPOS, pos, 0);
             state.lastProgressPos = pos;
         }
+        // The worker can settle after its final progress event, with the
+        // same position/range. Repaint the result color on that transition.
+        InvalidateRect(state.progress, nullptr, FALSE);
     }
 }
 
@@ -2115,30 +2132,32 @@ void SetFontForControl(DialogState& state, HWND control, HFONT font = nullptr) {
 }
 
 void RecreateFont(DialogState& state) {
-    if (state.font) DeleteObject(state.font);
-    if (state.emphasisFont) DeleteObject(state.emphasisFont);
-    if (state.titleFont) DeleteObject(state.titleFont);
-    if (state.smallFont) DeleteObject(state.smallFont);
-    state.font = CreateFontW(
-        -MulDiv(qiewer::editorshell::kBodyFontLogicalPx, static_cast<int>(state.dpi), 96),
-        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    state.emphasisFont = CreateFontW(
-        -MulDiv(qiewer::editorshell::kBodyFontLogicalPx, static_cast<int>(state.dpi), 96),
-        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    state.titleFont = CreateFontW(
-        -MulDiv(15, static_cast<int>(std::max<UINT>(96u, state.dpi)), 96),
-        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    state.smallFont = CreateFontW(
-        -MulDiv(12, static_cast<int>(std::max<UINT>(96u, state.dpi)), 96),
-        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    const UINT dpi = std::max<UINT>(96u, state.dpi);
+    const auto create = [&](int logicalDip) {
+        return CreateFontW(
+            -MulDiv(logicalDip, static_cast<int>(dpi), 96),
+            0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    };
+    HFONT font = create(fasticc::UiTypography::body);
+    HFONT emphasisFont = create(fasticc::UiTypography::body);
+    HFONT titleFont = create(fasticc::UiTypography::section);
+    HFONT smallFont = create(fasticc::UiTypography::auxiliary);
+    if (!font || !emphasisFont || !titleFont || !smallFont) {
+        for (HFONT replacement : {font, emphasisFont, titleFont, smallFont}) {
+            if (replacement) DeleteObject(replacement);
+        }
+        return; // Keep every old font alive if this DPI allocation is incomplete.
+    }
+
+    const auto previous = std::array<HFONT, 4>{
+        state.font, state.emphasisFont, state.titleFont, state.smallFont};
+    state.font = font;
+    state.emphasisFont = emphasisFont;
+    state.titleFont = titleFont;
+    state.smallFont = smallFont;
+
     for (HWND control : {
              state.formatLabel, state.formatCombo, state.qualityLabel, state.qualityEdit,
              state.qualitySuffix, state.maxLongEdgeLabel, state.maxLongEdgeEdit,
@@ -2149,12 +2168,14 @@ void RecreateFont(DialogState& state) {
              state.startButton, state.cancelButton, state.closeButton}) {
         SetFontForControl(state, control);
     }
-    SetFontForControl(state, state.alphaNotice, state.smallFont ? state.smallFont : state.font);
-    if (state.emphasisFont && state.fileList) {
+    SetFontForControl(state, state.alphaNotice, state.smallFont);
+    if (state.fileList) {
         const HWND header = ListView_GetHeader(state.fileList);
         if (header) SendMessageW(header, WM_SETFONT,
             reinterpret_cast<WPARAM>(state.emphasisFont), TRUE);
     }
+    // All native controls have accepted the new fonts; only now release the old set.
+    for (HFONT oldFont : previous) if (oldFont) DeleteObject(oldFont);
 }
 
 void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool force = false) {
@@ -2170,7 +2191,7 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool 
     const int margin = Scale(state, 16);
     const int gap = Scale(state, 12);
     const int colGap = Scale(state, 14);
-    const int controlHeight = Scale(state, 32);
+    const int controlHeight = Scale(state, qiewer::editorshell::kInputHeight);
     const int buttonHeight = Scale(state, 34);
     const int cardRight = clientWidth - margin;
     const int sourceNoteSpace = Scale(state, IsAutoExportIntent(state) ? 0 : 22);
@@ -2235,16 +2256,20 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool 
     const int comboY = fieldY + (comboHeight > 0 ? std::max(0, (controlHeight - comboHeight) / 2) : 0);
     place(state.formatCombo, xFormat, comboY, wFormat, Scale(state, 200));
 
-    // Column 2: JPG quality edit + % + slider
-    place(state.qualityLabel, xQuality, labelY, wQuality, labelH);
+    // Keep the label, track and numeric field on one line when the column has room.
     const int qualityEditW = Scale(state, 52);
     const int qualitySuffixW = Scale(state, 18);
-    place(state.qualityEdit, xQuality, fieldY, qualityEditW, controlHeight);
-    place(state.qualitySuffix, xQuality + qualityEditW + Scale(state, 4), fieldY,
+    const int qualityLabelW = Scale(state, 70);
+    const bool qualityInline = wQuality >= qualityLabelW + qualityEditW + qualitySuffixW + Scale(state, 80);
+    const int trackX = xQuality + (qualityInline ? qualityLabelW : 0);
+    place(state.qualityLabel, xQuality, qualityInline ? fieldY : labelY,
+        qualityInline ? qualityLabelW : wQuality, qualityInline ? controlHeight : labelH);
+    const int sliderW = std::max(Scale(state, 48), xQuality + wQuality - trackX - qualityEditW - qualitySuffixW - Scale(state, 4) * 2);
+    const int qualityEditX = trackX + sliderW + Scale(state, 4);
+    place(state.qualitySlider, trackX, fieldY + Scale(state, 2), sliderW, controlHeight - Scale(state, 4));
+    place(state.qualityEdit, qualityEditX, fieldY, qualityEditW, controlHeight);
+    place(state.qualitySuffix, qualityEditX + qualityEditW + Scale(state, 4), fieldY,
         qualitySuffixW, controlHeight);
-    const int sliderX = xQuality + qualityEditW + qualitySuffixW + Scale(state, 8);
-    const int sliderW = std::max(Scale(state, 48), xQuality + wQuality - sliderX);
-    place(state.qualitySlider, sliderX, fieldY + Scale(state, 2), sliderW, controlHeight - Scale(state, 4));
 
     // Column 3: Max long edge
     place(state.maxLongEdgeLabel, xLongEdge, labelY, wLongEdge, labelH);
@@ -2311,14 +2336,17 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool 
     }
 
     // Footer
-    const int footerY = footerTop + Scale(state, 38);
+    const int footerY = footerTop + Scale(state, 44);
     const int startWidth = Scale(state, 132);
     const int cancelWidth = Scale(state, 110);
     const int closeWidth = Scale(state, 72);
     const int startX = contentRight - startWidth;
     const int cancelX = startX - Scale(state, 8) - cancelWidth;
     const int closeX = cancelX - Scale(state, 8) - closeWidth;
-    place(state.summary, contentLeft, footerTop + Scale(state, 10), contentWidth, Scale(state, 22));
+    // Always reserve two text lines, even when the queue is empty. Large
+    // mixed-result counts and the cancellation message can wrap without
+    // moving the progress bar or the action buttons.
+    place(state.summary, contentLeft, footerTop + Scale(state, 5), contentWidth, Scale(state, 36));
     place(state.closeButton, closeX, footerY, closeWidth, buttonHeight);
     place(state.cancelButton, cancelX, footerY, cancelWidth, buttonHeight);
     place(state.startButton, startX, footerY, startWidth, buttonHeight);
@@ -3134,7 +3162,7 @@ void CreateControls(DialogState& state) {
 
     state.qualityLabel = CreateLabel(state, L"JPG 质量");
     state.qualityEdit = CreateWindowExW(0, L"EDIT", L"95",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kQualityEdit)), state.instance, nullptr);
     state.qualitySuffix = CreateLabel(state, L"%");
@@ -3149,13 +3177,13 @@ void CreateControls(DialogState& state) {
 
     state.maxLongEdgeLabel = CreateLabel(state, L"最长边");
     state.maxLongEdgeEdit = CreateWindowExW(0, L"EDIT", L"0",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxLongEdgeEdit)), state.instance, nullptr);
     state.maxLongEdgeSuffix = CreateLabel(state, L"px · 0 原尺寸");
     state.sizeLimitLabel = CreateLabel(state, L"体积上限");
     state.sizeLimitEdit = CreateWindowExW(0, L"EDIT", L"0",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kSizeLimitEdit)), state.instance, nullptr);
     state.sizeLimitUnit = CreateWindowExW(0, WC_COMBOBOXW, nullptr,
@@ -3362,8 +3390,12 @@ void CreateControls(DialogState& state) {
             reinterpret_cast<DWORD_PTR>(&state));
     }
 
-    state.summary = CreateLabel(state, L"共 0 项 · 添加或拖入图片开始转换", SS_LEFT | SS_ENDELLIPSIS);
-    SetWindowLongPtrW(state.summary, GWLP_ID, kSummary);
+    // SS_CENTERIMAGE (used by CreateLabel) forces a single-line static.
+    // Preserve the full, accessible task summary and let it wrap naturally.
+    state.summary = CreateWindowExW(0, L"STATIC", L"共 0 项 · 添加或拖入图片开始转换",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kSummary)), state.instance, nullptr);
     state.closeButton = CreateButton(state, L"关闭", kCloseButton);
     state.cancelButton = CreateButton(state, L"取消剩余任务", kCancelButton);
     state.startButton = CreateButton(state, L"开始转换", kStartButton, BS_DEFPUSHBUTTON);
@@ -3449,20 +3481,20 @@ bool DrawBatchButton(DialogState& state, const DRAWITEMSTRUCT& draw) {
             : pressed ? kAccentPressedColor
             : hovered ? kAccentHoverColor : kPrimarySubmitColor;
         borderColor = fillColor;
-        textColor = RGB(255, 255, 255);
+        textColor = disabled ? kDisabledTextColor : RGB(255, 255, 255);
     } else if (cancelBtn) {
         fillColor = disabled ? kControlDisabledBgColor
-            : pressed ? RGB(235, 238, 242)
-            : hovered ? RGB(248, 250, 252) : kCardColor;
-        borderColor = disabled ? RGB(226, 230, 235)
+            : pressed ? qiewer::editorshell::kBrandPressedFill
+            : hovered ? qiewer::editorshell::kBrandHoverFill : kCardColor;
+        borderColor = disabled ? qiewer::editorshell::kDividerColor
             : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
-                : hovered ? RGB(190, 198, 208) : kControlBorderColor);
+                : hovered ? qiewer::editorshell::kToolSelectedBorder : kControlBorderColor);
         textColor = disabled ? kDisabledTextColor : kTextColor;
     } else {
         fillColor = disabled ? kControlDisabledBgColor
             : pressed ? qiewer::editorshell::kToolSelectedPress
             : hovered ? qiewer::editorshell::kToolSelectedFill : kCardColor;
-        borderColor = disabled ? RGB(226, 230, 235)
+        borderColor = disabled ? qiewer::editorshell::kDividerColor
             : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
                 : hovered ? qiewer::editorshell::kToolSelectedBorder : kControlBorderColor);
         textColor = disabled ? kDisabledTextColor
@@ -3502,7 +3534,7 @@ bool DrawBatchButton(DialogState& state, const DRAWITEMSTRUCT& draw) {
         const int iconY = button.top + ((button.bottom - button.top) - iconSize) / 2;
         const RECT iconRc{startX, iconY, startX + iconSize, iconY + iconSize};
         const COLORREF iconColor = disabled ? kDisabledTextColor
-            : (hovered ? kAccentPressedColor : kMutedTextColor);
+            : (hovered ? kAccentPressedColor : qiewer::editorshell::kNeutralIcon);
         if (!state.glyphCache.Draw(targetDc, iconRc, buttonIcon, iconColor)) {
             qiewer::lucide::Draw(targetDc, iconRc, buttonIcon, iconColor);
         }

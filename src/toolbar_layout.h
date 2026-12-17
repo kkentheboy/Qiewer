@@ -16,6 +16,24 @@ struct ToolbarRectF {
     float bottom = 0.0f;
 };
 
+// Stateless, pixel-space projection shared by the Chroma track renderer and
+// input hit test. Preserve the usable track first; only the label may shrink.
+struct ParameterTrackSpan {
+    int left = 0;
+    int right = 0;
+};
+
+inline constexpr ParameterTrackSpan BuildParameterTrackSpan(int width, int preferredLabel,
+    int leadingGap, int trailingGap, int minimumTrack) noexcept {
+    if (width <= 0 || preferredLabel < 0 || leadingGap < 0 || trailingGap < 0 || minimumTrack <= 0 ||
+        leadingGap > width || trailingGap > width - leadingGap) return {};
+    const int available = width - leadingGap - trailingGap;
+    if (available < minimumTrack) return {};
+    const int maxLabel = available - minimumTrack;
+    const int label = preferredLabel < maxLabel ? preferredLabel : maxLabel;
+    return {leadingGap + label, width - trailingGap};
+}
+
 enum class ToolbarLayoutMode {
     Normal,
     Compare,

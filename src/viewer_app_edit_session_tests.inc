@@ -3759,8 +3759,18 @@
             const ULONGLONG maskDispatchMs = GetTickCount64() - maskDispatchStarted;
             const auto staleMaskToken = pendingRestorePreviewToken_;
             const auto maskStateBeforeSwitch = CurrentEditSessionState();
-            check(maskDispatchMs < 150u && staleMaskToken.Valid() &&
-                editWorkspaceRuntime_.RestoreRequestActive(),
+            const bool maskDispatchAccepted = maskDispatchMs < 150u && staleMaskToken.Valid() &&
+                editWorkspaceRuntime_.RestoreRequestActive();
+            if (!maskDispatchAccepted) {
+                fasticc::AppendDiagnosticLog(
+                    L"EDIT_SESSION_TEST",
+                    L"MASK_DISPATCH_DEBUG ms=" + std::to_wstring(maskDispatchMs) +
+                    L" tokenValid=" + (staleMaskToken.Valid() ? L"1" : L"0") +
+                    L" restoreRequestActive=" +
+                    (editWorkspaceRuntime_.RestoreRequestActive() ? L"1" : L"0") +
+                    L" controlledDelayMs=" + std::to_wstring(controlledRestoreDelayMs_.load()));
+            }
+            check(maskDispatchAccepted,
                 L"Mask selection dispatches an owner-qualified asynchronous preparation");
             controlledRestoreDelayMs_.store(0u);
             const ULONGLONG switchStarted = GetTickCount64();
@@ -4060,6 +4070,31 @@
             }
             settings_.uiAnimations = animationsBeforeWall;
         }
+        // A thumbnail filename tooltip belongs to the wall's hover surface.
+        // Pressing F while the pointer stays on a card must revoke the active
+        // tooltip as soon as the wall begins closing.
+        const bool tooltipAnimationsBefore = settings_.uiAnimations;
+        settings_.uiAnimations = false;
+        HandleKey('F');
+        if (normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing) {
+            normalThumbnailBrowserState_.hoverItem = 0u;
+            SetThumbnailFilenameTooltip(CurrentSourcePath(), D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f));
+            ActivatePendingTrackedTooltip();
+            const bool tooltipWasTracked = thumbnailFilenameTooltipToolAdded_ &&
+                SendMessageW(tooltipWindow_, TTM_GETTOOLCOUNT, 0, 0) > 0;
+            HandleKey('F');
+            const bool tooltipWasCleared = !thumbnailFilenameTooltipToolAdded_;
+            const ULONGLONG tooltipCloseDeadline = GetTickCount64() + 2000u;
+            while (ThumbnailInputActive() && GetTickCount64() < tooltipCloseDeadline) {
+                pumpEditorMessages();
+                Sleep(5u);
+            }
+            check(tooltipWasTracked && tooltipWasCleared && !ThumbnailInputActive(),
+                L"closing the thumbnail wall revokes its tracked filename tooltip");
+        } else {
+            check(false, L"thumbnail wall opens for the filename tooltip close regression");
+        }
+        settings_.uiAnimations = tooltipAnimationsBefore;
         // Reproduce the full-size path from a real file while a proxy is the
         // visible image. The production loader must decode the captured file
         // object, then preparation must replay the legacy adapter and the
@@ -4812,7 +4847,16 @@
 
             controlledRestoreSaveResult_.reset();
             controlledRestoreCaptureSave_ = true;
+            int oneShotPromptCount = 0;
+            const auto priorSaveWritePrompt = controlledSaveWritePrompt_;
+            controlledSaveWritePrompt_ = [&](int& pressed, BOOL& remember) {
+                ++oneShotPromptCount;
+                pressed = kSavePromptOverwrite;
+                remember = FALSE;
+                return S_OK;
+            };
             const bool oneShotConfirmed = cropHasSelection_ && ConfirmEditorCrop();
+            controlledSaveWritePrompt_ = priorSaveWritePrompt;
             const bool oneShotQueued = oneShotConfirmed &&
                 editCommitCoordinator_.Active() && editWorkspaceRuntime_.Active() &&
                 editWorkspaceRuntime_.SaveBusy() &&
@@ -4827,6 +4871,8 @@
                     fasticc::EditCommitUndoPolicy::InstallDiskBoundary;
             check(oneShotConfirmed && oneShotQueued,
                 L"Quick Crop confirms and queues one immutable OneShot commit");
+            check(oneShotPromptCount == 1,
+                L"Quick Crop OneShot consumes one explicit overwrite prompt");
 
             if (oneShotQueued) {
                 const auto queuedRequest = editCommitCoordinator_.ActiveRequest();
@@ -5952,6 +5998,11 @@
         check(chromaTolerance_ == 30 && GetFocus() == hwnd_,
             L"mask tolerance EDIT double-click resets tolerance to default 30");
         SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        // The history panel auto-collapses in short Full Editor windows. This
+        // fixture verifies tail-follow while the panel is visible; make that
+        // presentation precondition explicit so the check is independent of
+        // the current window height/DPI.
+        editorHistoryVisible_ = true;
         const auto historyBeforeFixture = editWorkspaceRuntime_.Session().History();
         FollowEditorHistoryTailIfAdded(historyBeforeFixture.empty() ? 0u : historyBeforeFixture.back().historyNodeId,
             historyBeforeFixture.size(), EditorHistoryPanelRect());
@@ -6165,7 +6216,7 @@
                         if (editBrush) FillRect(memDc, &r, editBrush);
                         const COLORREF editPx = GetPixel(memDc, 8, 8);
                         ctColorWhiteValid = staticBk == RGB(255, 255, 255) &&
-                            staticFg == RGB(148, 163, 184) && staticPx == RGB(255, 255, 255) &&
+                            staticFg == RGB(0xA1, 0xA1, 0xAA) && staticPx == RGB(255, 255, 255) &&
                             editBk == RGB(255, 255, 255) && editPx == RGB(255, 255, 255);
                     }
                     const RECT b{0, 0, 80, 36};

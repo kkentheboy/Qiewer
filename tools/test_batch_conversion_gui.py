@@ -219,6 +219,10 @@ def resize_to_minimum_client_width(hwnd):
 def check_layout(hwnd, empty=False):
     fields = [bounds(control(hwnd, ident)) for ident in (6201, 6202, 6203, 6217)]
     assert all(left.right < right.left for left, right in zip(fields, fields[1:]))
+    dpi = user.GetDpiForWindow(hwnd) or 96
+    numeric_height = (28 * dpi + 48) // 96
+    assert all(field.bottom - field.top == numeric_height for field in fields[1:]), (
+        "quality, longest edge and size limit must share the same 28-DIP input height")
     output = bounds(control(hwnd, 6204))
     notice = bounds(control(hwnd, 6216))
     assert max(field.bottom for field in fields) < output.top
@@ -240,6 +244,8 @@ def check_layout(hwnd, empty=False):
     start = bounds(control(hwnd, 1))
     progress = bounds(control(hwnd, 6210))
     assert table_bounds.bottom < summary.top and summary.bottom < start.top
+    assert summary.bottom - summary.top >= (36 * dpi + 48) // 96, (
+        "task summary must reserve two text lines at minimum width")
     assert progress.right < bounds(control(hwnd, 2)).left < start.left
     if empty:
         labels = []

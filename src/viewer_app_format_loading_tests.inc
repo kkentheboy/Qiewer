@@ -1072,9 +1072,23 @@ void RunControlledCompareDirectoryTests(const std::wstring& path, Check&& check,
             }
             const auto missingDirectory = staleDirectory / L"missing-directory";
             NavigateThumbnailBrowserToFolder(missingDirectory.wstring());
-            check(waitFor([&]() { return !folderBrowse_.FolderScanPending(); }, 15000u) &&
-                SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
-                toastText_.find(L"读取文件夹失败") != std::wstring::npos,
+            const ULONGLONG missingStarted = GetTickCount64();
+            const bool missingSettled = waitFor([&]() { return !folderBrowse_.FolderScanPending(); }, 15000u);
+            const bool missingRetained = SamePath(ThumbnailCommittedDirectory(), sourceDirectory);
+            const bool missingToast = toastText_.find(L"读取文件夹失败") != std::wstring::npos;
+            if (!missingSettled || !missingRetained || !missingToast) {
+                fasticc::AppendDiagnosticLog(
+                    L"NATIVE_NAVIGATION_TEST",
+                    L"PICKER_FAILURE_DEBUG settled=" + std::to_wstring(missingSettled ? 1 : 0) +
+                    L" retained=" + std::to_wstring(missingRetained ? 1 : 0) +
+                    L" toastMatch=" + std::to_wstring(missingToast ? 1 : 0) +
+                    L" elapsedMs=" + std::to_wstring(GetTickCount64() - missingStarted) +
+                    L" pendingPath=" + folderBrowse_.PendingFolderPath() +
+                    L" committed=<" + ThumbnailCommittedDirectory() + L">" +
+                    L" expected=<" + sourceDirectory + L">" +
+                    L" toast=<" + toastText_ + L">");
+            }
+            check(missingSettled && missingRetained && missingToast,
                 L"failed picker navigation reports failure and retains the displayed snapshot");
 
             for (unsigned index = 0; index < 512u && !fixtureError; ++index) {

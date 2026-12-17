@@ -1,0 +1,286 @@
+diff --git a/src/ui/numeric_scrub_edit.h b/src/ui/numeric_scrub_edit.h
+--- a/src/ui/numeric_scrub_edit.h
++++ b/src/ui/numeric_scrub_edit.h
+@@ -144,8 +144,8 @@
+ 
+ inline bool CanInteract(HWND hwnd, const NumericScrubEditState& state) {
+     if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd)) return false;
+-    if (state.callbacks.canInteract) return state.callbacks.canInteract();
+-    return true;
++    const auto canInteract = state.callbacks.canInteract;
++    return !canInteract || canInteract();
+ }
+ 
+ inline void FinishDrag(HWND hwnd, NumericScrubEditState& state, bool commit, bool releaseCapture) {
+@@ -200,14 +200,20 @@
+         DWORD_PTR current = 0;
+         return GetWindowSubclass(hwnd, NumericScrubEditSubclassProc, subclassId, &current) && current == data;
+     };
++    const auto canInteractNow = [&] {
++        if (!stillAttached()) return false;
++        const bool allowed = CanInteract(hwnd, *state);
++        return allowed && stillAttached() && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd);
++    };
+ 
+     switch (message) {
+         case WM_SETCURSOR: {
+-            if (LOWORD(lParam) == HTCLIENT && CanInteract(hwnd, *state) &&
++            if (LOWORD(lParam) == HTCLIENT && canInteractNow() &&
+                 (GetFocus() != hwnd || state->dragging)) {
+                 SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                 return TRUE;
+             }
++            if (!stillAttached()) return 0;
+             break;
+         }
+         case WM_MOUSEWHEEL: {
+@@ -221,9 +227,7 @@
+         }
+         case WM_LBUTTONDOWN: {
+             state->suppressNextUp = false;
+-            if (!CanInteract(hwnd, *state)) {
+-                return 0;
+-            }
++            if (!canInteractNow()) return 0;
+             if (GetFocus() == hwnd) {
+                 const ULONGLONG now = GetTickCount64();
+                 if (state->enteredEditAt == 0u ||
+@@ -243,20 +247,24 @@
+         }
+         case WM_MOUSEMOVE: {
+             if (!state->pointerDown) break;
+-            if (!CanInteract(hwnd, *state)) {
+-                FinishDrag(hwnd, *state, false, true);
++            if (!canInteractNow()) {
++                if (stillAttached()) FinishDrag(hwnd, *state, false, true);
+                 return 0;
+             }
++            if (!state->pointerDown) return 0;
+             const int curX = GET_X_LPARAM(lParam);
+             const UINT dpi = GetDpiForWindow(hwnd);
+             const double dpiScale = static_cast<double>(dpi > 0u ? dpi : 96u) / 96.0;
+             const int deadzone = std::max(3, static_cast<int>(std::lround(4.0 * dpiScale)));
+             if (!state->dragging) {
+                 if (std::abs(curX - state->pressPt.x) < deadzone) return 0;
++                const auto getValue = state->callbacks.getValue;
++                const double startValue = getValue ? getValue() : 0.0;
++                if (!stillAttached() || !state->pointerDown) return 0;
+                 state->dragging = true;
+                 state->scrubChanged = false;
+-                state->startValue = state->callbacks.getValue ? state->callbacks.getValue() : 0.0;
+-                state->accumulator.Reset(state->startValue);
++                state->startValue = startValue;
++                state->accumulator.Reset(startValue);
+                 state->lastX = state->pressPt.x + (curX > state->pressPt.x ? deadzone : -deadzone);
+                 const auto beginScrub = state->callbacks.onBeginScrub;
+                 if (beginScrub) beginScrub();
+@@ -271,12 +279,15 @@
+             const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+             const ScrubModifier mod = ctrlDown ? ScrubModifier::CtrlFine
+                 : (shiftDown ? ScrubModifier::ShiftCoarse : ScrubModifier::Normal);
+-            const NumericScrubStepSpec spec = state->callbacks.getSpec
+-                ? state->callbacks.getSpec() : NumericScrubStepSpec{};
++            const auto getSpec = state->callbacks.getSpec;
++            const NumericScrubStepSpec spec = getSpec ? getSpec() : NumericScrubStepSpec{};
++            if (!stillAttached() || !state->pointerDown || !state->dragging) return 0;
+             double nextValue = state->accumulator.value;
+             if (state->accumulator.Advance(dx, dpiScale, mod, spec, &nextValue)) {
+                 state->scrubChanged = true;
+-                if (state->callbacks.onScrubValue) state->callbacks.onScrubValue(nextValue, mod);
++                // The value callback can synchronously hide or destroy this edit.
++                const auto onValue = state->callbacks.onScrubValue;
++                if (onValue) onValue(nextValue, mod);
+             }
+             return 0;
+         }
+@@ -291,25 +302,27 @@
+                 // A control can become disabled while it still owns capture.
+                 // The last mouse-up must not turn that interrupted gesture into
+                 // a commit just because no final WM_MOUSEMOVE was delivered.
+-                const bool commit = CanInteract(hwnd, *state);
+-                FinishDrag(hwnd, *state, commit, true);
++                const bool commit = canInteractNow();
++                if (stillAttached()) FinishDrag(hwnd, *state, commit, true);
+                 return 0;
+             }
+             state->pointerDown = false;
+             if (GetCapture() == hwnd) ReleaseCapture();
+-            if (!stillAttached() || !CanInteract(hwnd, *state)) return 0;
++            if (!canInteractNow()) return 0;
+             SetFocus(hwnd);
+-            if (!stillAttached() || !CanInteract(hwnd, *state)) return 0;
++            if (!canInteractNow()) return 0;
+             state->enteredEditAt = GetTickCount64();
+             state->enteredEditPt = state->pressPt;
+             state->editDirtySinceClick = false;
+             PlaceInsertCaretAtPoint(hwnd, state->pressPt);
+-            if (state->callbacks.onEnterInsertEdit) state->callbacks.onEnterInsertEdit(hwnd);
+-            SetCursor(LoadCursor(nullptr, IDC_IBEAM));
++            if (!stillAttached()) return 0;
++            const auto onEnter = state->callbacks.onEnterInsertEdit;
++            if (onEnter) onEnter(hwnd);
++            if (stillAttached()) SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+             return 0;
+         }
+         case WM_LBUTTONDBLCLK: {
+-            if (!CanInteract(hwnd, *state)) return 0;
++            if (!canInteractNow()) return 0;
+             const bool unfocused = GetFocus() != hwnd;
+             const ULONGLONG now = GetTickCount64();
+             const int x = GET_X_LPARAM(lParam);
+@@ -346,6 +359,7 @@
+         case WM_CAPTURECHANGED: {
+             if (state->pointerDown || state->dragging) {
+                 FinishDrag(hwnd, *state, false, false);
++                return 0;
+             }
+             break;
+         }
+diff --git a/tools/tests/test_toolbar_layout.cpp b/tools/tests/test_toolbar_layout.cpp
+--- a/tools/tests/test_toolbar_layout.cpp
++++ b/tools/tests/test_toolbar_layout.cpp
+@@ -1,5 +1,7 @@
+ #include "../../src/toolbar_layout.h"
+ #include "../../src/ui_theme.h"
++#include "../../src/ui/numeric_scrub_edit.h"
++#include <utility>
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -1229,6 +1231,114 @@
+     CHECK(spec.buttons[1].checked);
+ }
+ 
++// Message-level lifecycle regression; intentionally seed gesture state without
++// pretending to exercise physical capture. Viewer input tests retain real capture.
++void TestNumericScrubMessageLifecycle() {
++#ifdef _WIN32
++    using namespace fasticc::numeric_scrub;
++    INITCOMMONCONTROLSEX common{sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES};
++    CHECK(InitCommonControlsEx(&common) != FALSE);
++    const HINSTANCE instance = GetModuleHandleW(nullptr);
++    HWND host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
++        L"STATIC", L"Qiewer numeric scrub regression", WS_POPUP | WS_VISIBLE,
++        -32000, -32000, 180, 100, nullptr, nullptr, instance, nullptr);
++    CHECK(host != nullptr);
++    if (!host) return;
++    enum class Action { Cancel, Hide, Disable, Destroy, Commit, DestroyInValue, DestroyInGate };
++    for (const auto action : {Action::Cancel, Action::Hide, Action::Disable, Action::Destroy,
++                              Action::Commit, Action::DestroyInValue, Action::DestroyInGate}) {
++        HWND field = CreateWindowExW(0, L"EDIT", L"10", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
++            0, 0, 120, 28, host, nullptr, instance, nullptr);
++        CHECK(field != nullptr);
++        if (!field) continue;
++        int ended = 0, committed = 0, values = 0;
++        bool armed = false;
++        NumericScrubCallbacks cb{};
++        cb.canInteract = [&] {
++            if (armed && action == Action::DestroyInGate) {
++                DestroyWindow(field);
++                return false;
++            }
++            return true;
++        };
++        cb.onEndScrub = [&](bool commit, bool changed, double startValue) {
++            ++ended;
++            if (commit) ++committed;
++            CHECK(changed);
++            CHECK(startValue == 10.0);
++        };
++        cb.onScrubValue = [&](double, ScrubModifier) {
++            ++values;
++            if (action == Action::DestroyInValue) DestroyWindow(field);
++        };
++        const bool attached = AttachNumericScrubEdit(field, std::move(cb));
++        CHECK(attached);
++        DWORD_PTR raw = 0;
++        const bool found = attached && GetWindowSubclass(field, detail::NumericScrubEditSubclassProc,
++            kNumericScrubEditSubclassId, &raw) != FALSE && raw != 0;
++        CHECK(found);
++        if (!found) {
++            DestroyWindow(field);
++            continue;
++        }
++        auto* state = reinterpret_cast<detail::NumericScrubEditState*>(raw);
++        state->pointerDown = state->dragging = state->scrubChanged = true;
++        state->startValue = 10.0;
++        state->accumulator.Reset(10.0);
++        state->lastX = 0;
++        armed = true;
++        switch (action) {
++            case Action::Cancel: SendMessageW(field, WM_CANCELMODE, 0, 0); break;
++            case Action::Hide: ShowWindow(field, SW_HIDE); break;
++            case Action::Disable: EnableWindow(field, FALSE); break;
++            case Action::Destroy: DestroyWindow(field); break;
++            case Action::Commit:
++            case Action::DestroyInGate: SendMessageW(field, WM_LBUTTONUP, 0, 0); break;
++            case Action::DestroyInValue:
++                SendMessageW(field, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(1000, 0));
++                break;
++        }
++        CHECK(ended == 1);
++        CHECK(committed == (action == Action::Commit ? 1 : 0));
++        if (action == Action::DestroyInValue) CHECK(values == 1);
++        if (action == Action::Destroy || action == Action::DestroyInValue ||
++            action == Action::DestroyInGate) CHECK(!IsWindow(field));
++        if (IsWindow(field)) {
++            CHECK(!IsNumericScrubDragging(field));
++            SendMessageW(field, WM_CANCELMODE, 0, 0);
++            SendMessageW(field, WM_LBUTTONUP, 0, 0);
++            DestroyWindow(field);
++        }
++        CHECK(ended == 1);
++    }
++    DestroyWindow(host);
++#endif
++}
++
++void TestNumericScrubMathAcrossDpi() {
++    using namespace fasticc::numeric_scrub;
++    NumericScrubStepSpec spec{};
++    spec.minValue = -100.0;
++    spec.maxValue = 100.0;
++    spec.normalPixelsPerStepDip = 4.0;
++    spec.ctrlPixelsPerStepDip = 8.0;
++    for (const double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
++        NumericScrubAccumulator value{};
++        value.Reset(0.0);
++        double next = 0.0;
++        CHECK(value.Advance(static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
++        CHECK(next == 1.0);
++        CHECK(value.Advance(-static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
++        CHECK(next == 0.0);
++        CHECK(value.Advance(static_cast<int>(8.0 * scale), scale, ScrubModifier::CtrlFine, spec, &next));
++        CHECK(next == 1.0);
++        CHECK(value.Advance(100000, scale, ScrubModifier::Normal, spec, &next));
++        CHECK(next == 100.0);
++        CHECK(value.Advance(-static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
++        CHECK(next == 99.0);
++    }
++}
++
+ void TestUiToastTiming() {
+     CHECK(fasticc::UiToastStyle::actionSuccessDurationMs == 1200u);
+     CHECK(fasticc::UiToastStyle::statusDurationMs == 1000u);
+@@ -1302,5 +1412,7 @@
+     TestToolbarPresentationSpec();
+     TestSharedParameterTrackSpan();
+     TestUiToastTiming();
++    TestNumericScrubMathAcrossDpi();
++    TestNumericScrubMessageLifecycle();
+     return gFailures == 0 ? 0 : 1;
+ }
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1622,6 +1622,10 @@
+ )
+ target_compile_features(QiewerToolbarLayoutTests PRIVATE cxx_std_17)
+ target_include_directories(QiewerToolbarLayoutTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
++if(WIN32)
++    target_compile_definitions(QiewerToolbarLayoutTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
++    target_link_libraries(QiewerToolbarLayoutTests PRIVATE user32 comctl32)
++endif()
+ if(MSVC)
+     set_property(TARGET QiewerToolbarLayoutTests PROPERTY
+         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

@@ -143,23 +143,27 @@ struct NumericScrubEditState {
 };
 
 inline bool CanInteract(HWND hwnd, const NumericScrubEditState& state) {
-    if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd)) return false;
-    if (state.callbacks.canInteract) return state.callbacks.canInteract();
-    return true;
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd)) return false;
+    const auto canInteract = state.callbacks.canInteract;
+    return !canInteract || canInteract();
 }
 
 inline void FinishDrag(HWND hwnd, NumericScrubEditState& state, bool commit, bool releaseCapture) {
     const bool wasDragging = state.dragging;
     const bool changed = state.scrubChanged;
     const double startValue = state.startValue;
+    // ReleaseCapture sends synchronous notifications. Retain the callback
+    // before releasing capture; a reentrant window teardown may retire state.
+    const auto onEnd = wasDragging ? state.callbacks.onEndScrub : decltype(state.callbacks.onEndScrub){};
     state.pointerDown = false;
     state.dragging = false;
     state.scrubChanged = false;
     if (releaseCapture && GetCapture() == hwnd) {
         ReleaseCapture();
     }
-    if (wasDragging && state.callbacks.onEndScrub) {
-        state.callbacks.onEndScrub(commit, changed, startValue);
+    if (onEnd) {
+        const bool stillInteractive = IsWindow(hwnd) && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd);
+        onEnd(commit && stillInteractive, changed, startValue);
     }
     SetCursor(LoadCursor(nullptr, GetFocus() == hwnd ? IDC_IBEAM : IDC_ARROW));
 }
@@ -192,14 +196,24 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
     DWORD_PTR data) {
     auto* state = reinterpret_cast<NumericScrubEditState*>(data);
     if (!state) return DefSubclassProc(hwnd, message, wParam, lParam);
+    const auto stillAttached = [&] {
+        DWORD_PTR current = 0;
+        return GetWindowSubclass(hwnd, NumericScrubEditSubclassProc, subclassId, &current) && current == data;
+    };
+    const auto canInteractNow = [&] {
+        if (!stillAttached()) return false;
+        const bool allowed = CanInteract(hwnd, *state);
+        return allowed && stillAttached() && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd);
+    };
 
     switch (message) {
         case WM_SETCURSOR: {
-            if (LOWORD(lParam) == HTCLIENT && CanInteract(hwnd, *state) &&
+            if (LOWORD(lParam) == HTCLIENT && canInteractNow() &&
                 (GetFocus() != hwnd || state->dragging)) {
                 SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
                 return TRUE;
             }
+            if (!stillAttached()) return 0;
             break;
         }
         case WM_MOUSEWHEEL: {
@@ -213,9 +227,7 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
         }
         case WM_LBUTTONDOWN: {
             state->suppressNextUp = false;
-            if (!CanInteract(hwnd, *state)) {
-                return 0;
-            }
+            if (!canInteractNow()) return 0;
             if (GetFocus() == hwnd) {
                 const ULONGLONG now = GetTickCount64();
                 if (state->enteredEditAt == 0u ||
@@ -230,26 +242,34 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             state->pressPt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             state->lastX = state->pressPt.x;
             SetCapture(hwnd);
+            if (stillAttached() && GetCapture() != hwnd) FinishDrag(hwnd, *state, false, false);
             return 0;
         }
         case WM_MOUSEMOVE: {
             if (!state->pointerDown) break;
-            if (!CanInteract(hwnd, *state)) {
-                FinishDrag(hwnd, *state, false, true);
+            if (!canInteractNow()) {
+                if (stillAttached()) FinishDrag(hwnd, *state, false, true);
                 return 0;
             }
+            if (!state->pointerDown) return 0;
             const int curX = GET_X_LPARAM(lParam);
             const UINT dpi = GetDpiForWindow(hwnd);
             const double dpiScale = static_cast<double>(dpi > 0u ? dpi : 96u) / 96.0;
             const int deadzone = std::max(3, static_cast<int>(std::lround(4.0 * dpiScale)));
             if (!state->dragging) {
                 if (std::abs(curX - state->pressPt.x) < deadzone) return 0;
+                const auto getValue = state->callbacks.getValue;
+                const double startValue = getValue ? getValue() : 0.0;
+                if (!stillAttached() || !state->pointerDown) return 0;
                 state->dragging = true;
                 state->scrubChanged = false;
-                state->startValue = state->callbacks.getValue ? state->callbacks.getValue() : 0.0;
-                state->accumulator.Reset(state->startValue);
+                state->startValue = startValue;
+                state->accumulator.Reset(startValue);
                 state->lastX = state->pressPt.x + (curX > state->pressPt.x ? deadzone : -deadzone);
-                if (state->callbacks.onBeginScrub) state->callbacks.onBeginScrub();
+                const auto beginScrub = state->callbacks.onBeginScrub;
+                if (beginScrub) beginScrub();
+                // The owner can hide/disable/retire this field during Begin.
+                if (!stillAttached() || !state->pointerDown || !state->dragging) return 0;
                 SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
             }
             const int dx = curX - state->lastX;
@@ -259,12 +279,15 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const ScrubModifier mod = ctrlDown ? ScrubModifier::CtrlFine
                 : (shiftDown ? ScrubModifier::ShiftCoarse : ScrubModifier::Normal);
-            const NumericScrubStepSpec spec = state->callbacks.getSpec
-                ? state->callbacks.getSpec() : NumericScrubStepSpec{};
+            const auto getSpec = state->callbacks.getSpec;
+            const NumericScrubStepSpec spec = getSpec ? getSpec() : NumericScrubStepSpec{};
+            if (!stillAttached() || !state->pointerDown || !state->dragging) return 0;
             double nextValue = state->accumulator.value;
             if (state->accumulator.Advance(dx, dpiScale, mod, spec, &nextValue)) {
                 state->scrubChanged = true;
-                if (state->callbacks.onScrubValue) state->callbacks.onScrubValue(nextValue, mod);
+                // The value callback can synchronously hide or destroy this edit.
+                const auto onValue = state->callbacks.onScrubValue;
+                if (onValue) onValue(nextValue, mod);
             }
             return 0;
         }
@@ -276,23 +299,33 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             }
             if (!state->pointerDown) break;
             if (state->dragging) {
-                FinishDrag(hwnd, *state, true, true);
+                // A control can become disabled while it still owns capture.
+                // The last mouse-up must not turn that interrupted gesture into
+                // a commit just because no final WM_MOUSEMOVE was delivered.
+                const bool commit = canInteractNow();
+                // The policy callback can synchronously cancel or retire the gesture.
+                if (stillAttached() && state->pointerDown && state->dragging) {
+                    FinishDrag(hwnd, *state, commit, true);
+                }
                 return 0;
             }
             state->pointerDown = false;
             if (GetCapture() == hwnd) ReleaseCapture();
-            if (!CanInteract(hwnd, *state)) return 0;
+            if (!canInteractNow()) return 0;
             SetFocus(hwnd);
+            if (!canInteractNow()) return 0;
             state->enteredEditAt = GetTickCount64();
             state->enteredEditPt = state->pressPt;
             state->editDirtySinceClick = false;
             PlaceInsertCaretAtPoint(hwnd, state->pressPt);
-            if (state->callbacks.onEnterInsertEdit) state->callbacks.onEnterInsertEdit(hwnd);
-            SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+            if (!stillAttached()) return 0;
+            const auto onEnter = state->callbacks.onEnterInsertEdit;
+            if (onEnter) onEnter(hwnd);
+            if (stillAttached()) SetCursor(LoadCursor(nullptr, IDC_IBEAM));
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
-            if (!CanInteract(hwnd, *state)) return 0;
+            if (!canInteractNow()) return 0;
             const bool unfocused = GetFocus() != hwnd;
             const ULONGLONG now = GetTickCount64();
             const int x = GET_X_LPARAM(lParam);
@@ -312,7 +345,10 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
                 state->editDirtySinceClick = false;
                 state->suppressNextUp = true;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                if (state->callbacks.onReset) state->callbacks.onReset();
+                if (!stillAttached()) return 0;
+                const auto reset = state->callbacks.onReset;
+                if (reset) reset();
+                if (!stillAttached()) return 0;
                 if (GetFocus() == hwnd) {
                     HWND target = (state->callbacks.unfocusTarget && IsWindow(state->callbacks.unfocusTarget))
                         ? state->callbacks.unfocusTarget : GetParent(hwnd);
@@ -326,6 +362,22 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
         case WM_CAPTURECHANGED: {
             if (state->pointerDown || state->dragging) {
                 FinishDrag(hwnd, *state, false, false);
+                return 0;
+            }
+            break;
+        }
+        case WM_CANCELMODE: {
+            if (state->pointerDown || state->dragging) {
+                FinishDrag(hwnd, *state, false, true);
+                return 0;
+            }
+            break;
+        }
+        case WM_ENABLE:
+        case WM_SHOWWINDOW: {
+            if (!wParam && (state->pointerDown || state->dragging)) {
+                FinishDrag(hwnd, *state, false, true);
+                return 0;
             }
             break;
         }
@@ -353,7 +405,12 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             break;
         }
         case WM_NCDESTROY: {
+            // Detach first: capture release/cancel callbacks may synchronously
+            // dispatch more messages while the child is being destroyed.
             RemoveWindowSubclass(hwnd, NumericScrubEditSubclassProc, subclassId);
+            if (state->pointerDown || state->dragging) {
+                FinishDrag(hwnd, *state, false, true);
+            }
             delete state;
             return DefSubclassProc(hwnd, message, wParam, lParam);
         }

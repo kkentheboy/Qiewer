@@ -49,6 +49,8 @@
 #include "image_cache_runtime.h"
 #include "ui_motion_runtime.h"
 #include "ui_theme.h"
+#include "ui/toast_glyph.h"
+#include "ui/overlay_placement.h"
 #include "file_identity.h"
 #include "file_commit_transaction.h"
 #include "operation_gate.h"
@@ -318,7 +320,7 @@ constexpr UINT_PTR kOwnerCompletionTimerId = 137;
 constexpr UINT kOwnerCompletionTimerMs = 100u;
 constexpr UINT kThumbnailSearchDebounceMs = 250u;
 constexpr UINT kThumbnailRecursiveSearchDebounceMs = 500u;
-constexpr UINT kTooltipHoverDelayMs = 500u;
+constexpr UINT kTooltipHoverDelayMs = fasticc::UiTooltipStyle::hoverDelayMs;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxRoots = 3u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxBytes = 32u * 1024u * 1024u;
 constexpr ULONGLONG kThumbnailRecursiveSearchCacheTtlMs = 10u * 60u * 1000u;
@@ -1203,8 +1205,11 @@ struct ThumbnailDimensionProbeAsyncResult {
         std::uint32_t width = 0u;
         std::uint32_t height = 0u;
         bool valid = false;
+        bool dimensionsProbed = false;
+        bool sourceMissing = false;
     };
     std::uint64_t generation = 0u;
+    std::uint64_t prefetchEpoch = 0u;
     std::vector<Entry> entries;
 };
 
@@ -1566,6 +1571,7 @@ struct RunningImageWindowSnapshot {
     bool eligible = false;
     bool dirty = false;
     bool busy = false;
+    bool unavailable = false; // Last-known peer retained only while its HWND/PID still exists.
     std::shared_ptr<DecodedImage> preview;
     std::shared_ptr<ID2D1Bitmap> previewBitmap;
 };
@@ -1576,6 +1582,7 @@ struct RunningImagePanelAsyncResult {
     std::uint64_t generation = 0u;
     RunningImagePanelRequestKind kind = RunningImagePanelRequestKind::Refresh;
     std::vector<RunningImageWindowSnapshot> windows;
+    std::vector<std::pair<HWND, DWORD>> unresponsiveWindows;
     std::size_t unresponsive = 0u;
     std::size_t closePostFailed = 0u;
     bool workerAvailable = true;
@@ -1968,11 +1975,13 @@ constexpr bool IsComparisonRole(CompareRole role) noexcept {
 
 
 const wchar_t* CompareRoleImageLabel(CompareRole role) noexcept {
+    // Keep role identity readable in both pane HUDs and picker cards. A/B/C/D
+    // remain available through ComparePaneRoleBadge for dense drag/status pills.
     switch (role) {
-        case CompareRole::Compare1: return L"图片 B";
-        case CompareRole::Compare2: return L"图片 C";
-        case CompareRole::Compare3: return L"图片 D";
-        case CompareRole::Original: return L"原图 A";
+        case CompareRole::Compare1: return L"对比1";
+        case CompareRole::Compare2: return L"对比2";
+        case CompareRole::Compare3: return L"对比3";
+        case CompareRole::Original: return L"原图";
     }
     return L"图片";
 }
@@ -8958,7 +8967,7 @@ public:
         compareZoomAnimating_ = false;
         compareZoomAnimRoles_ = {};
         StopSmoothZoomTicker();
-        KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+        ClearChromaParameterPreviewQueue();
         CancelTransformInstantApply();
         KillTimer(hwnd_, kEditorParameterPreviewTimerId);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
@@ -9531,7 +9540,185 @@ private:
         std::wstring text;
         bool enabled = true;
         bool separator = false;
+        bool checked = false; // presentation only; never changes command availability
+        std::wstring valueText{}; // optional read-only value column
     };
+
+    // Menu glyphs are presentation-only projections of the existing command IDs.
+    // Keep native menus and the command/enable routing unchanged.
+    static constexpr int kContextPopupGlyphDip = 16;
+    static constexpr int kContextPopupGlyphGapDip = 8;
+
+    std::optional<qiewer::lucide::Icon> ContextPopupGlyph(UINT id) const noexcept {
+        using qiewer::lucide::Icon;
+        if (id >= kModelMaterialMenuFirst && id <= kModelMaterialMenuLast) return Icon::Paintbrush;
+        if (id >= kPbrPresetDefault && id <= kPbrPresetSmooth) return Icon::SlidersHorizontal;
+        switch (id) {
+            case kContextEdit:
+            case kCompareContextExternalEdit: return Icon::SquarePen;
+            case kContextReveal:
+            case kContextRevealLastEditCopy:
+            case kCompareContextReveal:
+            case kCompareCandidateStripReveal:
+            case kContextOpenLastSplitOutput: return Icon::FolderOpen;
+            case kContextCopyPath:
+            case kContextCopyImage:
+            case kContextCopyOriginalFile:
+            case kCompareContextCopyPath:
+            case kCompareContextCopyImage:
+            case kCompareContextCopyOriginalFile:
+            case kCompareCandidateStripFillActive: return Icon::Copy;
+            case kContextPasteImage:
+            case kComparePasteImage:
+            case kCompareContextAddToCandidateStrip: return Icon::CopyPlus;
+            case kCompareExcludePane:
+            case kCompareCandidateStripRemove: return Icon::CopyX;
+            case kCompareDeletePane:
+            case kCompareCurtainExit:
+            case kContextTemporaryGroupUnpin:
+            case kThumbnailContextUnpinFolder: return Icon::X;
+            case kContextExportImage:
+            case kCompareExportPaneImage:
+            case kThumbnailContextExportImage:
+            case kContextAnimationExportFrame:
+            case kPbrMenuExport:
+            case kPbrExportZip:
+            case kPbrExportDiffuse:
+            case kPbrExportNormal:
+            case kPbrExportRoughness:
+            case kPbrExportAo:
+            case kPbrExportMetallic:
+            case kPbrExportHeight: return Icon::Download;
+            case kContextOcr:
+            case kOperationOcr:
+            case kGestureLoopOcr:
+            case kPdfOcrEntireDocument:
+            case kPdfOcrCurrentPage:
+            case kPdfOcrSelectionBox: return Icon::ScanText;
+            case kGestureLoopQuickRedact:
+            case kOperationRedact: return Icon::Highlighter;
+            case kContextFitToWindow:
+            case kCompareContextAlignActive: return Icon::Maximize;
+            case kContextActualSize:
+            case kThumbnailContextMatchSimilar: return Icon::Search;
+            case kContextFlipHorizontal:
+            case kContextRawJpegMember:
+            case kCompareContextRawJpegMember:
+            case kCompareSwitchToCompare1:
+            case kCompareSwitchToCompare2:
+            case kCompareSwitchToCompare3:
+            case kOperationInvert:
+            case kPbrNormalInvertX:
+            case kPbrNormalInvertY:
+            case kPbrHeightInvert:
+            case kPbrRoughnessInvert: return Icon::ArrowLeftRight;
+            case kContextFlipVertical:
+            case kCompareCurtainHorizontal: return Icon::Rows2;
+            case kCompareCurtainVertical:
+            case kOperationCompare:
+            case kThumbnailContextCompareSelection: return Icon::Columns2;
+            case kCompareContextToggleFixed:
+            case kThumbnailContextPinFolder: return Icon::LockKeyhole;
+            case kContextAnimationPrevFrame: return Icon::ChevronLeft;
+            case kContextAnimationNextFrame: return Icon::ChevronRight;
+            case kContextTemporaryGroupCollage:
+            case kThumbnailContextCollageSelection:
+            case kOperationCollage: return Icon::Grid2x2;
+            case kOperationSplit: return Icon::Scissors;
+            case kOperationCompress: return Icon::FileDown;
+            case kOperationBatchConvert: return Icon::Images;
+            case kContextRecoveryRecords: return Icon::Undo2;
+            case kContextPbrUseCurrentAsBaseColor:
+            case kPbrMenuPreview:
+            case kPbrViewPbr: return Icon::Box;
+            case kPreviewEnvironmentChoose:
+            case kPbrMenuEnvironment:
+            case kPbrEnvironmentBackgroundToggle: return Icon::Earth;
+            case kPbrResetGenerator:
+            case kPbrPreviewResetState: return Icon::RotateCcw;
+            case kPbrMenuSeamless:
+            case kPbrSeamlessToggle:
+            case kPbrRegenerate: return Icon::Repeat;
+            case kPbrMenuDelight:
+            case kPbrDelightToggle:
+            case kPbrNormalSharpen:
+            case kPbrMetallicInfer:
+            case kOperationChroma: return Icon::WandSparkles;
+            case kPbrMenuPreset:
+            case kPbrMenuHeight:
+            case kPbrMenuNormal:
+            case kPbrMenuRoughness:
+            case kPbrMenuMetallic:
+            case kPbrMenuAo:
+            case kPbrNormalFilter:
+            case kContextModelShadingAngleCustom: return Icon::SlidersHorizontal;
+            case kContextModelShadingAngle:
+            case kContextModelShadingFlat:
+            case kContextModelShadingOriginal: return Icon::Paintbrush;
+            case kPbrViewDiffuse:
+            case kPbrViewNormal:
+            case kPbrViewRoughness:
+            case kPbrViewAo:
+            case kPbrViewMetallic:
+            case kPbrViewHeight:
+            case kPbrBackgroundDark:
+            case kPbrBackgroundLight:
+            case kPbrBackgroundCustom:
+            case kPbrExportFormatPng:
+            case kPbrExportFormatJpeg:
+            case kPbrExportFormatTga: return Icon::Image;
+            case kPbrBackgroundChecker: return Icon::Grid3x3;
+            case kPbrSeamlessBlendDown:
+            case kPbrDelightRadiusDown:
+            case kPbrDelightShadowDown:
+            case kPbrDelightHighlightDown:
+            case kPbrDelightSharpenDown:
+            case kPbrHeightContrastDown:
+            case kPbrHeightBrightnessDown:
+            case kPbrNormalStrengthDown:
+            case kPbrRoughnessBiasDown:
+            case kPbrRoughnessDetailDown:
+            case kPbrMetallicThresholdDown:
+            case kPbrMetallicTransitionDown:
+            case kPbrAoRadiusDown:
+            case kPbrAoStrengthDown:
+            case kPbrAoPowerDown:
+            case kPbrUvDown:
+            case kPbrDisplacementDown:
+            case kPbrScalarMetallicDown:
+            case kPbrHdrRotationDown:
+            case kPbrEnvironmentIntensityDown:
+            case kPbrLightRotationDown:
+            case kPbrLightIntensityDown:
+            case kPbrExportJpegQualityDown: return Icon::ChevronDown;
+            case kPbrSeamlessBlendUp:
+            case kPbrDelightRadiusUp:
+            case kPbrDelightShadowUp:
+            case kPbrDelightHighlightUp:
+            case kPbrDelightSharpenUp:
+            case kPbrHeightContrastUp:
+            case kPbrHeightBrightnessUp:
+            case kPbrNormalStrengthUp:
+            case kPbrRoughnessBiasUp:
+            case kPbrRoughnessDetailUp:
+            case kPbrMetallicThresholdUp:
+            case kPbrMetallicTransitionUp:
+            case kPbrAoRadiusUp:
+            case kPbrAoStrengthUp:
+            case kPbrAoPowerUp:
+            case kPbrUvUp:
+            case kPbrDisplacementUp:
+            case kPbrScalarMetallicUp:
+            case kPbrHdrRotationUp:
+            case kPbrEnvironmentIntensityUp:
+            case kPbrLightRotationUp:
+            case kPbrLightIntensityUp:
+            case kPbrExportJpegQualityUp: return Icon::ChevronUp;
+            case kContextToggleViewLock: return normalViewLockActive_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen;
+            case kContextAnimationPlayPause: return animationPaused_ ? Icon::Play : Icon::Pause;
+            default: return std::nullopt; // separators, value-only rows and unknown commands
+        }
+    }
 
     static LRESULT CALLBACK ContextPopupStaticWndProc(
         HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -9557,7 +9744,9 @@ private:
         for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
         const auto layout = fasticc::BuildContextPopupLayout(
             client.right - client.left, dpi, contextPopupSpacious_, separators);
-        return fasticc::HitTestContextPopupItem(layout, fasticc::PointI{x, y});
+        if (x < 0 || x >= client.right || y < 0 || y >= client.bottom) return -1;
+        if (layout.contentHeight > client.bottom && x >= client.right - MulDiv(6, dpi, 96)) return -1;
+        return fasticc::HitTestContextPopupItem(layout, fasticc::PointI{x, y + contextPopupScroll_});
     }
 
 
@@ -9590,37 +9779,46 @@ private:
                 HGDIOBJ oldBitmap = buffer && memoryDc ? SelectObject(memoryDc, buffer) : nullptr;
                 HDC dc = (memoryDc && buffer) ? memoryDc : screenDc;
                 const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd));
-                HBRUSH background = CreateSolidBrush(RGB(250, 250, 250));
+                HBRUSH background = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
                 FillRect(dc, &client, background);
                 DeleteObject(background);
-                const int margin = MulDiv(contextPopupSpacious_ ? 8 : 4, dpi, 96);
-                const int rowHeight = MulDiv(contextPopupSpacious_ ? 38 : 29, dpi, 96);
-                const int separatorHeight = MulDiv(contextPopupSpacious_ ? 12 : 9, dpi, 96);
+                std::vector<bool> separators;
+                separators.reserve(contextPopupItems_.size());
+                for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
+                const auto layout = fasticc::BuildContextPopupLayout(
+                    client.right - client.left, dpi, contextPopupSpacious_, separators);
+                const int margin = layout.margin;
                 const int radius = MulDiv(contextPopupSpacious_ ? 9 : 5, dpi, 96);
                 const int leftPad = MulDiv(contextPopupSpacious_ ? 20 : 13, dpi, 96);
-                int top = margin;
-                HFONT font = CreateFontW(-MulDiv(contextPopupSpacious_ ? 10 : 9, dpi, 72),
+                const int contentHeight = layout.contentHeight;
+                const bool scrollable = contentHeight > client.bottom;
+                const int scrollRail = scrollable ? MulDiv(6, dpi, 96) : 0;
+                HFONT font = CreateFontW(-MulDiv(contextPopupSpacious_ ? 14 : 13, dpi, 96),
                     0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+                    DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
                 HFONT oldFont = static_cast<HFONT>(SelectObject(dc, font));
                 SetBkMode(dc, TRANSPARENT);
                 for (std::size_t index = 0; index < contextPopupItems_.size(); ++index) {
                     const auto& item = contextPopupItems_[index];
+                    const auto bounds = fasticc::ContextPopupRowRect(layout, index);
+                    RECT row{bounds.left, bounds.top - contextPopupScroll_,
+                        bounds.right - scrollRail, bounds.bottom - contextPopupScroll_};
+                    if (row.bottom <= 0 || row.top >= client.bottom || row.right <= row.left) continue;
                     if (item.separator) {
-                        const int y = top + separatorHeight / 2;
-                        HPEN pen = CreatePen(PS_SOLID, 1, RGB(224, 224, 224));
+                        const int y = row.top + (row.bottom - row.top) / 2;
+                        HPEN pen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kDividerColor);
                         HPEN oldPen = static_cast<HPEN>(SelectObject(dc, pen));
                         MoveToEx(dc, margin + MulDiv(6, dpi, 96), y, nullptr);
-                        LineTo(dc, client.right - margin - MulDiv(6, dpi, 96), y);
+                        LineTo(dc, client.right - margin - scrollRail - MulDiv(6, dpi, 96), y);
                         SelectObject(dc, oldPen);
                         DeleteObject(pen);
-                        top += separatorHeight;
                         continue;
                     }
-                    RECT row{margin, top, client.right - margin, top + rowHeight};
-                    if (static_cast<int>(index) == contextPopupHover_ && item.enabled) {
-                        HBRUSH hover = CreateSolidBrush(RGB(226, 232, 238));
+                    const bool hovered = static_cast<int>(index) == contextPopupHover_ && item.enabled;
+                    if (hovered || (item.checked && item.enabled)) {
+                        HBRUSH hover = CreateSolidBrush(hovered ? qiewer::editorshell::kBrandHoverFill :
+                            qiewer::editorshell::kToolSelectedFill);
                         HGDIOBJ oldBrush = SelectObject(dc, hover);
                         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
                         RoundRect(dc, row.left, row.top, row.right, row.bottom, radius, radius);
@@ -9628,15 +9826,83 @@ private:
                         SelectObject(dc, oldBrush);
                         DeleteObject(hover);
                     }
-                    SetTextColor(dc, item.enabled ? RGB(32, 32, 32) : RGB(164, 164, 164));
+                    // A value-only row is information, not a disabled action.
+                    const bool valueOnly = item.id == 0u;
+                    SetTextColor(dc, valueOnly ? qiewer::editorshell::kTextSecondary :
+                        !item.enabled ? qiewer::editorshell::kTextDisabled :
+                        item.checked ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextPrimary);
                     RECT textRect{row.left + leftPad, row.top, row.right - leftPad, row.bottom};
+                    const int glyphExtent = MulDiv(kContextPopupGlyphDip, dpi, 96);
+                    const int glyphColumn = glyphExtent + MulDiv(kContextPopupGlyphGapDip, dpi, 96);
+                    const int checkColumn = item.checked ? MulDiv(18, dpi, 96) : 0;
+                    // All rows share one label origin; only suppress the glyph column
+                    // for an impossibly narrow work area. It never changes row hits.
+                    if (textRect.right - textRect.left >= glyphColumn + checkColumn + MulDiv(16, dpi, 96) &&
+                        row.bottom - row.top >= glyphExtent && glyphExtent > 0) {
+                        if (const auto glyph = ContextPopupGlyph(item.id)) {
+                            const LONG y = (row.top + row.bottom - glyphExtent) / 2;
+                            const RECT glyphRect{textRect.left, y, textRect.left + glyphExtent, y + glyphExtent};
+                            const COLORREF ink = !item.enabled ? qiewer::editorshell::kTextDisabled :
+                                item.checked ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kNeutralIcon;
+                            if (!lucideGlyphCache_.Draw(dc, glyphRect, *glyph, ink))
+                                qiewer::lucide::Draw(dc, glyphRect, *glyph, ink);
+                        }
+                        textRect.left += glyphColumn;
+                    }
+                    if (item.checked) {
+                        const int markWidth = MulDiv(18, dpi, 96);
+                        textRect.right -= markWidth;
+                        const int x = row.right - leftPad - markWidth / 2;
+                        const int y = (row.top + row.bottom) / 2;
+                        const int d = MulDiv(4, dpi, 96);
+                        HPEN mark = CreatePen(PS_SOLID, std::max(1, MulDiv(2, dpi, 96)),
+                            item.enabled ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextDisabled);
+                        if (mark) {
+                            HGDIOBJ oldMark = SelectObject(dc, mark);
+                            MoveToEx(dc, x - d, y, nullptr);
+                            LineTo(dc, x - d / 3, y + d / 2);
+                            LineTo(dc, x + d, y - d);
+                            SelectObject(dc, oldMark);
+                            DeleteObject(mark);
+                        }
+                    }
+                    if (!item.valueText.empty()) {
+                        SIZE valueSize{};
+                        GetTextExtentPoint32W(dc, item.valueText.c_str(),
+                            static_cast<int>(item.valueText.size()), &valueSize);
+                        const int gap = MulDiv(12, dpi, 96);
+                        const LONG available = std::max<LONG>(0, textRect.right - textRect.left - gap);
+                        const LONG valueWidth = std::min<LONG>(valueSize.cx + 2, available / 2);
+                        if (valueWidth > 0) {
+                            RECT valueRect{textRect.right - valueWidth, textRect.top, textRect.right, textRect.bottom};
+                            textRect.right = std::max(textRect.left, valueRect.left - gap);
+                            SetTextColor(dc, valueOnly ? qiewer::editorshell::kTextSecondary :
+                                !item.enabled ? qiewer::editorshell::kTextDisabled :
+                                qiewer::editorshell::kTextPrimary);
+                            DrawTextW(dc, item.valueText.c_str(), static_cast<int>(item.valueText.size()), &valueRect,
+                                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS);
+                            SetTextColor(dc, valueOnly ? qiewer::editorshell::kTextSecondary :
+                                !item.enabled ? qiewer::editorshell::kTextDisabled :
+                                item.checked ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextPrimary);
+                        }
+                    }
                     DrawTextW(dc, item.text.c_str(), static_cast<int>(item.text.size()), &textRect,
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    top += rowHeight;
                 }
                 SelectObject(dc, oldFont);
                 DeleteObject(font);
-                HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(218, 218, 218));
+                if (scrollable) {
+                    const int extent = std::max(1, static_cast<int>(client.bottom) - 2 * margin);
+                    const int thumb = std::clamp(MulDiv(extent, client.bottom, contentHeight), 1, extent);
+                    const int travel = extent - thumb;
+                    const int thumbTop = margin + MulDiv(travel, contextPopupScroll_, contentHeight - client.bottom);
+                    RECT rail{client.right - scrollRail + 1, thumbTop,
+                        client.right - 2, thumbTop + thumb};
+                    HBRUSH thumbBrush = CreateSolidBrush(qiewer::editorshell::kControlBorder);
+                    FillRect(dc, &rail, thumbBrush);
+                    DeleteObject(thumbBrush);
+                }
+                HPEN borderPen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kControlBorder);
                 HGDIOBJ oldPen = SelectObject(dc, borderPen);
                 HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 const int outerRadius = MulDiv(contextPopupSpacious_ ? 12 : 7, dpi, 96);
@@ -9681,6 +9947,20 @@ private:
                     } else if (contextPopupOperationMode_) {
                         HideOperationReasonTooltip();
                     }
+                }
+                return 0;
+            }
+            case WM_MOUSEWHEEL: {
+                RECT client{}; GetClientRect(hwnd, &client);
+                const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd));
+                const int step = MulDiv(contextPopupSpacious_ ? 38 : 29, dpi, 96);
+                const int next = fasticc::ClampContextPopupScroll(ContextPopupContentHeight(dpi),
+                    client.bottom, contextPopupScroll_ - MulDiv(GET_WHEEL_DELTA_WPARAM(wParam), 3 * step, WHEEL_DELTA));
+                if (next != contextPopupScroll_) {
+                    contextPopupScroll_ = next;
+                    contextPopupHover_ = -1;
+                    if (contextPopupOperationMode_) HideOperationReasonTooltip();
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -9762,10 +10042,23 @@ private:
                         const auto& item = contextPopupItems_[static_cast<std::size_t>(candidate)];
                         if (!item.separator && item.enabled) break;
                     }
+                    if (candidate >= 0 && (!contextPopupItems_[static_cast<std::size_t>(candidate)].enabled ||
+                        contextPopupItems_[static_cast<std::size_t>(candidate)].separator)) candidate = -1;
                     const int previousHover = contextPopupHover_;
                     contextPopupHover_ = candidate;
-                    InvalidateContextPopupItem(previousHover);
-                    InvalidateContextPopupItem(candidate);
+                    RECT client{}; GetClientRect(hwnd, &client);
+                    const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd));
+                    std::vector<bool> separators;
+                    for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
+                    const auto layout = fasticc::BuildContextPopupLayout(client.right, dpi, contextPopupSpacious_, separators);
+                    const int next = fasticc::RevealContextPopupItem(layout, candidate, client.bottom, contextPopupScroll_);
+                    if (next != contextPopupScroll_) {
+                        contextPopupScroll_ = next;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    } else {
+                        InvalidateContextPopupItem(previousHover);
+                        InvalidateContextPopupItem(candidate);
+                    }
                     return 0;
                 }
                 break;
@@ -9828,14 +10121,54 @@ private:
         contextPopupSpacious_ = operationMenu;
         contextPopupItems_ = std::move(items);
         contextPopupHover_ = -1;
+        contextPopupScroll_ = 0;
         const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
-        const int width = MulDiv(operationMenu ? 238 : 225, dpi, 96);
-        const int height = ContextPopupContentHeight(dpi);
-        if (placeAboveAnchor) y -= height;
+        int width = MulDiv((operationMenu ? 238 : 225) + kContextPopupGlyphDip + kContextPopupGlyphGapDip, dpi, 96);
+        // Measure actual labels (including long PBR values), not a fixed demo width.
+        HDC measureDc = GetDC(hwnd_);
+        if (measureDc) {
+            HFONT font = CreateFontW(-MulDiv(operationMenu ? 14 : 13, dpi, 96),
+                0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+            if (font) {
+                HGDIOBJ previous = SelectObject(measureDc, font);
+                if (previous && previous != HGDI_ERROR) {
+                    for (const auto& item : contextPopupItems_) {
+                        if (item.separator) continue;
+                        SIZE size{};
+                        if (GetTextExtentPoint32W(measureDc, item.text.c_str(),
+                            static_cast<int>(item.text.size()), &size)) {
+                            const int padding = MulDiv((operationMenu ? 56 : 34) + (item.checked ? 18 : 0) +
+                                kContextPopupGlyphDip + kContextPopupGlyphGapDip, dpi, 96);
+                            int valueWidth = 0;
+                            if (!item.valueText.empty()) {
+                                SIZE valueSize{};
+                                if (GetTextExtentPoint32W(measureDc, item.valueText.c_str(),
+                                        static_cast<int>(item.valueText.size()), &valueSize))
+                                    valueWidth = static_cast<int>(std::max<LONG>(valueSize.cx, 2 * valueSize.cx - size.cx)) + MulDiv(12, dpi, 96) + 4;
+                            }
+                            width = std::max(width, static_cast<int>(size.cx) + valueWidth + padding);
+                        }
+                    }
+                    SelectObject(measureDc, previous);
+                }
+                DeleteObject(font);
+            }
+            ReleaseDC(hwnd_, measureDc);
+        }
+        int height = ContextPopupContentHeight(dpi);
         HMONITOR monitor = MonitorFromPoint(POINT{x, y}, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
-        GetMonitorInfoW(monitor, &info);
+        if (!GetMonitorInfoW(monitor, &info)) {
+            if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &info.rcWork, 0)) return;
+        }
+        const int maxHeight = std::max(1, static_cast<int>(info.rcWork.bottom - info.rcWork.top));
+        if (height > maxHeight) width += MulDiv(6, dpi, 96);
+        height = std::min(height, maxHeight);
+        width = std::min(width, std::max(1, static_cast<int>(info.rcWork.right - info.rcWork.left)));
+        if (placeAboveAnchor) y -= height;
         const LONG popupRight = std::max<LONG>(
             info.rcWork.left, info.rcWork.right - static_cast<LONG>(width));
         const LONG popupBottom = std::max<LONG>(
@@ -10033,20 +10366,45 @@ private:
             }
             const EditorParameterKind editorParameter = app->EditorParameterForControl(hwnd);
             if (editorParameter != EditorParameterKind::None) {
-                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+                    app->editorParameterTitlePressed_ = hwnd;
+                    app->editorParameterTitlePressPoint_.x = GET_X_LPARAM(lParam);
+                    app->editorParameterTitlePressPoint_.y = GET_Y_LPARAM(lParam);
+                    app->editorParameterTitleMoved_ = false;
+                    if (GetCapture() != hwnd) SetCapture(hwnd);
                     return 0;
                 }
-                if (message == WM_LBUTTONDBLCLK) {
-                    if (app->EditorParameterInputAllowed() && IsWindowVisible(hwnd)) {
-                        app->ResetEditorParameter(hwnd);
+                if (message == WM_LBUTTONUP) {
+                    const bool pressed = app->editorParameterTitlePressed_ == hwnd;
+                    const bool moved = app->editorParameterTitleMoved_;
+                    app->editorParameterTitlePressed_ = nullptr;
+                    app->editorParameterTitleMoved_ = false;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    if (pressed && !moved && app->EditorParameterInputAllowed() &&
+                        IsWindowVisible(hwnd)) {
+                        app->ToggleEditorParameterExpanded(editorParameter);
                     }
                     return 0;
+                }
+                if (message == WM_MOUSEMOVE && app->editorParameterTitlePressed_ == hwnd) {
+                    const int dx = GET_X_LPARAM(lParam) - app->editorParameterTitlePressPoint_.x;
+                    const int dy = GET_Y_LPARAM(lParam) - app->editorParameterTitlePressPoint_.y;
+                    const int threshold = std::max(3, app->Ui(4));
+                    if (dx > threshold || dx < -threshold || dy > threshold || dy < -threshold)
+                        app->editorParameterTitleMoved_ = true;
+                }
+                if ((message == WM_CAPTURECHANGED || message == WM_CANCELMODE ||
+                     message == WM_NCDESTROY) && app->editorParameterTitlePressed_ == hwnd) {
+                    app->editorParameterTitlePressed_ = nullptr;
+                    app->editorParameterTitleMoved_ = false;
                 }
                 if (message == WM_MOUSEWHEEL && app->hwnd_) {
                     return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
             }
             if (hwnd == app->chromaToleranceScrubButton_ || hwnd == app->chromaConnectivityScrubButton_) {
+                LRESULT handled = 0;
+                if (app->HandleChromaParameterTrack(hwnd, message, wParam, lParam, handled)) return handled;
                 if (message == WM_MOUSEWHEEL && app->hwnd_) {
                     return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
@@ -10056,7 +10414,13 @@ private:
                 if (message == WM_MOUSEMOVE && app->redactBrushSizeScrubbing_) { app->UpdateRedactBrushSizeScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->redactBrushSizeScrubbing_) { app->EndRedactBrushSizeScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->redactBrushSizeScrubbing_) app->EndRedactBrushSizeScrub(false);
-                if (message==WM_MOUSEWHEEL && !app->redactGestureActive_ && !app->editorAnnotationMoveMode_ &&
+                if (app->redactBrushSizeScrubbing_ && (message == WM_CANCELMODE || message == WM_NCDESTROY ||
+                    ((message == WM_ENABLE || message == WM_SHOWWINDOW) && !wParam))) {
+                    app->EndRedactBrushSizeScrub();
+                    if (message == WM_CANCELMODE) return 0;
+                }
+                if (message==WM_MOUSEWHEEL && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd) &&
+                    !app->redactGestureActive_ && !app->editorAnnotationMoveMode_ &&
                     (app->editorAnnotationEraserMode_ ? app->CanEditAnnotationObjects() :
                         app->IsRedactMode() && app->redactTool_==fasticc::RedactToolKind::Brush)) {
                     app->editorAnnotationEraserWheelRemainder_ += GET_WHEEL_DELTA_WPARAM(wParam);
@@ -11076,8 +11440,12 @@ private:
                 LayoutToolbarButtons();
                 if (ViewportThumbnailBrowserActive()) LayoutThumbnailSearchEdit();
                 if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();
-                if (colorSamplerActive_ && workspaceMode_ == WorkspaceMode::Compare) {
-                    UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                if (colorSamplerActive_) {
+                    if (workspaceMode_ == WorkspaceMode::Compare) {
+                        UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    } else {
+                        UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    }
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 ArmViewportInteractionSettle(180u);
@@ -11257,8 +11625,12 @@ private:
                 ResetOverscrollRuntime(false);
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
-                if (colorSamplerActive_ && workspaceMode_ == WorkspaceMode::Compare) {
-                    UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                if (colorSamplerActive_) {
+                    if (workspaceMode_ == WorkspaceMode::Compare) {
+                        UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    } else {
+                        UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    }
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 ArmViewportInteractionSettle(180u);
@@ -11353,8 +11725,12 @@ private:
                 ResetOverscrollRuntime(false);
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
-                if (colorSamplerActive_ && workspaceMode_ == WorkspaceMode::Compare) {
-                    UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                if (colorSamplerActive_) {
+                    if (workspaceMode_ == WorkspaceMode::Compare) {
+                        UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    } else {
+                        UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    }
                 }
                 if (MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != currentMonitor_) {
                     ReloadForMonitorChange();
@@ -11828,14 +12204,14 @@ private:
                     IsEditorParameterValueEdit(control)) {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, RGB(255, 255, 255));
-                    SetTextColor(dc, IsWindowEnabled(control) ? RGB(35, 35, 35) : RGB(148, 163, 184));
+                    SetTextColor(dc, IsWindowEnabled(control) ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextDisabled);
                     HBRUSH brush = editControlBrush_;
                     if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
                     return reinterpret_cast<LRESULT>(brush);
                 }
                 SetBkMode(dc, OPAQUE);
                 SetBkColor(dc, RGB(246, 246, 246));
-                SetTextColor(dc, RGB(55, 55, 55));
+                SetTextColor(dc, qiewer::editorshell::kTextPrimary);
                 if (IsEditorParameterRangeLabel(control)) {
                     SetBkColor(dc, RGB(255, 255, 255));
                     return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
@@ -11853,8 +12229,8 @@ private:
                 if (control == thumbnailSearchEdit_) {
                     SetBkMode(dc, OPAQUE);
                     const bool appliedSearch = ThumbnailSearchApplied();
-                    SetBkColor(dc, appliedSearch ? RGB(255, 232, 204) : RGB(246, 246, 246));
-                    SetTextColor(dc, RGB(35, 35, 35));
+                    SetBkColor(dc, appliedSearch ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kPanelColor);
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
                     HBRUSH brush = appliedSearch ? thumbnailSearchActiveBrush_ : panelControlBrush_;
                     if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH));
                     return reinterpret_cast<LRESULT>(brush);
@@ -11875,14 +12251,14 @@ private:
                     control == transformExpandLeftEdit_ || control == transformExpandRightEdit_) {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, RGB(255, 255, 255));
-                    SetTextColor(dc, RGB(35, 35, 35));
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
                     HBRUSH brush = editControlBrush_;
                     if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
                     return reinterpret_cast<LRESULT>(brush);
                 }
                 SetBkMode(dc, OPAQUE);
                 SetBkColor(dc, RGB(255, 255, 255));
-                SetTextColor(dc, RGB(35, 35, 35));
+                SetTextColor(dc, qiewer::editorshell::kTextPrimary);
                 HBRUSH brush = editControlBrush_;
                 if (!brush) {
                     brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
@@ -11963,9 +12339,7 @@ private:
                 }
                 if (wParam == kChromaToleranceDebounceTimerId) {
                     KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-                    if (IsChromaMode() && chromaSample_.valid && !chromaBusy_) {
-                        StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-                    }
+                    FlushChromaParameterPreview();
                     return 0;
                 }
                 if (wParam == kEditorCardResetFeedbackTimerId) {
@@ -12064,6 +12438,7 @@ private:
                     modeGuidanceStartedAt_ = 0u;
                     modeGuidancePopupOpen_ = false;
                     modeGuidancePopupAnimating_ = false;
+                    SyncModeGuidanceTooltipActivation();
                     modeGuidancePopupAnimationStartedAt_ = 0u;
                     modeGuidanceRect_ = D2D1::RectF();
                     modeGuidanceTriggerRect_ = D2D1::RectF();
@@ -13624,17 +13999,34 @@ private:
     }
 
     void RecreateToolbarFonts() {
-        if (buttonFont_) { DeleteObject(buttonFont_); buttonFont_ = nullptr; }
-        if (controlFont_) { DeleteObject(controlFont_); controlFont_ = nullptr; }
-        buttonFont_ = CreateFontW(
+        HFONT nextButtonFont = CreateFontW(
             -Ui(21), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        controlFont_ = CreateFontW(
-            -Ui(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+        HFONT nextControlFont = CreateFontW(
+            -Ui(fasticc::UiTypography::body), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+        if (!nextButtonFont || !nextControlFont) {
+            if (nextButtonFont) DeleteObject(nextButtonFont);
+            if (nextControlFont) DeleteObject(nextControlFont);
+            return; // Keep the complete previous font pair alive on allocation failure.
+        }
+
+        const HFONT oldButtonFont = buttonFont_;
+        const HFONT oldControlFont = controlFont_;
+        buttonFont_ = nextButtonFont;
+        controlFont_ = nextControlFont;
         ApplyToolbarFonts();
+        if (tooltipWindow_ && controlFont_) {
+            SendMessageW(tooltipWindow_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
+            SendMessageW(tooltipWindow_, TTM_SETMAXTIPWIDTH, 0, Ui(fasticc::UiTooltipStyle::viewerMaximumWidth));
+            RECT margins{Ui(fasticc::UiTooltipStyle::horizontalMargin), Ui(fasticc::UiTooltipStyle::verticalMargin),
+                Ui(fasticc::UiTooltipStyle::horizontalMargin), Ui(fasticc::UiTooltipStyle::verticalMargin)};
+            SendMessageW(tooltipWindow_, TTM_SETMARGIN, 0, reinterpret_cast<LPARAM>(&margins));
+        }
+        if (oldButtonFont) DeleteObject(oldButtonFont);
+        if (oldControlFont) DeleteObject(oldControlFont);
     }
 
     HWND CreateOwnerButton(const wchar_t* caption, UINT id, int width = kButtonSize) {
@@ -13765,8 +14157,8 @@ private:
 
     HWND CreateTransformEditControl(UINT id, int width = 54) {
         HWND edit = CreateWindowExW(
-            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(width), Ui(24), hwnd_,
+            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL,
+            0, 0, Ui(width), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance_, nullptr);
         if (edit) {
             SendMessageW(edit, EM_SETLIMITTEXT, 12, 0);
@@ -13847,7 +14239,7 @@ private:
         frameEdit_ = CreateWindowExW(
             0, L"EDIT", L"1",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(48), Ui(24), hwnd_,
+            0, 0, Ui(48), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSequenceFrame)), instance_, nullptr);
         frameTotalLabel_ = CreateWindowExW(
             0, L"STATIC", L"/ 0",
@@ -13856,7 +14248,7 @@ private:
         fpsEdit_ = CreateWindowExW(
             0, L"EDIT", std::to_wstring(sequenceSession_.Fps()).c_str(),
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(42), Ui(24), hwnd_,
+            0, 0, Ui(42), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSequenceFps)), instance_, nullptr);
         fpsLabel_ = CreateWindowExW(
             0, L"STATIC", L"FPS",
@@ -13865,11 +14257,13 @@ private:
         if (frameEdit_) {
             SendMessageW(frameEdit_, EM_SETLIMITTEXT, 8, 0);
             fasticc::MakeEditControlVerticallyCentered(frameEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(frameEdit_, qiewer::editorshell::kPanelColor);
             AttachSequenceNumericScrub(frameEdit_, kEditSequenceFrame);
         }
         if (fpsEdit_) {
             SendMessageW(fpsEdit_, EM_SETLIMITTEXT, 3, 0);
             fasticc::MakeEditControlVerticallyCentered(fpsEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(fpsEdit_, qiewer::editorshell::kPanelColor);
             AttachSequenceNumericScrub(fpsEdit_, kEditSequenceFps);
         }
         ApplyToolbarFonts();
@@ -13892,13 +14286,13 @@ private:
         chromaParametersButton_ = CreateOwnerButton(L"参数", kButtonChromaParameters, 52);
         chromaToleranceScrubButton_ = CreateOwnerButton(L"容差", kButtonChromaToleranceScrub, 46);
         chromaToleranceEdit_ = CreateWindowExW(
-            0, L"EDIT", L"30", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(44), Ui(24), hwnd_,
+            0, L"EDIT", L"30", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL,
+            0, 0, Ui(44), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditChromaTolerance)), instance_, nullptr);
         chromaConnectivityScrubButton_ = CreateOwnerButton(L"连通限制", kButtonChromaConnectivityScrub, 70);
         chromaConnectivityEdit_ = CreateWindowExW(
-            0, L"EDIT", L"50", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(42), Ui(24), hwnd_,
+            0, L"EDIT", L"50", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL,
+            0, 0, Ui(42), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditChromaConnectivity)), instance_, nullptr);
         SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
         SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
@@ -13927,10 +14321,10 @@ private:
         AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：从当前抠像结果中恢复已移除区域");
-        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：相似颜色取样范围");
+        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差（0–100）：拖动滑块调整相似颜色范围，双击滑轨重置为 30");
         AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
         AddToolbarTooltip(chromaConnectivityScrubButton_,
-            L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+            L"连通限制（0–100）：相连区域可用，数值越高越不易跨过细小连接；双击滑轨重置为 50");
         AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
@@ -13947,7 +14341,11 @@ private:
         if (!tooltipWindow_) return;
         SetWindowPos(tooltipWindow_, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SendMessageW(tooltipWindow_, TTM_SETMAXTIPWIDTH, 0, Ui(360));
+        SendMessageW(tooltipWindow_, TTM_SETMAXTIPWIDTH, 0, Ui(fasticc::UiTooltipStyle::viewerMaximumWidth));
+        if (controlFont_) SendMessageW(tooltipWindow_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
+        RECT margins{Ui(fasticc::UiTooltipStyle::horizontalMargin), Ui(fasticc::UiTooltipStyle::verticalMargin),
+                Ui(fasticc::UiTooltipStyle::horizontalMargin), Ui(fasticc::UiTooltipStyle::verticalMargin)};
+        SendMessageW(tooltipWindow_, TTM_SETMARGIN, 0, reinterpret_cast<LPARAM>(&margins));
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_INITIAL, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_RESHOW, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
@@ -14001,9 +14399,9 @@ private:
         AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：连续点击会把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：连续点击可把已移除区域恢复到当前抠像结果");
-        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：相似颜色取样范围");
+        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差（0–100）：拖动滑块调整相似颜色范围，双击滑轨重置为 30");
         AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
-        AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+        AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制（0–100）：相连区域可用，数值越高越不易跨过细小连接；双击滑轨重置为 50");
         AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
@@ -14186,7 +14584,7 @@ private:
                 editorColorTemperatureButton_, editorColorTintButton_, editorColorVibranceButton_, editorColorSaturationButton_, editorColorHueButton_,
                 editorColorHslSaturationButton_, editorColorLightnessButton_,
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_}) {
-            AddToolbarTooltip(control, L"双击重置该参数");
+            AddToolbarTooltip(control, L"点击展开或收起滑轨详情");
         }
         EnsureEditorParameterWidgets();
         EnsureEditorPaneScrollBars();
@@ -14212,16 +14610,27 @@ private:
             !editWorkspaceExitVisualActive_ && rail.right > rail.left && rail.bottom > rail.top;
         const std::array<HWND, 5> railControls = {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
             editorToolMaskButton_, editorToolAnnotationButton_};
-        // Never let live HWNDs become visible at stale/zero geometry.  That was
-        // the source of the brief white stack in the top-left corner on entry/exit.
-        for (HWND control : railControls) SetControlVisibleIfChanged(control, false);
-        if (visible) {
-            for (HWND control : railControls) {
-                const bool fits = railY + buttonSize <= static_cast<int>(rail.bottom);
-                if (fits) MoveControlIfChanged(control, railX, railY, railWidth, buttonSize);
-                SetControlVisibleIfChanged(control, fits);
-                railY += buttonSize + gap;
-            }
+        // Project all target geometry before touching HWND visibility. Retire
+        // non-fitting children first; a child that still fits must not hide and
+        // show on every animation tick. Hidden children are positioned before
+        // exposure, retaining the stale/zero-geometry protection.
+        std::array<RECT, 5> targets{};
+        std::array<bool, 5> fits{};
+        for (std::size_t i = 0; i < railControls.size(); ++i) {
+            targets[i] = RECT{railX, railY, railX + railWidth, railY + buttonSize};
+            fits[i] = visible && buttonSize > 0 && railWidth > 0 &&
+                railY + buttonSize <= static_cast<int>(rail.bottom);
+            railY += buttonSize + gap;
+        }
+        for (std::size_t i = 0; i < railControls.size(); ++i) {
+            if (!fits[i]) SetControlVisibleIfChanged(railControls[i], false);
+        }
+        for (std::size_t i = 0; i < railControls.size(); ++i) {
+            if (!fits[i]) continue;
+            const RECT& target = targets[i];
+            MoveControlIfChanged(railControls[i], target.left, target.top,
+                target.right - target.left, target.bottom - target.top);
+            SetControlVisibleIfChanged(railControls[i], true);
         }
         const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
         if (visible && ModeGuidancePopupAvailable() && help.bottom > help.top) {
@@ -14244,7 +14653,7 @@ private:
 
     void CreateToolbarButtons() {
         panelControlBrush_ = CreateSolidBrush(RGB(246, 246, 246));
-        thumbnailSearchActiveBrush_ = CreateSolidBrush(RGB(255, 232, 204));
+        thumbnailSearchActiveBrush_ = CreateSolidBrush(qiewer::editorshell::kBrandLightFill);
         editControlBrush_ = CreateSolidBrush(RGB(255, 255, 255));
         RecreateToolbarFonts();
 
@@ -14523,6 +14932,20 @@ private:
         SetToolbarAutoHideTarget(true);
     }
 
+    void ArmToolbarRevealAfterEditorExit() {
+        // Editor exit is not a window-border drag. Reuse the idle-hide motion
+        // baseline so a stationary pointer stays quiet but real motion within
+        // the activation band can reveal the toolbar. Keep any unrelated
+        // resize/deactivation zone-exit block intact.
+        if (!settings_.toolbarAutoHideEnabled || toolbarSuppressedForLiveWindowResize_ ||
+            toolbarRevealBlockedUntilZoneExit_) return;
+        POINT cursor{};
+        toolbarRevealWaitsForMovement_ = GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor) &&
+            ToolbarRevealZoneContainsPoint(cursor.x, cursor.y);
+        if (toolbarRevealWaitsForMovement_) toolbarIdleHideCursor_ = cursor;
+        toolbarCursorWasInRevealZone_ = false;
+    }
+
     void HideToolbarForViewportTransform() {
         // Zooming/fitting is a deliberate canvas inspection action. In passive
         // browsing/Compare, move the toolbar out immediately instead of waiting
@@ -14755,12 +15178,10 @@ private:
             LayoutToolbarButtons();
         }
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
-        // Keep the pencil in the ownership list (so its HWND is hidden), but
-        // omit its glyph from the transitional bitmap until hit testing is live.
-        auto snapshotControls = controls;
-        snapshotControls.erase(std::remove(snapshotControls.begin(), snapshotControls.end(),
-            autoOptimizeButton_), snapshotControls.end());
-        if (!controls.empty()) toolbarAnimationBitmap_ = CreateToolbarSnapshotBitmap(base, snapshotControls);
+        // The immutable bitmap must represent the same controls as the hidden
+        // HWND ownership list, including the pencil. Visibility of the bitmap
+        // never grants hit testing to a native control during the transition.
+        if (!controls.empty()) toolbarAnimationBitmap_ = CreateToolbarSnapshotBitmap(base, controls);
 
         // Hide child HWND controls during animation to prevent any desync or tearing.
         if (!toolbarAnimationBitmap_) {
@@ -15195,7 +15616,8 @@ private:
         const float collageW = UiF(76.0f);
         const float collageH = UiF(32.0f);
         const float collageGap = UiF(10.0f);
-        const float railWidth = UiF(42.0f);
+        const bool compactActions = available < UiF(480.0f);
+        const float railWidth = compactActions ? UiF(42.0f) : UiF(128.0f);
         const float baseWidth = UiF(10.0f) + collageW + collageGap + cardContent + UiF(8.0f) + railWidth + UiF(4.0f);
         const float panelWidth = std::min(available, baseWidth * 1.10f);
         const float left = static_cast<float>(client.left + client.right) * 0.5f - panelWidth * 0.5f;
@@ -15209,12 +15631,15 @@ private:
         const float contentLeft = layout.collage.right + collageGap;
         layout.cardViewport = D2D1::RectF(contentLeft, layout.panel.top + UiF(11.0f),
             std::max(contentLeft, railLeft - UiF(8.0f)), layout.panel.bottom - UiF(11.0f));
-        const float buttonSize = UiF(26.0f);
-        const float buttonLeft = railLeft + (railWidth - buttonSize) * 0.5f;
-        layout.closeOthers = D2D1::RectF(buttonLeft, layout.panel.top + UiF(16.0f),
-            buttonLeft + buttonSize, layout.panel.top + UiF(16.0f) + buttonSize);
-        layout.compare = D2D1::RectF(buttonLeft, layout.panel.bottom - UiF(16.0f) - buttonSize,
-            buttonLeft + buttonSize, layout.panel.bottom - UiF(16.0f));
+        const float buttonHeight = UiF(26.0f);
+        const float closeWidth = compactActions ? UiF(26.0f) : UiF(116.0f);
+        const float compareWidth = compactActions ? UiF(26.0f) : UiF(70.0f);
+        const float closeLeft = railLeft + (railWidth - closeWidth) * 0.5f;
+        const float compareLeft = railLeft + (railWidth - compareWidth) * 0.5f;
+        layout.closeOthers = D2D1::RectF(closeLeft, layout.panel.top + UiF(16.0f),
+            closeLeft + closeWidth, layout.panel.top + UiF(16.0f) + buttonHeight);
+        layout.compare = D2D1::RectF(compareLeft, layout.panel.bottom - UiF(16.0f) - buttonHeight,
+            compareLeft + compareWidth, layout.panel.bottom - UiF(16.0f));
         float x = layout.cardViewport.left - runningImagePanelScrollOffset_;
         layout.cards.reserve(runningImagePanelWindows_.size());
         layout.windowIndices.resize(runningImagePanelWindows_.size());
@@ -15252,7 +15677,7 @@ private:
         std::vector<std::wstring> distinctPaths;
         for (std::size_t i = 0u; i < windows.size(); ++i) {
             const auto& item = windows[i];
-            if (item.path.empty() || !item.identity.valid || !IsCompareRasterPath(item.path)) return false;
+            if (item.path.empty() || !item.identity.valid || !IsCompareRasterPath(item.path) || item.unavailable) return false;
             if (i > 0u && (!item.eligible || item.dirty || item.busy)) return false;
             if (std::none_of(distinctPaths.begin(), distinctPaths.end(),
                     [&](const std::wstring& path) { return SamePath(path, item.path); }))
@@ -15266,6 +15691,7 @@ private:
         if (windows.size() < 2u || !RunningImagePanelEligible()) return false;
         std::vector<std::wstring> distinctPaths;
         for (const auto& item : windows) {
+            if (item.unavailable) return false;
             if (item.path.empty() || !item.identity.valid || !IsCompareRasterPath(item.path)) continue;
             if (std::none_of(distinctPaths.begin(), distinctPaths.end(),
                     [&](const std::wstring& path) { return SamePath(path, item.path); }))
@@ -15304,6 +15730,18 @@ private:
         });
     }
 
+    std::wstring RunningImagePanelStatusText(const RunningImageWindowSnapshot& item) const {
+        if (item.unavailable) return L"窗口暂不可用";
+        std::wstring status;
+        if (item.busy) status = L"正在处理";
+        if (item.dirty) {
+            if (!status.empty()) status += L" · ";
+            status += L"有未保存修改";
+        }
+        if (!item.eligible && status.empty()) status = L"当前状态不可参与对比";
+        return status;
+    }
+
     bool UpdateRunningImagePanelHover(int x, int y) {
         const auto layout = BuildRunningImagePanelLayout();
         const bool inside = layout.panel.right > layout.panel.left &&
@@ -15326,9 +15764,14 @@ private:
             runningImagePanelHoverAction_ = nextAction;
             if (nextHover && *nextHover < runningImagePanelWindows_.size()) {
                 const auto slot = std::find(layout.windowIndices.begin(), layout.windowIndices.end(), *nextHover);
-                if (slot != layout.windowIndices.end())
-                    SetRunningImagePanelTooltip(runningImagePanelWindows_[*nextHover].path,
+                if (slot != layout.windowIndices.end()) {
+                    const auto& item = runningImagePanelWindows_[*nextHover];
+                    std::wstring tip = item.path;
+                    const std::wstring status = RunningImagePanelStatusText(item);
+                    if (!status.empty()) tip += L"\n" + status;
+                    SetRunningImagePanelTooltip(tip,
                         layout.cards[static_cast<std::size_t>(slot - layout.windowIndices.begin())]);
+                }
             } else if (nextAction != 0) {
                 const wchar_t* tip = nextAction == 1 ? L"关闭其他图片窗口"
                     : (nextAction == 3 ? L"拼合图片" : L"对比图片");
@@ -15342,7 +15785,9 @@ private:
         } else if (nextHover || nextAction != 0) {
             PositionThumbnailFilenameTooltipAtCursor();
         }
-        if (inside && (nextHover || nextAction != 0)) {
+        const bool actionableCardHover = nextHover && *nextHover < runningImagePanelWindows_.size() &&
+            !runningImagePanelWindows_[*nextHover].unavailable;
+        if (inside && (actionableCardHover || nextAction != 0)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
         }
         return inside;
@@ -15363,8 +15808,8 @@ private:
         if (shadow) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(rect.left - UiF(1.0f), rect.top + UiF(2.0f),
                 rect.right + UiF(1.0f), rect.bottom + UiF(4.0f)), UiF(16.0f), UiF(16.0f)), shadow);
-        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(D2D1::ColorF(0.972f, 0.965f, 0.952f, 0.97f));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.86f, 0.83f, 0.80f, 0.78f));
+        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.97f));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider, 0.78f));
         if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(16.0f), UiF(16.0f)), fill);
         if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, UiF(16.0f), UiF(16.0f)), border, UiF(1.0f));
         SafeRelease(shadow);
@@ -15374,80 +15819,96 @@ private:
 
     void DrawDockCollageButton(const D2D1_RECT_F& rect, bool enabled, bool hovered, bool pressed) {
         if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
-        ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(
-            !enabled
-                ? D2D1::ColorF(0.93f, 0.92f, 0.90f, 0.72f)
-                : (pressed
-                    ? D2D1::ColorF(0.68f, 0.43f, 0.19f, 0.98f)
-                    : (hovered
-                        ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f)
-                        : D2D1::ColorF(0.95f, 0.92f, 0.88f, 0.98f))));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(
-            enabled ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f)
-                    : D2D1::ColorF(0.84f, 0.82f, 0.79f, 0.70f));
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
-            !enabled
-                ? D2D1::ColorF(0.55f, 0.55f, 0.56f, 0.75f)
-                : ((pressed || hovered)
-                    ? D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.98f)
-                    : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.96f)));
+        const auto fillColor = !enabled ? fasticc::UiPalette::kQuietControlFill
+            : (pressed ? fasticc::UiPalette::kBrandPressedFill
+                : (hovered ? fasticc::UiPalette::kBrandHoverFill : fasticc::UiPalette::kBrandLightFill));
+        const auto borderColor = enabled ? fasticc::UiPalette::kBrandLightBorder : fasticc::UiPalette::kDivider;
+        const auto textColor = !enabled ? fasticc::UiPalette::kNeutralDisabled : fasticc::UiPalette::kBrandLightText;
+        auto* background = GetCachedSolidColorBrush(PaletteColor(fillColor, 0.98f));
+        auto* border = GetCachedSolidColorBrush(PaletteColor(borderColor, 0.92f));
+        auto* foreground = GetCachedSolidColorBrush(PaletteColor(textColor, enabled ? 1.0f : 0.78f));
         const auto rounded = D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f));
-        if (bg) renderTarget_->FillRoundedRectangle(rounded, bg);
-        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.1f));
-        if (text && imageInfoTextFormat_) {
-            const std::wstring label = L"拼合图片";
-            imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                imageInfoTextFormat_, rect, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        if (foreground) {
+            const float iconSize = UiF(15.0f);
+            const D2D1_RECT_F iconRect = D2D1::RectF(
+                rect.left + UiF(7.0f), (rect.top + rect.bottom - iconSize) * 0.5f,
+                rect.left + UiF(7.0f) + iconSize, (rect.top + rect.bottom + iconSize) * 0.5f);
+            DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::Grid2x2, foreground,
+                qiewer::lucide::kToolbarStrokeWidth);
+            if (imageInfoTextFormat_) {
+                const D2D1_RECT_F labelRect = D2D1::RectF(
+                    iconRect.right + UiF(3.0f), rect.top,
+                    rect.right - UiF(4.0f), rect.bottom);
+                Microsoft::WRL::ComPtr<IDWriteTextLayout> labelLayout;
+                if (dwriteFactory_ && labelRect.right > labelRect.left &&
+                    labelRect.bottom > labelRect.top &&
+                    SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                        L"拼合", 2u, imageInfoTextFormat_,
+                        labelRect.right - labelRect.left, labelRect.bottom - labelRect.top,
+                        labelLayout.GetAddressOf()))) {
+                    labelLayout->SetFontSize(UiF(fasticc::UiTypography::auxiliary), {0u, 2u});
+                    labelLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    labelLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    labelLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    renderTarget_->DrawTextLayout(D2D1::Point2F(labelRect.left, labelRect.top),
+                        labelLayout.Get(), foreground, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
         }
-        SafeRelease(text);
+        SafeRelease(foreground);
         SafeRelease(border);
-        SafeRelease(bg);
+        SafeRelease(background);
     }
 
     void DrawRunningImagePanelButton(const D2D1_RECT_F& rect, bool enabled, bool closeOthers) {
-        if (!renderTarget_ || rect.right <= rect.left) return;
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
         const bool hovered = runningImagePanelHoverAction_ == (closeOthers ? 1 : 2);
-        ID2D1SolidColorBrush* background = hovered && enabled
-            ? GetCachedSolidColorBrush(D2D1::ColorF(0.91f, 0.89f, 0.86f, 0.95f)) : nullptr;
-        ID2D1SolidColorBrush* icon = GetCachedSolidColorBrush(enabled
-            ? D2D1::ColorF(0.25f, 0.25f, 0.25f, 0.92f)
-            : D2D1::ColorF(0.55f, 0.54f, 0.52f, 0.55f));
-        if (background) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(8.0f), UiF(8.0f)), background);
-        if (icon) {
-            const float cx = (rect.left + rect.right) * 0.5f;
-            const float cy = (rect.top + rect.bottom) * 0.5f;
-            const float scale = UiF(20.0f) / 24.0f;
-            const auto point = [&](float x, float y) {
-                return D2D1::Point2F(cx + (x - 12.0f) * scale, cy + (y - 12.0f) * scale);
-            };
-            const auto svgRect = [&](float x, float y, float width, float height) {
-                const D2D1_POINT_2F a = point(x, y), b = point(x + width, y + height);
-                return D2D1::RectF(a.x, a.y, b.x, b.y);
-            };
-            const float stroke = UiF(1.4f) * scale;
-            if (closeOthers) {
-                // Direct2D rendition of third_party/lucide_icons/copy-x.svg.
-                renderTarget_->DrawLine(point(4.0f, 16.0f), point(2.0f, 14.0f), icon, stroke);
-                renderTarget_->DrawLine(point(2.0f, 14.0f), point(2.0f, 4.0f), icon, stroke);
-                renderTarget_->DrawLine(point(2.0f, 4.0f), point(4.0f, 2.0f), icon, stroke);
-                renderTarget_->DrawLine(point(4.0f, 2.0f), point(14.0f, 2.0f), icon, stroke);
-                renderTarget_->DrawLine(point(14.0f, 2.0f), point(16.0f, 4.0f), icon, stroke);
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(svgRect(8.0f, 8.0f, 14.0f, 14.0f),
-                    2.0f * scale, 2.0f * scale), icon, stroke);
-                renderTarget_->DrawLine(point(12.5f, 12.5f), point(17.5f, 17.5f), icon, stroke);
-                renderTarget_->DrawLine(point(12.5f, 17.5f), point(17.5f, 12.5f), icon, stroke);
-            } else {
-                // Direct2D rendition of third_party/lucide_icons/columns-2.svg.
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(svgRect(3.0f, 3.0f, 18.0f, 18.0f),
-                    2.0f * scale, 2.0f * scale), icon, stroke);
-                renderTarget_->DrawLine(point(12.0f, 3.0f), point(12.0f, 21.0f), icon, stroke);
+        auto* background = hovered && enabled
+            ? GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.96f)) : nullptr;
+        auto* border = hovered && enabled
+            ? GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.92f)) : nullptr;
+        auto* foreground = GetCachedSolidColorBrush(PaletteColor(enabled
+            ? (hovered ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kNeutralIcon)
+            : fasticc::UiPalette::kNeutralDisabled, enabled ? 1.0f : 0.72f));
+        const auto rounded = D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f));
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        if (foreground) {
+            const float iconSize = UiF(14.0f);
+            const bool compact = rect.right - rect.left < UiF(80.0f);
+            const float leftInset = compact ? ((rect.right - rect.left - iconSize) * 0.5f) : UiF(8.0f);
+            const D2D1_RECT_F iconRect = D2D1::RectF(
+                rect.left + leftInset, (rect.top + rect.bottom - iconSize) * 0.5f,
+                rect.left + leftInset + iconSize, (rect.top + rect.bottom + iconSize) * 0.5f);
+            DrawD2dLucideIcon(iconRect, closeOthers ? qiewer::lucide::Icon::CopyX
+                : qiewer::lucide::Icon::Columns2, foreground, qiewer::lucide::kToolbarStrokeWidth);
+            if (!compact && imageInfoTextFormat_) {
+                const wchar_t* label = closeOthers ? L"关闭其他窗口" : L"对比";
+                const UINT32 labelLength = closeOthers ? 6u : 2u;
+                const D2D1_RECT_F labelRect = D2D1::RectF(
+                    iconRect.right + UiF(6.0f), rect.top,
+                    rect.right - UiF(7.0f), rect.bottom);
+                Microsoft::WRL::ComPtr<IDWriteTextLayout> labelLayout;
+                if (dwriteFactory_ && labelRect.right > labelRect.left &&
+                    labelRect.bottom > labelRect.top &&
+                    SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                        label, labelLength, imageInfoTextFormat_,
+                        labelRect.right - labelRect.left, labelRect.bottom - labelRect.top,
+                        labelLayout.GetAddressOf()))) {
+                    labelLayout->SetFontSize(UiF(fasticc::UiTypography::auxiliary), {0u, labelLength});
+                    labelLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    labelLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    labelLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    renderTarget_->DrawTextLayout(D2D1::Point2F(labelRect.left, labelRect.top),
+                        labelLayout.Get(), foreground, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
         }
+        SafeRelease(foreground);
+        SafeRelease(border);
         SafeRelease(background);
-        SafeRelease(icon);
     }
 
     void DrawRunningImagePanel() {
@@ -15456,23 +15917,29 @@ private:
         const auto layout = BuildRunningImagePanelLayout();
         if (layout.panel.right <= layout.panel.left) return;
         DrawWarmThumbnailPanelChrome(layout.panel);
-        ID2D1SolidColorBrush* cardFill = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.94f, 0.92f, 0.96f));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.84f, 0.82f, 0.79f, 0.68f));
-        ID2D1SolidColorBrush* active = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
-        ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(D2D1::ColorF(0.62f, 0.55f, 0.48f, 0.82f));
-        ID2D1SolidColorBrush* status = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
+        ID2D1SolidColorBrush* cardFill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder, 0.82f));
+        ID2D1SolidColorBrush* active = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 1.0f));
+        ID2D1SolidColorBrush* hoverFill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.34f));
+        ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.96f));
+        ID2D1SolidColorBrush* unavailableOverlay = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.48f));
+        ID2D1SolidColorBrush* statusDirty = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 1.0f));
+        ID2D1SolidColorBrush* statusBusy = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit, 1.0f));
+        ID2D1SolidColorBrush* statusUnavailable = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kNeutralDisabled, 1.0f));
+        ID2D1SolidColorBrush* statusRing = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 1.0f));
         renderTarget_->PushAxisAlignedClip(layout.cardViewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (std::size_t slot = 0; slot < layout.cards.size() && slot < layout.windowIndices.size(); ++slot) {
             const std::size_t i = layout.windowIndices[slot];
             auto& item = runningImagePanelWindows_[i];
             const D2D1_RECT_F card = layout.cards[slot];
             if (card.right < layout.cardViewport.left || card.left > layout.cardViewport.right) continue;
+            const bool cardHovered = runningImagePanelHoverIndex_ && *runningImagePanelHoverIndex_ == i;
             if (cardFill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), cardFill);
-            ID2D1SolidColorBrush* outline = item.self ? active : border;
+            if (cardHovered && hoverFill)
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), hoverFill);
+            ID2D1SolidColorBrush* outline = item.self ? active : (cardHovered ? hover : border);
             if (outline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)),
-                outline, item.self ? UiF(2.4f) : UiF(1.0f));
-            if (runningImagePanelHoverIndex_ && *runningImagePanelHoverIndex_ == i && hover)
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), hover, UiF(1.5f));
+                outline, item.self ? UiF(1.0f) : UiF(0.9f));
             const D2D1_RECT_F imageRect = D2D1::RectF(card.left + UiF(4.0f), card.top + UiF(4.0f),
                 card.right - UiF(4.0f), card.bottom - UiF(4.0f));
             const bool rasterSelf = item.self && !CurrentHdrBrowse2D();
@@ -15501,18 +15968,43 @@ private:
                 if (tiledSelf) DrawTiledD2dPresentation(normalTiledPresentation_, destination,
                     1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 else DrawBitmapScaled(thumb, destination, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            } else {
+                auto* placeholder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kNeutralDisabled, 0.92f));
+                const float iconSize = UiF(20.0f);
+                const D2D1_RECT_F iconRect = D2D1::RectF(
+                    (imageRect.left + imageRect.right - iconSize) * 0.5f,
+                    (imageRect.top + imageRect.bottom - iconSize) * 0.5f,
+                    (imageRect.left + imageRect.right + iconSize) * 0.5f,
+                    (imageRect.top + imageRect.bottom + iconSize) * 0.5f);
+                DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::Image, placeholder,
+                    qiewer::lucide::kToolbarStrokeWidth);
+                SafeRelease(placeholder);
             }
-            if (!item.self && (item.dirty || item.busy || !item.eligible) && status) {
-                renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(card.right-UiF(9.0f),card.top+UiF(9.0f)),UiF(3.5f),UiF(3.5f)),status);
+            if (item.unavailable && unavailableOverlay) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(imageRect, UiF(5.0f), UiF(5.0f)), unavailableOverlay);
+            }
+            if (!item.self && (item.unavailable || item.dirty || item.busy || !item.eligible)) {
+                ID2D1SolidColorBrush* marker = item.unavailable || (!item.busy && !item.dirty)
+                    ? statusUnavailable : (item.busy ? statusBusy : statusDirty);
+                const auto markerCenter = D2D1::Point2F(card.right - UiF(9.0f), card.top + UiF(9.0f));
+                const auto markerEllipse = D2D1::Ellipse(markerCenter, UiF(3.5f), UiF(3.5f));
+                if (statusRing) renderTarget_->FillEllipse(markerEllipse, statusRing);
+                if (marker) renderTarget_->FillEllipse(
+                    D2D1::Ellipse(markerCenter, UiF(2.6f), UiF(2.6f)), marker);
             }
         }
         renderTarget_->PopAxisAlignedClip();
         SafeRelease(cardFill);
         SafeRelease(border);
         SafeRelease(active);
+        SafeRelease(hoverFill);
         SafeRelease(hover);
-        SafeRelease(status);
-        ID2D1SolidColorBrush* separator = GetCachedSolidColorBrush(D2D1::ColorF(0.85f, 0.82f, 0.79f, 0.62f));
+        SafeRelease(unavailableOverlay);
+        SafeRelease(statusDirty);
+        SafeRelease(statusBusy);
+        SafeRelease(statusUnavailable);
+        SafeRelease(statusRing);
+        ID2D1SolidColorBrush* separator = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider, 0.86f));
         if (separator) renderTarget_->DrawLine(
             D2D1::Point2F(layout.closeOthers.left - UiF(8.0f), layout.panel.top + UiF(10.0f)),
             D2D1::Point2F(layout.closeOthers.left - UiF(8.0f), layout.panel.bottom - UiF(10.0f)),
@@ -15552,6 +16044,10 @@ private:
                 const std::size_t i = layout.windowIndices[slot];
                 if (i < runningImagePanelWindows_.size() && !runningImagePanelWindows_[i].self) {
                     const auto& target = runningImagePanelWindows_[i];
+                    if (target.unavailable) {
+                        ScheduleRunningImagePanelRefresh();
+                        break;
+                    }
                     DWORD currentPid = 0u;
                     if (target.hwnd && IsWindow(target.hwnd))
                         GetWindowThreadProcessId(target.hwnd, &currentPid);
@@ -15697,6 +16193,8 @@ private:
                             if (shuttingDown_.load()) break;
                             if (!candidate || candidate == owner || !IsWindow(candidate)) continue;
                             RunningImageWindowSnapshot item{};
+                            DWORD candidatePid = 0u;
+                            GetWindowThreadProcessId(candidate, &candidatePid);
                             if (QueryRunningImageWindowStateFromWorker(
                                     requester, workerState, candidate, ++requestId, item)) {
                                 if (item.preview) {
@@ -15716,6 +16214,8 @@ private:
                                 result->windows.push_back(std::move(item));
                             } else {
                                 ++result->unresponsive;
+                                if (candidatePid != 0u && IsWindow(candidate))
+                                    result->unresponsiveWindows.emplace_back(candidate, candidatePid);
                             }
                         }
                     }
@@ -15797,10 +16297,30 @@ private:
         }
 
         if (result->kind == RunningImagePanelRequestKind::Refresh) {
-            if (!result->workerAvailable || result->unresponsive != 0u ||
-                !RunningImagePanelSelfSnapshotMatchesCurrent(result->windows) ||
-                result->windows.size() < 2u) {
+            if (!RunningImagePanelSelfSnapshotMatchesCurrent(result->windows)) {
                 result->windows.clear();
+            } else {
+                for (const auto& previous : runningImagePanelWindows_) {
+                    if (previous.self || !previous.hwnd || previous.pid == 0u) continue;
+                    const bool stillUnresponsive = !result->workerAvailable ||
+                        std::find(result->unresponsiveWindows.begin(), result->unresponsiveWindows.end(),
+                            std::make_pair(previous.hwnd, previous.pid)) != result->unresponsiveWindows.end();
+                    if (!stillUnresponsive || !IsWindow(previous.hwnd)) continue;
+                    DWORD currentPid = 0u;
+                    GetWindowThreadProcessId(previous.hwnd, &currentPid);
+                    if (currentPid == 0u || currentPid != previous.pid) continue;
+                    const ULONGLONG currentActiveTick = static_cast<ULONGLONG>(reinterpret_cast<ULONG_PTR>(
+                        GetPropW(previous.hwnd, kCompareActiveTickPropertyName)));
+                    if (previous.activeTick != 0u && currentActiveTick != previous.activeTick) continue;
+                    const bool alreadyPresent = std::any_of(result->windows.begin(), result->windows.end(),
+                        [&](const auto& item) { return item.hwnd == previous.hwnd && item.pid == previous.pid; });
+                    if (alreadyPresent) continue;
+                    auto unavailable = previous;
+                    unavailable.unavailable = true;
+                    unavailable.eligible = false;
+                    result->windows.push_back(std::move(unavailable));
+                }
+                if (result->windows.size() < 2u) result->windows.clear();
             }
             if (!result->windows.empty()) StabilizeRunningImagePanelOrder(result->windows);
             for (auto& item : result->windows) {
@@ -15836,7 +16356,7 @@ private:
         }
 
         if (result->kind == RunningImagePanelRequestKind::CloseReconcile) {
-            if (!result->workerAvailable) {
+            if (!result->workerAvailable || result->unresponsive != 0u) {
                 ShowToast(L"无法确认其他窗口是否已经关闭", fasticc::UiToastKind::WarningOrError);
                 ScheduleRunningImagePanelRefresh();
                 return;
@@ -15922,7 +16442,7 @@ private:
         const bool othersSafe = std::all_of(result->windows.begin() + 1, result->windows.end(),
             [](const auto& item) {
                 return item.hwnd && IsWindow(item.hwnd) && IsWindowEnabled(item.hwnd) &&
-                    !item.path.empty() && item.identity.valid && !item.dirty && !item.busy;
+                    !item.path.empty() && item.identity.valid && !item.dirty && !item.busy && !item.unavailable;
             });
         if (!othersSafe) {
             ShowToast(L"有窗口正在处理任务或存在未保存修改，未关闭任何窗口");
@@ -15992,54 +16512,28 @@ private:
             left.bottom > right.top && left.top < right.bottom;
     }
 
-    D2D1_RECT_F KeepHudClearOfToolbar(D2D1_RECT_F rect, const D2D1_RECT_F& bounds) const {
-        // Non-toolbar HUDs must never chase toolbar auto-hide. Reserve the same
-        // base footprint in both the shown and hidden states so a toolbar reveal
-        // changes only the toolbar itself, not metadata/help/status geometry.
-        D2D1_RECT_F occlusion = ToolbarPanelBaseRect();
-        const float padding = UiF(5.0f);
-        occlusion.left -= padding;
-        occlusion.top -= padding;
-        occlusion.right += padding;
-        occlusion.bottom += padding;
-        if (!RectsIntersect(rect, occlusion)) return rect;
-        const float height = std::max(0.0f, rect.bottom - rect.top);
-        const float preferredBottom = occlusion.top - UiF(5.0f);
-        const float movedTop = preferredBottom - height;
-        if (movedTop >= bounds.top + UiF(5.0f)) {
-            rect.top = movedTop;
-            rect.bottom = preferredBottom;
-        }
-        return rect;
-    }
-
     D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(
-        D2D1_RECT_F rect, const D2D1_RECT_F& bounds) const {
-        const float gap = UiF(7.0f);
-        auto moveAbove = [&](const D2D1_RECT_F& obstacle) {
-            if (obstacle.right <= obstacle.left || obstacle.bottom <= obstacle.top ||
-                !RectsIntersect(rect, obstacle)) return;
-            const float height = std::max(0.0f, rect.bottom - rect.top);
-            const float preferredBottom = obstacle.top - gap;
-            const float movedTop = preferredBottom - height;
-            if (movedTop >= bounds.top + gap) {
-                rect.top = movedTop;
-                rect.bottom = preferredBottom;
-            }
-        };
-
-        // The metadata lane belongs in the bottom-right, but persistent UI owns
-        // its pixels first. Lift only as much as needed instead of changing the
-        // requested anchor or turning metadata into another floating status HUD.
-        rect = KeepHudClearOfToolbar(rect, bounds);
+        D2D1_RECT_F rect, const D2D1_RECT_F& bounds, bool includeMetadata = false,
+        const D2D1_RECT_F& extraObstacle = D2D1_RECT_F(),
+        const std::array<D2D1_RECT_F, 8>& localObstacles = {}) const {
+        D2D1_RECT_F candidate{};
         if (workspaceMode_ == WorkspaceMode::Compare && CompareCandidateStripVisible()) {
             const auto strip = BuildCompareCandidateStripLayout();
-            moveAbove(strip.collapsed ? strip.expandPill : strip.panel);
+            candidate = strip.collapsed ? strip.expandPill : strip.panel;
         }
-        // The temporary group is intentionally a true overlay. It may cover the
-        // file-information HUD; metadata must never chase or resize around it.
-        // A move around another overlay may have crossed the floating toolbar.
-        return KeepHudClearOfToolbar(rect, bounds);
+        // Keep the stable base toolbar footprint even while auto-hide moves its
+        // visible HWNDs. Solve all persistent occlusions at once; sequential
+        // lifts can re-enter a rectangle that was already avoided. Callers may
+        // add local role/anchor obstacles without creating another layout owner.
+        const std::array<D2D1_RECT_F, 16> obstacles{{
+            ToolbarPanelBaseRect(), candidate, BuildRunningImagePanelLayout().panel,
+            TemporaryGroupVisualArea(),
+            includeMetadata ? currentImageInfoHitRect_ : D2D1_RECT_F{},
+            includeMetadata ? currentImageFormatBadgeRect_ : D2D1_RECT_F{},
+            includeMetadata ? normalViewLockPillRect_ : D2D1_RECT_F{}, extraObstacle,
+            localObstacles[0], localObstacles[1], localObstacles[2], localObstacles[3],
+            localObstacles[4], localObstacles[5], localObstacles[6], localObstacles[7]}};
+        return fasticc::PlaceOverlay(rect, bounds, obstacles, UiF(7.0f));
     }
 
     void UpdateToolbarMinimumWidth() {
@@ -16180,7 +16674,7 @@ private:
             }
         }
         RECT dirty{
-            std::max<LONG>(leftBound, rightBound - Ui(500)),
+            std::max<LONG>(leftBound, rightBound - Ui(CurrentBrowseContentIsModel() ? 650 : 500)),
             std::max<LONG>(topBound, bottomBound - Ui(230)),
             rightBound, bottomBound};
         if (!IsRectEmpty(&dirty)) {
@@ -17004,6 +17498,7 @@ void RefreshUiFeedbackTicker() {
         compareDropFeedbackPane_ = -1;
         compareDropFeedbackStartedAt_ = 0u;
         modeGuidancePopupAnimating_ = false;
+        SyncModeGuidanceTooltipActivation();
         modeGuidancePopupAnimationStartedAt_ = 0u;
         modeGuidancePopupAnimationFrom_ = modeGuidancePopupOpen_ ? 1.0f : 0.0f;
         currentImageInfoExpansionAnimating_ = false;
@@ -17263,19 +17758,13 @@ void RefreshUiFeedbackTicker() {
     void InvalidateUiFeedbackVisuals() {
         if (!hwnd_) return;
         if (HasCenteredProcessingStatus()) {
-            const RECT viewport = ImageViewportRect();
-            const LONG centerX = (viewport.left + viewport.right) / 2;
-            const LONG centerY = (viewport.top + viewport.bottom) / 2;
-            const LONG halfWidth = std::min<LONG>(Ui(260), std::max<LONG>(Ui(100), (viewport.right - viewport.left) / 2));
-            const LONG halfHeight = Ui(54);
-            RECT statusDirty{
-                centerX - halfWidth, centerY - halfHeight,
-                centerX + halfWidth, centerY + halfHeight};
-            RECT client{};
-            RECT clipped{};
-            GetClientRect(hwnd_, &client);
-            if (IntersectRect(&clipped, &statusDirty, &client) && !IsRectEmpty(&clipped)) {
-                InvalidateRect(hwnd_, &clipped, FALSE);
+            if (centeredStatusPaintRect_.right > centeredStatusPaintRect_.left &&
+                centeredStatusPaintRect_.bottom > centeredStatusPaintRect_.top) {
+                InvalidateOverlayRect(centeredStatusPaintRect_);
+            } else {
+                // First frame: there is no painted footprint yet.
+                const RECT viewport = OverlaySafeViewportRect();
+                InvalidateRect(hwnd_, &viewport, FALSE);
             }
         }
         if (temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
@@ -17290,17 +17779,12 @@ void RefreshUiFeedbackTicker() {
             InvalidateTemporaryGroupAnimationRect(pane, pane);
         }
         if (toastActive_ && !toastText_.empty()) {
-            const RECT viewport = OverlaySafeViewportRect();
-            RECT toastDirty{
-                viewport.left,
-                std::max<LONG>(viewport.top, viewport.bottom - Ui(140)),
-                viewport.right,
-                viewport.bottom};
-            RECT client{};
-            GetClientRect(hwnd_, &client);
-            RECT clipped{};
-            if (IntersectRect(&clipped, &toastDirty, &client) && !IsRectEmpty(&clipped)) {
-                InvalidateRect(hwnd_, &clipped, FALSE);
+            if (toastPaintRect_.right > toastPaintRect_.left &&
+                toastPaintRect_.bottom > toastPaintRect_.top) {
+                InvalidateOverlayRect(toastPaintRect_);
+            } else {
+                const RECT viewport = OverlaySafeViewportRect();
+                InvalidateRect(hwnd_, &viewport, FALSE);
             }
         }
         if (modeGuidanceRect_.right > modeGuidanceRect_.left &&
@@ -17569,11 +18053,7 @@ void RefreshUiFeedbackTicker() {
                 if (!settings_.toolbarAutoHideEnabled) {
                     SetToolbarAutoHideTarget(false, true);
                 } else {
-                    POINT cursor{};
-                    if (GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor) &&
-                        ToolbarRevealZoneContainsPoint(cursor.x, cursor.y)) {
-                        toolbarRevealBlockedUntilZoneExit_ = true;
-                    }
+                    ArmToolbarRevealAfterEditorExit();
                 }
             }
         }
@@ -17622,6 +18102,7 @@ void RefreshUiFeedbackTicker() {
         if (modeGuidancePopupAnimating_) {
             if (feedbackNow - modeGuidancePopupAnimationStartedAt_ >= kModeGuidancePopupDurationMs) {
                 modeGuidancePopupAnimating_ = false;
+                SyncModeGuidanceTooltipActivation();
                 modeGuidancePopupAnimationStartedAt_ = 0u;
                 modeGuidancePopupAnimationFrom_ = modeGuidancePopupOpen_ ? 1.0f : 0.0f;
             }
@@ -18758,8 +19239,8 @@ void RefreshUiFeedbackTicker() {
         if (temporaryGroupDragging_ && workspaceMode_ == WorkspaceMode::Compare &&
             temporaryGroupDropPane_ >= 0 && temporaryGroupDropPane_ < ComparePaneCount()) {
             const auto rects = ComparePaneRects();
-            ID2D1SolidColorBrush* drop = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.20f));
-            ID2D1SolidColorBrush* dropOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.92f));
+            ID2D1SolidColorBrush* drop = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 0.20f));
+            ID2D1SolidColorBrush* dropOutline = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 0.92f));
             if (drop) renderTarget_->FillRectangle(rects[static_cast<std::size_t>(temporaryGroupDropPane_)], drop);
             if (dropOutline) renderTarget_->DrawRectangle(
                 rects[static_cast<std::size_t>(temporaryGroupDropPane_)], dropOutline, UiF(2.5f));
@@ -18768,27 +19249,26 @@ void RefreshUiFeedbackTicker() {
         }
         if (temporaryGroupRuntime_.State().collapsed) {
             if (layout.expandDot.right <= layout.expandDot.left) return;
+            const bool hovered = temporaryGroupHoverControl_ == TemporaryGroupControl::Expand;
+            const bool pressed = temporaryGroupPressedControl_ == TemporaryGroupControl::Expand && hovered;
             ID2D1SolidColorBrush* handle = GetCachedSolidColorBrush(
-                temporaryGroupHoverControl_ == TemporaryGroupControl::Expand
-                    ? D2D1::ColorF(0.94f, 0.92f, 0.89f, 0.98f)
-                    : D2D1::ColorF(0.972f, 0.965f, 0.952f, 0.97f));
+                PaletteColor(pressed ? fasticc::UiPalette::kBrandPressedFill
+                    : (hovered ? fasticc::UiPalette::kBrandHoverFill : fasticc::UiPalette::kSurfaceCard), 0.98f));
             ID2D1SolidColorBrush* outline = GetCachedSolidColorBrush(
-                temporaryGroupHoverControl_ == TemporaryGroupControl::Expand
-                    ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.88f)
-                    : D2D1::ColorF(0.78f, 0.78f, 0.80f, 0.75f));
-            ID2D1SolidColorBrush* icon = GetCachedSolidColorBrush(D2D1::ColorF(0.25f, 0.25f, 0.25f, 0.95f));
+                PaletteColor(hovered ? fasticc::UiPalette::kBrandLightBorder : fasticc::UiPalette::kDivider, 0.90f));
+            ID2D1SolidColorBrush* icon = GetCachedSolidColorBrush(
+                PaletteColor(fasticc::UiPalette::kNeutralIcon, 0.96f));
             const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(layout.expandDot, UiF(8.0f), UiF(8.0f));
             if (handle) renderTarget_->FillRoundedRectangle(rounded, handle);
             if (outline) renderTarget_->DrawRoundedRectangle(rounded, outline, UiF(1.0f));
             if (icon) {
                 const float centerX = (layout.expandDot.left + layout.expandDot.right) * 0.5f;
-                const float centerY = (layout.expandDot.top + layout.expandDot.bottom) * 0.5f + UiF(1.0f);
-                renderTarget_->DrawLine(
-                    D2D1::Point2F(centerX - UiF(7.0f), centerY - UiF(3.0f)),
-                    D2D1::Point2F(centerX, centerY + UiF(4.0f)), icon, UiF(1.8f));
-                renderTarget_->DrawLine(
-                    D2D1::Point2F(centerX, centerY + UiF(4.0f)),
-                    D2D1::Point2F(centerX + UiF(7.0f), centerY - UiF(3.0f)), icon, UiF(1.8f));
+                const float centerY = (layout.expandDot.top + layout.expandDot.bottom) * 0.5f;
+                const D2D1_RECT_F iconRect = D2D1::RectF(
+                    centerX - UiF(8.0f), centerY - UiF(8.0f),
+                    centerX + UiF(8.0f), centerY + UiF(8.0f));
+                DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::ChevronDown,
+                    icon, qiewer::lucide::kToolbarStrokeWidth);
             }
             SafeRelease(handle);
             SafeRelease(outline);
@@ -18798,13 +19278,26 @@ void RefreshUiFeedbackTicker() {
         if (layout.panel.right <= layout.panel.left) return;
 
         DrawWarmThumbnailPanelChrome(layout.panel);
-        ID2D1SolidColorBrush* cellBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.94f, 0.92f, 0.96f));
-        ID2D1SolidColorBrush* missingCellBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.90f, 0.90f, 0.95f));
-        ID2D1SolidColorBrush* missingIconBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.65f, 0.35f, 0.35f, 0.95f));
-        ID2D1SolidColorBrush* missingOverlayBrush = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.40f));
-        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.84f, 0.82f, 0.79f, 0.68f));
-        ID2D1SolidColorBrush* activeBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
-        ID2D1SolidColorBrush* hoverBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.62f, 0.55f, 0.48f, 0.82f));
+        ID2D1SolidColorBrush* cellBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.96f));
+        ID2D1SolidColorBrush* missingCellBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kFeedbackError, 0.08f));
+        ID2D1SolidColorBrush* missingIconBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kFeedbackError, 0.92f));
+        ID2D1SolidColorBrush* missingOverlayBrush = GetCachedSolidColorBrush(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.40f));
+        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kDivider, 0.82f));
+        ID2D1SolidColorBrush* activeBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kBrandAccent, 0.96f));
+        ID2D1SolidColorBrush* hoverBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kBrandAccent, 0.82f));
+        ID2D1SolidColorBrush* pressedBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kPrimarySubmit, 0.96f));
+        ID2D1SolidColorBrush* hoverFillBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.14f));
+        ID2D1SolidColorBrush* pressedFillBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kBrandPressedFill, 0.24f));
         for (std::size_t slot = 0; slot < layout.cells.size(); ++slot) {
             const std::size_t index = layout.firstIndex + slot;
             if (index >= temporaryGroupRuntime_.State().paths.size()) break;
@@ -18851,15 +19344,20 @@ void RefreshUiFeedbackTicker() {
                         missingIconBrush, UiF(1.7f));
                 }
             }
-            ID2D1SolidColorBrush* outline = TemporaryGroupPathIsDisplayed(temporaryGroupRuntime_.State().paths[index])
-                ? activeBrush : borderBrush;
+            const bool active = TemporaryGroupPathIsDisplayed(temporaryGroupRuntime_.State().paths[index]);
+            const bool hovered = temporaryGroupHoverIndex_ && *temporaryGroupHoverIndex_ == index;
+            const bool pressed = temporaryGroupPressedIndex_ && *temporaryGroupPressedIndex_ == index &&
+                !temporaryGroupDragging_;
+            ID2D1SolidColorBrush* interactionFill = pressed ? pressedFillBrush
+                : (hovered ? hoverFillBrush : nullptr);
+            if (interactionFill) renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), interactionFill);
+            ID2D1SolidColorBrush* outline = pressed ? pressedBrush
+                : (active ? activeBrush : (hovered ? hoverBrush : borderBrush));
+            const float outlineWidth = pressed ? UiF(2.0f)
+                : (active ? UiF(2.0f) : (hovered ? UiF(1.5f) : UiF(1.0f)));
             if (outline) renderTarget_->DrawRoundedRectangle(
-                D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), outline,
-                TemporaryGroupPathIsDisplayed(temporaryGroupRuntime_.State().paths[index]) ? UiF(2.4f) : UiF(1.0f));
-            if (temporaryGroupHoverIndex_ && *temporaryGroupHoverIndex_ == index && hoverBrush) {
-                renderTarget_->DrawRoundedRectangle(
-                    D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), hoverBrush, UiF(1.5f));
-            }
+                D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), outline, outlineWidth);
             if (animationTarget && activeBrush) {
                 const float flashOpacity = 1.0f - TemporaryGroupAnimationProgress();
                 activeBrush->SetOpacity(std::clamp(flashOpacity * 0.8f, 0.0f, 1.0f));
@@ -18873,15 +19371,23 @@ void RefreshUiFeedbackTicker() {
         }
         DrawTemporaryGroupGapDeletedGhost();
 
-        ID2D1SolidColorBrush* separator = GetCachedSolidColorBrush(D2D1::ColorF(0.85f, 0.82f, 0.79f, 0.62f));
+        ID2D1SolidColorBrush* separator = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kDivider, 0.86f));
         if (separator) renderTarget_->DrawLine(
             D2D1::Point2F(layout.closeButton.left - UiF(8.0f), layout.panel.top + UiF(10.0f)),
             D2D1::Point2F(layout.closeButton.left - UiF(8.0f), layout.panel.bottom - UiF(10.0f)),
             separator, UiF(1.0f));
 
         const auto controlBackground = [&](TemporaryGroupControl control, const D2D1_RECT_F& rect) {
-            if (temporaryGroupHoverControl_ != control) return;
-            ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(D2D1::ColorF(0.91f, 0.89f, 0.86f, 0.95f));
+            const bool hovered = temporaryGroupHoverControl_ == control;
+            const bool pressed = temporaryGroupPressedControl_ == control && hovered;
+            if (!hovered && !pressed) return;
+            const bool close = control == TemporaryGroupControl::Close;
+            const D2D1_COLOR_F color = close
+                ? PaletteColor(fasticc::UiPalette::kFeedbackError, pressed ? 0.18f : 0.10f)
+                : PaletteColor(pressed ? fasticc::UiPalette::kBrandPressedFill
+                    : fasticc::UiPalette::kBrandHoverFill, 0.96f);
+            ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(color);
             if (brush) renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(rect, UiF(8.0f), UiF(8.0f)), brush);
             SafeRelease(brush);
@@ -18892,44 +19398,33 @@ void RefreshUiFeedbackTicker() {
 
         ID2D1SolidColorBrush* closeBrush = GetCachedSolidColorBrush(
             temporaryGroupHoverControl_ == TemporaryGroupControl::Close
-                ? D2D1::ColorF(0.82f, 0.24f, 0.20f, 1.0f)
-                : D2D1::ColorF(0.25f, 0.25f, 0.25f, 0.92f));
-        ID2D1SolidColorBrush* iconBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.25f, 0.25f, 0.25f, 0.92f));
+                ? PaletteColor(fasticc::UiPalette::kFeedbackError, 0.98f)
+                : PaletteColor(fasticc::UiPalette::kNeutralIcon, 0.94f));
+        ID2D1SolidColorBrush* iconBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kNeutralIcon, 0.94f));
         ID2D1SolidColorBrush* exportBusyBrush = temporaryGroupExportBusy_
-            ? GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f))
+            ? GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 1.0f))
             : nullptr;
-        const auto center = [](const D2D1_RECT_F& rect) {
-            return D2D1::Point2F((rect.left + rect.right) * 0.5f, (rect.top + rect.bottom) * 0.5f);
+        const auto iconRectFor = [&](const D2D1_RECT_F& rect) {
+            const float centerX = (rect.left + rect.right) * 0.5f;
+            const float centerY = (rect.top + rect.bottom) * 0.5f;
+            const float extent = UiF(16.0f);
+            return D2D1::RectF(
+                centerX - extent * 0.5f, centerY - extent * 0.5f,
+                centerX + extent * 0.5f, centerY + extent * 0.5f);
         };
         if (closeBrush) {
-            const D2D1_POINT_2F c = center(layout.closeButton);
-            const float r = UiF(6.0f);
-            renderTarget_->DrawLine(D2D1::Point2F(c.x - r, c.y - r), D2D1::Point2F(c.x + r, c.y + r), closeBrush, UiF(2.0f));
-            renderTarget_->DrawLine(D2D1::Point2F(c.x + r, c.y - r), D2D1::Point2F(c.x - r, c.y + r), closeBrush, UiF(2.0f));
+            DrawD2dLucideIcon(iconRectFor(layout.closeButton), qiewer::lucide::Icon::X,
+                closeBrush, qiewer::lucide::kToolbarStrokeWidth);
         }
         if (iconBrush) {
-            const D2D1_POINT_2F c = center(layout.exportButton);
-            const float r = UiF(6.0f);
             ID2D1SolidColorBrush* exportBrush = exportBusyBrush ? exportBusyBrush : iconBrush;
             if (exportBusyBrush) exportBusyBrush->SetOpacity(UiFeedbackPulseOpacity());
-            renderTarget_->DrawRectangle(
-                D2D1::RectF(c.x - r, c.y + UiF(2.0f), c.x + r, c.y + UiF(8.0f)),
-                exportBrush, UiF(1.5f));
-            renderTarget_->DrawLine(
-                D2D1::Point2F(c.x, c.y + UiF(3.0f)), D2D1::Point2F(c.x, c.y - UiF(7.0f)),
-                exportBrush, UiF(1.8f));
-            renderTarget_->DrawLine(
-                D2D1::Point2F(c.x, c.y - UiF(7.0f)), D2D1::Point2F(c.x - UiF(4.0f), c.y - UiF(3.0f)),
-                exportBrush, UiF(1.8f));
-            renderTarget_->DrawLine(
-                D2D1::Point2F(c.x, c.y - UiF(7.0f)), D2D1::Point2F(c.x + UiF(4.0f), c.y - UiF(3.0f)),
-                exportBrush, UiF(1.8f));
+            DrawD2dLucideIcon(iconRectFor(layout.exportButton), qiewer::lucide::Icon::Download,
+                exportBrush, qiewer::lucide::kToolbarStrokeWidth);
             if (exportBusyBrush) exportBusyBrush->SetOpacity(1.0f);
-            const D2D1_POINT_2F bottom = center(layout.collapseButton);
-            renderTarget_->DrawLine(
-                D2D1::Point2F(bottom.x - UiF(7.0f), bottom.y + UiF(3.0f)),
-                D2D1::Point2F(bottom.x + UiF(7.0f), bottom.y + UiF(3.0f)),
-                iconBrush, UiF(2.0f));
+            DrawD2dLucideIcon(iconRectFor(layout.collapseButton), qiewer::lucide::Icon::ChevronUp,
+                iconBrush, qiewer::lucide::kToolbarStrokeWidth);
         }
 
         SafeRelease(cellBrush);
@@ -18939,6 +19434,9 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(borderBrush);
         SafeRelease(activeBrush);
         SafeRelease(hoverBrush);
+        SafeRelease(pressedBrush);
+        SafeRelease(hoverFillBrush);
+        SafeRelease(pressedFillBrush);
         SafeRelease(separator);
         SafeRelease(closeBrush);
         SafeRelease(iconBrush);
@@ -18956,7 +19454,10 @@ void RefreshUiFeedbackTicker() {
                         static_cast<float>(temporaryGroupPointer_.y) - size * 0.5f,
                         static_cast<float>(temporaryGroupPointer_.x) + size * 0.5f,
                         static_cast<float>(temporaryGroupPointer_.y) + size * 0.5f);
-                    DrawBitmapScaled(dragBitmap, ghost, 0.82f, D2D1_INTERPOLATION_MODE_LINEAR);
+                    const auto pixels = dragBitmap->GetPixelSize();
+                    DrawBitmapScaled(dragBitmap, fasticc::FitCenteredOverlay(ghost,
+                        static_cast<float>(pixels.width), static_cast<float>(pixels.height)),
+                        0.82f, D2D1_INTERPOLATION_MODE_LINEAR);
                 }
             }
         }
@@ -19024,17 +19525,17 @@ void RefreshUiFeedbackTicker() {
         }
         ID2D1StrokeStyle* roundStroke = gestureRoundStroke_;
 
-        ID2D1SolidColorBrush* glowBrush = GestureVisualBrush(paintTarget, D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.28f));
-        ID2D1SolidColorBrush* mainBrush = GestureVisualBrush(paintTarget, D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.94f));
-        ID2D1SolidColorBrush* coreBrush = GestureVisualBrush(paintTarget, D2D1::ColorF(0.98f, 0.82f, 0.64f, 0.80f));
+        ID2D1SolidColorBrush* glowBrush = GestureVisualBrush(paintTarget, PaletteColor(fasticc::UiPalette::kBrandAccent, 0.28f));
+        ID2D1SolidColorBrush* mainBrush = GestureVisualBrush(paintTarget, PaletteColor(fasticc::UiPalette::kPrimarySubmit, 0.94f));
+        ID2D1SolidColorBrush* coreBrush = GestureVisualBrush(paintTarget, PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.80f));
 
         if (glowBrush) paintTarget->DrawGeometry(pathGeometry, glowBrush, UiF(7.0f), roundStroke);
         if (mainBrush) paintTarget->DrawGeometry(pathGeometry, mainBrush, UiF(3.8f), roundStroke);
         if (coreBrush) paintTarget->DrawGeometry(pathGeometry, coreBrush, UiF(1.4f), roundStroke);
 
         const D2D1_POINT_2F tip = trail->back();
-        ID2D1SolidColorBrush* tipOuterBrush = GestureVisualBrush(paintTarget, D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.46f));
-        ID2D1SolidColorBrush* tipCoreBrush = GestureVisualBrush(paintTarget, D2D1::ColorF(0.99f, 0.88f, 0.74f, 0.94f));
+        ID2D1SolidColorBrush* tipOuterBrush = GestureVisualBrush(paintTarget, PaletteColor(fasticc::UiPalette::kBrandAccent, 0.46f));
+        ID2D1SolidColorBrush* tipCoreBrush = GestureVisualBrush(paintTarget, PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.94f));
         if (tipOuterBrush) paintTarget->FillEllipse(D2D1::Ellipse(tip, UiF(5.0f), UiF(5.0f)), tipOuterBrush);
         if (tipCoreBrush) paintTarget->FillEllipse(D2D1::Ellipse(tip, UiF(2.5f), UiF(2.5f)), tipCoreBrush);
 
@@ -19043,6 +19544,48 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(coreBrush);
         SafeRelease(tipOuterBrush);
         SafeRelease(tipCoreBrush);
+    }
+
+    D2D1_RECT_F DrawGestureStatusCard(ID2D1RenderTarget* target, const std::wstring& label,
+                               const D2D1_RECT_F& preferred, const D2D1_RECT_F& bounds,
+                               float opacity = 1.0f, const D2D1_RECT_F& extraObstacle = {},
+                               const std::array<D2D1_RECT_F, 8>& localObstacles = {}) {
+        if (!target || !timelineTextFormat_ || !dwriteFactory_ || label.empty()) return {};
+        const float availableW = bounds.right - bounds.left - UiF(8.0f);
+        const float availableH = bounds.bottom - bounds.top - UiF(8.0f);
+        if (availableW < UiF(20.0f) || availableH < UiF(16.0f)) return {};
+        const float width = std::min(availableW, std::max(preferred.right - preferred.left,
+            std::ceil(MeasureSingleLineTextWidth(label)) + UiF(18.0f)));
+        const float height = std::min(availableH, preferred.bottom - preferred.top);
+        if (height <= 0.0f) return {};
+        const float cx = (preferred.left + preferred.right) * 0.5f;
+        const float cy = (preferred.top + preferred.bottom) * 0.5f;
+        const auto box = KeepMetadataHudClearOfPersistentOverlays(
+            D2D1::RectF(cx - width * 0.5f, cy - height * 0.5f,
+                cx + width * 0.5f, cy + height * 0.5f), bounds, true, extraObstacle, localObstacles);
+        const float inset = UiF(7.0f);
+        IDWriteTextLayout* layout = nullptr;
+        if (FAILED(dwriteFactory_->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()),
+                timelineTextFormat_, std::max(1.0f, width - 2.0f * inset), height, &layout)) || !layout) return {};
+        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (timelineEllipsisSign_) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+            layout->SetTrimming(&trimming, timelineEllipsisSign_);
+        }
+        auto* bg = GestureVisualBrush(target, PaletteColor(fasticc::UiPalette::kSurfaceCard), 0.98f * opacity);
+        auto* text = GestureVisualBrush(target, PaletteColor(fasticc::UiPalette::kTextPrimary), opacity);
+        auto* outline = GestureVisualBrush(target, PaletteColor(fasticc::UiPalette::kPrimarySubmit), opacity);
+        const auto rounded = D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f));
+        target->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (bg) target->FillRoundedRectangle(rounded, bg);
+        if (outline) target->DrawRoundedRectangle(rounded, outline, UiF(1.0f));
+        if (text) target->DrawTextLayout(D2D1::Point2F(box.left + inset, box.top),
+            layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        target->PopAxisAlignedClip();
+        SafeRelease(outline); SafeRelease(text); SafeRelease(bg); SafeRelease(layout);
+        return box;
     }
 
     D2D1_RECT_F RightMouseGestureHintRect() const {
@@ -19056,9 +19599,9 @@ void RefreshUiFeedbackTicker() {
         return D2D1::RectF(cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight);
     }
 
-    void DrawRightMouseGestureHint(ID2D1RenderTarget* paintTarget) {
+    D2D1_RECT_F DrawRightMouseGestureHint(ID2D1RenderTarget* paintTarget) {
         if (!settings_.showGestureResultHint || (!temporaryGroupRightTracking_ && !redactRightLoopTracking_) ||
-            !paintTarget || !timelineTextFormat_) return;
+            !paintTarget || !timelineTextFormat_) return {};
         const wchar_t* label = redactRightLoopTracking_ ? L"松开：打码区域" : L"松开：右键菜单";
         if (!redactRightLoopTracking_) {
             switch (temporaryGroupGestureCandidate_) {
@@ -19073,30 +19616,10 @@ void RefreshUiFeedbackTicker() {
                 case RightMouseGestureCandidate::ContextMenu: break;
             }
         }
-        const D2D1_RECT_F box = RightMouseGestureHintRect();
-        ID2D1SolidColorBrush* background = GestureVisualBrush(paintTarget,
-            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.72f);
-        ID2D1SolidColorBrush* text = GestureVisualBrush(paintTarget,
-            D2D1::ColorF(0.96f, 0.94f, 0.91f, 0.96f));
-        ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget,
-            D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f));
-        if (background) paintTarget->FillRoundedRectangle(
-            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), background);
-        if (accent) paintTarget->FillRectangle(
-            D2D1::RectF(box.left, box.top, box.left + UiF(3.0f), box.bottom), accent);
-        if (text) {
-            const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
-            const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            paintTarget->DrawTextW(label, static_cast<UINT32>(wcslen(label)),
-                timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            timelineTextFormat_->SetTextAlignment(oldAlignment);
-            timelineTextFormat_->SetParagraphAlignment(oldParagraph);
-        }
-        SafeRelease(background);
-        SafeRelease(text);
-        SafeRelease(accent);
+        const RECT viewport = OverlaySafeViewportRect();
+        return DrawGestureStatusCard(paintTarget, label, RightMouseGestureHintRect(), D2D1::RectF(
+            static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+            static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)));
     }
 
     bool QuickCropModeHintVisible() const {
@@ -19106,20 +19629,21 @@ void RefreshUiFeedbackTicker() {
             editActiveTool_ == fasticc::EditTool::CropTransform;
     }
 
-    void DrawQuickCropModeHint() {
-        if (!renderTarget_ || !timelineTextFormat_ || !QuickCropModeHintVisible()) return;
+    D2D1_RECT_F DrawQuickCropModeHint() {
+        if (!renderTarget_ || !timelineTextFormat_ || !QuickCropModeHintVisible()) return {};
 
         std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectSelectionName();
         if (currentImage_) {
             const auto dimensions = CropSelectionLogicalDimensions();
             if (dimensions.width && dimensions.height) {
-                label += L" · " + std::to_wstring(dimensions.width) + L" × " +
+                label += cropHasSelection_ ? L" · 选区 " : L" · 当前图 ";
+                label += std::to_wstring(dimensions.width) + L" × " +
                     std::to_wstring(dimensions.height) + L" px";
             }
         }
         const RECT viewport = OverlaySafeViewportRect();
-        const float maxW = std::max(UiF(180.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
-        const float width = std::clamp(MeasureSingleLineTextWidth(label) + UiF(28.0f), UiF(220.0f), maxW);
+        const float maxW = std::max(UiF(1.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
+        const float width = std::clamp(MeasureSingleLineTextWidth(label) + UiF(28.0f), std::min(UiF(220.0f), maxW), maxW);
         const float height = UiF(30.0f);
         const float centerX = (static_cast<float>(viewport.left) +
             static_cast<float>(viewport.right)) * 0.5f;
@@ -19127,29 +19651,9 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F box = D2D1::RectF(
             centerX - width * 0.5f, top,
             centerX + width * 0.5f, top + height);
-        ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.72f);
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.96f, 0.94f, 0.91f, 0.96f));
-        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f));
-        if (background) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), background);
-        if (accent) renderTarget_->FillRectangle(
-            D2D1::RectF(box.left, box.top, box.left + UiF(3.0f), box.bottom), accent);
-        if (text) {
-            const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
-            const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            timelineTextFormat_->SetTextAlignment(oldAlignment);
-            timelineTextFormat_->SetParagraphAlignment(oldParagraph);
-        }
-        SafeRelease(background);
-        SafeRelease(text);
-        SafeRelease(accent);
+        return DrawGestureStatusCard(renderTarget_, label, box, D2D1::RectF(
+            static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+            static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)));
     }
 
     std::vector<D2D1_POINT_2F> ExtractClosedGestureLoop(
@@ -19724,6 +20228,7 @@ void RefreshUiFeedbackTicker() {
         temporaryGroupRightTracking_ = false;
         temporaryGroupRightDragStarted_ = false;
         temporaryGroupGestureCandidate_ = RightMouseGestureCandidate::ContextMenu;
+        InvalidateOverlayRect(gestureHintPaintRect_);
         temporaryGroupRightStart_ = POINT{};
         temporaryGroupPointer_ = POINT{};
         temporaryGroupGesturePath_.clear();
@@ -20184,13 +20689,20 @@ void RefreshUiFeedbackTicker() {
         const TemporaryGroupControl control = TemporaryGroupControlAtPoint(x, y);
         if (control != TemporaryGroupControl::None) {
             temporaryGroupPressedControl_ = control;
+            temporaryGroupHoverControl_ = control;
+            temporaryGroupHoverIndex_.reset();
+            ClearThumbnailFilenameTooltip();
             temporaryGroupPointer_ = POINT{x, y};
+            InvalidateTemporaryGroupVisuals();
             BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupLeft);
             return true;
         }
         const auto index = TemporaryGroupIndexAtPoint(x, y);
         if (index) {
             temporaryGroupPressedIndex_ = index;
+            temporaryGroupHoverIndex_ = index;
+            temporaryGroupHoverControl_ = TemporaryGroupControl::None;
+            ClearThumbnailFilenameTooltip();
             temporaryGroupPressStart_ = POINT{x, y};
             temporaryGroupPointer_ = POINT{x, y};
             temporaryGroupPressMoved_ = false;
@@ -20214,29 +20726,35 @@ void RefreshUiFeedbackTicker() {
         const auto releasedIndex = TemporaryGroupIndexAtPoint(x, y);
         ResetTemporaryGroupPointerState(true);
         if (wasDragging) InvalidateMouseDrivenViewport();
-        InvalidateTemporaryGroupVisuals();
 
         if (pressedControl != TemporaryGroupControl::None && pressedControl == releasedControl) {
             if (pressedControl == TemporaryGroupControl::Close) CloseTemporaryGroup();
             else if (pressedControl == TemporaryGroupControl::Export) StartTemporaryGroupExport();
             else if (pressedControl == TemporaryGroupControl::Collapse) SetTemporaryGroupCollapsed(true);
             else if (pressedControl == TemporaryGroupControl::Expand) SetTemporaryGroupCollapsed(false);
+            RefreshTemporaryGroupHoverAtPoint(x, y);
             return true;
         }
-        if (!pressedIndex || *pressedIndex >= temporaryGroupRuntime_.State().paths.size()) return true;
+        if (!pressedIndex || *pressedIndex >= temporaryGroupRuntime_.State().paths.size()) {
+            RefreshTemporaryGroupHoverAtPoint(x, y);
+            return true;
+        }
         if (wasDragging && workspaceMode_ == WorkspaceMode::Normal && releasedIndex &&
             *releasedIndex < temporaryGroupRuntime_.State().paths.size()) {
             ReorderTemporaryGroupItem(*pressedIndex, *releasedIndex);
+            RefreshTemporaryGroupHoverAtPoint(x, y);
             return true;
         }
         if (wasDragging && workspaceMode_ == WorkspaceMode::Compare && dropPane >= 0 && dropPane < ComparePaneCount()) {
             StartCompareLoad(
                 temporaryGroupRuntime_.State().paths[*pressedIndex], dropPane, CompareLoadReason::Drop);
+            RefreshTemporaryGroupHoverAtPoint(x, y);
             return true;
         }
         if (!wasMoved && releasedIndex && *releasedIndex == *pressedIndex) {
             ActivateTemporaryGroupItem(*pressedIndex);
         }
+        RefreshTemporaryGroupHoverAtPoint(x, y);
         return true;
     }
 
@@ -20247,12 +20765,14 @@ void RefreshUiFeedbackTicker() {
             const auto index = TemporaryGroupIndexAtPoint(x, y);
             if (index) {
                 temporaryGroupRightPressedIndex_ = index;
+                ClearThumbnailFilenameTooltip();
                 temporaryGroupPointer_ = POINT{x, y};
                 BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
             }
             if (TemporaryGroupPanelContainsPoint(x, y)) {
                 temporaryGroupRightPanelConsumed_ = true;
+                ClearThumbnailFilenameTooltip();
                 temporaryGroupPointer_ = POINT{x, y};
                 BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
@@ -20435,6 +20955,48 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
+    void UpdateTemporaryGroupHoverTooltip(
+        std::optional<std::size_t> index, TemporaryGroupControl control) {
+        if (control != TemporaryGroupControl::None) {
+            switch (control) {
+                case TemporaryGroupControl::Close:
+                    ArmTrackedTooltip(L"关闭并清空选片篮；不会删除原文件");
+                    return;
+                case TemporaryGroupControl::Export:
+                    ArmTrackedTooltip(L"将选片篮中的图片复制到所选文件夹");
+                    return;
+                case TemporaryGroupControl::Collapse:
+                    ArmTrackedTooltip(L"折叠选片篮");
+                    return;
+                case TemporaryGroupControl::Expand:
+                    ArmTrackedTooltip(L"展开选片篮");
+                    return;
+                case TemporaryGroupControl::None:
+                    break;
+            }
+        }
+        if (index && *index < temporaryGroupRuntime_.State().paths.size()) {
+            const TemporaryGroupLayout layout = BuildTemporaryGroupLayout();
+            if (*index >= layout.firstIndex) {
+                const std::size_t slot = *index - layout.firstIndex;
+                if (slot < layout.cells.size()) {
+                    SetThumbnailFilenameTooltip(temporaryGroupRuntime_.State().paths[*index], layout.cells[slot]);
+                    return;
+                }
+            }
+        }
+        ClearThumbnailFilenameTooltip();
+    }
+
+    void RefreshTemporaryGroupHoverAtPoint(int x, int y) {
+        const auto hoverIndex = TemporaryGroupIndexAtPoint(x, y);
+        const TemporaryGroupControl hoverControl = TemporaryGroupControlAtPoint(x, y);
+        temporaryGroupHoverIndex_ = hoverIndex;
+        temporaryGroupHoverControl_ = hoverControl;
+        UpdateTemporaryGroupHoverTooltip(hoverIndex, hoverControl);
+        InvalidateTemporaryGroupVisuals();
+    }
+
     bool UpdateTemporaryGroupMouseMove(int x, int y, WPARAM) {
         temporaryGroupPointer_ = POINT{x, y};
         if (temporaryGroupRightTracking_) {
@@ -20472,11 +21034,14 @@ void RefreshUiFeedbackTicker() {
             const TemporaryGroupControl hover = TemporaryGroupControlAtPoint(x, y);
             if (hover != temporaryGroupHoverControl_) {
                 temporaryGroupHoverControl_ = hover;
+                temporaryGroupHoverIndex_.reset();
+                UpdateTemporaryGroupHoverTooltip(std::nullopt, hover);
                 InvalidateTemporaryGroupVisuals();
             }
             return true;
         }
         if (temporaryGroupPressedIndex_) {
+            ClearThumbnailFilenameTooltip();
             const int dx = x - temporaryGroupPressStart_.x;
             const int dy = y - temporaryGroupPressStart_.y;
             if (!temporaryGroupPressMoved_ && std::max(std::abs(dx), std::abs(dy)) >= Ui(7)) {
@@ -20500,6 +21065,7 @@ void RefreshUiFeedbackTicker() {
         if (hoverIndex != temporaryGroupHoverIndex_ || hoverControl != temporaryGroupHoverControl_) {
             temporaryGroupHoverIndex_ = hoverIndex;
             temporaryGroupHoverControl_ = hoverControl;
+            UpdateTemporaryGroupHoverTooltip(hoverIndex, hoverControl);
             InvalidateTemporaryGroupVisuals();
         }
         return TemporaryGroupPanelContainsPoint(x, y);
@@ -20998,6 +21564,7 @@ void RefreshUiFeedbackTicker() {
         compareInfoExpandedPath_[index].clear();
         compareInfoHitRects_[index] = {};
         compareThumbnailBrowserStates_[index].scrollRow = 0;
+        compareThumbnailBrowserStates_[index].suppressAutomaticEmptyPicker = false;
         compareThumbnailBrowserStates_[index].prefetchPending = true;
         if (roleWasVisible) {
             RefreshCompareInspectionStateAfterMutation();
@@ -21123,6 +21690,7 @@ void RefreshUiFeedbackTicker() {
         modeGuidanceStartedAt_ = 0u;
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
+        SyncModeGuidanceTooltipActivation();
         modeGuidancePopupAnimationStartedAt_ = 0u;
         modeGuidanceRect_ = D2D1::RectF();
         modeGuidanceTriggerRect_ = D2D1::RectF();
@@ -21171,7 +21739,10 @@ void RefreshUiFeedbackTicker() {
 
     static bool SetControlVisibleIfChanged(HWND control, bool visible) {
         if (!control || !IsWindow(control)) return false;
-        const bool current = IsWindowVisible(control) != FALSE;
+        // IsWindowVisible includes every ancestor. When the host is hidden,
+        // it cannot tell us whether this child will become visible on restore.
+        // Compare the child's own style before changing its visibility.
+        const bool current = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
         if (current == visible) return false;
         HWND parent = GetParent(control);
         RECT previousRect{};
@@ -21251,7 +21822,12 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F panel = ToolbarPanelRect();
         const int buttonSize = Ui(kButtonSize);
         const int gap = Ui(static_cast<int>(kButtonGap));
-        const int groupGap = gap;
+        const int baseGroupGap = gap;
+        const auto adaptiveGroupGap = [&](int width, int groupCount, bool reserveHelp = true) {
+            const int available = static_cast<int>(panel.right - panel.left) - Ui(12) -
+                (reserveHelp ? buttonSize + gap : 0);
+            return baseGroupGap + (groupCount > 0 ? std::clamp((available - width) / groupCount, 0, Ui(7)) : 0);
+        };
         const bool chromaExpanded = toolbarMode == fasticc::ToolbarLayoutMode::Chroma && chromaParametersVisible_;
         const bool pdfExpanded = toolbarMode == fasticc::ToolbarLayoutMode::PdfReading && PdfToolbarUsesTwoRows();
         const bool collageExpanded = toolbarMode == fasticc::ToolbarLayoutMode::Collage;
@@ -21748,7 +22324,9 @@ void RefreshUiFeedbackTicker() {
                     const auto& widgets = editorParameterWidgets_[static_cast<std::size_t>(row.kind)];
                     placeInspectorControl(EditorControlForParameter(row.kind), row.label, row.visible);
                     placeInspectorControl(widgets.value, row.value, row.visible);
-                    if (row.sliderInline || row.expanded) {
+                    // A narrow Color Adjustment row can wrap its resident
+                    // slider without entering the legacy expanded-detail state.
+                    if (row.sliderInline || row.expanded || row.sliderVisible) {
                         placeInspectorControl(widgets.slider, row.slider, row.sliderVisible);
                     }
                     if (row.expandedDetailsVisible) {
@@ -21791,9 +22369,7 @@ void RefreshUiFeedbackTicker() {
                         transformExpandTopEdit_, transformExpandBottomEdit_,
                         transformExpandLeftEdit_, transformExpandRightEdit_}) {
                     if (edit && IsWindow(edit)) {
-                        const bool cropDimensions = edit == cropPixelWidthEdit_ || edit == cropPixelHeightEdit_;
-                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, cropDimensions
-                            ? qiewer::editorshell::kGroupBg : qiewer::editorshell::kSurfaceCard);
+                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, qiewer::editorshell::kSurfaceCard);
                     }
                 }
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
@@ -21854,11 +22430,21 @@ void RefreshUiFeedbackTicker() {
             auto placeCentered = [&](const std::vector<HWND>& controls, const std::vector<int>& widths, int y) {
                 int total = gap * std::max(0, static_cast<int>(controls.size()) - 1);
                 for (const int width : widths) total += width;
+                const auto groupBoundary = [&](std::size_t n) {
+                    if (n + 1 >= controls.size()) return false;
+                    const HWND next = controls[n + 1];
+                    return next == pdfSpreadButton_ || next == pdfOcrButton_ ||
+                        next == pdfSelectionExportAllButton_ || next == pdfSendPhotoshopButton_;
+                };
+                int groups = 0;
+                for (std::size_t n = 0; n < controls.size(); ++n) groups += groupBoundary(n) ? 1 : 0;
+                const int groupedGap = adaptiveGroupGap(total, groups, false);
+                total += (groupedGap - gap) * groups;
                 int x = static_cast<int>(std::lround((panel.left + panel.right - total) * 0.5f));
                 for (std::size_t n = 0; n < controls.size(); ++n) {
                     show(controls[n], true);
                     if (controls[n] == pdfPageEdit_) {
-                        const int editH = Ui(24);
+                        const int editH = Ui(qiewer::editorshell::kInputHeight);
                         const int ey = y + (buttonSize - editH) / 2;
                         place(controls[n], x, ey, widths[n], editH);
                     } else if (controls[n] == pdfPageTotalLabel_) {
@@ -21868,7 +22454,7 @@ void RefreshUiFeedbackTicker() {
                     } else {
                         place(controls[n], x, y, widths[n], buttonSize);
                     }
-                    x += widths[n] + gap;
+                    x += widths[n] + (groupBoundary(n) ? groupedGap : gap);
                 }
             };
             if (pdfRuntime_.PageSelectionActive()) {
@@ -21952,9 +22538,21 @@ void RefreshUiFeedbackTicker() {
                 row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
                     previewWireframeButton_, previewMaterialButton_});
             }
-            const int rowWidth = static_cast<int>(row.size()) * (buttonSize + gap) - gap;
+            const auto startsGroup = [&](HWND control) {
+                return control == previewSphereButton_ || control == previewToggle360Button_ ||
+                    control == previewPbrControlsButton_ || control == previewFitButton_ ||
+                    control == previewEnvironmentButton_ || control == previewWireframeButton_;
+            };
+            int groups = 0;
+            for (std::size_t i = 1; i < row.size(); ++i) if (startsGroup(row[i])) ++groups;
+            const int baseWidth = static_cast<int>(row.size()) * (buttonSize + gap) - gap;
+            const int extra = groups ? std::clamp((static_cast<int>(panel.right - panel.left) -
+                baseWidth - buttonSize - gap - Ui(12)) / groups, 0, Ui(7)) : 0;
+            const int rowWidth = baseWidth + groups * extra;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
-            for (HWND control : row) {
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                HWND control = row[i];
+                if (i != 0 && startsGroup(control)) x += extra;
                 show(control, true);
                 place(control, x, rowY, buttonSize, buttonSize);
                 x += buttonSize + gap;
@@ -21972,6 +22570,7 @@ void RefreshUiFeedbackTicker() {
             const int widths[] = {Ui(50), globalW, localW, Ui(48), Ui(48), Ui(56), Ui(56), Ui(52), Ui(52)};
             int rowWidth = 0;
             for (int width : widths) rowWidth += width;
+            const int groupGap = adaptiveGroupGap(rowWidth + gap * 8, 3);
             rowWidth += gap * 5 + groupGap * 3;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(chromaExitButton_, x, rowY, widths[0], buttonSize); x += widths[0] + groupGap;
@@ -21999,13 +22598,15 @@ void RefreshUiFeedbackTicker() {
                 const int connLabelW = std::max(Ui(70), MeasureControlButtonTextWidth(L"连通限制") + Ui(14));
                 const int bgTransW = std::max(Ui(58), MeasureControlButtonTextWidth(L"透明") + Ui(28));
                 const int bgColorW = std::max(Ui(60), MeasureControlButtonTextWidth(L"颜色") + Ui(30));
-                const int pWidths[] = {tolLabelW, Ui(42), connLabelW, Ui(42), Ui(30), bgTransW, bgColorW};
+                const int baseWidth = tolLabelW + connLabelW + Ui(42) * 2 + Ui(30) + bgTransW + bgColorW + gap * 3 + groupGap * 3;
+                const int extra = std::clamp((static_cast<int>(panel.right - panel.left) - baseWidth - Ui(16)) / 2, 0, Ui(90));
+                const int pWidths[] = {tolLabelW + extra, Ui(42), connLabelW + extra, Ui(42), Ui(30), bgTransW, bgColorW};
                 const int parameterWidth = pWidths[0] + pWidths[1] + pWidths[2] + pWidths[3] + pWidths[4] + pWidths[5] + pWidths[6] + gap * 3 + groupGap * 3;
                 int px = static_cast<int>(std::lround((panel.left + panel.right - parameterWidth) * 0.5f));
                 place(chromaToleranceScrubButton_, px, parameterY, pWidths[0], buttonSize); px += pWidths[0] + gap;
-                place(chromaToleranceEdit_, px, parameterY + (buttonSize - Ui(24)) / 2, pWidths[1], Ui(24)); px += pWidths[1] + groupGap;
+                place(chromaToleranceEdit_, px, parameterY + (buttonSize - Ui(qiewer::editorshell::kInputHeight)) / 2, pWidths[1], Ui(qiewer::editorshell::kInputHeight)); px += pWidths[1] + groupGap;
                 place(chromaConnectivityScrubButton_, px, parameterY, pWidths[2], buttonSize); px += pWidths[2] + gap;
-                place(chromaConnectivityEdit_, px, parameterY + (buttonSize - Ui(24)) / 2, pWidths[3], Ui(24)); px += pWidths[3] + groupGap;
+                place(chromaConnectivityEdit_, px, parameterY + (buttonSize - Ui(qiewer::editorshell::kInputHeight)) / 2, pWidths[3], Ui(qiewer::editorshell::kInputHeight)); px += pWidths[3] + groupGap;
                 place(chromaSwatchButton_, px, parameterY + Ui(2), pWidths[4], Ui(30)); px += pWidths[4] + groupGap;
                 place(chromaBackgroundTransparentButton_, px, parameterY, pWidths[5], buttonSize); px += pWidths[5] + gap;
                 place(chromaBackgroundColorButton_, px, parameterY, pWidths[6], buttonSize);
@@ -22017,7 +22618,9 @@ void RefreshUiFeedbackTicker() {
         if (sequenceActive) {
             for (HWND control : {settingsButton_, sequenceButton_, openButton_, buttons_[0], sequencePlayButton_, buttons_[1],
                     frameEdit_, frameTotalLabel_, fpsEdit_, fpsLabel_, sequenceLoopButton_}) show(control, true);
-            const int rowWidth = buttonSize * 7 + gap * 6 + groupGap * 3 + Ui(48) + Ui(48) + Ui(42) + Ui(30);
+            const int baseWidth = buttonSize * 7 + gap * 8 + Ui(48) + Ui(48) + Ui(42) + Ui(30);
+            const int groupGap = adaptiveGroupGap(baseWidth, 2);
+            const int rowWidth = baseWidth + (groupGap - gap) * 2;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             // Same left-side utility language as normal browsing: Settings | Sequence | Open | player...
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
@@ -22026,9 +22629,9 @@ void RefreshUiFeedbackTicker() {
             place(buttons_[0], x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequencePlayButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(buttons_[1], x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
-            place(frameEdit_, x, rowY + (buttonSize - Ui(24)) / 2, Ui(48), Ui(24)); x += Ui(48);
+            place(frameEdit_, x, rowY + (buttonSize - Ui(qiewer::editorshell::kInputHeight)) / 2, Ui(48), Ui(qiewer::editorshell::kInputHeight)); x += Ui(48);
             place(frameTotalLabel_, x, rowY + (buttonSize - Ui(24)) / 2, Ui(48), Ui(24)); x += Ui(48) + gap;
-            place(fpsEdit_, x, rowY + (buttonSize - Ui(24)) / 2, Ui(42), Ui(24)); x += Ui(42);
+            place(fpsEdit_, x, rowY + (buttonSize - Ui(qiewer::editorshell::kInputHeight)) / 2, Ui(42), Ui(qiewer::editorshell::kInputHeight)); x += Ui(42);
             place(fpsLabel_, x, rowY + (buttonSize - Ui(24)) / 2, Ui(30), Ui(24)); x += Ui(30) + gap;
             place(sequenceLoopButton_, x, rowY, buttonSize, buttonSize);
             finishLayout();
@@ -22047,8 +22650,11 @@ void RefreshUiFeedbackTicker() {
             const int toolWidth = Ui(52);
             const int sizeWidth = Ui(118);
             const int confirmWidth = Ui(54);
-            int rowWidth = exitWidth + fillWidth + toolWidth * 3 + confirmWidth + gap * 2 + groupGap * 3;
-            if (brushSelected) rowWidth += sizeWidth + Ui(56) + gap + groupGap;
+            const int groups = brushSelected ? 4 : 3;
+            int baseWidth = exitWidth + fillWidth + toolWidth * 3 + confirmWidth + gap * 5;
+            if (brushSelected) baseWidth += sizeWidth + Ui(56) + gap * 2;
+            const int groupGap = adaptiveGroupGap(baseWidth, groups);
+            const int rowWidth = baseWidth + (groupGap - gap) * groups;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(redactExitButton_, x, rowY, exitWidth, buttonSize); x += exitWidth + groupGap;
             place(redactFillButton_, x, rowY, fillWidth, buttonSize); x += fillWidth + groupGap;
@@ -22058,7 +22664,7 @@ void RefreshUiFeedbackTicker() {
             if (brushSelected) {
                 place(redactBrushSizeButton_,x,rowY,sizeWidth,buttonSize);
                 x+=sizeWidth+gap;
-                place(redactEraserSizeEdit_,x,rowY+(buttonSize-Ui(24))/2,Ui(56),Ui(24));
+                place(redactEraserSizeEdit_,x,rowY+(buttonSize-Ui(qiewer::editorshell::kInputHeight))/2,Ui(56),Ui(qiewer::editorshell::kInputHeight));
                 x+=Ui(56)+groupGap;
             }
             place(redactConfirmButton_, x, rowY, confirmWidth, buttonSize);
@@ -22082,22 +22688,26 @@ void RefreshUiFeedbackTicker() {
             SetControlTextIfChanged(customCropConfirmButton_, L"确认裁剪");
             std::vector<int> widths{
                 Ui(58), Ui(88), Ui(58), Ui(28), Ui(58), Ui(88)};
-            const int rowGaps = gap * 4 + groupGap;
-            int desiredWidth = rowGaps;
+            const int fixedWidth = gap * 6 + buttonSize;
+            int desiredWidth = fixedWidth;
             for (const int width : widths) desiredWidth += width;
-            const int availableWidth = std::max(Ui(420),
-                static_cast<int>(std::floor(panel.right - panel.left)) - Ui(10));
+            // Account for the Open control and the help utility that
+            // finishLayout() adds before centering the actual visible row.
+            const int availableWidth = std::max(0,
+                static_cast<int>(std::floor(panel.right - panel.left)) - Ui(12) - buttonSize - gap);
             if (desiredWidth > availableWidth) {
-                const int availableForControls = std::max(Ui(360), availableWidth - rowGaps);
-                const int desiredControls = std::max(1, desiredWidth - rowGaps);
+                const int availableForControls = std::max(0, availableWidth - fixedWidth);
                 const float scale = static_cast<float>(availableForControls) /
-                    static_cast<float>(desiredControls);
+                    static_cast<float>(std::max(1, desiredWidth - fixedWidth));
                 for (auto& width : widths) {
-                    width = std::max(Ui(34), static_cast<int>(std::floor(width * scale)));
+                    const int minimum = std::min(width, std::max(Ui(34), 1));
+                    width = std::max(minimum, static_cast<int>(std::floor(width * scale)));
                 }
             }
-            int rowWidth = rowGaps + buttonSize + gap;
-            for (const int width : widths) rowWidth += width;
+            int baseWidth = fixedWidth;
+            for (const int width : widths) baseWidth += width;
+            const int groupGap = adaptiveGroupGap(baseWidth, 2);
+            const int rowWidth = baseWidth + (groupGap - gap) * 2;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             std::size_t wi = 0u;
@@ -22127,22 +22737,28 @@ void RefreshUiFeedbackTicker() {
             const int actionH = Ui(26);
             const int actionY = rowY + std::max(0, (buttonSize - actionH) / 2);
             const int segY = rowY + std::max(0, (buttonSize - segInnerH) / 2);
-            const int syncWidth = std::max(Ui(85), MeasureControlButtonTextWidth(L"同步缩放") + Ui(16));
-            const int followWidth = std::max(Ui(72), MeasureControlButtonTextWidth(L"跟随") + Ui(16));
+            const int unifiedActionWidth = std::max(Ui(85),
+                std::max(MeasureControlButtonTextWidth(L"同步缩放"),
+                    MeasureControlButtonTextWidth(L"跟随")) + Ui(16));
+            const int syncWidth = unifiedActionWidth;
+            const int followWidth = unifiedActionWidth;
             const int stripWidth = Ui(33);
             const int segGroupW = segInnerW * 4 + segInnerGap * 3;
-            const int rowWidth = exitWidth + singleWidth + segGroupW + segPad * 2 +
+            const int baseWidth = exitWidth + singleWidth + segGroupW + segPad * 2 +
                 syncWidth + followWidth + stripWidth * 2 + gap * 6;
+            const int extra = std::clamp((static_cast<int>(panel.right - panel.left) -
+                baseWidth - buttonSize - gap - Ui(12)) / 3, 0, Ui(7));
+            const int rowWidth = baseWidth + extra * 3;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
-            place(compareExitButton_, x, actionY, exitWidth, actionH); x += exitWidth + gap;
+            place(compareExitButton_, x, actionY, exitWidth, actionH); x += exitWidth + gap + extra;
             place(compareLayoutSingleFlipButton_, x, actionY, singleWidth, actionH); x += singleWidth + gap + segPad;
             for (HWND control : {compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                     compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_}) {
                 place(control, x, segY, segInnerW, segInnerH); x += segInnerW + segInnerGap;
             }
-            x += (gap - segInnerGap) + segPad;
+            x += (gap - segInnerGap) + segPad + extra;
             place(compareSyncButton_, x, actionY, syncWidth, actionH); x += syncWidth + gap;
-            place(compareFollowButton_, x, actionY, followWidth, actionH); x += followWidth + gap;
+            place(compareFollowButton_, x, actionY, followWidth, actionH); x += followWidth + gap + extra;
             place(thumbnailListButton_, x, actionY, stripWidth, actionH); x += stripWidth + gap;
             place(compareCandidateStripButton_, x, actionY, stripWidth, actionH);
             RefreshCompareLayoutButtonVisuals();
@@ -22160,11 +22776,15 @@ void RefreshUiFeedbackTicker() {
             const int saveWidth = Ui(128);
             const int copyWidth = Ui(88);
             const int cancelWidth = Ui(62);
-            const int rowWidth = saveWidth + copyWidth + cancelWidth + gap * 2;
+            const int baseWidth = saveWidth + copyWidth + cancelWidth + gap * 2;
+            const int groupGap = adaptiveGroupGap(baseWidth, 1);
+            const int rowWidth = baseWidth + groupGap - gap;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
-            place(compressionCancelButton_, x, rowY, cancelWidth, buttonSize); x += cancelWidth + gap;
-            place(compressionCopyButton_, x, rowY, copyWidth, buttonSize); x += copyWidth + gap;
-            place(compressionSaveButton_, x, rowY, saveWidth, buttonSize);
+            // Keep the primary Save action first, Create Copy secondary, and
+            // Cancel visually separated at the end of the action group.
+            place(compressionSaveButton_, x, rowY, saveWidth, buttonSize); x += saveWidth + gap;
+            place(compressionCopyButton_, x, rowY, copyWidth, buttonSize); x += copyWidth + groupGap;
+            place(compressionCancelButton_, x, rowY, cancelWidth, buttonSize);
             finishLayout();
             return;
         }
@@ -22181,7 +22801,7 @@ void RefreshUiFeedbackTicker() {
             const int segY = rowY + std::max(0, (buttonSize - segH) / 2);
             const int editWidth = Ui(42);
             const int multiplyWidth = Ui(14);
-            const int editH = Ui(22);
+            const int editH = Ui(qiewer::editorshell::kInputHeight - 2);
             const int editY = rowY + std::max(0, (buttonSize - editH) / 2);
             const int actionH = Ui(30);
             const int actionY = rowY + std::max(0, (buttonSize - actionH) / 2);
@@ -22191,10 +22811,12 @@ void RefreshUiFeedbackTicker() {
             const int confirmWidth = Ui(96);
             const int confirmH = Ui(32);
             const int confirmY = rowY + std::max(0, (buttonSize - confirmH) / 2);
-            int rowWidth = modeWidth * 3 + segInnerGap * 2 + segPad * 2 +
-                editWidth + multiplyWidth + editWidth + Ui(4) + gap * 2;
-            if (showRedetect) rowWidth += redetectWidth + gap;
-            rowWidth += undoWidth + cancelWidth + confirmWidth + gap * 2 + groupGap;
+            int baseWidth = modeWidth * 3 + segInnerGap * 2 + segPad * 2 +
+                editWidth + multiplyWidth + editWidth + Ui(2) * 2 + gap * 4 +
+                undoWidth + cancelWidth + confirmWidth;
+            if (showRedetect) baseWidth += redetectWidth + gap;
+            const int groupGap = adaptiveGroupGap(baseWidth, 2);
+            const int rowWidth = baseWidth + (groupGap - gap) * 2;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             x += segPad;
             place(splitLongButton_, x, segY, modeWidth, segH); x += modeWidth + segInnerGap;
@@ -22243,8 +22865,8 @@ void RefreshUiFeedbackTicker() {
             const int mulW = Ui(14);
             const int outW = Ui(68);
             const int outMulW = Ui(14);
-            const int row2H = Ui(27);
-            const int editH2 = Ui(23);
+            const int row2H = Ui(qiewer::editorshell::kInputHeight);
+            const int editH2 = Ui(qiewer::editorshell::kInputHeight - 2);
             const int autoW = std::max(Ui(45), MeasureControlButtonTextWidth(L"自动") + Ui(14));
             const int ratioW = std::max(Ui(54), MeasureControlButtonTextWidth(L"原比例") + Ui(14));
             const int variantW = std::max(Ui(74), MeasureControlButtonTextWidth(L"方案 6/6") + Ui(14));
@@ -22285,7 +22907,6 @@ void RefreshUiFeedbackTicker() {
             const int addW = std::max(Ui(64), MeasureControlButtonTextWidth(L"+ 添加") + Ui(14));
             const int gapW = std::max(Ui(66), MeasureControlButtonTextWidth(L"间距 24") + Ui(14));
             const int bgW = std::max(Ui(66), MeasureControlButtonTextWidth(L"自选底") + Ui(26));
-            const int dividerGap = Ui(15);
             const int undoW = std::max(Ui(46), MeasureControlButtonTextWidth(L"撤销") + Ui(12));
             const int cancelW = std::max(Ui(46), MeasureControlButtonTextWidth(L"取消") + Ui(12));
             const int exportW = std::max(Ui(91), MeasureControlButtonTextWidth(L"导出拼图") + Ui(20));
@@ -22293,7 +22914,9 @@ void RefreshUiFeedbackTicker() {
             const int row3BtnY = rowY + std::max(0, (buttonSize - row3BtnH) / 2);
             const int exportH = Ui(33);
             const int exportY = rowY + std::max(0, (buttonSize - exportH) / 2);
-            const int row3W = addW + gap + gapW + gap + bgW + dividerGap + undoW + gap + cancelW + gap + exportW;
+            const int row3Base = addW + gapW + bgW + undoW + cancelW + exportW + gap * 5;
+            const int dividerGap = adaptiveGroupGap(row3Base, 1);
+            const int row3W = row3Base + dividerGap - gap;
             int x3 = static_cast<int>(std::lround((panel.left + panel.right - row3W) * 0.5f));
             place(collageAddButton_, x3, row3BtnY, addW, row3BtnH); x3 += addW + gap;
             place(collageGapButton_, x3, row3BtnY, gapW, row3BtnH); x3 += gapW + gap;
@@ -22316,22 +22939,28 @@ void RefreshUiFeedbackTicker() {
             if (cropToolbar) show(openButton_, true);
             const int optimizeWidth = buttonSize;
             const int operationWidth = buttonSize;
+            // Expand the three group gaps only when the current panel has room.
+            const int compactWidth = buttonSize * (cropToolbar ? 12 : 11) +
+                gap * (cropToolbar ? 11 : 10);
+            const int spareWidth = static_cast<int>(panel.right - panel.left) -
+                compactWidth - buttonSize - gap - Ui(12);
+            const int normalGroupGap = std::clamp(gap + spareWidth / 3, gap, std::max(gap, Ui(12)));
             const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
-                gap * (cropToolbar ? 7 : 6) + groupGap * 3 + operationWidth +
+                gap * (cropToolbar ? 7 : 6) + normalGroupGap * 3 + operationWidth +
                 gap + optimizeWidth;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
-            place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
+            place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + normalGroupGap;
             if (cropToolbar) {
                 place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             }
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
-            place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
+            place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + normalGroupGap;
             for (std::size_t index = 0; index < 4; ++index) {
                 place(buttons_[index], x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             }
-            x += groupGap - gap;
+            x += normalGroupGap - gap;
             place(operationsButton_, x, rowY, operationWidth, buttonSize);
             x += operationWidth + gap;
             place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize);
@@ -22535,6 +23164,25 @@ void RefreshUiFeedbackTicker() {
             (PsdQuickEditActive() && !psdQuickEditPendingReady_);
     }
 
+    bool AdvancedPreviewToolbarSelected(UINT id) const {
+        using Mode = qiewer::preview::AdvancedPreviewMode;
+        using Shape = qiewer::preview::PreviewShape;
+        const auto mode = advancedPreviewHost_.ActiveMode();
+        if (mode == Mode::PbrMaterial) {
+            const auto shape = advancedPreviewHost_.CurrentPbrShape();
+            switch (id) {
+                case kButtonPreviewSphere: return shape == Shape::Sphere;
+                case kButtonPreviewPlane: return shape == Shape::Plane;
+                case kButtonPreviewCube: return shape == Shape::Cube;
+                case kButtonPreviewCylinder: return shape == Shape::Cylinder;
+                default: break;
+            }
+        }
+        if (mode == Mode::Hdr360 && id == kButtonPreviewToggle360)
+            return advancedPreviewHost_.Hdr360ViewEnabled();
+        return false;
+    }
+
     fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const {
         fasticc::ToolbarPresentationSpec spec;
         spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
@@ -22724,16 +23372,16 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonPreviewOpen);
                 }
                 if (profile == qiewer::preview::PreviewToolbarProfile::Pbr) {
-                    add(kButtonPreviewSphere);
-                    add(kButtonPreviewPlane);
-                    add(kButtonPreviewCube);
-                    add(kButtonPreviewCylinder);
+                    add(kButtonPreviewSphere, true, AdvancedPreviewToolbarSelected(kButtonPreviewSphere));
+                    add(kButtonPreviewPlane, true, AdvancedPreviewToolbarSelected(kButtonPreviewPlane));
+                    add(kButtonPreviewCube, true, AdvancedPreviewToolbarSelected(kButtonPreviewCube));
+                    add(kButtonPreviewCylinder, true, AdvancedPreviewToolbarSelected(kButtonPreviewCylinder));
                     add(kButtonPreviewPbrControls);
                     add(kButtonPreviewFit);
                     add(kButtonPreviewReset);
                     add(kButtonPreviewEnvironment);
                 } else if (profile == qiewer::preview::PreviewToolbarProfile::Hdr360) {
-                    add(kButtonPreviewToggle360);
+                    add(kButtonPreviewToggle360, true, AdvancedPreviewToolbarSelected(kButtonPreviewToggle360));
                     add(kButtonPreviewReset);
                 } else {
                     add(kButtonPreviewFit);
@@ -22756,6 +23404,7 @@ void RefreshUiFeedbackTicker() {
                 add(kCompareLayoutFourGrid, !autoCompareTransferActive_);
                 add(kButtonCompareSync, true, compareSession_.SyncOperations());
                 add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
+                add(kButtonThumbnailList, !autoCompareTransferActive_, ThumbnailInputActive());
                 add(kButtonCompareCandidateStrip, !autoCompareTransferActive_,
                     compareCandidateStripOpen_ && !compareCandidateStripCollapsed_);
                 break;
@@ -23131,12 +23780,10 @@ void RefreshUiFeedbackTicker() {
         }
         SetControlEnabledIfChanged(frameEdit_, sequenceActive);
 
-        SetControlEnabledIfChanged(chromaToleranceScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
-        SetControlEnabledIfChanged(chromaToleranceEdit_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
-        SetControlEnabledIfChanged(chromaConnectivityScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
-            chromaToolMode_ == ChromaToolMode::Local);
-        SetControlEnabledIfChanged(chromaConnectivityEdit_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
-            chromaToolMode_ == ChromaToolMode::Local);
+        for (HWND parameter : {chromaToleranceScrubButton_, chromaToleranceEdit_,
+                chromaConnectivityScrubButton_, chromaConnectivityEdit_}) {
+            SetControlEnabledIfChanged(parameter, !sequenceBufferLock && CanAdjustChromaParameter(parameter));
+        }
         SetControlEnabledIfChanged(chromaBackgroundTransparentButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
         SetControlEnabledIfChanged(chromaBackgroundColorButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
 
@@ -26610,7 +27257,7 @@ void RefreshUiFeedbackTicker() {
                     paintTarget->FillRectangle(preview, accent);
 
                     accent->SetOpacity(std::clamp(kEdgeExpandSeamStrokeOpacity * reveal, 0.0f, 1.0f));
-                    const float stroke = UiF(2.0f);
+                    const float stroke = fasticc::BoundedOverlayStroke(preview, UiF(2.0f));
                     if (visualExpand.targetLayout == CompareLayout::FourGrid) {
                         if (visualExpand.insertSlot == 0) {
                             paintTarget->FillRectangle(
@@ -26672,17 +27319,7 @@ void RefreshUiFeedbackTicker() {
                             std::max(UiF(48.0f), (target.right - target.left) * 0.5f - UiF(8.0f)));
                         const D2D1_RECT_F box = D2D1::RectF(
                             cx - halfW, cy - UiF(17.0f), cx + halfW, cy + UiF(17.0f));
-                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f * reveal);
-                        if (bg) paintTarget->FillRoundedRectangle(
-                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
-                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        accent->SetOpacity(std::clamp(0.96f * reveal, 0.0f, 1.0f));
-                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        accent->SetOpacity(1.0f);
-                        SafeRelease(bg);
+                        DrawGestureStatusCard(paintTarget, hint, box, target, reveal);
                     }
                     accent->SetOpacity(1.0f);
                     SafeRelease(accent);
@@ -26737,17 +27374,7 @@ void RefreshUiFeedbackTicker() {
                             std::max(UiF(48.0f), (paneRect.right - paneRect.left) * 0.5f - UiF(8.0f)));
                         const D2D1_RECT_F box = D2D1::RectF(
                             cx - halfW, cy - UiF(17.0f), cx + halfW, cy + UiF(17.0f));
-                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f);
-                        if (bg) paintTarget->FillRoundedRectangle(
-                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
-                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        accent->SetOpacity(0.96f);
-                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        accent->SetOpacity(1.0f);
-                        SafeRelease(bg);
+                        DrawGestureStatusCard(paintTarget, hint, box, paneRect, 1.0f);
                     }
                     accent->SetOpacity(1.0f);
                     SafeRelease(accent);
@@ -26876,7 +27503,7 @@ void RefreshUiFeedbackTicker() {
                     paintTarget->FillRectangle(preview, accent);
 
                     accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
-                    const float stroke = UiF(2.0f);
+                    const float stroke = fasticc::BoundedOverlayStroke(preview, UiF(2.0f));
                     switch (visualZone) {
                         case EdgeCompareDropZone::Left:
                             paintTarget->FillRectangle(
@@ -26919,17 +27546,7 @@ void RefreshUiFeedbackTicker() {
                     const float cy = (target.top + target.bottom) * 0.5f;
                     const D2D1_RECT_F box = D2D1::RectF(
                         cx - UiF(72.0f), cy - UiF(17.0f), cx + UiF(72.0f), cy + UiF(17.0f));
-                    ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                        D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.70f * reveal);
-                    if (bg) paintTarget->FillRoundedRectangle(
-                        D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
-                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
-                    paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                        timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    accent->SetOpacity(1.0f);
-                    SafeRelease(bg);
+                    DrawGestureStatusCard(paintTarget, hint, box, target, reveal);
                 }
                 if (accent) accent->SetOpacity(1.0f);
                 SafeRelease(accent);
@@ -26977,18 +27594,7 @@ void RefreshUiFeedbackTicker() {
                         const float cy = (pillRegion.top + pillRegion.bottom) * 0.5f;
                         const D2D1_RECT_F box = D2D1::RectF(
                             cx - UiF(84.0f), cy - UiF(17.0f), cx + UiF(84.0f), cy + UiF(17.0f));
-                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f * replaceReveal);
-                        if (bg) paintTarget->FillRoundedRectangle(
-                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
-                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        accent->SetOpacity(std::clamp(0.96f * replaceReveal, 0.0f, 1.0f));
-                        const std::wstring hint = L"松开替换当前图片";
-                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        accent->SetOpacity(1.0f);
-                        SafeRelease(bg);
+                        DrawGestureStatusCard(paintTarget, L"松开替换当前图片", box, D2D1::RectF(static_cast<float>(viewport.left), static_cast<float>(viewport.top), static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)), replaceReveal);
                     }
                     accent->SetOpacity(1.0f);
                     SafeRelease(accent);
@@ -27977,6 +28583,9 @@ void RefreshUiFeedbackTicker() {
             case kButtonTransformResizeLock: icon = editorTransformResizeLocked_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
             case kButtonRedactFill: icon = Icon::ChevronDown; break;
             case kButtonRedactBrush: icon = Icon::Paintbrush; break;
+            case kButtonRedactRect: icon = Icon::AnnotationRectangle; break;
+            case kButtonRedactLasso: icon = Icon::LassoSelect; break;
+            case kEditorAnnotationEraser: icon = Icon::AnnotationEraser; break;
             default: return false;
         }
         const int extent = std::min<int>({Ui(22), input.right - input.left, input.bottom - input.top});
@@ -27985,8 +28594,9 @@ void RefreshUiFeedbackTicker() {
         const RECT glyph{left, top, left + extent, top + extent};
         std::optional<fasticc::ScopedPerformanceStage> iconTiming;
         if (UiResourceProfilingEnabled()) iconTiming.emplace(fasticc::PerformanceStage::UiLucide);
-        if (!lucideGlyphCache_.Draw(dc, glyph, icon, color)) {
-            qiewer::lucide::Draw(dc, glyph, icon, color);
+        const COLORREF iconColor = qiewer::editorshell::ResolveIconColor(color);
+        if (!lucideGlyphCache_.Draw(dc, glyph, icon, iconColor)) {
+            qiewer::lucide::Draw(dc, glyph, icon, iconColor);
         }
         return true;
     }
@@ -28138,6 +28748,7 @@ void RefreshUiFeedbackTicker() {
         const bool pressed = enabled && (item->itemState & ODS_SELECTED) != 0;
         const bool hovered = enabled && hoveredButton_ == item->hwndItem;
         const bool active =
+            AdvancedPreviewToolbarSelected(id) ||
             (id == kPdfSpread && pdfRuntime_.Spread()) ||
             (id == kButtonSequence && IsSequenceWorkspace()) ||
             (id == kButtonSequencePlay && sequenceSession_.Playing() && SequenceActive()) ||
@@ -28218,8 +28829,10 @@ void RefreshUiFeedbackTicker() {
             (id == kButtonSplitCancel && IsSplitMode()) ||
             (id == kButtonCollageCancel && IsCollageMode()) ||
             (id == kButtonRedactExit && IsRedactMode());
+        const bool compressionSecondaryAction = id == kButtonCompressionCopy &&
+            workspaceMode_ == WorkspaceMode::CompressionCompare;
         const bool confirmAction = (id == kButtonChromaFinish && IsChromaMode()) ||
-            ((id == kButtonCompressionSave || id == kButtonCompressionCopy) && workspaceMode_ == WorkspaceMode::CompressionCompare) ||
+            (id == kButtonCompressionSave && workspaceMode_ == WorkspaceMode::CompressionCompare) ||
             (id == kButtonCustomCropConfirm && workspaceMode_ == WorkspaceMode::Crop) ||
             ((id == kEditorCropConfirm || id == kButtonTransformApply) && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) ||
             (id == kButtonSplitConfirm && IsSplitMode()) ||
@@ -28251,10 +28864,11 @@ void RefreshUiFeedbackTicker() {
             id == kButtonTransformResizeLock ||
             id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor);
 
+        const bool inspectorRedactFill = FullEditorVisible() && id == kButtonRedactFill;
         const bool isInspectorAction = EditorInspectorSurfaceVisible() && (
             id == kEditorColorInvert || id == kEditorColorReset ||
             id == kEditorCropReset || id == kEditorClearAppliedCrop || id == kEditorMaskReset ||
-            id == kEditorAnnotationDeleteLast || id == kEditorAutoReset ||
+            id == kEditorAnnotationDeleteLast || inspectorRedactFill || id == kEditorAutoReset ||
             id == kEditorAutoToggle ||
             id == kButtonCropAspectMenu ||
             id == kButtonTransformUnit || id == kButtonTransformPreset ||
@@ -28267,13 +28881,14 @@ void RefreshUiFeedbackTicker() {
         const bool cropCardControl = EditorInspectorSurfaceVisible() && (
             id == kEditorCropCancel || id == kEditorCropConfirm);
         const bool inspectorQuietAction = EditorInspectorSurfaceVisible() && (
-            id == kEditorCropReset || id == kEditorClearAppliedCrop ||
+            id == kEditorAutoReset || id == kEditorColorReset || id == kEditorCropReset || id == kEditorClearAppliedCrop ||
             id == kEditorMaskReset);
         const bool inspectorSoftChoice = EditorInspectorSurfaceVisible() && (
-            id == kButtonCropAspectLock || id == kEditorCropFlipHorizontal ||
+            id == kButtonCropAspectLock || id == kButtonTransformResizeLock || id == kEditorCropFlipHorizontal ||
             id == kEditorCropFlipVertical || id == kButtonChromaAdd ||
             id == kButtonChromaSubtract);
-        const bool inspectorMaskScrub = FullEditorVisible() && toleranceLabel;
+        const bool inspectorMaskScrub = FullEditorVisible() &&
+            (toleranceLabel || id == kButtonRedactBrushSize);
         const COLORREF quietFill = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kQuietControlFill);
         const COLORREF quietHover = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kQuietControlHover);
         const COLORREF quietPress = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kQuietControlPress);
@@ -28294,16 +28909,14 @@ void RefreshUiFeedbackTicker() {
             id == kButtonRedactRect || id == kButtonRedactLasso || id == kButtonRedactBrush || id == kEditorAnnotationEraser ||
             id == kButtonTransformTabCrop || id == kButtonTransformTabFixedSize || id == kButtonTransformTabExpand);
         const bool inSegmentedGroup = inToolbarSegmentedGroup || inInspectorSegmentedGroup;
-        const bool cropDimensionLock = EditorInspectorSurfaceVisible() && id == kButtonCropAspectLock;
-        const bool groupBacked = inSegmentedGroup || cropDimensionLock;
+        const bool groupBacked = inSegmentedGroup;
 
         const COLORREF cardBase = groupBacked
             ? qiewer::editorshell::kGroupBg
-            : (inInspectorCard ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kPanelColor);
-        HBRUSH baseBrush = groupBacked
-            ? CreateSolidBrush(cardBase)
-            : (inInspectorCard ? CreateSolidBrush(cardBase) : panelControlBrush_);
-        bool ownsBaseBrush = inInspectorCard || groupBacked;
+            : ((inInspectorCard || isInspectorHeaderAction) ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kPanelColor);
+        HBRUSH baseBrush = (groupBacked || inInspectorCard || isInspectorHeaderAction)
+            ? CreateSolidBrush(cardBase) : panelControlBrush_;
+        bool ownsBaseBrush = inInspectorCard || groupBacked || isInspectorHeaderAction;
         if (!baseBrush) {
             baseBrush = CreateSolidBrush(cardBase);
             ownsBaseBrush = true;
@@ -28320,7 +28933,9 @@ void RefreshUiFeedbackTicker() {
         if (!enabled) {
             if (inspectorQuietAction) {
                 text = qiewer::editorshell::kTextDisabled;
-            } else if (inspectorSoftChoice || inspectorMaskScrub) {
+            } else if (inspectorMaskScrub) {
+                text = qiewer::editorshell::kTextDisabled;
+            } else if (inspectorSoftChoice) {
                 drawSurface = true;
                 background = quietFill;
                 text = qiewer::editorshell::kTextDisabled;
@@ -28332,11 +28947,13 @@ void RefreshUiFeedbackTicker() {
                 drawSurface = false;
                 drawBorder = false;
                 text = qiewer::editorshell::kTextDisabled;
-            } else if (isInspectorAction || isInspectorChoice || isInspectorScrub || isInspectorHeaderAction) {
+            } else if (isInspectorHeaderAction) {
+                text = qiewer::editorshell::kTextDisabled;
+            } else if (isInspectorAction || isInspectorChoice || isInspectorScrub) {
                 drawSurface = true;
                 drawBorder = true;
-                background = RGB(248, 250, 252);
-                border = RGB(226, 230, 235);
+                background = qiewer::editorshell::kSurfaceCard;
+                border = qiewer::editorshell::kDividerColor;
                 text = qiewer::editorshell::kTextDisabled;
             } else {
                 text = qiewer::editorshell::kTextDisabled;
@@ -28350,12 +28967,12 @@ void RefreshUiFeedbackTicker() {
                 drawSurface = true;
                 drawBorder = true;
             } else if (pressed) {
-                background = RGB(222, 226, 232);
+                background = qiewer::editorshell::kBrandPressedFill;
                 text = qiewer::editorshell::kTextPrimary;
                 drawSurface = true;
                 drawBorder = false;
             } else if (hovered) {
-                background = RGB(241, 244, 248);
+                background = qiewer::editorshell::kBrandHoverFill;
                 text = qiewer::editorshell::kTextPrimary;
                 drawSurface = true;
                 drawBorder = false;
@@ -28368,14 +28985,18 @@ void RefreshUiFeedbackTicker() {
             drawSurface = hovered || pressed;
             background = pressed ? quietPress : quietHover;
             text = hovered || pressed ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextSecondary;
-        } else if (inspectorSoftChoice || inspectorMaskScrub) {
+        } else if (inspectorMaskScrub) {
+            // The label and real slider share this control. Only the track
+            // has a slider hit target; the adjacent numeric edit shares its value.
+            text = qiewer::editorshell::kTextPrimary;
+        } else if (inspectorSoftChoice) {
             drawSurface = true;
-            if (active || (inspectorMaskScrub && pressed)) {
+            if (active) {
                 background = pressed ? qiewer::editorshell::kToolSelectedPress :
                     (hovered ? qiewer::editorshell::kToolSelectedHover : qiewer::editorshell::kToolSelectedFill);
                 text = qiewer::editorshell::kToolSelectedText;
             } else {
-                background = pressed ? quietPress : (hovered ? quietHover : (cropDimensionLock ? cardBase : quietFill));
+                background = pressed ? quietPress : (hovered ? quietHover : quietFill);
                 text = qiewer::editorshell::kTextSecondary;
             }
         } else if (id == kButtonCollageReorder) {
@@ -28418,7 +29039,7 @@ void RefreshUiFeedbackTicker() {
                     border = qiewer::editorshell::kToolSelectedBorder;
                     text = qiewer::editorshell::kToolSelectedText;
                 } else {
-                    background = RGB(248, 250, 252);
+                    background = qiewer::editorshell::kSurfaceCard;
                     border = qiewer::editorshell::kControlBorder;
                     text = qiewer::editorshell::kTextPrimary;
                 }
@@ -28432,8 +29053,8 @@ void RefreshUiFeedbackTicker() {
                 border = qiewer::editorshell::kToolSelectedBorder;
                 text = qiewer::editorshell::kToolSelectedText;
             } else {
-                background = pressed ? RGB(235, 238, 242) : (hovered ? RGB(242, 245, 249) : RGB(248, 250, 252));
-                border = (hovered || pressed) ? RGB(190, 198, 208) : qiewer::editorshell::kControlBorder;
+                background = pressed ? qiewer::editorshell::kBrandPressedFill : (hovered ? qiewer::editorshell::kBrandHoverFill : qiewer::editorshell::kSurfaceCard);
+                border = (hovered || pressed) ? qiewer::editorshell::kToolSelectedBorder : qiewer::editorshell::kControlBorder;
                 text = (hovered || pressed) ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextSecondary;
             }
         } else if (isInspectorAction) {
@@ -28442,15 +29063,21 @@ void RefreshUiFeedbackTicker() {
             if (id == kEditorAutoToggle) {
                 const bool autoOptEnabled = editWorkspaceRuntime_.Active() && CurrentEditSessionState().autoOptimize.enabled;
                 if (autoOptEnabled) {
-                    background = pressed ? qiewer::editorshell::kToolSelectedText
-                        : (hovered ? RGB(86, 124, 168) : qiewer::editorshell::kToolAccent);
-                    border = qiewer::editorshell::kToolSelectedText;
-                    text = RGB(255, 255, 255);
+                    background = pressed ? qiewer::editorshell::kToolSelectedPress
+                        : (hovered ? qiewer::editorshell::kToolSelectedHover : qiewer::editorshell::kToolSelectedFill);
+                    border = qiewer::editorshell::kToolSelectedBorder;
+                    text = qiewer::editorshell::kToolSelectedText;
                 } else {
-                    background = pressed ? RGB(235, 238, 242) : (hovered ? RGB(242, 245, 249) : RGB(255, 255, 255));
+                    background = pressed ? qiewer::editorshell::kBrandPressedFill
+                        : (hovered ? qiewer::editorshell::kBrandHoverFill : qiewer::editorshell::kSurfaceCard);
                     border = (hovered || pressed) ? qiewer::editorshell::kToolSelectedBorder : qiewer::editorshell::kControlBorder;
-                    text = (hovered || pressed) ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextSecondary;
+                    text = (hovered || pressed) ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextPrimary;
                 }
+            } else if (inspectorRedactFill) {
+                background = pressed ? qiewer::editorshell::kBrandPressedFill :
+                    (hovered ? qiewer::editorshell::kBrandHoverFill : qiewer::editorshell::kSurfaceCard);
+                border = (hovered || pressed) ? qiewer::editorshell::kToolSelectedBorder : qiewer::editorshell::kControlBorder;
+                text = qiewer::editorshell::kTextPrimary;
             } else if (id == kEditorAnnotationDeleteLast) {
                 background = pressed ? RGB(252, 226, 224) : (hovered ? RGB(254, 242, 242) : RGB(255, 255, 255));
                 border = (hovered || pressed) ? RGB(236, 174, 168) : qiewer::editorshell::kControlBorder;
@@ -28461,13 +29088,13 @@ void RefreshUiFeedbackTicker() {
                 border = qiewer::editorshell::kToolSelectedBorder;
                 text = qiewer::editorshell::kToolSelectedText;
             } else {
-                background = pressed ? RGB(235, 238, 242) : (hovered ? RGB(248, 250, 252) : RGB(255, 255, 255));
+                background = pressed ? qiewer::editorshell::kBrandPressedFill : (hovered ? qiewer::editorshell::kSurfaceCard : RGB(255, 255, 255));
                 border = (hovered || pressed) ? qiewer::editorshell::kToolSelectedBorder : qiewer::editorshell::kControlBorder;
                 text = (hovered || pressed) ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextSecondary;
             }
         } else if (isInspectorHeaderAction) {
-            drawSurface = true;
-            drawBorder = true;
+            drawSurface = hovered || pressed;
+            drawBorder = false;
             if (pressed) {
                 background = qiewer::editorshell::kToolSelectedPress;
                 border = qiewer::editorshell::kToolSelectedBorder;
@@ -28493,15 +29120,35 @@ void RefreshUiFeedbackTicker() {
             text = qiewer::editorshell::kTextPrimary;
             drawSurface = true;
             drawBorder = false;
-        } else if (cancelAction) {
-            // Cancel/Exit stays neutral on the original light toolbar theme.
-            background = cropCardControl ? (pressed ? quietPress : (hovered ? quietHover : quietFill))
-                : (pressed ? RGB(226, 230, 235)
-                    : (hovered ? RGB(248, 250, 252) : (FullEditorVisible() ? RGB(255, 255, 255) : RGB(241, 245, 249))));
-            text = qiewer::editorshell::kTextPrimary;
-            border = qiewer::editorshell::kControlBorder;
+        } else if (compressionSecondaryAction) {
+            // Create Copy is deliberately secondary to the source-disposition Save action.
+            background = pressed ? qiewer::editorshell::kBrandPressedFill
+                : (hovered ? qiewer::editorshell::kBrandHoverFill : RGB(255, 255, 255));
+            text = hovered || pressed ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextSecondary;
+            border = hovered || pressed ? qiewer::editorshell::kToolSelectedBorder
+                : qiewer::editorshell::kControlBorder;
             drawSurface = true;
-            drawBorder = FullEditorVisible() && !cropCardControl;
+            drawBorder = true;
+        } else if (cancelAction) {
+            if (id == kButtonCompressionCancel && workspaceMode_ == WorkspaceMode::CompressionCompare) {
+                // Compression Cancel is tertiary: quiet until hover/press.
+                background = pressed ? qiewer::editorshell::kBrandPressedFill
+                    : qiewer::editorshell::kBrandHoverFill;
+                text = hovered || pressed ? qiewer::editorshell::kTextPrimary
+                    : qiewer::editorshell::kTextSecondary;
+                border = qiewer::editorshell::kControlBorder;
+                drawSurface = hovered || pressed;
+                drawBorder = false;
+            } else {
+                // Cancel/Exit stays neutral on the original light toolbar theme.
+                background = cropCardControl ? (pressed ? quietPress : (hovered ? quietHover : quietFill))
+                    : (pressed ? qiewer::editorshell::kDividerColor
+                        : (hovered ? qiewer::editorshell::kSurfaceCard : (FullEditorVisible() ? RGB(255, 255, 255) : qiewer::editorshell::kPanelColor)));
+                text = qiewer::editorshell::kTextPrimary;
+                border = qiewer::editorshell::kControlBorder;
+                drawSurface = true;
+                drawBorder = FullEditorVisible() && !cropCardControl;
+            }
         } else if (confirmAction) {
             background = pressed ? qiewer::editorshell::kPrimarySubmitPress
                 : (hovered ? qiewer::editorshell::kPrimarySubmitHover : qiewer::editorshell::kPrimarySubmit);
@@ -28516,13 +29163,6 @@ void RefreshUiFeedbackTicker() {
             border = qiewer::editorshell::kToolSelectedBorder;
             drawSurface = true;
             drawBorder = true;
-        } else if (id == kEditorToolAutoOptimize && editWorkspaceRuntime_.Active() && CurrentEditSessionState().autoOptimize.enabled) {
-            drawSurface = true;
-            drawBorder = true;
-            background = pressed ? qiewer::editorshell::kToolSelectedPress
-                : (hovered ? qiewer::editorshell::kToolSelectedHover : qiewer::editorshell::kToolSelectedFill);
-            border = qiewer::editorshell::kToolSelectedBorder;
-            text = qiewer::editorshell::kToolSelectedText;
         } else if (active) {
             background = pressed ? qiewer::editorshell::kToolSelectedPress
                 : (hovered ? qiewer::editorshell::kToolSelectedHover : qiewer::editorshell::kToolSelectedFill);
@@ -28531,18 +29171,39 @@ void RefreshUiFeedbackTicker() {
             drawSurface = true;
             drawBorder = true;
         } else if (pressed) {
-            background = qiewer::editorshell::kBrandLightBorder;
+            background = qiewer::editorshell::kBrandPressedFill;
             text = qiewer::editorshell::kBrandLightText;
             border = qiewer::editorshell::kBrandLightBorder;
             drawSurface = true;
             drawBorder = false;
         } else if (hovered) {
             // Stronger hover with enhanced contrast on light theme without hue alteration.
-            background = qiewer::editorshell::kBrandLightFill;
+            background = qiewer::editorshell::kBrandHoverFill;
             text = qiewer::editorshell::kBrandLightText;
             border = qiewer::editorshell::kBrandLightBorder;
             drawSurface = true;
             drawBorder = false;
+        }
+
+        // Ordinary image toolbar: quiet glyphs; active, hover and press remain distinct.
+        const bool normalGlyphState = workspaceMode_ == WorkspaceMode::Normal &&
+            editorPresentation_ == EditorPresentation::Browse && !pdfRuntime_.DocumentActive() &&
+            !ocrOverlay_.UsesSplitWorkspace() && !AiElementEditActive() && !PsdQuickEditActive() &&
+            ActiveWorkspaceSurface() != WorkspaceSurface::AdvancedPreview &&
+            (id == kButtonSettings || id == kButtonModeGuidanceHelp || id == kButtonSequence ||
+                id == kButtonAdvancedPreview || id == kButtonPrevious || id == kButtonNext ||
+                id == kButtonRotateLeft || id == kButtonRotateRight || id == kButtonThumbnailList ||
+                id == kButtonSave || id == kButtonOperations || id == kButtonAutoOptimize);
+        if (normalGlyphState) {
+            using Palette = fasticc::UiPalette;
+            const auto color = qiewer::editorshell::ToColorRef;
+            text = color(!enabled ? Palette::kNeutralDisabled : (active || hovered || pressed
+                ? Palette::kBrandLightText : Palette::kNeutralIcon));
+            background = color(pressed ? Palette::kBrandPressedFill :
+                (hovered ? Palette::kBrandHoverFill : Palette::kBrandLightFill));
+            border = color(Palette::kBrandLightBorder);
+            drawSurface = enabled && (active || hovered || pressed);
+            drawBorder = enabled && active;
         }
 
         const bool parameterChevron = id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount;
@@ -28556,6 +29217,13 @@ void RefreshUiFeedbackTicker() {
             text = !enabled ? qiewer::editorshell::kTextDisabled
                 : (active || hovered || pressed ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextMuted);
         }
+        if (toleranceLabel) {
+            drawSurface = false;
+            drawBorder = false;
+            text = enabled ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextDisabled;
+        }
+        if (enabled && !active && !hovered && !pressed && caption[0] == L'\0' && !inspectorRedactFill && !confirmAction && !cancelAction && !dangerAction)
+            text = qiewer::editorshell::kNeutralIcon;
         if (item->hwndItem == editorSaveFeedbackButton_ && SamePath(CurrentSourcePath(), editorSaveFeedbackSource_)) {
             text = qiewer::editorshell::kFeedbackSuccess;
         }
@@ -28585,7 +29253,9 @@ void RefreshUiFeedbackTicker() {
         SetTextColor(item->hDC, text);
         // All textual toolbar actions share the UI font. This fixes the vertical
         // mismatch between 抠像 mode labels and the normal toolbar.
-        HFONT font = (caption[0] != L'\0' || id == kButtonRedactBrushSize) ? controlFont_ : buttonFont_;
+        // RedactFill paints a localized effect name even though its HWND
+        // caption is empty. Choose its text font by role, not caption storage.
+        HFONT font = controlFont_;
         HFONT previousFont = nullptr;
         if (font) previousFont = static_cast<HFONT>(SelectObject(item->hDC, font));
 
@@ -28594,8 +29264,9 @@ void RefreshUiFeedbackTicker() {
             const int left = (rect.left + rect.right - extent) / 2;
             const int top = (rect.top + rect.bottom - extent) / 2;
             const RECT glyph{left, top, left + extent, top + extent};
-            if (!lucideGlyphCache_.Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, text)) {
-                qiewer::lucide::Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, text);
+            const COLORREF iconColor = qiewer::editorshell::ResolveIconColor(text);
+            if (!lucideGlyphCache_.Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, iconColor)) {
+                qiewer::lucide::Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, iconColor);
             }
         } else if (id >= kEditorToolAutoOptimize && id <= kEditorToolAnnotation) {
             const qiewer::editorshell::ToolGlyph glyphs[] = {
@@ -28607,6 +29278,13 @@ void RefreshUiFeedbackTicker() {
             icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
             icon.right = icon.left + extent; icon.bottom = icon.top + extent;
             qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyphs[id - kEditorToolAutoOptimize]);
+            // Effect enabled is independent of which inspector page is selected.
+            if (id == kEditorToolAutoOptimize && enabled && !active &&
+                editWorkspaceRuntime_.Active() && CurrentEditSessionState().autoOptimize.enabled) {
+                qiewer::editorshell::PaintSmoothCircle(item->hDC,
+                    static_cast<float>(rect.right) - UiF(6.0f), static_cast<float>(rect.top) + UiF(6.0f),
+                    UiF(2.5f), qiewer::editorshell::kToolAccent);
+            }
         } else if (FullEditorVisible() && (id == kEditorUndo || id == kEditorRedo || id == kEditorSave || id == kEditorSaveCopy || id == kEditorRecovery || id == kEditorExit || id == kEditorFit)) {
             using qiewer::editorshell::ToolGlyph;
             const auto glyph = id == kEditorUndo ? ToolGlyph::Undo :
@@ -28700,26 +29378,17 @@ void RefreshUiFeedbackTicker() {
             RECT labelRc{swatchRc.right + Ui(5), rect.top, rect.right - Ui(4), rect.bottom};
             DrawTextW(item->hDC, caption, -1, &labelRc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        } else if (FullEditorVisible() &&
-            (id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub)) {
+        } else if (toleranceLabel) {
+            const bool connectivity = id == kButtonChromaConnectivityScrub;
+            const RECT track = ChromaParameterTrackRect(rect, connectivity);
             RECT label = rect;
-            label.left += Ui(10);
-            label.right -= Ui(24);
-            SetTextColor(item->hDC, text);
-            DrawTextW(item->hDC, caption, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            RECT arrowRc{rect.right - Ui(22), rect.top, rect.right - Ui(6), rect.bottom};
-            const int extent = std::min<int>({Ui(14), arrowRc.right - arrowRc.left, arrowRc.bottom - arrowRc.top});
-            const int ax = (arrowRc.left + arrowRc.right - extent) / 2;
-            const int ay = (arrowRc.top + arrowRc.bottom - extent) / 2;
-            const RECT glyph{ax, ay, ax + extent, ay + extent};
-            // A disabled scrub is not draggable; omit its affordance. The
-            // edit control beside it continues to display the stored value.
-            if (enabled) {
-                const COLORREF arrowColor = qiewer::editorshell::kToolAccent;
-                if (!lucideGlyphCache_.Draw(item->hDC, glyph, qiewer::lucide::Icon::ArrowLeftRight, arrowColor)) {
-                    qiewer::lucide::Draw(item->hDC, glyph, qiewer::lucide::Icon::ArrowLeftRight, arrowColor);
-                }
-            }
+            label.left += Ui(1);
+            label.right = track.right > track.left ? track.left - Ui(7) : rect.right - Ui(1);
+            SetTextColor(item->hDC, enabled ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextDisabled);
+            if (label.right > label.left)
+                DrawTextW(item->hDC, caption, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            PaintLinearParameterTrack(item->hDC, track, connectivity ? chromaConnectivityStrictness_ : chromaTolerance_,
+                0, 100, enabled, hovered, GetCapture() == item->hwndItem, drawSurface ? background : baseColor);
         } else if (id == kButtonRedactFill) {
             const bool inspectorFill = FullEditorVisible();
             RECT swatch = rect;
@@ -28797,34 +29466,10 @@ void RefreshUiFeedbackTicker() {
             RECT arrowRect{rect.right - Ui(17), rect.top, rect.right - Ui(1), rect.bottom};
             DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
         } else if (id == kButtonRedactBrushSize) {
-            const int trackLeft = rect.left + Ui(10);
-            const int trackRight = rect.left + RedactBrushTrackRight(rect.right - rect.left);
-            const int cy = (rect.top + rect.bottom) / 2;
-            const int trackHalf = std::max(1, Ui(1));
-            const COLORREF sliderBase = drawSurface ? background : baseColor;
-            const RECT trackRect{trackLeft, cy - trackHalf, trackRight, cy + trackHalf + 1};
-            qiewer::editorshell::PaintSmoothRoundRect(
-                item->hDC, trackRect, static_cast<float>(trackHalf),
-                sliderBase, true, enabled ? qiewer::editorshell::ToColorRef(fasticc::UiPalette::kProgressTrack) : RGB(222, 224, 228), false, 0);
-            const float ratio = static_cast<float>(std::clamp(ActiveRedactBrushSliderValue(), kRedactBrushSliderMinimum, kRedactBrushSliderMaximum)) /
-                static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum);
-            const int thumbX = trackLeft + static_cast<int>(std::lround((trackRight - trackLeft) * ratio));
-            if (thumbX > trackLeft) {
-                const RECT activeRect{trackLeft, cy - trackHalf, thumbX, cy + trackHalf + 1};
-                qiewer::editorshell::PaintSmoothRoundRect(
-                    item->hDC, activeRect, static_cast<float>(trackHalf),
-                    sliderBase, true, enabled ? qiewer::editorshell::kBrandAccent : RGB(205, 210, 216), false, 0);
-            }
-            const int thumbRadius = std::max(4, Ui(5));
-            qiewer::editorshell::PaintSmoothCircle(
-                item->hDC,
-                static_cast<float>(thumbX),
-                static_cast<float>(cy),
-                static_cast<float>(thumbRadius),
-                enabled ? qiewer::editorshell::kBrandAccent : RGB(184, 184, 184),
-                true,
-                enabled ? qiewer::editorshell::kPrimarySubmit : RGB(168, 168, 168),
-                1.0f);
+            const RECT track = RedactBrushTrackRect(rect);
+            PaintLinearParameterTrack(item->hDC, track, ActiveRedactBrushSliderValue(),
+                kRedactBrushSliderMinimum, kRedactBrushSliderMaximum, enabled, hovered,
+                GetCapture() == item->hwndItem, drawSurface ? background : baseColor);
         } else if (id == kButtonChromaSwatch) {
             RECT swatch = rect;
             InflateRect(&swatch, -Ui(4), -Ui(4));
@@ -28904,16 +29549,18 @@ void RefreshUiFeedbackTicker() {
                     std::max(1.0f, UiF(1.2f)));
             }
             RECT textRect{left + iconSize + iconGap, rect.top, rect.right - Ui(4), rect.bottom};
-            DrawTextW(item->hDC, caption, captionLen, &textRect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (textRect.right > textRect.left) {
+                DrawTextW(item->hDC, caption, captionLen, &textRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
         } else if (id == kButtonCropAspectMenu || id == kButtonTransformUnit || id == kButtonTransformPreset) {
             const std::wstring aspectCaption(caption);
             RECT textRect = rect;
             textRect.right = std::max(textRect.left, textRect.right - Ui(17));
             DrawTextW(item->hDC, aspectCaption.c_str(), -1, &textRect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            RECT arrowRect{rect.right - Ui(17), rect.top, rect.right - Ui(1), rect.bottom};
-            DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            RECT arrowRect{std::max(rect.left, rect.right - Ui(17)), rect.top, rect.right - Ui(1), rect.bottom};
+            if (arrowRect.right > arrowRect.left) DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
         } else if (id == kPdfZoomRatio) {
             SIZE valueSize{};
             GetTextExtentPoint32W(item->hDC, caption, lstrlenW(caption), &valueSize);
@@ -28924,20 +29571,45 @@ void RefreshUiFeedbackTicker() {
             DrawToolbarGlyph(item->hDC, id, glyph, text, pressed);
             RECT valueRect{glyph.right + Ui(4), rect.top, rect.right, rect.bottom};
             DrawTextW(item->hDC, caption, -1, &valueRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        } else if (id == kButtonRedactRect || id == kButtonRedactLasso || id == kButtonRedactBrush || id == kEditorAnnotationEraser) {
+            if (FullEditorVisible()) {
+                // The Inspector's four equal cells use a stacked glyph and
+                // short label, including the disabled eraser. Retain the
+                // original HWND names, tooltips, hit rectangles and IDs.
+                const wchar_t* toolLabel = id == kButtonRedactBrush ? L"画笔" :
+                    id == kButtonRedactRect ? L"矩形" :
+                    id == kButtonRedactLasso ? L"套索" : L"擦除";
+                const int labelHeight = Ui(16);
+                const int glyphHeight = std::min<int>(Ui(18), rect.bottom - rect.top - labelHeight);
+                if (glyphHeight >= Ui(12) && rect.right - rect.left >= Ui(32)) {
+                    const int contentTop = rect.top + (rect.bottom - rect.top - glyphHeight - labelHeight) / 2;
+                    const RECT glyph{rect.left, contentTop, rect.right, contentTop + glyphHeight};
+                    DrawToolbarGlyph(item->hDC, id, glyph, text, pressed);
+                    RECT label{rect.left + Ui(1), glyph.bottom, rect.right - Ui(1), glyph.bottom + labelHeight};
+                    DrawTextW(item->hDC, toolLabel, -1, &label,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                } else DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
+            } else {
+                // Keep the lightweight Redact toolbar's horizontal projection.
+                SIZE labelSize{};
+                GetTextExtentPoint32W(item->hDC, caption, lstrlenW(caption), &labelSize);
+                const int glyphWidth = Ui(22);
+                const int contentWidth = glyphWidth + Ui(4) + labelSize.cx;
+                if (caption[0] && rect.right - rect.left >= contentWidth + Ui(8)) {
+                    const int left = (rect.left + rect.right - contentWidth) / 2;
+                    const RECT glyph{left, rect.top, left + glyphWidth, rect.bottom};
+                    DrawToolbarGlyph(item->hDC, id, glyph, text, pressed);
+                    RECT label{glyph.right + Ui(4), rect.top, rect.right - Ui(3), rect.bottom};
+                    DrawTextW(item->hDC, caption, -1, &label,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                } else DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
+            }
         } else if (!DrawToolbarGlyph(item->hDC, id, rect, text, pressed)) {
             RECT textRect = rect;
             // Keep text geometrically centered; do not apply the traditional
             // one-pixel pressed offset, which made 取消/确认 look misaligned.
-            if (id == kEditorAnnotationEraser || (FullEditorVisible() &&
-                (id == kButtonRedactRect || id == kButtonRedactLasso || id == kButtonRedactBrush))) {
-                // Preserve the four-column row at narrow widths. Ellipsis is a
-                // fallback; the native tooltip retains the complete tool name.
-                DrawTextW(item->hDC, caption, -1, &textRect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            } else {
-                DrawTextW(item->hDC, caption, -1, &textRect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
+            DrawTextW(item->hDC, caption, -1, &textRect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
 
         if (id == kButtonSave && settings_.autoSaveEdits) {
@@ -28958,15 +29630,14 @@ void RefreshUiFeedbackTicker() {
         if (previousFont) SelectObject(item->hDC, previousFont);
         // Borderless secondary actions still need a keyboard focus cue. Do
         // not repaint a filled rounded surface over the text to draw it.
-        if (enabled && (inspectorQuietAction || inspectorSoftChoice || inspectorMaskScrub ||
-                cropCardControl || inInspectorSegmentedGroup) &&
+        if (enabled && (id != kButtonModeGuidanceHelp || normalGlyphState) &&
             (item->itemState & ODS_FOCUS) != 0 && (item->itemState & ODS_NOFOCUSRECT) == 0) {
             RECT focusRect = rect;
             InflateRect(&focusRect, -Ui(2), -Ui(2));
             if (focusRect.right > focusRect.left && focusRect.bottom > focusRect.top)
                 DrawFocusRect(item->hDC, &focusRect);
         }
-        if (id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0) {
+        if (!normalGlyphState && id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0) {
             RECT focusRect = rect;
             InflateRect(&focusRect, -Ui(1), -Ui(1));
             roundRectSurfaceCache_.Paint(
@@ -28974,6 +29645,10 @@ void RefreshUiFeedbackTicker() {
                 false, 0, true, RGB(196, 130, 68), std::max(1.0f, UiF(1.2f)));
         }
         return true;
+    }
+
+    static D2D1_COLOR_F PaletteColor(const fasticc::UiRgb& rgb, float alpha = 1.0f) noexcept {
+        return D2D1::ColorF(rgb.Rf(), rgb.Gf(), rgb.Bf(), alpha);
     }
 
     static std::size_t HashSolidBrushColor(const D2D1_COLOR_F& color) noexcept {
@@ -30138,6 +30813,7 @@ void RefreshUiFeedbackTicker() {
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
         dialog.hwndOwner = hwnd_;
+        dialog.lpstrTitle = L"导出当前动画帧";
         dialog.lpstrFile = fileBuffer;
         dialog.nMaxFile = static_cast<DWORD>(std::size(fileBuffer));
         dialog.lpstrFilter = L"PNG 图片 (*.png)\0*.png\0\0";
@@ -31027,7 +31703,12 @@ void RefreshUiFeedbackTicker() {
         } else if (layout == CompareLayout::TwoHorizontal) {
             rects[0] = D2D1::RectF(l, t, r, my);
             rects[1] = D2D1::RectF(l, my, r, b);
+        } else if (layout == CompareLayout::TwoVertical) {
+            rects[0] = D2D1::RectF(l, t, mx, b);
+            rects[1] = D2D1::RectF(mx, t, r, b);
         } else {
+            // Defensive fallback for an invalid persisted enum; normal layout
+            // selection always resolves to one of the five named modes above.
             rects[0] = D2D1::RectF(l, t, mx, b);
             rects[1] = D2D1::RectF(mx, t, r, b);
         }
@@ -31202,16 +31883,16 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    float MeasureCompareInfoTextWidth(const std::wstring& text, bool bold = false) const {
+    float MeasureCompareInfoTextWidth(const std::wstring& text, bool filename = false) const {
         if (text.empty()) return 0.0f;
-        float width = UiF(static_cast<float>(text.size()) * (bold ? 7.5f : 7.0f));
+        float width = UiF(static_cast<float>(text.size()) * (filename ? 7.5f : 7.0f));
         if (!dwriteFactory_ || !imageInfoTextFormat_) return width;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
                 text.c_str(), static_cast<UINT32>(text.size()), imageInfoTextFormat_,
                 UiF(4096.0f), UiF(32.0f), layout.GetAddressOf()))) {
             layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if (bold) layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {0u, static_cast<UINT32>(text.size())});
+            if (filename) layout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, {0u, static_cast<UINT32>(text.size())});
             DWRITE_TEXT_METRICS metrics{};
             if (SUCCEEDED(layout->GetMetrics(&metrics))) width = metrics.widthIncludingTrailingWhitespace;
         }
@@ -31345,7 +32026,7 @@ void RefreshUiFeedbackTicker() {
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {0u, static_cast<UINT32>(text.size())});
+        layout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, {0u, static_cast<UINT32>(text.size())});
         compareHudFilenameLayoutText_[index] = text;
         return layout;
     }
@@ -31378,14 +32059,19 @@ void RefreshUiFeedbackTicker() {
         const std::size_t index = CompareStorageIndexForPane(pane);
         compareHudFilenameRects_[index] = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
         compareHudFilenameFullNames_[index].clear();
-        if (fileDetailsHidden_ || workspaceMode_ != WorkspaceMode::Compare ||
-            !renderTarget_ || !imageInfoTextFormat_ || !dwriteFactory_) return;
+        compareInfoHitRects_[index] = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        compareFormatBadgeRects_[index] = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        if (workspaceMode_ != WorkspaceMode::Compare || !renderTarget_ ||
+            !imageInfoTextFormat_ || !dwriteFactory_) return;
         const auto& image = compareSession_.PaneImage()[index];
         if (!image) return;
-
         const UINT width = image->sourceWidth ? image->sourceWidth : image->width;
         const UINT height = image->sourceHeight ? image->sourceHeight : image->height;
         if (width == 0u || height == 0u) return;
+        if (fileDetailsHidden_) {
+            DrawCompareZoomScalePill(pane, side, roleBox);
+            return;
+        }
 
         const std::wstring filename = CompareSourceDisplayName(index);
         const std::wstring displayName = filename.empty() ? L"剪贴板图片" : filename;
@@ -31470,9 +32156,10 @@ void RefreshUiFeedbackTicker() {
         if (nameBudget > padding * 2.0f) {
             const bool duplicate = ComparePaneHasDuplicateSource(pane);
             auto* background = GetCachedSolidColorBrush(duplicate
-                ? D2D1::ColorF(0.82f, 0.45f, 0.16f, 0.94f)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.58f));
-            auto* textBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.15f, 0.15f, 0.15f, 0.95f));
+                ? PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.98f)
+                : PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.96f));
+            auto* textBrush = GetCachedSolidColorBrush(PaletteColor(duplicate
+                ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kTextPrimary));
             const float nameLimit = std::min(UiF(340.0f), nameBudget);
             const auto compact = BuildCompareFilenamePresentation(displayName, nameLimit - padding * 2.0f);
             const float nameWidth = std::min(nameLimit,
@@ -31483,6 +32170,16 @@ void RefreshUiFeedbackTicker() {
             compareHudFilenameFullNames_[index] = displayName;
             if (background) renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(nameBox, UiF(5.0f), UiF(5.0f)), background);
+            auto* nameBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder, 0.78f));
+            if (!duplicate && nameBorder) renderTarget_->DrawRoundedRectangle(
+                D2D1::RoundedRect(nameBox, UiF(5.0f), UiF(5.0f)), nameBorder, UiF(1.0f));
+            SafeRelease(nameBorder);
+            if (duplicate) {
+                auto* duplicateBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent));
+                if (duplicateBorder) renderTarget_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(nameBox, UiF(5.0f), UiF(5.0f)), duplicateBorder, UiF(1.0f));
+                SafeRelease(duplicateBorder);
+            }
             if (textBrush) {
                 imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 if (auto* layout = CompareHudFilenameLayout(index, compact,
@@ -31494,9 +32191,16 @@ void RefreshUiFeedbackTicker() {
             if (showTimePill) {
                 const float timeLeft = nameBox.right + gap;
                 const auto timeBox = D2D1::RectF(timeLeft, roleBox.top, timeLeft + timeWidth, roleBox.bottom);
-                auto* timeBackground = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.58f));
+                compareHudFilenameRects_[index].right = std::max(compareHudFilenameRects_[index].right, timeBox.right);
+                compareHudFilenameRects_[index].top = std::min(compareHudFilenameRects_[index].top, timeBox.top);
+                compareHudFilenameRects_[index].bottom = std::max(compareHudFilenameRects_[index].bottom, timeBox.bottom);
+                auto* timeBackground = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.96f));
                 if (timeBackground) renderTarget_->FillRoundedRectangle(
                     D2D1::RoundedRect(timeBox, UiF(5.0f), UiF(5.0f)), timeBackground);
+                auto* timeBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder, 0.78f));
+                if (timeBorder) renderTarget_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(timeBox, UiF(5.0f), UiF(5.0f)), timeBorder, UiF(1.0f));
+                SafeRelease(timeBorder);
                 SafeRelease(timeBackground);
                 IDWriteTextLayout* timeLayout = nullptr;
                 if (textBrush && dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateTextLayout(
@@ -31515,6 +32219,7 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(textBrush);
             SafeRelease(background);
         }
+        DrawCompareZoomScalePill(pane, side, roleBox);
     }
 
     bool CompressionSaveRequestsRecycle(const std::wstring& source, const std::wstring& target) const {
@@ -31539,41 +32244,97 @@ void RefreshUiFeedbackTicker() {
     void DrawCompressionSummary() {
         if (!renderTarget_ || workspaceMode_ != WorkspaceMode::CompressionCompare ||
             compression_.sourceBytes == 0u || compression_.candidateBytes == 0u || !timelineTextFormat_) return;
-        std::wstring summary = FormatFileSize(compression_.sourceBytes) + L" → " +
+
+        // Compression metadata belongs to the result pane, not the center of
+        // the whole canvas. The role badge remains on its own first row.
+        const auto paneRects = ComparePaneRects();
+        const D2D1_RECT_F resultPane = CompressionResultVisualSide(paneRects[1]);
+        const std::filesystem::path targetPath(compression_.finalPath);
+        std::wstring outputFormat = targetPath.extension().wstring();
+        if (!outputFormat.empty()) {
+            if (outputFormat.front() == L'.') outputFormat.erase(outputFormat.begin());
+            std::transform(outputFormat.begin(), outputFormat.end(), outputFormat.begin(), [](wchar_t c) {
+                return static_cast<wchar_t>(std::towupper(c));
+            });
+        }
+        if (outputFormat.empty()) outputFormat = L"未知格式";
+
+        std::wstring formatLine = outputFormat;
+        if (compression_.jpegQuality > 0) {
+            formatLine += L" · 质量 " + std::to_wstring(compression_.jpegQuality);
+        } else if (compression_.pngQuality > 0) {
+            formatLine += L" · 质量 " + std::to_wstring(compression_.pngQuality);
+        }
+        const std::wstring sizeLine = FormatFileSize(compression_.sourceBytes) + L" → " +
             FormatFileSize(compression_.candidateBytes);
+        std::wstring outputLine = L"输出 ";
         if (compression_.outputWidth && compression_.outputHeight) {
-            summary += L"\n输出 " + std::to_wstring(compression_.outputWidth) + L" × " +
+            outputLine += std::to_wstring(compression_.outputWidth) + L" × " +
                 std::to_wstring(compression_.outputHeight);
+        } else {
+            outputLine += L"尺寸未知";
         }
-        summary += L"\n";
-        summary += CurrentCompressionSavePresentation().detail;
-        const std::wstring targetName = std::filesystem::path(compression_.finalPath).filename().wstring();
-        const float targetRowHeight = targetName.empty() ? 0.0f : UiF(22.0f);
-        const RECT viewport = ImageViewportRect();
+        const std::wstring dispositionLine = CurrentCompressionSavePresentation().detail;
+        const std::wstring targetName = targetPath.filename().wstring();
         const float width = std::min(UiF(360.0f),
-            std::max(UiF(100.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f)));
-        const float height = UiF(compression_.outputWidth && compression_.outputHeight ? 70.0f : 54.0f) + targetRowHeight;
-        // Role badges occupy the first row. A centered summary in that same row
-        // painted over the right-hand "压缩结果" badge after it was drawn.
-        const float top = static_cast<float>(viewport.top) + UiF(44.0f);
-        const float center = (static_cast<float>(viewport.left) + static_cast<float>(viewport.right)) * 0.5f;
-        const D2D1_RECT_F box = D2D1::RectF(
-            center - width * 0.5f, top, center + width * 0.5f, top + height);
+            resultPane.right - resultPane.left - UiF(20.0f));
+        const float left = resultPane.left + UiF(10.0f);
+        const float top = resultPane.top + UiF(44.0f);
+        const float rowHeight = UiF(18.0f);
+        const float verticalPadding = UiF(5.0f);
+        const float availableHeight = resultPane.bottom - top - UiF(10.0f);
+        if (width < UiF(24.0f) || availableHeight < rowHeight + 2.0f * verticalPadding) return;
+        const int maxRows = targetName.empty() ? 3 : 4;
+        const int visibleRows = std::min(maxRows, static_cast<int>((availableHeight - 2.0f * verticalPadding) / rowHeight));
+        const float height = static_cast<float>(visibleRows) * rowHeight + 2.0f * verticalPadding;
+        const std::wstring roleLabel = L"压缩结果";
+        const float minimumRoleWidth = UiF(64.0f);
+        const float maximumRoleWidth = std::max(minimumRoleWidth,
+            resultPane.right - resultPane.left - UiF(20.0f));
+        const float roleWidth = std::min(maximumRoleWidth,
+            std::max(minimumRoleWidth, std::ceil(MeasureSingleLineTextWidth(roleLabel)) + UiF(18.0f)));
+        const D2D1_RECT_F roleBox = D2D1::RectF(
+            resultPane.left + UiF(10.0f), resultPane.top + UiF(10.0f),
+            resultPane.left + UiF(10.0f) + roleWidth, resultPane.top + UiF(34.0f));
+        const auto box = KeepMetadataHudClearOfPersistentOverlays(D2D1::RectF(
+            left, top, left + width, top + height), resultPane, true, roleBox);
+
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+            PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.97f));
         ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.96f));
-        if (background) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(box, UiF(6.0f), UiF(6.0f)), background);
-        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        if (textBrush) {
-            const float targetRowTop = box.bottom - targetRowHeight;
-            renderTarget_->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()), timelineTextFormat_,
-                D2D1::RectF(box.left, box.top, box.right, targetRowTop), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            if (!targetName.empty()) DrawThumbnailAddressText(L"目标文件  " + targetName,
-                D2D1::RectF(box.left + UiF(10.0f), targetRowTop, box.right - UiF(10.0f), box.bottom), textBrush);
+            PaletteColor(fasticc::UiPalette::kTextPrimary, 1.0f));
+        ID2D1SolidColorBrush* secondaryBrush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kTextSecondary, 1.0f));
+        auto* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder, 0.92f));
+        const auto rounded = D2D1::RoundedRect(box, UiF(6.0f), UiF(6.0f));
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        SafeRelease(border);
+
+        if (textBrush || secondaryBrush) {
+            const float padding = UiF(8.0f);
+            const auto rowRect = [&](int row) {
+                const float y = box.top + verticalPadding + static_cast<float>(row) * rowHeight;
+                return D2D1::RectF(box.left + padding, y, box.right - padding,
+                    std::min(y + rowHeight, box.bottom - verticalPadding));
+            };
+            auto* primaryInk = textBrush ? textBrush : secondaryBrush;
+            auto* secondaryInk = secondaryBrush ? secondaryBrush : textBrush;
+            if (visibleRows == 1) {
+                DrawThumbnailText(dispositionLine + L" · " + sizeLine, rowRect(0), primaryInk);
+            } else {
+                DrawThumbnailText(sizeLine, rowRect(0), primaryInk);
+                if (visibleRows == 2) {
+                    DrawThumbnailText(dispositionLine + L" · " + outputLine, rowRect(1), secondaryInk);
+                } else {
+                    DrawThumbnailText(formatLine, rowRect(1), secondaryInk);
+                    DrawThumbnailText(dispositionLine + L" · " + outputLine, rowRect(2), secondaryInk);
+                    if (visibleRows == 4) DrawThumbnailAddressText(L"目标文件  " + targetName,
+                        rowRect(3), secondaryInk);
+                }
+            }
         }
+        SafeRelease(secondaryBrush);
         SafeRelease(textBrush);
         SafeRelease(background);
     }
@@ -31604,6 +32365,9 @@ void RefreshUiFeedbackTicker() {
     struct ThumbnailBrowserState {
         bool visible = false;
         bool closing = false;
+        // Empty panes show the picker automatically until the user explicitly
+        // dismisses it. A later F/canvas click can always reopen the picker.
+        bool suppressAutomaticEmptyPicker = false;
         ULONGLONG transitionStartedAt = 0u;
         bool transitionUsesCommittedBitmap = false;
         // Keep the selected proxy alive even when OpenPath clears thumbnail caches.
@@ -31618,6 +32382,7 @@ void RefreshUiFeedbackTicker() {
         void Reset(bool keepPrefetchPending = true) {
             visible = false;
             closing = false;
+            suppressAutomaticEmptyPicker = false;
             transitionStartedAt = 0u;
             transitionUsesCommittedBitmap = false;
             SafeRelease(frozenTransitionBitmap);
@@ -31734,7 +32499,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     float ThumbnailCardFilenameBandHeight(float cardWidth) const noexcept {
-        return cardWidth < UiF(108.0f) ? UiF(26.0f) : UiF(38.0f);
+        return cardWidth < UiF(108.0f) ? UiF(30.0f) : UiF(42.0f);
     }
 
     D2D1_RECT_F ThumbnailCardImageRect(const D2D1_RECT_F& card) const noexcept {
@@ -31989,7 +32754,7 @@ void RefreshUiFeedbackTicker() {
             if (!appliedQuery.empty()) {
                 const std::wstring lowerDisplay = ToLower(displayLabel);
                 std::size_t at = 0u;
-                searchHighlight = GetCachedSolidColorBrush(D2D1::ColorF(0.76f, 0.86f, 0.98f, 0.96f));
+                searchHighlight = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.96f));
                 while (searchHighlight && (at = lowerDisplay.find(appliedQuery, at)) != std::wstring::npos) {
                     UINT32 metricCount = 0u;
                     const UINT32 start = static_cast<UINT32>(at);
@@ -32085,14 +32850,28 @@ void RefreshUiFeedbackTicker() {
         // list item. A normal rect/subclass tooltip can reuse the previous popup
         // window and only replace its text, which is why the tip appeared at the
         // previous item's old screen position.
-        const int x = cursor.x + Ui(18);
-        const int y = cursor.y + Ui(16);
+        int x = cursor.x + Ui(18);
+        int y = cursor.y + Ui(16);
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.hwnd = hwnd_;
+        tool.uId = kThumbnailFilenameTooltipId;
+        const LRESULT size = SendMessageW(tooltipWindow_, TTM_GETBUBBLESIZE, 0,
+            reinterpret_cast<LPARAM>(&tool));
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (size && GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const int width = LOWORD(size), height = HIWORD(size);
+            const RECT& work = monitor.rcWork;
+            x = std::clamp(x, static_cast<int>(work.left), std::max(static_cast<int>(work.left), static_cast<int>(work.right) - width));
+            if (y + height > work.bottom) y = cursor.y - height - Ui(8);
+            y = std::clamp(y, static_cast<int>(work.top), std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - height));
+        }
         SendMessageW(tooltipWindow_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
     }
 
     void ArmTrackedTooltip(const std::wstring& text) {
         ClearThumbnailFilenameTooltip();
-        if (!tooltipWindow_ || !hwnd_ || text.empty()) return;
+        if (!tooltipWindow_ || !hwnd_ || text.empty() || modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) return;
         thumbnailFilenameTooltipPendingText_ = text;
         // Never fall back to immediate activation: the product rule is that a
         // tooltip requires at least 500 ms of stable hover. If SetTimer fails,
@@ -32104,6 +32883,10 @@ void RefreshUiFeedbackTicker() {
     void ActivatePendingTrackedTooltip() {
         KillTimer(hwnd_, kTrackedTooltipHoverTimerId);
         if (thumbnailFilenameTooltipPendingText_.empty() || !tooltipWindow_ || !hwnd_) return;
+        if (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) {
+            thumbnailFilenameTooltipPendingText_.clear();
+            return;
+        }
         // A tracked tooltip is allowed to appear only while one of its owning
         // hover surfaces is still live. This extra guard prevents a delayed tip
         // from leaking from thumbnail mode into the single-image viewport.
@@ -32111,6 +32894,10 @@ void RefreshUiFeedbackTicker() {
             (runningImagePanelHoverIndex_.has_value() || runningImagePanelHoverAction_ != 0);
         if (!hoverStillOwned && compareHudFilenameHoveredPane_ >= 0) {
             hoverStillOwned = workspaceMode_ == WorkspaceMode::Compare;
+        }
+        if (!hoverStillOwned && TemporaryGroupWorkspaceVisible() && temporaryGroupRuntime_.State().open) {
+            hoverStillOwned = temporaryGroupHoverIndex_.has_value() ||
+                temporaryGroupHoverControl_ != TemporaryGroupControl::None;
         }
         if (!hoverStillOwned && ViewportThumbnailBrowserActive() &&
             !normalThumbnailBrowserState_.closing) {
@@ -32280,11 +33067,14 @@ void RefreshUiFeedbackTicker() {
 
     bool ComparePaneShowsThumbnailBrowser(int pane) const noexcept {
         if (ComparePaneExplicitThumbnailBrowser(pane)) return true;
-        return !CompareFamilyLookupPendingForPane(pane) && ComparePaneIsEmptyReplaceable(pane);
+        if (pane < 0 || pane >= ComparePaneCount()) return false;
+        const auto& state = compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(pane))];
+        return !state.suppressAutomaticEmptyPicker &&
+            !CompareFamilyLookupPendingForPane(pane) && ComparePaneIsEmptyReplaceable(pane);
     }
 
-    bool IsPathDisplayedInOtherComparePane(int comparePane, const std::wstring& path) const noexcept {
-        if (workspaceMode_ != WorkspaceMode::Compare || comparePane < 0 || path.empty()) return false;
+    int OtherComparePaneForDisplayedPath(int comparePane, const std::wstring& path) const noexcept {
+        if (workspaceMode_ != WorkspaceMode::Compare || comparePane < 0 || path.empty()) return -1;
         const int paneCount = ComparePaneCount();
         for (int otherPane = 0; otherPane < paneCount; ++otherPane) {
             if (otherPane == comparePane) continue;
@@ -32294,9 +33084,9 @@ void RefreshUiFeedbackTicker() {
             const std::wstring& otherPath = compareSession_.PanePath()[otherStorage];
             if (otherPath.empty()) continue;
             if (!compareSession_.PaneImage()[otherStorage] && !compareSession_.PaneBitmap()[otherStorage]) continue;
-            if (SamePath(otherPath, path)) return true;
+            if (SamePath(otherPath, path)) return otherPane;
         }
-        return false;
+        return -1;
     }
 
     void InvalidateSiblingCompareThumbnailBrowsers(int changedPane) {
@@ -32455,6 +33245,7 @@ void RefreshUiFeedbackTicker() {
         if (compareThumbnailBrowserStates_[roleIndex].visible) {
             if (compareThumbnailBrowserStates_[roleIndex].closing) {
                 // Reverse from closing to opening immediately
+                compareThumbnailBrowserStates_[roleIndex].suppressAutomaticEmptyPicker = false;
                 SetThumbnailSidebarExpanded(true);
                 compareThumbnailBrowserStates_[roleIndex].closing = false;
                 compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap = false;
@@ -32465,6 +33256,8 @@ void RefreshUiFeedbackTicker() {
                 InvalidateSiblingCompareThumbnailBrowsers(pane);
                 return;
             }
+            if (ComparePaneIsEmptyReplaceable(pane))
+                compareThumbnailBrowserStates_[roleIndex].suppressAutomaticEmptyPicker = true;
             const auto& folders = ThumbnailBrowserChildFolders();
             const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
             const auto candidates = CompareEmptyPickerCandidateIndices(pane);
@@ -32505,6 +33298,7 @@ void RefreshUiFeedbackTicker() {
             InvalidateComparePane(pane);
             InvalidateSiblingCompareThumbnailBrowsers(pane);
         } else {
+            compareThumbnailBrowserStates_[roleIndex].suppressAutomaticEmptyPicker = false;
             SetThumbnailSidebarExpanded(true);
             ResetThumbnailPrefetchFailuresForNewBrowserSession();
             compareThumbnailBrowserStates_[roleIndex].scrollRow = 0;
@@ -32554,8 +33348,50 @@ void RefreshUiFeedbackTicker() {
     void CloseCompareThumbnailBrowser(int pane, bool immediate = false) {
         if (pane < 0 || pane >= ComparePaneCount()) return;
         const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
-        if (!compareThumbnailBrowserStates_[roleIndex].visible) return;
+        ThumbnailBrowserState& state = compareThumbnailBrowserStates_[roleIndex];
+        if (!state.visible) {
+            // Empty panes are shown as automatic pickers. Dismissing one must
+            // produce a real empty pane rather than immediately reopening it.
+            if (!ComparePaneShowsThumbnailBrowser(pane) || !ComparePaneIsEmptyReplaceable(pane) ||
+                CompareFamilyLookupPendingForPane(pane)) return;
+            // The picker filename tooltip belongs to the picker hover surface.
+            // Revoke it as soon as that surface starts closing, even if the
+            // pointer remains stationary.
+            ClearThumbnailFilenameTooltip();
+            state.suppressAutomaticEmptyPicker = true;
+            if (!immediate && settings_.uiAnimations) {
+                state.selectedPath.clear();
+                state.sourceRect = D2D1_RECT_F();
+                if (thumbnailChromeActiveComparePane_ == pane) CloseThumbnailPopupPanels(false);
+                BeginCompareThumbnailBrowserTransition(pane, true);
+                LayoutThumbnailSearchEdit();
+                return;
+            }
+            state.visible = false;
+            state.closing = false;
+            state.transitionStartedAt = 0u;
+            state.selectedPath.clear();
+            state.hoverItem.reset();
+            state.prefetchPending = false;
+            if (thumbnailChromeActiveComparePane_ == pane) {
+                thumbnailChromeActiveComparePane_ = -1;
+                for (int candidatePane = 0; candidatePane < ComparePaneCount(); ++candidatePane) {
+                    if (candidatePane != pane && ComparePaneShowsThumbnailBrowser(candidatePane)) {
+                        thumbnailChromeActiveComparePane_ = candidatePane;
+                        break;
+                    }
+                }
+                if (thumbnailChromeActiveComparePane_ < 0) CloseThumbnailPopupPanels(false);
+            }
+            LayoutThumbnailSearchEdit();
+            UpdateToolbarState();
+            InvalidateComparePane(pane);
+            InvalidateSiblingCompareThumbnailBrowsers(pane);
+            return;
+        }
+        if (ComparePaneIsEmptyReplaceable(pane)) state.suppressAutomaticEmptyPicker = true;
         if (!immediate) {
+            ClearThumbnailFilenameTooltip();
             const std::size_t storageIndex = CompareStorageIndexForPane(pane);
             const auto& folders = ThumbnailBrowserChildFolders();
             const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
@@ -32589,6 +33425,7 @@ void RefreshUiFeedbackTicker() {
             compareThumbnailBrowserStates_[roleIndex].transitionStartedAt != 0u) {
             return;
         }
+        ClearThumbnailFilenameTooltip();
         // Thumbnail selection is a navigation commit, not a cosmetic toggle.
         // Retire the browser synchronously before starting the replacement load so
         // the selected pane immediately returns to the large-image canvas even if
@@ -32723,6 +33560,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(normalThumbnailBrowserState_.frozenTransitionBitmap);
         normalThumbnailBrowserState_.transitionInitialPathGeneration = 0u;
         normalThumbnailBrowserState_.hoverItem.reset();
+        ClearThumbnailFilenameTooltip();
         normalThumbnailFocusedItem_.reset();
         normalThumbnailBrowserState_.selectedPath.clear();
         normalThumbnailBrowserState_.prefetchPending = false;
@@ -32942,6 +33780,8 @@ void RefreshUiFeedbackTicker() {
 
     struct NormalThumbnailBrowserChromeLayout {
         D2D1_RECT_F canvas{};
+        D2D1_RECT_F pickerHeader{};
+        D2D1_RECT_F pickerCloseButton{};
         D2D1_RECT_F topBar{};
         D2D1_RECT_F grid{};
         D2D1_RECT_F sidebar{};
@@ -32974,6 +33814,7 @@ void RefreshUiFeedbackTicker() {
         D2D1_RECT_F customFilterField{};
         D2D1_RECT_F customFilterResetButton{};
         D2D1_RECT_F customFilterApplyButton{};
+        std::wstring pickerTitle;
         std::wstring searchScopeLabel;
         std::wstring quickTimeLabel;
         std::wstring quickSizeLabel;
@@ -33721,14 +34562,27 @@ void RefreshUiFeedbackTicker() {
         layout.canvas = canvas;
         const float paneWidth = std::max(UiF(1.0f), layout.canvas.right - layout.canvas.left);
         const float topHeight = UiF(compact ? 76.0f : 82.0f);
+        const float pickerHeaderHeight = compact ? UiF(32.0f) : 0.0f;
         const float gap = UiF(compact ? 5.0f : 7.0f);
         const float edgePad = UiF(compact ? 6.0f : 12.0f);
-        layout.topBar = D2D1::RectF(layout.canvas.left, layout.canvas.top, layout.canvas.right,
-            std::min(layout.canvas.bottom, layout.canvas.top + topHeight));
+        if (compact) {
+            layout.pickerHeader = D2D1::RectF(layout.canvas.left, layout.canvas.top,
+                layout.canvas.right, std::min(layout.canvas.bottom, layout.canvas.top + pickerHeaderHeight));
+            const float closeSize = std::min(UiF(24.0f), std::max(UiF(18.0f),
+                layout.pickerHeader.bottom - layout.pickerHeader.top - UiF(8.0f)));
+            const float closeRight = layout.pickerHeader.right - edgePad;
+            const float closeTop = (layout.pickerHeader.top + layout.pickerHeader.bottom - closeSize) * 0.5f;
+            layout.pickerCloseButton = D2D1::RectF(closeRight - closeSize, closeTop,
+                closeRight, closeTop + closeSize);
+            layout.pickerTitle = std::wstring(CompareRoleImageLabel(CompareRoleAtPane(comparePane))) + L" · 选择图片";
+        }
+        const float chromeTop = layout.canvas.top + pickerHeaderHeight;
+        layout.topBar = D2D1::RectF(layout.canvas.left, chromeTop, layout.canvas.right,
+            std::min(layout.canvas.bottom, chromeTop + topHeight));
 
         // Explorer-style first row: navigation, address, search.
         float x = layout.canvas.left + edgePad;
-        const float navTop = layout.canvas.top + UiF(compact ? 7.0f : 8.0f);
+        const float navTop = chromeTop + UiF(compact ? 7.0f : 8.0f);
         const float navBottom = navTop + UiF(compact ? 28.0f : 30.0f);
         const float navButtonW = UiF(compact ? 28.0f : 32.0f);
         const float navButtonGap = UiF(compact ? 4.0f : 5.0f);
@@ -33779,7 +34633,7 @@ void RefreshUiFeedbackTicker() {
         // Second row owns browse commands; measure widths from actual DirectWrite
         // text metrics and degrade labels cleanly when narrow.
         x = layout.canvas.left + edgePad;
-        const float commandTop = layout.canvas.top + UiF(compact ? 42.0f : 46.0f);
+        const float commandTop = chromeTop + UiF(compact ? 42.0f : 46.0f);
         const float commandBottom = commandTop + UiF(compact ? 27.0f : 28.0f);
         const float cmdRightLimit = layout.canvas.right - edgePad;
         const float cmdAvailable = std::max(UiF(compact ? 140.0f : 160.0f), cmdRightLimit - x);
@@ -34328,8 +35182,14 @@ void RefreshUiFeedbackTicker() {
         if (focus && (focus == thumbnailSearchEdit_ || IsThumbnailFilterEditHwnd(focus)) &&
             thumbnailChromeActiveComparePane_ >= 0 && thumbnailChromeActiveComparePane_ < ComparePaneCount() &&
             ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
-        const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-        return ComparePaneShowsThumbnailBrowser(pane) ? pane : -1;
+        const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+        if (ComparePaneShowsThumbnailBrowser(activePane)) return activePane;
+        // Automatically displayed empty-pane pickers are still keyboard owners
+        // before the user has focused the search edit or hovered the pane.
+        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+            if (ComparePaneShowsThumbnailBrowser(pane) && !ComparePaneExplicitThumbnailBrowser(pane)) return pane;
+        }
+        return -1;
     }
 
     bool ThumbnailInputActive() const noexcept {
@@ -34341,8 +35201,7 @@ void RefreshUiFeedbackTicker() {
         pendingThumbnailCompareRestore_.reset();
         if (workspaceMode_ == WorkspaceMode::Normal) ToggleViewportThumbnailBrowserAtCursor(false, true);
         else if (const int pane = ThumbnailInputComparePane(); pane >= 0) {
-            if (ComparePaneExplicitThumbnailBrowser(pane)) CloseCompareThumbnailBrowser(pane);
-            else ExitCompareWorkspace();
+            CloseCompareThumbnailBrowser(pane);
         }
     }
 
@@ -36231,48 +37090,86 @@ void RefreshUiFeedbackTicker() {
 
         const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
         if (sourceFiles.empty()) return;
+        const std::uint64_t prefetchEpoch = imageCache_.CurrentPrefetchEpoch();
+        // The de-duplication set must have the same lifetime as the missing markers.
+        // This is the existing UI probe admission state, not a second cache owner.
+        if (thumbnailDimensionProbeEpoch_ != prefetchEpoch) {
+            thumbnailDimensionProbeQueued_.clear();
+            thumbnailDimensionProbeEpoch_ = prefetchEpoch;
+        }
 
-        std::vector<std::wstring> batch;
+        struct ProbeRequest {
+            std::wstring path;
+            bool probeDimensions = false;
+        };
+        std::vector<ProbeRequest> batch;
+        std::vector<LogicalPathKey> queuedKeys;
         batch.reserve(64u);
+        queuedKeys.reserve(64u);
         for (const auto& path : sourceFiles) {
             if (batch.size() >= 64u) break;
             if (BrowseContentKindForPath(path) != BrowseContentKind::Image2D) continue;
             const auto meta = folderBrowse_.FindThumbnailMetadata(path);
-            if (meta && (meta->dimensionsKnown || meta->dimensionsProbed)) continue;
+            const bool probeDimensions = !meta || (!meta->dimensionsKnown && !meta->dimensionsProbed);
+            // The browser probes source availability even when dimensions are
+            // already cached. Otherwise a deleted file with a cached thumbnail
+            // could keep looking valid forever and never reach the decode worker.
+            if (!probeDimensions && !browserActive) continue;
             const LogicalPathKey key = LogicalCacheKey(path);
             if (key.empty() || thumbnailDimensionProbeQueued_.find(key) != thumbnailDimensionProbeQueued_.end()) continue;
             thumbnailDimensionProbeQueued_.insert(key);
-            batch.push_back(path);
+            queuedKeys.push_back(key);
+            // Keep the last accepted missing/present state until this worker
+            // publishes a replacement. Clearing it before queue admission made
+            // a rejected task briefly turn a known-missing source into a valid card.
+            batch.push_back(ProbeRequest{path, probeDimensions});
         }
         if (batch.empty()) return;
 
         const std::uint64_t generation = thumbnailDimensionProbeGeneration_.load(std::memory_order_acquire);
         const HWND owner = hwnd_;
-        if (!owner || !IsWindow(owner)) return;
+        if (!owner || !IsWindow(owner)) {
+            for (const auto& key : queuedKeys) thumbnailDimensionProbeQueued_.erase(key);
+            return;
+        }
         thumbnailDimensionProbeInFlight_ = true;
-        (void)fasticc::GlobalThreadPool().Submit([owner, generation, batch = std::move(batch)]() mutable {
-            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            const bool comInitialized = SUCCEEDED(comHr);
-            IWICImagingFactory* factory = nullptr;
-            (void)CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        try {
+            (void)fasticc::GlobalThreadPool().Submit([owner, generation, prefetchEpoch, batch = std::move(batch)]() mutable {
+                const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                const bool comInitialized = SUCCEEDED(comHr);
+                IWICImagingFactory* factory = nullptr;
+                (void)CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
 
-            auto result = std::make_unique<ThumbnailDimensionProbeAsyncResult>();
-            result->generation = generation;
-            result->entries.reserve(batch.size());
-            for (auto& path : batch) {
-                if (!owner || !IsWindow(owner)) break;
-                std::uint32_t w = 0u, h = 0u;
-                const bool ok = ProbeImageHeaderDimensions(factory, path, w, h);
-                result->entries.push_back(ThumbnailDimensionProbeAsyncResult::Entry{
-                    std::move(path), w, h, ok});
-            }
-            SafeRelease(factory);
-            if (comInitialized) CoUninitialize();
-            if (!owner || !IsWindow(owner)) return;
-            if (PostMessageW(owner, kMessageThumbnailDimensionProbeBatchReady, 0, reinterpret_cast<LPARAM>(result.get()))) {
-                result.release();
-            }
-        }, fasticc::TaskPriority::Background);
+                auto result = std::make_unique<ThumbnailDimensionProbeAsyncResult>();
+                result->generation = generation;
+                result->prefetchEpoch = prefetchEpoch;
+                result->entries.reserve(batch.size());
+                for (auto& request : batch) {
+                    if (!owner || !IsWindow(owner)) break;
+                    SetLastError(ERROR_SUCCESS);
+                    const DWORD attributes = GetFileAttributesW(request.path.c_str());
+                    const DWORD attributesError = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+                    const bool sourceMissing = attributes == INVALID_FILE_ATTRIBUTES &&
+                        (attributesError == ERROR_FILE_NOT_FOUND || attributesError == ERROR_PATH_NOT_FOUND);
+                    std::uint32_t w = 0u, h = 0u;
+                    const bool dimensionsProbed = request.probeDimensions && !sourceMissing;
+                    const bool ok = dimensionsProbed && ProbeImageHeaderDimensions(factory, request.path, w, h);
+                    result->entries.push_back(ThumbnailDimensionProbeAsyncResult::Entry{
+                        std::move(request.path), w, h, ok, dimensionsProbed, sourceMissing});
+                }
+                SafeRelease(factory);
+                if (comInitialized) CoUninitialize();
+                if (!owner || !IsWindow(owner)) return;
+                if (PostMessageW(owner, kMessageThumbnailDimensionProbeBatchReady, 0, reinterpret_cast<LPARAM>(result.get()))) {
+                    result.release();
+                }
+            }, fasticc::TaskPriority::Background);
+        } catch (...) {
+            // ThreadPool::Submit throws after shutdown begins. Do not strand the
+            // UI-side in-flight latch or make these paths permanently unprobeable.
+            thumbnailDimensionProbeInFlight_ = false;
+            for (const auto& key : queuedKeys) thumbnailDimensionProbeQueued_.erase(key);
+        }
     }
 
     void HandleThumbnailDimensionProbeBatchReady(ThumbnailDimensionProbeAsyncResult* rawResult) {
@@ -36280,21 +37177,32 @@ void RefreshUiFeedbackTicker() {
         if (!result || shuttingDown_.load(std::memory_order_acquire)) return;
         if (result->generation != thumbnailDimensionProbeGeneration_.load(std::memory_order_acquire)) return;
         thumbnailDimensionProbeInFlight_ = false;
+        if (result->prefetchEpoch != imageCache_.CurrentPrefetchEpoch()) {
+            // This generation may still be current after a cache epoch change.
+            // Never publish stale availability/dimensions or strand the new epoch.
+            QueueMissingThumbnailDimensionsProbe();
+            return;
+        }
         bool changed = false;
         for (const auto& entry : result->entries) {
+            const LogicalPathKey key = LogicalCacheKey(entry.path);
+            const std::uint64_t epoch = result->prefetchEpoch;
+            const bool wasMissing = imageCache_.IsPrefetchMissingForEpoch(key, epoch);
+            imageCache_.SetPrefetchMissingForEpoch(key, epoch, entry.sourceMissing);
+            changed = changed || wasMissing != entry.sourceMissing;
             const auto existing = folderBrowse_.FindThumbnailMetadata(entry.path);
             fasticc::ThumbnailFileMetadata meta = existing.value_or(fasticc::ThumbnailFileMetadata{});
             const bool wasKnown = meta.dimensionsKnown;
             const bool wasProbed = meta.dimensionsProbed;
-            meta.dimensionsProbed = true;
-            if (entry.valid && entry.width > 0u && entry.height > 0u) {
+            if (entry.dimensionsProbed) meta.dimensionsProbed = true;
+            if (entry.dimensionsProbed && entry.valid && entry.width > 0u && entry.height > 0u) {
                 if (!meta.dimensionsKnown || meta.width != entry.width || meta.height != entry.height) {
                     meta.width = entry.width;
                     meta.height = entry.height;
                     meta.dimensionsKnown = true;
                     changed = true;
                 }
-            } else if (!wasProbed && !wasKnown) {
+            } else if (entry.dimensionsProbed && !wasProbed && !wasKnown) {
                 changed = true;
             }
             folderBrowse_.UpsertThumbnailMetadata(entry.path, meta);
@@ -36610,7 +37518,8 @@ void RefreshUiFeedbackTicker() {
             const int pane = ComparePaneAtPoint(x, y);
             if (pane >= 0 && ComparePaneShowsThumbnailBrowser(pane)) {
                 const auto chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
-                overInteractive = IsPointInsideRect(chrome.topBar, fx, fy) ||
+                overInteractive = IsPointInsideRect(chrome.pickerHeader, fx, fy) ||
+                    IsPointInsideRect(chrome.topBar, fx, fy) ||
                     (ThumbnailSidebarVisibilityProgress() > 0.1f && IsPointInsideRect(chrome.sidebar, fx, fy)) ||
                     IsPointInsideRect(chrome.sidebarToggle, fx, fy) ||
                     (AnyThumbnailPopupExpanded() &&
@@ -36638,20 +37547,28 @@ void RefreshUiFeedbackTicker() {
 
     void DrawThumbnailText(const std::wstring& text,const D2D1_RECT_F& rect,ID2D1Brush* brush,
                            DWRITE_TEXT_ALIGNMENT alignment=DWRITE_TEXT_ALIGNMENT_LEADING) {
-        if (!timelineTextFormat_ || !brush || text.empty() ||
+        if (!renderTarget_ || !timelineTextFormat_ || !brush || text.empty() ||
             rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const auto oldAlignment = timelineTextFormat_->GetTextAlignment();
+        const auto oldParagraph = timelineTextFormat_->GetParagraphAlignment();
+        const auto oldWrapping = timelineTextFormat_->GetWordWrapping();
+        DWRITE_TRIMMING oldTrimming{};
+        IDWriteInlineObject* oldSign = nullptr;
+        const bool restoreTrimming = timelineEllipsisSign_ &&
+            SUCCEEDED(timelineTextFormat_->GetTrimming(&oldTrimming, &oldSign));
         timelineTextFormat_->SetTextAlignment(alignment);
         timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         timelineTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        if (timelineEllipsisSign_) {
+        if (restoreTrimming) {
             const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
             timelineTextFormat_->SetTrimming(&trimming, timelineEllipsisSign_);
         }
         renderTarget_->DrawTextW(text.c_str(),static_cast<UINT32>(text.size()),timelineTextFormat_,rect,brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        if (timelineEllipsisSign_) {
-            const DWRITE_TRIMMING noTrimming{DWRITE_TRIMMING_GRANULARITY_NONE, 0u, 0u};
-            timelineTextFormat_->SetTrimming(&noTrimming, nullptr);
-        }
+        if (restoreTrimming) timelineTextFormat_->SetTrimming(&oldTrimming, oldSign);
+        SafeRelease(oldSign);
+        timelineTextFormat_->SetTextAlignment(oldAlignment);
+        timelineTextFormat_->SetParagraphAlignment(oldParagraph);
+        timelineTextFormat_->SetWordWrapping(oldWrapping);
     }
 
     void DrawThumbnailAddressText(const std::wstring& text, const D2D1_RECT_F& rect, ID2D1Brush* brush) {
@@ -36677,7 +37594,8 @@ void RefreshUiFeedbackTicker() {
 
     void DrawThumbnailInfoFilename(const std::wstring& text, const D2D1_RECT_F& rect,
                                    ID2D1Brush* brush, bool compact) {
-        if (!renderTarget_ || !timelineTextFormat_ || !brush || text.empty()) return;
+        if (!renderTarget_ || !timelineTextFormat_ || !brush || text.empty() ||
+            rect.right <= rect.left || rect.bottom <= rect.top) return;
         const float width = std::max(1.0f, rect.right - rect.left);
         const float height = std::max(1.0f, rect.bottom - rect.top);
         IDWriteTextLayout* layout = nullptr;
@@ -36689,13 +37607,21 @@ void RefreshUiFeedbackTicker() {
             layout->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
             const float dpiScale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
             const DWRITE_TEXT_RANGE all{0u, static_cast<UINT32>(text.size())};
-            layout->SetFontSize((compact ? 10.5f : 11.0f) * dpiScale, all);
+            layout->SetFontSize(fasticc::UiTypography::auxiliary * dpiScale, all);
+            // Both filename bands use the auxiliary font; compact cards retain
+            // fewer lines rather than shrinking the text below that role.
+            (void)compact;
+            if (timelineEllipsisSign_) {
+                const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+                layout->SetTrimming(&trimming, timelineEllipsisSign_);
+            }
+            renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
             ID2D1SolidColorBrush* searchHighlight = nullptr;
             const std::wstring appliedQuery = ToLower(folderBrowse_.ThumbnailFilter().filenameQuery);
             if (!appliedQuery.empty()) {
                 const std::wstring lowerText = ToLower(text);
                 std::size_t at = 0u;
-                searchHighlight = GetCachedSolidColorBrush(D2D1::ColorF(0.76f, 0.86f, 0.98f, 0.96f));
+                searchHighlight = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.96f));
                 while (searchHighlight && (at = lowerText.find(appliedQuery, at)) != std::wstring::npos) {
                     UINT32 metricCount = 0u;
                     const UINT32 start = static_cast<UINT32>(at);
@@ -36720,6 +37646,7 @@ void RefreshUiFeedbackTicker() {
             }
             renderTarget_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout, brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            renderTarget_->PopAxisAlignedClip();
             SafeRelease(searchHighlight);
             SafeRelease(layout);
             return;
@@ -36749,11 +37676,33 @@ void RefreshUiFeedbackTicker() {
             D2D1::Point2F(cx - radius, cy + radius), brush, UiF(1.35f));
     }
 
+    void DrawThumbnailSwitchTrack(const D2D1_RECT_F& rect, bool active, bool hovered, float opacity) {
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const float height = std::min({UiF(18.0f), rect.bottom - rect.top, rect.right - rect.left});
+        if (height <= UiF(4.0f)) return;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        const float radius = height * 0.5f;
+        const auto track = D2D1::RectF(rect.left, cy - radius, rect.right, cy + radius);
+        using Palette = fasticc::UiPalette;
+        auto* fill = GetCachedSolidColorBrush(PaletteColor(active
+            ? (hovered ? Palette::kPrimarySubmitHover : Palette::kPrimarySubmit)
+            : Palette::kProgressTrack, opacity));
+        auto* outline = GetCachedSolidColorBrush(PaletteColor(active
+            ? Palette::kPrimarySubmit : Palette::kNeutralSecondary, opacity));
+        auto* knob = GetCachedSolidColorBrush(PaletteColor(Palette::kSurfaceCard, opacity));
+        if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(track, radius, radius), fill);
+        if (outline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(track, radius, radius), outline, UiF(1.0f));
+        const float knobRadius = std::max(0.5f, radius - UiF(2.0f));
+        const float knobX = active ? track.right - radius : track.left + radius;
+        if (knob) renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, cy), knobRadius, knobRadius), knob);
+        SafeRelease(knob); SafeRelease(outline); SafeRelease(fill);
+    }
+
     void DrawThumbnailSearchScopeSwitch(const D2D1_RECT_F& rect, bool active, float opacity,
                                         const std::wstring& preferredLabel = {}) {
         if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
         const bool hovered = ThumbnailChromeHovered(rect);
-        const float trackHeight = std::min(UiF(19.0f), std::max(UiF(15.0f), rect.bottom - rect.top - UiF(10.0f)));
+        const float trackHeight = std::min(UiF(18.0f), std::max(0.0f, rect.bottom - rect.top - UiF(6.0f)));
         const float trackWidth = UiF(32.0f);
         const float cy = (rect.top + rect.bottom) * 0.5f;
         const float trackRight = rect.right - UiF(2.0f);
@@ -36767,29 +37716,14 @@ void RefreshUiFeedbackTicker() {
             if (label == L"包括子目录" && MeasureSingleLineTextWidth(label) > labelAvail + UiF(1.0f)) {
                 label = L"含子目录";
             }
-            ID2D1SolidColorBrush* scopeTextBrush = GetCachedSolidColorBrush(active
-                ? D2D1::ColorF(0.16f, 0.16f, 0.16f, 0.96f * opacity)
-                : D2D1::ColorF(0.24f, 0.24f, 0.24f, (hovered ? 0.95f : 0.86f) * opacity));
+            ID2D1SolidColorBrush* scopeTextBrush = GetCachedSolidColorBrush(PaletteColor(active || hovered ? fasticc::UiPalette::kTextPrimary
+                : fasticc::UiPalette::kTextSecondary, opacity));
             DrawThumbnailText(label,
                 D2D1::RectF(rect.left, rect.top, labelRight, rect.bottom),
                 scopeTextBrush, DWRITE_TEXT_ALIGNMENT_TRAILING);
             SafeRelease(scopeTextBrush);
         }
-        const float radius = trackHeight * 0.5f;
-        ID2D1SolidColorBrush* trackFill = GetCachedSolidColorBrush(active
-            ? D2D1::ColorF(hovered ? 0.82f : 0.78f, hovered ? 0.55f : 0.52f, hovered ? 0.29f : 0.27f, 0.96f * opacity)
-            : D2D1::ColorF(hovered ? 0.86f : 0.89f, hovered ? 0.87f : 0.89f, hovered ? 0.88f : 0.90f, 0.96f * opacity));
-        ID2D1SolidColorBrush* outline = GetCachedSolidColorBrush(active
-            ? D2D1::ColorF(0.68f, 0.41f, 0.17f, 0.95f * opacity)
-            : D2D1::ColorF(0.48f, 0.48f, 0.48f, (hovered ? 0.42f : 0.26f) * opacity));
-        ID2D1SolidColorBrush* knob = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f * opacity));
-        if (trackFill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(track, radius, radius), trackFill);
-        if (outline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(track, radius, radius), outline, UiF(1.0f));
-        const float knobRadius = std::max(UiF(4.8f), radius - UiF(2.6f));
-        const float knobX = active ? track.right - radius : track.left + radius;
-        if (knob) renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, cy), knobRadius, knobRadius), knob);
-        if (outline) renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, cy), knobRadius, knobRadius), outline, UiF(0.8f));
-        SafeRelease(knob); SafeRelease(outline); SafeRelease(trackFill);
+        DrawThumbnailSwitchTrack(track, active, hovered, opacity);
     }
 
     ID2D1StrokeStyle* CreateRoundStrokeStyle() const {
@@ -36805,17 +37739,22 @@ void RefreshUiFeedbackTicker() {
     void DrawThumbnailNavIconButton(const D2D1_RECT_F& rect, int kind, bool enabled, float opacity) {
         if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
         const bool hovered = enabled && ThumbnailChromeHovered(rect);
-        ID2D1SolidColorBrush* iconBrush = GetCachedSolidColorBrush(!enabled
-            ? D2D1::ColorF(0.54f, 0.54f, 0.54f, 0.36f * opacity)
-            : (hovered
-                ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.98f * opacity)
-                : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.94f * opacity)));
+        if (hovered) {
+            ID2D1SolidColorBrush* surface = GetCachedSolidColorBrush(
+                PaletteColor(fasticc::UiPalette::kBrandHoverFill, opacity));
+            if (surface) renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(rect, UiF(5.0f), UiF(5.0f)), surface);
+            SafeRelease(surface);
+        }
+        ID2D1SolidColorBrush* iconBrush = GetCachedSolidColorBrush(PaletteColor(!enabled
+            ? fasticc::UiPalette::kNeutralDisabled
+            : (hovered ? fasticc::UiPalette::kToolAccent : fasticc::UiPalette::kNeutralIcon), opacity));
         if (!iconBrush) return;
         ID2D1StrokeStyle* roundStyle = CreateRoundStrokeStyle();
         const float cx = (rect.left + rect.right) * 0.5f;
         const float cy = (rect.top + rect.bottom) * 0.5f;
         const float minDim = std::min(rect.right - rect.left, rect.bottom - rect.top);
-        const float stroke = UiF(hovered ? 2.15f : 1.95f);
+        const float stroke = UiF(1.95f);
 
         if (kind == 0 || kind == 1) {
             const float half = std::max(UiF(6.5f), minDim * 0.28f);
@@ -37934,7 +38873,7 @@ void RefreshUiFeedbackTicker() {
             fasticc::UiPalette::kSurfacePanel.Gf(),
             fasticc::UiPalette::kSurfacePanel.Bf(), 0.985f * progress * std::max(0.2f, sidebarProgress)));
         ID2D1SolidColorBrush* buttonBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f * progress));
-        ID2D1SolidColorBrush* buttonHover = GetCachedSolidColorBrush(D2D1::ColorF(0.93f, 0.95f, 0.97f, 0.96f * progress));
+        ID2D1SolidColorBrush* buttonHover = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.96f * progress));
         ID2D1SolidColorBrush* buttonActive = GetCachedSolidColorBrush(D2D1::ColorF(
             fasticc::UiPalette::kToolSelectedFill.Rf(),
             fasticc::UiPalette::kToolSelectedFill.Gf(),
@@ -37956,9 +38895,31 @@ void RefreshUiFeedbackTicker() {
             fasticc::UiPalette::kToolSelectedText.Gf(),
             fasticc::UiPalette::kToolSelectedText.Bf(), 0.98f * progress));
         ID2D1SolidColorBrush* infoBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * progress));
-        if (topBg) renderTarget_->FillRectangle(chrome.topBar, topBg);
+        if (topBg) {
+            renderTarget_->FillRectangle(chrome.topBar, topBg);
+            if (compact && chrome.pickerHeader.bottom > chrome.pickerHeader.top)
+                renderTarget_->FillRectangle(chrome.pickerHeader, topBg);
+        }
+        if (compact && chrome.pickerHeader.bottom > chrome.pickerHeader.top) {
+            const D2D1_RECT_F titleRect = D2D1::RectF(
+                chrome.pickerHeader.left + UiF(10.0f), chrome.pickerHeader.top,
+                std::max(chrome.pickerHeader.left + UiF(12.0f), chrome.pickerCloseButton.left - UiF(8.0f)),
+                chrome.pickerHeader.bottom);
+            DrawThumbnailText(chrome.pickerTitle, titleRect, text);
+            ID2D1Brush* closeFill = ThumbnailChromeHovered(chrome.pickerCloseButton)
+                ? static_cast<ID2D1Brush*>(buttonHover) : static_cast<ID2D1Brush*>(buttonBg);
+            if (closeFill) renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(chrome.pickerCloseButton, UiF(5.0f), UiF(5.0f)), closeFill);
+            if (border) renderTarget_->DrawRoundedRectangle(
+                D2D1::RoundedRect(chrome.pickerCloseButton, UiF(5.0f), UiF(5.0f)), border, UiF(1.0f));
+            DrawThumbnailSearchClearIcon(chrome.pickerCloseButton, muted);
+        }
         if (sideBg && chrome.sidebar.right > chrome.sidebar.left) renderTarget_->FillRectangle(chrome.sidebar, sideBg);
         if (border) {
+            if (compact && chrome.pickerHeader.bottom > chrome.pickerHeader.top) {
+                renderTarget_->DrawLine(D2D1::Point2F(chrome.pickerHeader.left, chrome.pickerHeader.bottom - UiF(0.5f)),
+                    D2D1::Point2F(chrome.pickerHeader.right, chrome.pickerHeader.bottom - UiF(0.5f)), border, UiF(1.0f));
+            }
             renderTarget_->DrawLine(D2D1::Point2F(chrome.topBar.left, chrome.topBar.bottom - UiF(0.5f)),
                 D2D1::Point2F(chrome.topBar.right, chrome.topBar.bottom - UiF(0.5f)), border, UiF(1.0f));
             if (chrome.sidebar.right > chrome.sidebar.left) {
@@ -37981,8 +38942,8 @@ void RefreshUiFeedbackTicker() {
         // content area and the magnifier is a hit target inside the same rounded box.
         if (chrome.searchField.right > chrome.searchField.left) {
             ID2D1SolidColorBrush* searchBg = GetCachedSolidColorBrush(ThumbnailSearchApplied()
-                ? D2D1::ColorF(1.0f,0.91f,0.80f,0.98f*progress)
-                : D2D1::ColorF(0.965f,0.965f,0.965f,0.98f*progress));
+                ? PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.98f * progress)
+                : PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f * progress));
             if (searchBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.searchField, radius, radius), searchBg);
             if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.searchField, radius, radius), border, UiF(1));
             DrawThumbnailSearchScopeSwitch(chrome.searchRecursiveToggle,
@@ -38050,21 +39011,7 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F switchTrack = D2D1::RectF(
                 chrome.similarityButton.right - UiF(compact ? 28.0f : 39.0f), chrome.similarityButton.top + UiF(6.0f),
                 chrome.similarityButton.right - UiF(compact ? 4.0f : 7.0f), chrome.similarityButton.bottom - UiF(6.0f));
-            ID2D1SolidColorBrush* switchBg = GetCachedSolidColorBrush(similarityOn
-                ? D2D1::ColorF(
-                    fasticc::UiPalette::kToolAccent.Rf(),
-                    fasticc::UiPalette::kToolAccent.Gf(),
-                    fasticc::UiPalette::kToolAccent.Bf(), 0.96f * progress)
-                : D2D1::ColorF(0.68f, 0.72f, 0.77f, 0.65f * progress));
-            ID2D1SolidColorBrush* switchKnob = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.98f*progress));
-            const float trackR = UiF(compact ? 8.0f : 9.0f);
-            if (switchBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(switchTrack, trackR, trackR), switchBg);
-            const float knobRadius = UiF(compact ? 5.0f : 6.0f);
-            const float knobInset = UiF(compact ? 6.5f : 8.5f);
-            const float knobX = similarityOn ? switchTrack.right - knobInset : switchTrack.left + knobInset;
-            if (switchKnob) renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, (switchTrack.top + switchTrack.bottom) * 0.5f), knobRadius, knobRadius), switchKnob);
-            if (border) renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, (switchTrack.top + switchTrack.bottom) * 0.5f), knobRadius, knobRadius), border, UiF(0.8f));
-            SafeRelease(switchKnob); SafeRelease(switchBg);
+            DrawThumbnailSwitchTrack(switchTrack, similarityOn, ThumbnailChromeHovered(chrome.similarityButton), progress);
         }
         const bool compareReady = normalThumbnailSelection_.size() >= 2u;
         if (chrome.compareButton.right > chrome.compareButton.left) {
@@ -38123,14 +39070,17 @@ void RefreshUiFeedbackTicker() {
                 const D2D1_RECT_F rowRect = D2D1::RectF(
                     chrome.sidebar.left + UiF(compact ? 7.0f : 12.0f), cursor,
                     chrome.sidebar.right - UiF(compact ? 7.0f : 10.0f), cursor + row);
-                hoverRow(rowRect);
+                const bool current = SamePath(path, ThumbnailCommittedDirectory());
+                if (current && buttonActive) renderTarget_->FillRoundedRectangle(
+                    D2D1::RoundedRect(rowRect, rowRadius, rowRadius), buttonActive);
+                else hoverRow(rowRect);
                 const D2D1_RECT_F folderSlot = D2D1::RectF(
                     rowRect.left + UiF(compact ? 4.0f : 3.0f), rowRect.top,
                     rowRect.left + UiF(compact ? 22.0f : 23.0f), rowRect.bottom);
                 DrawThumbnailSidebarFolderIcon(folderSlot, progress);
                 std::wstring name = std::filesystem::path(path).filename().wstring();
                 if (name.empty()) name = path;
-                DrawThumbnailText(name, D2D1::RectF(folderSlot.right + UiF(compact ? 3.0f : 4.0f), rowRect.top, rowRect.right - UiF(2.0f), rowRect.bottom), text);
+                DrawThumbnailText(name, D2D1::RectF(folderSlot.right + UiF(compact ? 3.0f : 4.0f), rowRect.top, rowRect.right - UiF(2.0f), rowRect.bottom), current && accent ? accent : text);
                 cursor += row;
             };
 
@@ -38603,8 +39553,8 @@ void RefreshUiFeedbackTicker() {
                 LookupThumbnailImage(key, currentIdentity).image != nullptr;
             if (hasCachedThumbnail) continue;
             // A real decode failure is terminal for this view epoch. Missing items
-            // without a failure marker remain pending so a transient identity/stat
-            // race cannot leave a permanently white cell.
+            // keep their distinct card marker but remain pending for retry, so a
+            // transient identity/stat race cannot leave a permanently white cell.
             if (IsPrefetchFailedForEpochLocked(path, epoch)) continue;
             return true;
         }
@@ -38613,8 +39563,20 @@ void RefreshUiFeedbackTicker() {
 
     bool ThumbnailPrefetchFailedForCurrentEpoch(const std::wstring& path) {
         const std::uint64_t epoch = imageCache_.CurrentPrefetchEpoch();
-        return imageCache_.IsPrefetchFailedForEpoch(LogicalCacheKey(path), epoch) ||
-            imageCache_.IsPrefetchFailedForEpoch(LogicalCacheKey(path), epoch);
+        return imageCache_.IsPrefetchFailedForEpoch(LogicalCacheKey(path), epoch);
+    }
+
+    bool ThumbnailPrefetchMissingForCurrentEpoch(const std::wstring& path) {
+        const std::uint64_t epoch = imageCache_.CurrentPrefetchEpoch();
+        return imageCache_.IsPrefetchMissingForEpoch(LogicalCacheKey(path), epoch);
+    }
+
+    bool IsMissingThumbnailSourcePath(const std::wstring& path) const noexcept {
+        if (path.empty()) return false;
+        SetLastError(ERROR_SUCCESS);
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
     }
 
     void ResetThumbnailPrefetchFailuresForNewBrowserSession() {
@@ -38622,12 +39584,13 @@ void RefreshUiFeedbackTicker() {
         // network/removable drive can recover later; reopening F must be a real
         // retry instead of preserving an old failure marker forever.
         imageCache_.ResetVisiblePrefetchFailures();
+        CancelThumbnailDimensionProbes();
     }
 
     void DrawThumbnailLoadFailurePlaceholder(const D2D1_RECT_F& cell, float opacity) {
         if (!renderTarget_ || !timelineTextFormat_) return;
         ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.48f, 0.48f, 0.48f, 0.92f * opacity));
+            PaletteColor(fasticc::UiPalette::kFeedbackError, 0.92f * opacity));
         if (!brush) return;
         const float cx = (cell.left + cell.right) * 0.5f;
         const float cy = (cell.top + cell.bottom) * 0.5f - UiF(6.0f);
@@ -38636,15 +39599,84 @@ void RefreshUiFeedbackTicker() {
             D2D1::Point2F(cx - half, cy - half), D2D1::Point2F(cx + half, cy + half), brush, UiF(1.5f));
         renderTarget_->DrawLine(
             D2D1::Point2F(cx + half, cy - half), D2D1::Point2F(cx - half, cy + half), brush, UiF(1.5f));
-        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        const wchar_t* label = L"读取失败";
-        renderTarget_->DrawTextW(
-            label, 4u, timelineTextFormat_,
+        DrawThumbnailText(L"读取失败",
             D2D1::RectF(cell.left + UiF(4.0f), cy + UiF(10.0f),
-                        cell.right - UiF(4.0f), cell.bottom - UiF(4.0f)),
-            brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                cell.right - UiF(4.0f), cell.bottom - UiF(4.0f)), brush,
+            DWRITE_TEXT_ALIGNMENT_CENTER);
         SafeRelease(brush);
+    }
+
+    void DrawThumbnailLoadingPlaceholder(const D2D1_RECT_F& cell, float opacity) {
+        if (!renderTarget_ || !timelineTextFormat_ || cell.right <= cell.left || cell.bottom <= cell.top) return;
+        ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kTextMuted, 0.88f * opacity));
+        if (!brush) return;
+        const float cx = (cell.left + cell.right) * 0.5f;
+        const float cy = (cell.top + cell.bottom) * 0.5f - UiF(5.0f);
+        const float radius = UiF(1.7f);
+        for (int dot = 0; dot < 3; ++dot) {
+            const float x = cx + static_cast<float>(dot - 1) * UiF(7.0f);
+            renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), radius, radius), brush);
+        }
+        DrawThumbnailText(L"加载中…",
+            D2D1::RectF(cell.left + UiF(3.0f), cy + UiF(5.0f),
+                cell.right - UiF(3.0f), cell.bottom - UiF(2.0f)), brush,
+            DWRITE_TEXT_ALIGNMENT_CENTER);
+        SafeRelease(brush);
+    }
+
+    void DrawThumbnailMissingPlaceholder(const D2D1_RECT_F& cell, float opacity) {
+        if (!renderTarget_ || !timelineTextFormat_ || cell.right <= cell.left || cell.bottom <= cell.top) return;
+        ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kFeedbackError, 0.90f * opacity));
+        if (!brush) return;
+        const float cx = (cell.left + cell.right) * 0.5f;
+        const float cy = (cell.top + cell.bottom) * 0.5f - UiF(7.0f);
+        const float halfWidth = UiF(7.0f);
+        const float halfHeight = UiF(9.0f);
+        const D2D1_RECT_F fileRect = D2D1::RectF(
+            cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight);
+        renderTarget_->DrawRoundedRectangle(
+            D2D1::RoundedRect(fileRect, UiF(1.5f), UiF(1.5f)), brush, UiF(1.3f));
+        renderTarget_->DrawLine(
+            D2D1::Point2F(cx + UiF(2.0f), cy - halfHeight),
+            D2D1::Point2F(cx + UiF(2.0f), cy - UiF(4.0f)), brush, UiF(1.2f));
+        renderTarget_->DrawLine(
+            D2D1::Point2F(cx - UiF(3.0f), cy + UiF(1.0f)),
+            D2D1::Point2F(cx + UiF(3.0f), cy + UiF(1.0f)), brush, UiF(1.2f));
+        renderTarget_->DrawLine(
+            D2D1::Point2F(cx - UiF(3.0f), cy + UiF(4.0f)),
+            D2D1::Point2F(cx + UiF(3.0f), cy + UiF(4.0f)), brush, UiF(1.2f));
+        DrawThumbnailText(L"文件缺失",
+            D2D1::RectF(cell.left + UiF(4.0f), cy + halfHeight + UiF(3.0f),
+                cell.right - UiF(4.0f), cell.bottom - UiF(3.0f)), brush,
+            DWRITE_TEXT_ALIGNMENT_CENTER);
+        SafeRelease(brush);
+    }
+
+    void DrawThumbnailMissingBadge(const D2D1_RECT_F& cell, float opacity) {
+        if (!renderTarget_ || !timelineTextFormat_ ||
+            cell.right - cell.left < UiF(54.0f) || cell.bottom - cell.top < UiF(34.0f)) return;
+        const float width = UiF(34.0f);
+        const float height = UiF(16.0f);
+        const float margin = UiF(5.0f);
+        const D2D1_RECT_F badge = D2D1::RectF(
+            cell.right - width - margin, cell.bottom - height - margin,
+            cell.right - margin, cell.bottom - margin);
+        ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.94f * opacity));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kFeedbackError, 0.90f * opacity));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kFeedbackError, opacity));
+        if (background) renderTarget_->FillRoundedRectangle(
+            D2D1::RoundedRect(badge, UiF(4.0f), UiF(4.0f)), background);
+        if (border) renderTarget_->DrawRoundedRectangle(
+            D2D1::RoundedRect(badge, UiF(4.0f), UiF(4.0f)), border, UiF(0.8f));
+        if (text) DrawThumbnailText(L"缺失", badge, text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        SafeRelease(background);
+        SafeRelease(border);
+        SafeRelease(text);
     }
 
     void QueueNormalThumbnailBrowserPrefetch() {
@@ -39351,7 +40383,7 @@ void RefreshUiFeedbackTicker() {
             ? BuildCompareThumbnailBrowserChromeLayout(comparePane)
             : BuildNormalThumbnailBrowserChromeLayout();
         const D2D1_RECT_F grid = chrome.grid;
-        ID2D1SolidColorBrush* backdrop = GetCachedSolidColorBrush(D2D1::ColorF(0.91f, 0.91f, 0.91f, 0.98f * progress));
+        ID2D1SolidColorBrush* backdrop = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.98f * progress));
         if (backdrop) renderTarget_->FillRectangle(backdropRect, backdrop);
         SafeRelease(backdrop);
 
@@ -39384,7 +40416,7 @@ void RefreshUiFeedbackTicker() {
             : normalThumbnailBrowserState_;
         const float cardRadius = UiF(compact ? 7.0f : 8.0f);
 
-        ID2D1SolidColorBrush* tile = GetCachedSolidColorBrush(D2D1::ColorF(0.985f, 0.985f, 0.985f, 0.96f * progress));
+        ID2D1SolidColorBrush* tile = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f * progress));
         ID2D1SolidColorBrush* placeholderFill = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.90f * progress));
         ID2D1SolidColorBrush* hoverShadow = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.10f * progress));
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(
@@ -39392,13 +40424,13 @@ void RefreshUiFeedbackTicker() {
             fasticc::UiPalette::kDivider.Gf(),
             fasticc::UiPalette::kDivider.Bf(), (compact ? 0.85f : 0.92f) * progress));
         ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(
-            fasticc::UiPalette::kToolAccent.Rf(),
-            fasticc::UiPalette::kToolAccent.Gf(),
-            fasticc::UiPalette::kToolAccent.Bf(), 1.0f * progress));
+            fasticc::UiPalette::kBrandAccent.Rf(),
+            fasticc::UiPalette::kBrandAccent.Gf(),
+            fasticc::UiPalette::kBrandAccent.Bf(), 1.0f * progress));
         ID2D1SolidColorBrush* currentOutline = GetCachedSolidColorBrush(D2D1::ColorF(
-            fasticc::UiPalette::kToolSelectedBorder.Rf(),
-            fasticc::UiPalette::kToolSelectedBorder.Gf(),
-            fasticc::UiPalette::kToolSelectedBorder.Bf(), 0.98f * progress));
+            fasticc::UiPalette::kBrandAccent.Rf(),
+            fasticc::UiPalette::kBrandAccent.Gf(),
+            fasticc::UiPalette::kBrandAccent.Bf(), 0.98f * progress));
         ID2D1SolidColorBrush* hoverOutline = GetCachedSolidColorBrush(D2D1::ColorF(
             fasticc::UiPalette::kControlBorder.Rf(),
             fasticc::UiPalette::kControlBorder.Gf(),
@@ -39407,8 +40439,8 @@ void RefreshUiFeedbackTicker() {
             fasticc::UiPalette::kTextPrimary.Rf(),
             fasticc::UiPalette::kTextPrimary.Gf(),
             fasticc::UiPalette::kTextPrimary.Bf(), 0.95f * progress));
-        ID2D1SolidColorBrush* displayedElsewhereMask = GetCachedSolidColorBrush(D2D1::ColorF(0.45f, 0.45f, 0.48f, 0.34f * progress));
-        ID2D1SolidColorBrush* dimmedTextBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.56f, 0.56f, 0.58f, 0.90f * progress));
+        ID2D1SolidColorBrush* roleFill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.98f * progress));
+        ID2D1SolidColorBrush* roleText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kToolSelectedText, progress));
         const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity);
         for (std::size_t item = layout.firstItem, visible = 0u; item < lastItem; ++item, ++visible) {
             D2D1_RECT_F cell = CompareEmptyPickerCellRect(layout, visible);
@@ -39431,7 +40463,7 @@ void RefreshUiFeedbackTicker() {
                 if (folderName.empty()) folderName = folders[item];
                 DrawThumbnailCardLabel(cell, folderName, browserTextBrush);
                 if (!compact && normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ == item && currentOutline) {
-                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(2.2f));
+                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(1.5f));
                 }
                 continue;
             }
@@ -39441,6 +40473,11 @@ void RefreshUiFeedbackTicker() {
             if (fileIndex >= sourceFiles.size()) continue;
             const std::wstring& path = sourceFiles[fileIndex];
             ID2D1Bitmap* thumb = ThumbnailBitmapForPath(path);
+            const bool sourceMissing = ThumbnailPrefetchMissingForCurrentEpoch(path);
+            const bool sourceFailed = !thumb && !sourceMissing && ThumbnailPrefetchFailedForCurrentEpoch(path);
+            const bool sourceLoading = !thumb && !sourceMissing && !sourceFailed &&
+                (state.prefetchPending || imageCache_.IsBrowsePrefetchPathInFlight(
+                    LogicalCacheKey(path), imageCache_.CurrentPrefetchEpoch()));
             if (thumb) {
                 const D2D1_SIZE_U size = thumb->GetPixelSize();
                 const float aw = std::max(1.0f, imageRect.right - imageRect.left);
@@ -39452,28 +40489,42 @@ void RefreshUiFeedbackTicker() {
                 const float cy = (imageRect.top + imageRect.bottom) * 0.5f;
                 DrawBitmapScaled(thumb, D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f),
                     progress, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-            } else if (ThumbnailPrefetchFailedForCurrentEpoch(path)) {
+                if (sourceMissing) DrawThumbnailMissingBadge(imageRect, progress);
+            } else if (sourceMissing) {
+                DrawThumbnailMissingPlaceholder(imageRect, progress);
+            } else if (sourceFailed) {
                 DrawThumbnailLoadFailurePlaceholder(imageRect, progress);
+            } else if (sourceLoading) {
+                DrawThumbnailLoadingPlaceholder(imageRect, progress);
             } else if (placeholderFill) {
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(imageRect, UiF(5.0f), UiF(5.0f)), placeholderFill);
             }
             DrawThumbnailCellFormatBadge(imageRect, path, progress);
-            const bool displayedElsewhere = compact && IsPathDisplayedInOtherComparePane(comparePane, path);
-            if (displayedElsewhere && displayedElsewhereMask) {
-                renderTarget_->FillRoundedRectangle(
-                    D2D1::RoundedRect(cell, cardRadius, cardRadius), displayedElsewhereMask);
+            // A source already in another pane is identified without tinting its pixels.
+            const int otherPane = compact ? OtherComparePaneForDisplayedPath(comparePane, path) : -1;
+            if (otherPane >= 0 && roleFill && roleText &&
+                imageRect.right - imageRect.left >= UiF(56.0f) &&
+                imageRect.bottom - imageRect.top >= UiF(45.0f)) {
+                const auto roleBadge = D2D1::RectF(imageRect.left + UiF(4.0f), imageRect.top + UiF(4.0f),
+                    imageRect.left + UiF(52.0f), imageRect.top + UiF(23.0f));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(roleBadge, UiF(4.0f), UiF(4.0f)), roleFill);
+                DrawThumbnailText(CompareRoleImageLabel(CompareRoleAtPane(otherPane)), roleBadge,
+                    roleText, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            DrawThumbnailCardLabel(
-                cell, ThumbnailFilename(path),
-                (displayedElsewhere && dimmedTextBrush) ? dimmedTextBrush : browserTextBrush);
+            DrawThumbnailCardLabel(cell, ThumbnailFilename(path), browserTextBrush);
             if (NormalThumbnailSelectionContains(path) && accent) {
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), accent, UiF(3.0f));
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), accent, UiF(1.5f));
             } else if (compact
                     ? (!compareSession_.PanePath()[storageIndex].empty() && SamePath(path, compareSession_.PanePath()[storageIndex]) && currentOutline)
                     : (SamePath(path, CurrentSourcePath()) && currentOutline)) {
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(2.0f));
-            } else if (!compact && normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ == item && currentOutline) {
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(2.0f));
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(1.5f));
+            }
+            if (!compact && normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ == item && accent) {
+                const float inset = UiF(3.0f);
+                const auto focus = D2D1::RectF(cell.left + inset, cell.top + inset, cell.right - inset, cell.bottom - inset);
+                if (focus.right > focus.left && focus.bottom > focus.top) {
+                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(focus, UiF(4.0f), UiF(4.0f)), accent, UiF(1.0f));
+                }
             }
         }
         if (totalItems == 0u && ThumbnailDirectoryLoading()) {
@@ -39491,6 +40542,8 @@ void RefreshUiFeedbackTicker() {
         } else if (compact && totalItems == 0u) {
             DrawThumbnailText(L"暂无可比较图片\n选择左侧文件夹，或将图片拖入此处",
                 grid, browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else if (totalItems == 0u) {
+            DrawThumbnailText(L"当前文件夹没有图片", grid, browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         DrawThumbnailRecursiveSearchStatus(grid, progress);
         DrawThumbnailDimensionProbeStatus(grid, progress);
@@ -39508,14 +40561,14 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F marquee = D2D1::RectF(static_cast<float>(drag.left), static_cast<float>(drag.top),
                 static_cast<float>(drag.right), static_cast<float>(drag.bottom));
             ID2D1SolidColorBrush* marqueeFill = GetCachedSolidColorBrush(D2D1::ColorF(
-                fasticc::UiPalette::kToolAccent.Rf(),
-                fasticc::UiPalette::kToolAccent.Gf(),
-                fasticc::UiPalette::kToolAccent.Bf(), 0.12f * progress));
+                fasticc::UiPalette::kBrandAccent.Rf(),
+                fasticc::UiPalette::kBrandAccent.Gf(),
+                fasticc::UiPalette::kBrandAccent.Bf(), 0.12f * progress));
             if (marqueeFill) renderTarget_->FillRectangle(marquee, marqueeFill);
             renderTarget_->DrawRectangle(marquee, accent, UiF(1.2f));
             SafeRelease(marqueeFill);
         }
-        SafeRelease(dimmedTextBrush); SafeRelease(displayedElsewhereMask);
+        SafeRelease(roleText); SafeRelease(roleFill);
         SafeRelease(browserTextBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent);
         SafeRelease(border); SafeRelease(hoverShadow); SafeRelease(placeholderFill); SafeRelease(tile);
         renderTarget_->SetTransform(previousTransform);
@@ -39737,6 +40790,14 @@ void RefreshUiFeedbackTicker() {
             return rect.right > rect.left && rect.bottom > rect.top &&
                 IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
         };
+        if (compact && hitChrome(chrome.pickerCloseButton)) {
+            suppressViewportDoubleClickUntil_ = GetTickCount64() +
+                static_cast<ULONGLONG>(GetDoubleClickTime()) + 80u;
+            CloseThumbnailPopupPanels(false);
+            CloseCompareThumbnailBrowser(comparePane, false);
+            LayoutThumbnailSearchEdit();
+            return true;
+        }
         const fasticc::ThumbnailChromeHitState hitState{
             !thumbnailSearchDraftQuery_.empty(),
             normalThumbnailFilterExpanded_,
@@ -40018,6 +41079,7 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailBrowserState_.closing = true;
                 CloseThumbnailPopupPanels(false);
                 HideThumbnailSearchEdit();
+                ClearThumbnailFilenameTooltip();
                 normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
                 normalThumbnailBrowserState_.hoverItem.reset();
                 RefreshUiFeedbackTicker();
@@ -40217,6 +41279,7 @@ void RefreshUiFeedbackTicker() {
         for (auto& state : compareThumbnailBrowserStates_) state.prefetchPending = true;
         for (auto& state : compareThumbnailBrowserStates_) state.visible = false;
         for (auto& state : compareThumbnailBrowserStates_) state.closing = false;
+        for (auto& state : compareThumbnailBrowserStates_) state.suppressAutomaticEmptyPicker = false;
         for (auto& state : compareThumbnailBrowserStates_) state.transitionStartedAt = 0u;
         for (auto& state : compareThumbnailBrowserStates_) state.hoverItem.reset();
         for (auto& state : compareThumbnailBrowserStates_) state.selectedPath.clear();
@@ -40478,6 +41541,7 @@ void RefreshUiFeedbackTicker() {
     struct CompareCandidateStripLayout {
         bool collapsed = false;
         D2D1_RECT_F expandPill{};
+        D2D1_RECT_F expandChevron{};
         D2D1_RECT_F panel{};
         D2D1_RECT_F collageButton{};
         D2D1_RECT_F collapseButton{};
@@ -40492,9 +41556,10 @@ void RefreshUiFeedbackTicker() {
             imageCache_.IsViewportPrefetchPaused()) return;
         const auto candidates = compareSession_.VisibleCandidates();
         if (candidates.empty()) return;
+        const auto layout = BuildCompareCandidateStripLayout();
         std::vector<std::wstring> batch;
         batch.reserve(std::min<std::size_t>(24u, candidates.size()));
-        const std::size_t start = std::min(compareCandidateStripScrollIndex_, candidates.size());
+        const std::size_t start = std::min(layout.firstIndex, candidates.size());
         const std::size_t end = std::min(candidates.size(), start + 24u);
         for (std::size_t i = start; i < end; ++i) {
             if (BrowseContentKindForPath(candidates[i]) == BrowseContentKind::Image2D) {
@@ -40605,6 +41670,9 @@ void RefreshUiFeedbackTicker() {
             layout.expandPill = D2D1::RectF(
                 centerX - pillW * 0.5f, std::max(static_cast<float>(viewport.top) + UiF(8.0f), bottom - pillH),
                 centerX + pillW * 0.5f, bottom);
+            layout.expandChevron = D2D1::RectF(
+                layout.expandPill.right - UiF(22.0f), layout.expandPill.top + UiF(4.0f),
+                layout.expandPill.right - UiF(6.0f), layout.expandPill.bottom - UiF(4.0f));
             return layout;
         }
 
@@ -40621,8 +41689,8 @@ void RefreshUiFeedbackTicker() {
         const float maximumWidth = std::max(UiF(180.0f), availableWidth - UiF(32.0f));
         const float cellsBudget = std::max(
             cellSize, maximumWidth - leftPad - collageW - actionGap - railGap - railW - rightPad);
-        const std::size_t maxSlots = std::max<std::size_t>(
-            1u, static_cast<std::size_t>(std::floor((cellsBudget + gap) / (cellSize + gap))));
+        const std::size_t maxSlots = std::min<std::size_t>(24u, std::max<std::size_t>(
+            1u, static_cast<std::size_t>(std::floor((cellsBudget + gap) / (cellSize + gap)))));
         const std::size_t visibleCount = layout.totalCount == 0u ? 0u : std::min(layout.totalCount, maxSlots);
         layout.firstIndex = layout.totalCount > visibleCount
             ? std::min(compareCandidateStripScrollIndex_, layout.totalCount - visibleCount) : 0u;
@@ -41160,6 +42228,50 @@ void RefreshUiFeedbackTicker() {
         return ThumbnailBitmapForPath(path);
     }
 
+    void DrawCompareCandidateStripCollageButton(
+        const D2D1_RECT_F& rect, bool enabled, bool hovered, bool pressed) {
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const D2D1_COLOR_F backgroundColor = !enabled
+            ? PaletteColor(fasticc::UiPalette::kQuietControlFill, 0.82f)
+            : (pressed
+                ? PaletteColor(fasticc::UiPalette::kBrandPressedFill, 0.98f)
+                : (hovered
+                    ? PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.98f)
+                    : PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.96f)));
+        const D2D1_COLOR_F borderColor = enabled
+            ? PaletteColor(fasticc::UiPalette::kBrandLightBorder, 0.98f)
+            : PaletteColor(fasticc::UiPalette::kDivider, 0.82f);
+        const D2D1_COLOR_F foregroundColor = !enabled
+            ? PaletteColor(fasticc::UiPalette::kTextDisabled, 0.96f)
+            : PaletteColor(pressed ? fasticc::UiPalette::kPrimarySubmit : fasticc::UiPalette::kBrandLightText, 0.98f);
+        ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(backgroundColor);
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(borderColor);
+        ID2D1SolidColorBrush* foreground = GetCachedSolidColorBrush(foregroundColor);
+        const auto rounded = D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f));
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        if (foreground) {
+            const float iconExtent = UiF(15.0f);
+            const float labelWidth = UiF(24.0f);
+            const float gap = UiF(5.0f);
+            const float contentWidth = iconExtent + gap + labelWidth;
+            const float contentLeft = (rect.left + rect.right - contentWidth) * 0.5f;
+            const float centerY = (rect.top + rect.bottom) * 0.5f;
+            const D2D1_RECT_F iconRect = D2D1::RectF(
+                contentLeft, centerY - iconExtent * 0.5f,
+                contentLeft + iconExtent, centerY + iconExtent * 0.5f);
+            const D2D1_RECT_F labelRect = D2D1::RectF(
+                iconRect.right + gap, rect.top + UiF(2.0f),
+                iconRect.right + gap + labelWidth, rect.bottom - UiF(2.0f));
+            DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::Grid2x2,
+                foreground, qiewer::lucide::kToolbarStrokeWidth);
+            DrawThumbnailText(L"拼合", labelRect, foreground, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        SafeRelease(foreground);
+        SafeRelease(border);
+        SafeRelease(background);
+    }
+
     void DrawCompareCandidateStripDropHighlight(const CompareCandidateStripLayout& layout) {
         if (!renderTarget_ || workspaceMode_ != WorkspaceMode::Compare ||
             compareDropPreviewTarget_.kind != CompareDropTargetKind::CandidateStrip) {
@@ -41186,21 +42298,25 @@ void RefreshUiFeedbackTicker() {
             if (layout.expandPill.right <= layout.expandPill.left) return;
             ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(compareCandidateStripCollapseHovered_
                 ? D2D1::ColorF(0.94f, 0.92f, 0.89f, 0.98f)
-                : D2D1::ColorF(0.972f, 0.965f, 0.952f, 0.96f));
+                : PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.96f));
             ID2D1SolidColorBrush* outline = GetCachedSolidColorBrush(compareCandidateStripCollapseHovered_
-                ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.88f)
+                ? PaletteColor(fasticc::UiPalette::kBrandAccent, 0.88f)
                 : D2D1::ColorF(0.78f, 0.78f, 0.80f, 0.78f));
             ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.95f));
             const auto rounded = D2D1::RoundedRect(layout.expandPill, UiF(8.0f), UiF(8.0f));
             if (fill) renderTarget_->FillRoundedRectangle(rounded, fill);
             if (outline) renderTarget_->DrawRoundedRectangle(rounded, outline, UiF(1.0f));
             if (text && imageInfoTextFormat_) {
-                const std::wstring label = L"对比临时区 · " + std::to_wstring(layout.totalCount) + L" ▴";
+                const std::wstring label = L"候选 " + std::to_wstring(layout.totalCount);
+                D2D1_RECT_F labelRect = layout.expandPill;
+                labelRect.right = layout.expandChevron.left - UiF(2.0f);
                 imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                    imageInfoTextFormat_, layout.expandPill, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    imageInfoTextFormat_, labelRect, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                DrawD2dLucideIcon(layout.expandChevron, qiewer::lucide::Icon::ChevronUp,
+                    text, qiewer::lucide::kToolbarStrokeWidth);
             }
             SafeRelease(text);
             SafeRelease(outline);
@@ -41212,13 +42328,13 @@ void RefreshUiFeedbackTicker() {
 
         DrawWarmThumbnailPanelChrome(layout.panel);
         const auto candidates = compareSession_.VisibleCandidates();
-        ID2D1SolidColorBrush* cellBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.94f, 0.92f, 0.96f));
-        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.84f, 0.82f, 0.79f, 0.70f));
-        ID2D1SolidColorBrush* activeBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
-        ID2D1SolidColorBrush* hoverBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.62f, 0.55f, 0.48f, 0.84f));
+        ID2D1SolidColorBrush* cellBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.96f));
+        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider, 0.70f));
+        ID2D1SolidColorBrush* activeBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 1.0f));
+        ID2D1SolidColorBrush* hoverBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit, 0.84f));
         ID2D1SolidColorBrush* mutedBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.36f, 0.36f, 0.38f, 0.92f));
-        ID2D1SolidColorBrush* badgeBg = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.72f));
-        ID2D1SolidColorBrush* badgeText = GetCachedSolidColorBrush(D2D1::ColorF(0.97f, 0.97f, 0.97f, 0.98f));
+        ID2D1SolidColorBrush* badgeBg = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.96f));
+        ID2D1SolidColorBrush* badgeText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
 
         if (candidates.empty() && mutedBrush && imageInfoTextFormat_) {
             const std::wstring hint = L"拖入图片或右键窗格加入对比临时区";
@@ -41243,7 +42359,13 @@ void RefreshUiFeedbackTicker() {
                 const bool isDropTarget = compareCandidateStripDragging_ && compareCandidateStripDropCellIndex_ &&
                     *compareCandidateStripDropCellIndex_ == index;
                 if (cellBrush) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), cellBrush);
-                if (ID2D1Bitmap* thumb = CompareCandidateStripBitmapForPath(path)) {
+                ID2D1Bitmap* thumb = CompareCandidateStripBitmapForPath(path);
+                const std::uint64_t prefetchEpoch = imageCache_.CurrentPrefetchEpoch();
+                const bool sourceMissing = ThumbnailPrefetchMissingForCurrentEpoch(path);
+                const bool sourceFailed = !thumb && !sourceMissing && ThumbnailPrefetchFailedForCurrentEpoch(path);
+                const bool sourceLoading = !thumb && !sourceMissing && !sourceFailed &&
+                    imageCache_.IsBrowsePrefetchPathInFlight(LogicalCacheKey(path), prefetchEpoch);
+                if (thumb) {
                     const D2D1_SIZE_F size = thumb->GetSize();
                     const float inner = std::max(UiF(14.0f), cell.right - cell.left - UiF(6.0f));
                     const float scale = std::min(inner / std::max(1.0f, size.width), inner / std::max(1.0f, size.height));
@@ -41254,9 +42376,16 @@ void RefreshUiFeedbackTicker() {
                     DrawBitmapScaled(thumb,
                         D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f),
                         isDragSource ? 0.45f : 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    if (sourceMissing) DrawThumbnailMissingBadge(cell, 1.0f);
+                } else if (sourceMissing) {
+                    DrawThumbnailMissingPlaceholder(cell, 1.0f);
+                } else if (sourceFailed) {
+                    DrawThumbnailLoadFailurePlaceholder(cell, 1.0f);
+                } else if (sourceLoading) {
+                    DrawThumbnailLoadingPlaceholder(cell, 1.0f);
                 }
                 if (isDropTarget) {
-                    ID2D1SolidColorBrush* dropFill = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.22f));
+                    ID2D1SolidColorBrush* dropFill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 0.22f));
                     if (dropFill) {
                         renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), dropFill);
                         SafeRelease(dropFill);
@@ -41297,26 +42426,26 @@ void RefreshUiFeedbackTicker() {
         const bool collageEnabled = !autoCompareTransferActive_ && HasCollageEligibleCompareItems();
         const bool collagePressed = collageEnabled && compareCandidateStripPressedControl_ == 3;
         const bool collageHovered = collageEnabled && compareCandidateStripCollageHovered_;
-        DrawDockCollageButton(layout.collageButton, collageEnabled, collageHovered, collagePressed);
+        DrawCompareCandidateStripCollageButton(
+            layout.collageButton, collageEnabled, collageHovered, collagePressed);
 
         const auto drawControlButton = [&](const D2D1_RECT_F& rect, bool hovered, bool collapseIcon) {
             ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(hovered
-                ? D2D1::ColorF(0.91f, 0.89f, 0.86f, 0.96f)
-                : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.92f));
+                ? PaletteColor(fasticc::UiPalette::kBrandHoverFill, 0.96f)
+                : PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.92f));
             if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(6.0f), UiF(6.0f)), bg);
             if (borderBrush) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, UiF(6.0f), UiF(6.0f)), borderBrush, UiF(1.0f));
             SafeRelease(bg);
             if (mutedBrush) {
+                const float iconExtent = UiF(14.0f);
                 const float cx = (rect.left + rect.right) * 0.5f;
                 const float cy = (rect.top + rect.bottom) * 0.5f;
-                const float r = UiF(4.5f);
-                if (collapseIcon) {
-                    renderTarget_->DrawLine(D2D1::Point2F(cx - r, cy - r * 0.4f), D2D1::Point2F(cx, cy + r * 0.6f), mutedBrush, UiF(1.5f));
-                    renderTarget_->DrawLine(D2D1::Point2F(cx, cy + r * 0.6f), D2D1::Point2F(cx + r, cy - r * 0.4f), mutedBrush, UiF(1.5f));
-                } else {
-                    renderTarget_->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), mutedBrush, UiF(1.5f));
-                    renderTarget_->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), mutedBrush, UiF(1.5f));
-                }
+                const D2D1_RECT_F iconRect = D2D1::RectF(
+                    cx - iconExtent * 0.5f, cy - iconExtent * 0.5f,
+                    cx + iconExtent * 0.5f, cy + iconExtent * 0.5f);
+                DrawD2dLucideIcon(iconRect,
+                    collapseIcon ? qiewer::lucide::Icon::ChevronDown : qiewer::lucide::Icon::X,
+                    mutedBrush, qiewer::lucide::kToolbarStrokeWidth);
             }
         };
         drawControlButton(layout.collapseButton, compareCandidateStripCollapseHovered_, true);
@@ -41332,7 +42461,10 @@ void RefreshUiFeedbackTicker() {
                     compareCandidateStripPointer_.y - ghostHalf,
                     compareCandidateStripPointer_.x + ghostHalf,
                     compareCandidateStripPointer_.y + ghostHalf);
-                DrawBitmapScaled(ghost, ghostRect, 0.85f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                const auto pixels = ghost->GetPixelSize();
+                DrawBitmapScaled(ghost, fasticc::FitCenteredOverlay(ghostRect,
+                    static_cast<float>(pixels.width), static_cast<float>(pixels.height)),
+                    0.85f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
         }
 
@@ -41477,9 +42609,9 @@ void RefreshUiFeedbackTicker() {
                 !(workspaceMode_ == WorkspaceMode::Compare && ComparePaneShowsThumbnailBrowser(pane))) {
                 std::wstring role;
                 if (workspaceMode_ == WorkspaceMode::Compare) {
-                    const std::wstring paneLetter = ComparePaneRoleBadge(visualRole);
+                    const std::wstring paneName = CompareRoleImageLabel(visualRole);
                     const std::wstring suffix = CompareRuleSuffixForFilename(compareSession_.PanePath()[index]);
-                    role = suffix.empty() ? paneLetter : paneLetter + L"_" + suffix;
+                    role = suffix.empty() ? paneName : paneName + L"_" + suffix;
                     if (compareSession_.Layout() == CompareLayout::SingleFlip) {
                         const auto flipItems = BuildCompareSingleFlipItems();
                         if (!flipItems.empty()) {
@@ -41491,12 +42623,20 @@ void RefreshUiFeedbackTicker() {
                     role = pane == 0 ? L"原图" : L"压缩结果";
                 }
                 const bool compressionResult = workspaceMode_ == WorkspaceMode::CompressionCompare && pane == 1;
-                ID2D1SolidColorBrush* roleBg = GetCachedSolidColorBrush(compressionResult
-                    ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f)
-                    : D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.58f));
-                ID2D1SolidColorBrush* roleText = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.95f, 0.98f));
-                const float minimumRoleWidth = workspaceMode_ == WorkspaceMode::Compare ? UiF(36.0f) : UiF(64.0f);
-                const float roleWidth = std::max(minimumRoleWidth, UiF(static_cast<float>(role.size()) * 7.0f + 18.0f));
+                const bool activeComparePane = workspaceMode_ == WorkspaceMode::Compare &&
+                    compareSession_.ActivePane() == pane;
+                ID2D1SolidColorBrush* roleBg = GetCachedSolidColorBrush(compressionResult || activeComparePane
+                    ? PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.98f)
+                    : PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f));
+                ID2D1SolidColorBrush* roleText = GetCachedSolidColorBrush(compressionResult || activeComparePane
+                    ? PaletteColor(fasticc::UiPalette::kBrandLightText, 1.0f)
+                    : PaletteColor(fasticc::UiPalette::kTextPrimary, 1.0f));
+                const float minimumRoleWidth = workspaceMode_ == WorkspaceMode::Compare ? UiF(44.0f) : UiF(64.0f);
+                const float maximumRoleWidth = std::max(minimumRoleWidth,
+                    side.right - side.left - UiF(20.0f));
+                const float roleWidth = std::min(maximumRoleWidth,
+                    std::max(minimumRoleWidth,
+                        std::ceil(MeasureSingleLineTextWidth(role)) + UiF(18.0f)));
                 const float roleTop = side.top + UiF(10.0f);
                 const D2D1_RECT_F roleBox = D2D1::RectF(side.left + UiF(10.0f), roleTop,
                     side.left + UiF(10.0f) + roleWidth, roleTop + UiF(24.0f));
@@ -41525,6 +42665,18 @@ void RefreshUiFeedbackTicker() {
                 }
                 renderTarget_->DrawRectangle(ra, divider, UiF(1.0f));
             }
+        }
+        if (workspaceMode_ == WorkspaceMode::Compare && !compareEnterVisualActive_ && !useDropPreviewRects &&
+            compareSession_.ActivePane() >= 0 && compareSession_.ActivePane() < ComparePaneCount()) {
+            const int pane = compareSession_.ActivePane();
+            auto activeRect = CurrentCompareVisualSide(rects[static_cast<std::size_t>(pane)], CompareRoleAtPane(pane));
+            const float inset = UiF(1.0f);
+            activeRect.left += inset; activeRect.top += inset;
+            activeRect.right -= inset; activeRect.bottom -= inset;
+            auto* activeBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit));
+            if (activeBorder && activeRect.right > activeRect.left && activeRect.bottom > activeRect.top)
+                renderTarget_->DrawRectangle(activeRect, activeBorder, UiF(1.0f));
+            SafeRelease(activeBorder);
         }
         if (workspaceMode_ == WorkspaceMode::Compare && compareDropFeedbackPane_ >= 0 &&
             compareDropFeedbackPane_ < ComparePaneCount()) {
@@ -42237,6 +43389,104 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(geometry);
     }
 
+    void DrawZoomScalePill(
+        const D2D1_RECT_F& pillRect,
+        IDWriteTextLayout* textLayout,
+        float measuredTextWidth,
+        float measuredTextHeight,
+        bool locked,
+        bool hovered,
+        float opacity) {
+        if (!renderTarget_ || !textLayout || opacity <= 0.001f ||
+            pillRect.right <= pillRect.left || pillRect.bottom <= pillRect.top) return;
+        const auto backgroundColor = hovered
+            ? fasticc::UiPalette::kBrandHoverFill : fasticc::UiPalette::kSurfaceCard;
+        const auto borderColor = hovered
+            ? fasticc::UiPalette::kBrandLightBorder : fasticc::UiPalette::kControlBorder;
+        const auto textColor = hovered
+            ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kTextPrimary;
+        auto* background = GetCachedSolidColorBrush(PaletteColor(backgroundColor, 0.96f * opacity));
+        auto* border = GetCachedSolidColorBrush(PaletteColor(borderColor, 0.88f * opacity));
+        auto* foreground = GetCachedSolidColorBrush(PaletteColor(textColor, opacity));
+        const auto rounded = D2D1::RoundedRect(pillRect, UiF(6.0f), UiF(6.0f));
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        if (foreground) {
+            const float horizontalPadding = UiF(7.0f);
+            const float iconSize = UiF(11.5f);
+            const float iconGap = UiF(4.5f);
+            const float textX = pillRect.left + horizontalPadding;
+            const float textY = pillRect.top + std::max(0.0f,
+                (pillRect.bottom - pillRect.top - measuredTextHeight) * 0.5f);
+            renderTarget_->DrawTextLayout(D2D1::Point2F(textX, textY), textLayout,
+                foreground, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            const float iconLeft = textX + measuredTextWidth + iconGap;
+            const float iconTop = pillRect.top + (pillRect.bottom - pillRect.top - iconSize) * 0.5f;
+            const D2D1_RECT_F iconRect = D2D1::RectF(
+                iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
+            DrawD2dLucideIcon(iconRect, locked ? qiewer::lucide::Icon::LockKeyhole
+                : qiewer::lucide::Icon::LockKeyholeOpen, foreground, qiewer::lucide::kToolbarStrokeWidth);
+        }
+        SafeRelease(foreground);
+        SafeRelease(border);
+        SafeRelease(background);
+    }
+
+    void DrawCompareZoomScalePill(int pane, const D2D1_RECT_F& side, const D2D1_RECT_F& roleBox) {
+        if (pane < 0 || pane >= ComparePaneCount() || !renderTarget_ ||
+            !imageInfoTextFormat_ || !dwriteFactory_) return;
+        const std::size_t index = CompareStorageIndexForPane(pane);
+        const auto& image = compareSession_.PaneImage()[index];
+        if (!image || image->width == 0u || image->height == 0u) return;
+        const float fitScale = ComparePaneFitScale(pane);
+        const float proxyScale = ComparePaneActualProxyScale(pane);
+        const float displayScale = std::clamp(
+            fitScale * compareSession_.ZoomFactor()[index] / std::max(0.0001f, proxyScale), 0.01f, 64.0f);
+        const int percent = std::max(1, static_cast<int>(std::lround(displayScale * 100.0f)));
+        const std::wstring label = std::to_wstring(percent) + L"%";
+        IDWriteTextLayout* textLayout = nullptr;
+        float measuredTextWidth = 0.0f;
+        float measuredTextHeight = 0.0f;
+        if (FAILED(dwriteFactory_->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()),
+                imageInfoTextFormat_, UiF(120.0f), UiF(30.0f), &textLayout)) || !textLayout) return;
+        textLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        textLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        textLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(textLayout->GetMetrics(&metrics))) {
+            measuredTextWidth = std::max(metrics.width, metrics.widthIncludingTrailingWhitespace);
+            measuredTextHeight = metrics.height;
+        }
+        const float horizontalPadding = UiF(7.0f);
+        const float verticalPadding = UiF(3.0f);
+        const float iconSize = UiF(11.5f);
+        const float iconGap = UiF(4.5f);
+        const float height = std::max(UiF(21.0f), measuredTextHeight + verticalPadding * 2.0f);
+        const float width = horizontalPadding * 2.0f + measuredTextWidth + iconGap + iconSize;
+        const float margin = UiF(10.0f);
+        if (side.right - side.left < width + margin * 2.0f ||
+            side.bottom - side.top < height + margin * 2.0f) {
+            SafeRelease(textLayout);
+            return;
+        }
+        const D2D1_RECT_F desired = D2D1::RectF(
+            side.left + margin, side.bottom - height - margin,
+            side.left + margin + width, side.bottom - margin);
+        D2D1_RECT_F candidateStrip{};
+        if (workspaceMode_ == WorkspaceMode::Compare && CompareCandidateStripVisible()) {
+            const auto strip = BuildCompareCandidateStripLayout();
+            candidateStrip = strip.collapsed ? strip.expandPill : strip.panel;
+        }
+        const std::array<D2D1_RECT_F, 8> obstacles{{
+            ToolbarPanelBaseRect(), candidateStrip, TemporaryGroupVisualArea(),
+            BuildRunningImagePanelLayout().panel, compareInfoHitRects_[index],
+            compareFormatBadgeRects_[index], roleBox, compareHudFilenameRects_[index]}};
+        const D2D1_RECT_F placed = fasticc::PlaceOverlay(desired, side, obstacles, UiF(7.0f));
+        DrawZoomScalePill(placed, textLayout, measuredTextWidth, measuredTextHeight,
+            compareSession_.SyncOperations(), false, 0.98f);
+        SafeRelease(textLayout);
+    }
+
     void DrawImageFormatBadge(const D2D1_RECT_F& rect, IDWriteTextLayout* layout,
                               bool switchable, bool hovered, float opacity) {
         hovered = switchable && hovered;
@@ -42399,8 +43649,8 @@ void RefreshUiFeedbackTicker() {
         const float verticalPadding = UiF(3.0f);
         const float formatGap = UiF(4.0f);
         const float formatHorizontalPadding = UiF(8.0f);
-        const float availableWidth = std::max(
-            UiF(110.0f), (spec.bounds.right - spec.bounds.left) - margin * 2.0f);
+        const float availableWidth = (spec.bounds.right - spec.bounds.left) - margin * 2.0f;
+        if (availableWidth < UiF(32.0f) || spec.bounds.bottom - spec.bounds.top < margin * 2.0f + UiF(21.0f)) return;
 
         const bool hasFormatLabel = !spec.formatLabel.empty();
         const bool badgeOnly = hasFormatLabel && spec.summaryText.empty() &&
@@ -42423,13 +43673,19 @@ void RefreshUiFeedbackTicker() {
                 measuredFormatHeight = formatMetrics.height;
             }
         }
-        const float formatBadgeWidth = hasFormatLabel ? std::clamp(
-            measuredFormatWidth + formatHorizontalPadding * 2.0f, UiF(38.0f),
-            spec.formatButtonEnabled ? UiF(156.0f) : UiF(132.0f)) : 0.0f;
         const float activeFormatGap = (hasFormatLabel && !badgeOnly) ? formatGap : 0.0f;
-        const float maximumTextWidth = std::min(
-            UiF(360.0f), std::max(UiF(96.0f),
-                availableWidth - formatBadgeWidth - activeFormatGap - horizontalPadding * 2.0f));
+        // Keep both hit targets within their own pane, even when it is narrow.
+        const float badgeBudget = badgeOnly ? availableWidth : std::max(UiF(1.0f),
+            availableWidth - activeFormatGap - std::min(UiF(72.0f), availableWidth * 0.5f));
+        const float formatBadgeWidth = hasFormatLabel ? std::min(badgeBudget, std::clamp(
+            measuredFormatWidth + formatHorizontalPadding * 2.0f, UiF(38.0f),
+            spec.formatButtonEnabled ? UiF(156.0f) : UiF(132.0f))) : 0.0f;
+        const float maximumTextWidth = std::min(UiF(spec.modelActive ? 460.0f : 360.0f), std::max(UiF(1.0f),
+            availableWidth - formatBadgeWidth - activeFormatGap - horizontalPadding * 2.0f));
+        Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+        if (dwriteFactory_) dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &ellipsis);
+        const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+        if (badgeLayout && ellipsis) badgeLayout->SetTrimming(&trimming, ellipsis.Get());
 
         IDWriteTextLayout* layout = nullptr;
         DWRITE_TEXT_METRICS metrics{};
@@ -42438,8 +43694,11 @@ void RefreshUiFeedbackTicker() {
                 maximumTextWidth, UiF(42.0f), &layout)) && layout) {
             layout->SetTextAlignment((showShootingSection && spec.expansionProgress > 0.001f)
                 ? DWRITE_TEXT_ALIGNMENT_LEADING
+                : spec.modelActive ? DWRITE_TEXT_ALIGNMENT_LEADING
                 : hasFormatLabel ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER);
             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (ellipsis) layout->SetTrimming(&trimming, ellipsis.Get());
             layout->GetMetrics(&metrics);
         }
         const float layoutMeasuredWidth = layout
@@ -42447,11 +43706,9 @@ void RefreshUiFeedbackTicker() {
             : 0.0f;
         const float measuredHeight = layout ? metrics.height : UiF(15.0f);
         const float baseMinBoxWidth = hasFormatLabel ? UiF(spec.modelActive ? 108.0f : 166.0f) : UiF(60.0f);
-        const float minBoxWidth = std::min(
-            baseMinBoxWidth,
-            std::max(UiF(72.0f), availableWidth - formatBadgeWidth - activeFormatGap));
-        const float maximumBoxWidth = std::min(UiF(374.0f),
-            std::max(minBoxWidth, availableWidth - formatBadgeWidth - activeFormatGap));
+        const float maximumBoxWidth = std::min(UiF(spec.modelActive ? 474.0f : 374.0f),
+            std::max(0.0f, availableWidth - formatBadgeWidth - activeFormatGap));
+        const float minBoxWidth = std::min(baseMinBoxWidth, maximumBoxWidth);
         const float collapsedBoxWidth = badgeOnly ? 0.0f : std::clamp(
             layoutMeasuredWidth + horizontalPadding * 2.0f,
             minBoxWidth, maximumBoxWidth);
@@ -42467,9 +43724,9 @@ void RefreshUiFeedbackTicker() {
             layout->SetMaxWidth(std::max(UiF(1.0f), boxWidth - horizontalPadding * 2.0f));
             layout->SetMaxHeight(std::max(UiF(1.0f), measuredHeight));
         }
-        const float footerHeight = std::max(
-            std::max(UiF(21.0f), measuredHeight + verticalPadding * 2.0f),
-            measuredFormatHeight + verticalPadding * 2.0f);
+        const float footerHeight = std::min(spec.bounds.bottom - spec.bounds.top - margin * 2.0f,
+            std::max(std::max(UiF(21.0f), measuredHeight + verticalPadding * 2.0f),
+                measuredFormatHeight + verticalPadding * 2.0f));
         const float shootingExpansion = showShootingSection ? spec.expansionProgress : 0.0f;
         const float sectionGap = UiF(7.0f);
         const float shootingContentHeight = UiF(48.0f);
@@ -42489,19 +43746,16 @@ void RefreshUiFeedbackTicker() {
                 std::max(spec.bounds.top + margin, spec.bounds.bottom - footerHeight - margin),
                 spec.bounds.right - margin,
                 spec.bounds.bottom - margin);
-            if (spec.clearPersistentOverlays) {
-                combinedRect = KeepMetadataHudClearOfPersistentOverlays(combinedRect, spec.bounds);
-            }
             combinedRect.left = std::max(spec.bounds.left + margin, combinedRect.right - totalWidth);
         }
-        const D2D1_RECT_F formatBadgeRect = spec.anchorTopRight
+        D2D1_RECT_F formatBadgeRect = spec.anchorTopRight
             ? D2D1::RectF(
                 combinedRect.right - formatBadgeWidth, combinedRect.top,
                 combinedRect.right, combinedRect.top + footerHeight)
             : D2D1::RectF(
                 combinedRect.right - formatBadgeWidth, combinedRect.bottom - footerHeight,
                 combinedRect.right, combinedRect.bottom);
-        const D2D1_RECT_F summaryRect = hasFormatLabel ? D2D1::RectF(
+        D2D1_RECT_F summaryRect = hasFormatLabel ? D2D1::RectF(
             combinedRect.left, combinedRect.top,
             formatBadgeRect.left - activeFormatGap, combinedRect.bottom) : combinedRect;
         D2D1_RECT_F backgroundRect = summaryRect;
@@ -42515,7 +43769,8 @@ void RefreshUiFeedbackTicker() {
             detailLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             detailLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             detailLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            detailLayout->SetFontSize(UiF(11.0f), {0u, static_cast<UINT32>(spec.detailText.size())});
+            if (ellipsis) detailLayout->SetTrimming(&trimming, ellipsis.Get());
+            detailLayout->SetFontSize(UiF(fasticc::UiTypography::auxiliary), {0u, static_cast<UINT32>(spec.detailText.size())});
             detailLayout->SetIncrementalTabStop(UiF(53.0f));
             detailLayout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, UiF(18.0f), UiF(13.0f));
             DWRITE_TEXT_METRICS detailMetrics{};
@@ -42533,25 +43788,58 @@ void RefreshUiFeedbackTicker() {
                 SafeRelease(detailLayout);
             }
         }
-        const float detailAnchorEdge = spec.anchorTopRight ? backgroundRect.bottom : backgroundRect.top;
+        float detailAnchorEdge = spec.anchorTopRight ? backgroundRect.bottom : backgroundRect.top;
         if (spec.anchorTopRight) {
             backgroundRect.bottom = std::min(spec.bounds.bottom - margin, detailAnchorEdge + shootingHeight);
         } else {
             backgroundRect.top = std::max(spec.bounds.top + margin, detailAnchorEdge - shootingHeight);
         }
+        // Relocate the final expanded geometry as one unit so paint and hit
+        // rectangles keep the same anchor relative to each other.
+        if (spec.clearPersistentOverlays) {
+            D2D1_RECT_F occupied = badgeOnly ? formatBadgeRect : backgroundRect;
+            if (hasFormatLabel && !badgeOnly) {
+                occupied.left = std::min(occupied.left, formatBadgeRect.left);
+                occupied.top = std::min(occupied.top, formatBadgeRect.top);
+                occupied.right = std::max(occupied.right, formatBadgeRect.right);
+                occupied.bottom = std::max(occupied.bottom, formatBadgeRect.bottom);
+            }
+            // The lock pill is painted immediately before this card. Include the
+            // already-published metadata/lock rectangles so narrow windows move
+            // the complete HUD as one unit instead of letting the two overlays
+            // overlap while each remains individually in bounds.
+            const auto relocated = KeepMetadataHudClearOfPersistentOverlays(occupied, spec.bounds, true);
+            if (!fasticc::SameOverlayExtent(occupied, relocated)) {
+                // The HUD consists of several independently hit-tested rectangles.
+                // Suppress optional metadata in a too-small pane rather than
+                // painting/clicking stale rectangles outside its safe bounds.
+                SafeRelease(detailLayout);
+                SafeRelease(layout);
+                SafeRelease(badgeLayout);
+                return;
+            }
+            const float dx = relocated.left - occupied.left;
+            const float dy = relocated.top - occupied.top;
+            auto shift = [dx, dy](D2D1_RECT_F& r) {
+                r.left += dx; r.right += dx; r.top += dy; r.bottom += dy;
+            };
+            shift(backgroundRect);
+            shift(summaryRect);
+            shift(formatBadgeRect);
+            detailAnchorEdge += dy;
+        }
         if (outInfoHitRect) *outInfoHitRect = badgeOnly ? D2D1::RectF() : backgroundRect;
         if (outFormatBadgeRect) *outFormatBadgeRect = hasFormatLabel ? formatBadgeRect : D2D1::RectF();
 
         ID2D1SolidColorBrush* background = badgeOnly ? nullptr : GetCachedSolidColorBrush(
-            spec.modelActive ? D2D1::ColorF(0.15f, 0.15f, 0.17f, 0.95f * spec.opacity)
-                             : detailLayout ? D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.95f * spec.opacity)
-                             : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.70f * spec.opacity));
+            PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.97f * spec.opacity));
+        ID2D1SolidColorBrush* border = badgeOnly ? nullptr : GetCachedSolidColorBrush(
+            PaletteColor(fasticc::UiPalette::kControlBorder, 0.82f * spec.opacity));
         ID2D1SolidColorBrush* textBrush = badgeOnly ? nullptr : GetCachedSolidColorBrush(
-            spec.modelActive ? D2D1::ColorF(0.95f, 0.95f, 0.96f, spec.opacity)
-                             : detailLayout ? D2D1::ColorF(0.13f, 0.13f, 0.13f, spec.opacity)
-                             : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * spec.opacity));
-        if (!badgeOnly && background) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(backgroundRect, UiF(5.0f), UiF(5.0f)), background);
+            PaletteColor(fasticc::UiPalette::kTextPrimary, spec.opacity));
+        const auto cardRounded = D2D1::RoundedRect(backgroundRect, UiF(6.0f), UiF(6.0f));
+        if (!badgeOnly && background) renderTarget_->FillRoundedRectangle(cardRounded, background);
+        if (!badgeOnly && border) renderTarget_->DrawRoundedRectangle(cardRounded, border, UiF(1.0f));
         if (!badgeOnly && spec.navigationHudActive) DrawNavigationMetadataBand(backgroundRect);
         const float contentLeft = backgroundRect.left + horizontalPadding;
         const float shootingSpan = spec.anchorTopRight
@@ -42565,13 +43853,13 @@ void RefreshUiFeedbackTicker() {
                 shootingLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 shootingLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 shootingLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
-                Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
-                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &ellipsis)))
-                    shootingLayout->SetTrimming(&trimming, ellipsis.Get());
+                DWRITE_TRIMMING shootingTrimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+                Microsoft::WRL::ComPtr<IDWriteInlineObject> shootingEllipsis;
+                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &shootingEllipsis)))
+                    shootingLayout->SetTrimming(&shootingTrimming, shootingEllipsis.Get());
                 const auto cameraLineEnd = spec.shootingText.find(L'\n');
                 if (cameraLineEnd != std::wstring_view::npos) {
-                    shootingLayout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    shootingLayout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_TEXT_RANGE{0u, static_cast<UINT32>(cameraLineEnd)});
                 }
                 const float textTop = spec.anchorTopRight
@@ -42586,14 +43874,14 @@ void RefreshUiFeedbackTicker() {
                     shootingLayout.Get(), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 renderTarget_->PopAxisAlignedClip();
             }
-            auto* divider = GetCachedSolidColorBrush(D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.18f * spec.opacity));
+            auto* divider = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider, 0.82f * spec.opacity));
             if (divider) renderTarget_->DrawLine(D2D1::Point2F(contentLeft, detailAnchorEdge),
                 D2D1::Point2F(backgroundRect.right - horizontalPadding, detailAnchorEdge), divider, UiF(1.0f));
             SafeRelease(divider);
         }
         if (textBrush && detailLayout) {
             ID2D1SolidColorBrush* detailLabelBrush = GetCachedSolidColorBrush(
-                D2D1::ColorF(0.34f, 0.34f, 0.34f, spec.opacity));
+                PaletteColor(fasticc::UiPalette::kTextSecondary, spec.opacity));
             if (detailLabelBrush) {
                 for (std::size_t i = 0; i < spec.detailLabelCount; ++i) {
                     detailLayout->SetDrawingEffect(detailLabelBrush, spec.detailLabelRanges[i]);
@@ -42615,12 +43903,15 @@ void RefreshUiFeedbackTicker() {
             const D2D1_POINT_2F origin = D2D1::Point2F(
                 summaryRect.left + horizontalPadding,
                 summaryRect.top + std::max(0.0f, (footerHeight - measuredHeight) * 0.5f));
+            renderTarget_->PushAxisAlignedClip(summaryRect, D2D1_ANTIALIAS_MODE_ALIASED);
             renderTarget_->DrawTextLayout(origin, layout, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            renderTarget_->PopAxisAlignedClip();
         }
         if (hasFormatLabel) DrawImageFormatBadge(formatBadgeRect, badgeLayout, spec.formatButtonEnabled,
             spec.formatHovered, spec.opacity);
         SafeRelease(badgeLayout);
         SafeRelease(textBrush);
+        SafeRelease(border);
         SafeRelease(background);
         SafeRelease(detailLayout);
         SafeRelease(layout);
@@ -42706,33 +43997,16 @@ void RefreshUiFeedbackTicker() {
             std::max(bounds.top + margin, bounds.bottom - footerHeight - margin),
             bounds.left + margin + pillWidth,
             bounds.bottom - margin);
+        const auto requestedPill = pillRect;
         pillRect = KeepMetadataHudClearOfPersistentOverlays(pillRect, bounds);
+        if (!fasticc::SameOverlayExtent(requestedPill, pillRect)) {
+            SafeRelease(textLayout);
+            return;
+        }
         normalViewLockPillRect_ = pillRect;
 
-        const auto rounded = D2D1::RoundedRect(pillRect, UiF(5.0f), UiF(5.0f));
-        auto* background = GetCachedSolidColorBrush(
-            normalViewLockPillHovered_
-                ? D2D1::ColorF(0.84f, 0.84f, 0.84f, 0.85f * pillOpacity)
-                : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.70f * pillOpacity));
-        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
-        SafeRelease(background);
-
-        auto* foreground = GetCachedSolidColorBrush(
-            normalViewLockPillHovered_
-                ? D2D1::ColorF(0.13f, 0.13f, 0.13f, 0.95f * pillOpacity)
-                : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * pillOpacity));
-        if (foreground) {
-            const float textX = pillRect.left + horizontalPadding;
-            const float textY = pillRect.top + std::max(0.0f, (pillRect.bottom - pillRect.top - measuredTextHeight) * 0.5f);
-            renderTarget_->DrawTextLayout(
-                D2D1::Point2F(textX, textY), textLayout, foreground, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-            const float iconLeft = textX + measuredTextWidth + iconGap;
-            const float iconTop = pillRect.top + (pillRect.bottom - pillRect.top - iconSize) * 0.5f;
-            const D2D1_RECT_F iconRect = D2D1::RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
-            DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::LockKeyhole, foreground, qiewer::lucide::kToolbarStrokeWidth);
-        }
-        SafeRelease(foreground);
+        DrawZoomScalePill(pillRect, textLayout, measuredTextWidth, measuredTextHeight,
+            true, normalViewLockPillHovered_, pillOpacity);
         SafeRelease(textLayout);
     }
 
@@ -43250,31 +44524,45 @@ void RefreshUiFeedbackTicker() {
                 if (!previewGesture) DrawRightLoopSelectionVeil(renderTarget_);
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) DrawOcrSelectionOverlay();
 
-                // File information is a lower layer. The temporary group intentionally
-                // overlays it instead of forcing metadata to move or resize around the
-                // group, matching the stable-layout rule used in compare mode.
+                // Persistent overlays retain their paint order; metadata tries to
+                // relocate its complete rectangle within the available viewport.
+                std::array<D2D1_RECT_F, 8> transientRects{};
                 DrawPdfScrollIndicator();
                 if (!pdfRuntime_.PageSelectionActive()) {
                     DrawNormalViewLockPill();
                     DrawCurrentImageInfo(D2D1::RectF());
-                    DrawRawPreviewStatus();
+                    transientRects[0] = DrawRawPreviewStatus();
                 }
                 DrawTemporaryGroup();
                 DrawTemporaryGroupAnimation();
                 DrawRunningImagePanel();
                 if (!previewGesture) {
                     DrawGestureTrail(renderTarget_);
-                    DrawRightMouseGestureHint(renderTarget_);
+                    transientRects[1] = DrawRightMouseGestureHint(renderTarget_);
                 }
-                DrawQuickCropModeHint();
-                DrawEditorEffectsHiddenPill();
+                transientRects[2] = DrawQuickCropModeHint();
+                transientRects[3] = DrawEditorEffectsHiddenPill(transientRects[2]);
                 DrawColorSamplerOverlay();
+                if (colorSamplerActive_) {
+                    if (workspaceMode_ == WorkspaceMode::Compare) {
+                        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                            const auto& reading = compareColorSamplerReadings_[CompareStorageIndexForPane(pane)];
+                            if (reading.valid) transientRects[4 + static_cast<std::size_t>(pane)] = reading.overlayRect;
+                        }
+                    } else if (colorSamplerReading_.valid) {
+                        transientRects[4] = colorSamplerReading_.overlayRect;
+                    }
+                }
                 DrawToolbarBackground();
                 DrawPdfWorkspaceChrome();
                 DrawEditorWorkspaceChrome();
                 DrawEditorInspectionOverlay();
-                DrawCenteredStatusOverlay();
-                DrawToastOverlay();
+                const auto statusRect = DrawCenteredStatusOverlay(transientRects);
+                const auto toastRect = DrawToastOverlay(statusRect, transientRects);
+                RecordFeedbackPaintRect(rawStatusPaintRect_, transientRects[0]);
+                RecordFeedbackPaintRect(gestureHintPaintRect_, transientRects[1]);
+                RecordFeedbackPaintRect(centeredStatusPaintRect_, statusRect);
+                RecordFeedbackPaintRect(toastPaintRect_, toastRect, settings_.uiAnimations && toastActive_);
                 DrawModeGuidanceOverlay();
                 DrawSequenceTimeline();
             }
@@ -43688,8 +44976,8 @@ void RefreshUiFeedbackTicker() {
         const auto shell = CurrentEditorShellLayout();
         // One continuous frame around the image opening, with no floating
         // surfaces, outer margins or individual rounded panel corners.
-        ID2D1SolidColorBrush* frameBrush = acquireBrush(D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f));
-        ID2D1SolidColorBrush* edgeBrush = acquireBrush(D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f));
+        ID2D1SolidColorBrush* frameBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kSurfacePanel));
+        ID2D1SolidColorBrush* edgeBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kShellBorder));
         if (frameBrush) {
             for (const auto& side : {shell.rail, shell.inspector, shell.bottom})
                 target.FillRectangle(EditorRect(side), frameBrush);
@@ -43714,8 +45002,8 @@ void RefreshUiFeedbackTicker() {
                 case fasticc::EditTool::Annotation: title = L"批注打码"; break;
                 default: break;
             }
-            ID2D1SolidColorBrush* headerBg = acquireBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
-            ID2D1SolidColorBrush* headerDivider = acquireBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+            ID2D1SolidColorBrush* headerBg = acquireBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard));
+            ID2D1SolidColorBrush* headerDivider = acquireBrush(PaletteColor(fasticc::UiPalette::kDivider));
             ID2D1SolidColorBrush* accentPill = acquireBrush(D2D1::ColorF(
                 fasticc::UiPalette::kBrandAccent.Rf(),
                 fasticc::UiPalette::kBrandAccent.Gf(),
@@ -43751,8 +45039,11 @@ void RefreshUiFeedbackTicker() {
                     D2D1::RectF(inspector.left + UiF(25.0f), inspector.top + UiF(4.0f), titleRight, inspector.top + UiF(40.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if (editActiveTool_ == fasticc::EditTool::None || !editorInspectorVisible_) {
                     const wchar_t* hint = L"选择左侧工具以显示参数";
+                    auto* hintBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kTextSecondary));
                     target.DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), hintFormat,
-                        D2D1::RectF(inspector.left + UiF(14.0f), inspector.top + UiF(54.0f), inspector.right - UiF(14.0f), inspector.top + UiF(90.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1::RectF(inspector.left + UiF(14.0f), inspector.top + UiF(54.0f), inspector.right - UiF(14.0f), inspector.top + UiF(90.0f)),
+                        hintBrush ? hintBrush : textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    SafeRelease(hintBrush);
                 }
             }
             SafeRelease(accentPill);
@@ -43778,11 +45069,11 @@ void RefreshUiFeedbackTicker() {
 
         // Modern subtle divider with centered pill drag handle
         ID2D1SolidColorBrush* divLineBrush = acquireBrush(editHistoryDividerHovered_
-            ? D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.45f)
-            : D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+            ? PaletteColor(fasticc::UiPalette::kBrandLightBorder)
+            : PaletteColor(fasticc::UiPalette::kDivider));
         ID2D1SolidColorBrush* divHandleBrush = acquireBrush(editHistoryDividerHovered_
-            ? D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.85f)
-            : D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f));
+            ? PaletteColor(fasticc::UiPalette::kBrandAccent)
+            : PaletteColor(fasticc::UiPalette::kControlBorder));
         if (divLineBrush) {
             target.DrawLine(
                 D2D1::Point2F(divider.left + UiF(8.0f), divider.top + UiF(2.0f)),
@@ -43807,16 +45098,14 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F headerBox = D2D1::RectF(headerLeft, header.top + UiF(2.0f),
                 headerRight, header.bottom - UiF(2.0f));
             ID2D1SolidColorBrush* headerBg = acquireBrush(editHistoryHeaderHovered_
-                ? D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f)
-                : D2D1::ColorF(248.0f / 255.0f, 250.0f / 255.0f, 252.0f / 255.0f));
+                ? PaletteColor(fasticc::UiPalette::kBrandHoverFill)
+                : PaletteColor(fasticc::UiPalette::kSurfaceCard));
             ID2D1SolidColorBrush* headerBorder = acquireBrush(editHistoryHeaderHovered_
-                ? D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f)
-                : D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-            ID2D1SolidColorBrush* headerTitleBrush = acquireBrush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
-            ID2D1SolidColorBrush* headerAccent = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
-            ID2D1SolidColorBrush* headerMuted = acquireBrush(editHistoryHeaderHovered_
-                ? D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f)
-                : D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f));
+                ? PaletteColor(fasticc::UiPalette::kBrandLightBorder)
+                : PaletteColor(fasticc::UiPalette::kDivider));
+            ID2D1SolidColorBrush* headerTitleBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
+            ID2D1SolidColorBrush* headerAccent = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandAccent));
+            ID2D1SolidColorBrush* headerMuted = acquireBrush(PaletteColor(fasticc::UiPalette::kNeutralIcon));
 
             const auto roundedHeader = D2D1::RoundedRect(headerBox, UiF(6.0f), UiF(6.0f));
             if (headerBg) target.FillRoundedRectangle(roundedHeader, headerBg);
@@ -43843,12 +45132,22 @@ void RefreshUiFeedbackTicker() {
                     headerTitleBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
                 // Right disclosure indicator
-                if (headerMuted) {
-                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    const wchar_t* arrow = editorHistoryVisible_ ? L"▾" : L"▸";
-                    target.DrawTextW(arrow, static_cast<UINT32>(wcslen(arrow)), timelineTextFormat_,
-                        D2D1::RectF(headerBox.right - UiF(30.0f), headerBox.top, headerBox.right - UiF(10.0f), headerBox.bottom),
-                        headerMuted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if (headerMuted && headerBox.right - headerBox.left >= UiF(40.0f) &&
+                    headerBox.bottom - headerBox.top >= UiF(12.0f)) {
+                    const float cx = headerBox.right - UiF(20.0f);
+                    const float cy = (headerBox.top + headerBox.bottom) * 0.5f;
+                    const float d = UiF(3.5f);
+                    if (editorHistoryVisible_) {
+                        target.DrawLine(D2D1::Point2F(cx - d, cy - d * 0.5f),
+                            D2D1::Point2F(cx, cy + d * 0.5f), headerMuted, UiF(1.5f));
+                        target.DrawLine(D2D1::Point2F(cx, cy + d * 0.5f),
+                            D2D1::Point2F(cx + d, cy - d * 0.5f), headerMuted, UiF(1.5f));
+                    } else {
+                        target.DrawLine(D2D1::Point2F(cx - d * 0.5f, cy - d),
+                            D2D1::Point2F(cx + d * 0.5f, cy), headerMuted, UiF(1.5f));
+                        target.DrawLine(D2D1::Point2F(cx + d * 0.5f, cy),
+                            D2D1::Point2F(cx - d * 0.5f, cy + d), headerMuted, UiF(1.5f));
+                    }
                 }
 
                 timelineTextFormat_->SetTextAlignment(prevAlign);
@@ -43878,21 +45177,21 @@ void RefreshUiFeedbackTicker() {
             listRight, panel.bottom - UiF(4.0f));
 
         // Draw outer card container for history list
-        ID2D1SolidColorBrush* cardBg = acquireBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
-        ID2D1SolidColorBrush* cardBorder = acquireBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+        ID2D1SolidColorBrush* cardBg = acquireBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard));
+        ID2D1SolidColorBrush* cardBorder = acquireBrush(PaletteColor(fasticc::UiPalette::kDivider));
         if (cardBg) target.FillRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBg);
         if (cardBorder) target.DrawRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBorder, 1.0f);
         SafeRelease(cardBorder);
         SafeRelease(cardBg);
 
-        ID2D1SolidColorBrush* titleBrush = acquireBrush(D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f));
-        ID2D1SolidColorBrush* mutedBrush = acquireBrush(D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
-        ID2D1SolidColorBrush* futureBrush = acquireBrush(D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f));
-        ID2D1SolidColorBrush* activeBgBrush = acquireBrush(D2D1::ColorF(254.0f / 255.0f, 247.0f / 255.0f, 237.0f / 255.0f));
-        ID2D1SolidColorBrush* activeBorderBrush = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.45f));
-        ID2D1SolidColorBrush* activePillBrush = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
-        ID2D1SolidColorBrush* hoverBgBrush = acquireBrush(D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f));
-        ID2D1SolidColorBrush* dotBrush = acquireBrush(D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f));
+        ID2D1SolidColorBrush* titleBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
+        ID2D1SolidColorBrush* futureBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kTextSecondary));
+        ID2D1SolidColorBrush* activeBgBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandLightFill));
+        ID2D1SolidColorBrush* activeBorderBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandLightBorder));
+        ID2D1SolidColorBrush* activePillBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandAccent));
+        ID2D1SolidColorBrush* activeTextBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandLightText));
+        ID2D1SolidColorBrush* hoverBgBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandHoverFill));
+        ID2D1SolidColorBrush* dotBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kControlBorder));
 
         const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
         const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
@@ -43939,12 +45238,29 @@ void RefreshUiFeedbackTicker() {
             }
 
             const std::wstring label = (history[i].label.empty() ? L"编辑操作" : history[i].label);
-            ID2D1Brush* brush = isCurrent ? (activePillBrush ? activePillBrush : titleBrush) :
-                                (isHovered ? titleBrush : (isFuture ? futureBrush : mutedBrush));
+            ID2D1Brush* brush = isCurrent ? (activeTextBrush ? activeTextBrush : titleBrush) :
+                                (isHovered || !isFuture ? titleBrush : futureBrush);
             if (brush) {
                 const float textLeft = row.left + (isCurrent ? UiF(14.0f) : UiF(16.0f));
-                target.DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_,
-                    D2D1::RectF(textLeft, row.top, row.right - UiF(6.0f), row.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                const D2D1_RECT_F textRect = D2D1::RectF(textLeft, row.top, row.right - UiF(6.0f), row.bottom);
+                IDWriteTextLayout* labelLayout = nullptr;
+                if (dwriteFactory_ && textRect.right > textRect.left &&
+                    SUCCEEDED(dwriteFactory_->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()),
+                        timelineTextFormat_, textRect.right - textRect.left, textRect.bottom - textRect.top,
+                        &labelLayout)) && labelLayout) {
+                    labelLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    labelLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    if (timelineEllipsisSign_) {
+                        const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+                        labelLayout->SetTrimming(&trimming, timelineEllipsisSign_);
+                    }
+                    target.DrawTextLayout(D2D1::Point2F(textRect.left, textRect.top), labelLayout,
+                        brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                } else if (textRect.right > textRect.left) {
+                    target.DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_,
+                        textRect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+                SafeRelease(labelLayout);
             }
         }
 
@@ -43954,11 +45270,11 @@ void RefreshUiFeedbackTicker() {
 
         SafeRelease(dotBrush);
         SafeRelease(hoverBgBrush);
+        SafeRelease(activeTextBrush);
         SafeRelease(activePillBrush);
         SafeRelease(activeBorderBrush);
         SafeRelease(activeBgBrush);
         SafeRelease(futureBrush);
-        SafeRelease(mutedBrush);
         SafeRelease(titleBrush);
     }
 
@@ -44206,7 +45522,7 @@ void RefreshUiFeedbackTicker() {
 
     void ShowActionToast(const std::wstring& text) {
         if (text.empty()) return;
-        ShowToast(L"✓ " + text, fasticc::UiToastKind::ActionSuccess);
+        ShowToast(text, fasticc::UiToastKind::ActionSuccess);
     }
 
     void ClearEditorSaveFeedback() {
@@ -44216,29 +45532,39 @@ void RefreshUiFeedbackTicker() {
         editorSaveFeedbackSource_.clear();
     }
 
-    void DrawToastOverlay() {
-        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_ || toastText_.empty()) return;
+    D2D1_RECT_F DrawToastOverlay(const D2D1_RECT_F& statusRect,
+                               const std::array<D2D1_RECT_F, 8>& localObstacles) {
+        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_ || toastText_.empty()) return {};
         std::optional<fasticc::ScopedPerformanceStage> toastTiming;
         if (UiResourceProfilingEnabled()) toastTiming.emplace(fasticc::PerformanceStage::UiToast);
         using Style = fasticc::UiToastStyle;
         const RECT viewport = OverlaySafeViewportRect();
         const float maximumWidth = std::min(UiF(Style::maximumWidth),
-            std::max(UiF(120.0f), static_cast<float>(viewport.right - viewport.left) - UiF(32.0f)));
+            static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
+        constexpr float contentInset = 2.0f * Style::horizontalPadding + Style::glyphExtent + Style::glyphGap;
+        const float maxHeight = static_cast<float>(viewport.bottom - viewport.top) - UiF(16.0f);
+        if (maximumWidth <= UiF(contentInset + 12.0f) || maxHeight < UiF(Style::minimumHeight)) return {};
+        const float textMaxHeight = std::min(UiF(120.0f), maxHeight - UiF(2.0f * Style::verticalPadding));
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 toastText_.c_str(), static_cast<UINT32>(toastText_.size()), timelineTextFormat_,
-                maximumWidth - UiF(2.0f * Style::horizontalPadding), UiF(120.0f), &layout)) || !layout) return;
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                maximumWidth - UiF(contentInset), textMaxHeight, &layout)) || !layout) return {};
+        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if (timelineEllipsisSign_) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+            layout->SetTrimming(&trimming, timelineEllipsisSign_);
+        }
         DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
+        if (FAILED(layout->GetMetrics(&metrics))) { SafeRelease(layout); return {}; }
         const float width = std::clamp(
-            std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(2.0f * Style::horizontalPadding),
-            UiF(Style::minimumWidth), maximumWidth);
-        const float height = std::max(UiF(Style::minimumHeight), metrics.height + UiF(2.0f * Style::verticalPadding));
-        layout->SetMaxWidth(std::max(UiF(1.0f), width - UiF(2.0f * Style::horizontalPadding)));
-        layout->SetMaxHeight(std::max(UiF(1.0f), metrics.height));
+            std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(contentInset)),
+            std::min(UiF(Style::minimumWidth), maximumWidth), maximumWidth);
+        const float textHeight = std::min(metrics.height, textMaxHeight);
+        const float height = std::max(UiF(Style::minimumHeight), textHeight + UiF(2.0f * Style::verticalPadding));
+        layout->SetMaxWidth(std::max(UiF(1.0f), width - UiF(contentInset)));
+        layout->SetMaxHeight(std::max(UiF(1.0f), textHeight));
         const float centerX = static_cast<float>(viewport.left + viewport.right) * 0.5f;
         float bottom = static_cast<float>(viewport.bottom) - UiF(Style::bottomMargin);
         // Keep bottom toast placement stable. The version display is top-anchored
@@ -44253,38 +45579,52 @@ void RefreshUiFeedbackTicker() {
         const float opacity = Style::backgroundAlpha * frame.opacity;
         bottom -= UiF(frame.slideDip);
 
-        const D2D1_RECT_F rect = D2D1::RectF(
+        const D2D1_RECT_F viewportBounds = D2D1::RectF(static_cast<float>(viewport.left),
+            static_cast<float>(viewport.top), static_cast<float>(viewport.right), static_cast<float>(viewport.bottom));
+        const D2D1_RECT_F rect = KeepMetadataHudClearOfPersistentOverlays(D2D1::RectF(
             centerX - width * 0.5f, bottom - height,
-            centerX + width * 0.5f, bottom);
+            centerX + width * 0.5f, bottom), viewportBounds, true, statusRect, localObstacles);
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(Style::backgroundGray, Style::backgroundGray, Style::backgroundGray, 1.0f), opacity);
         ID2D1SolidColorBrush* text = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), frame.opacity * Style::textAlpha);
+            D2D1::ColorF(Style::textColor.Rf(), Style::textColor.Gf(), Style::textColor.Bf(), 1.0f),
+            frame.opacity * Style::textAlpha);
         if (background) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(rect, UiF(Style::radius), UiF(Style::radius)), background);
-        if (toastKind_ == fasticc::UiToastKind::WarningOrError) {
-            ID2D1SolidColorBrush* warnAccent = GetCachedSolidColorBrushWithOpacity(
-                D2D1::ColorF(0.92f, 0.38f, 0.26f, 1.0f), frame.opacity);
-            if (warnAccent) {
-                renderTarget_->FillRectangle(
-                    D2D1::RectF(rect.left + UiF(1.0f), rect.top + UiF(4.0f),
-                        rect.left + UiF(4.0f), rect.bottom - UiF(4.0f)),
-                    warnAccent);
-                SafeRelease(warnAccent);
-            }
+        const auto borderColor = Style::borderColor;
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(borderColor.Rf(), borderColor.Gf(), borderColor.Bf(), 1.0f), frame.opacity);
+        if (border) {
+            const float stroke = UiF(Style::borderWidth);
+            const float inset = stroke * 0.5f;
+            const auto outline = D2D1::RectF(rect.left + inset, rect.top + inset,
+                rect.right - inset, rect.bottom - inset);
+            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(outline,
+                UiF(Style::radius), UiF(Style::radius)), border, stroke);
+            SafeRelease(border);
+        }
+        const auto accentColor = Style::Accent(toastKind_);
+        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(accentColor.Rf(), accentColor.Gf(), accentColor.Bf(), 1.0f), frame.opacity);
+        if (accent) {
+            fasticc::DrawToastStatusGlyph(renderTarget_, accent, toastKind_,
+                D2D1::Point2F(rect.left + UiF(Style::horizontalPadding + Style::glyphExtent * 0.5f),
+                    (rect.top + rect.bottom) * 0.5f), UiF(Style::glyphExtent));
+            SafeRelease(accent);
         }
         if (text) {
             const auto prevAa = renderTarget_->GetTextAntialiasMode();
             renderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             renderTarget_->DrawTextLayout(
-                D2D1::Point2F(rect.left + UiF(Style::horizontalPadding),
-                    rect.top + std::max(0.0f, (height - metrics.height) * 0.5f)),
+                D2D1::Point2F(rect.left + UiF(Style::horizontalPadding + Style::glyphExtent + Style::glyphGap),
+                    rect.top + std::max(0.0f, (height - textHeight) * 0.5f)),
                 layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             renderTarget_->SetTextAntialiasMode(prevAa);
         }
         SafeRelease(text);
         SafeRelease(background);
         SafeRelease(layout);
+        return rect;
     }
 
 
@@ -44297,10 +45637,23 @@ void RefreshUiFeedbackTicker() {
         KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
     }
 
+    void SyncModeGuidanceTooltipActivation() {
+        const bool suppress = modeGuidancePopupOpen_ || modeGuidancePopupAnimating_;
+        if (suppress) {
+            // Cancel both delayed producers as well as an already displayed native tip.
+            // Closing animation still owns the help surface; re-enable only after it ends.
+            ClearThumbnailFilenameTooltip();
+            HideOperationReasonTooltip();
+            if (tooltipWindow_) SendMessageW(tooltipWindow_, TTM_POP, 0, 0);
+        }
+        if (tooltipWindow_) SendMessageW(tooltipWindow_, TTM_ACTIVATE, !suppress, 0);
+    }
+
     void ActivateModeGuidance() {
         modeGuidanceStartedAt_ = 1u;
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
+        SyncModeGuidanceTooltipActivation();
         modeGuidancePopupAnimationFrom_ = 0.0f;
         modeGuidancePopupAnimationStartedAt_ = 0u;
         ArmModeGuidanceExpiryTimer();
@@ -44315,6 +45668,7 @@ void RefreshUiFeedbackTicker() {
         modeGuidancePopupAnimationFrom_ = progress;
         modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
+        SyncModeGuidanceTooltipActivation();
         UpdateToolbarAutoHideFromCursor();
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
@@ -44377,6 +45731,7 @@ void RefreshUiFeedbackTicker() {
             modeGuidancePopupAnimationFrom_ = current;
             modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
             modeGuidancePopupAnimating_ = settings_.uiAnimations;
+            SyncModeGuidanceTooltipActivation();
             UpdateToolbarAutoHideFromCursor();
             RefreshUiFeedbackTicker();
             InvalidateImageViewport();
@@ -44760,13 +46115,40 @@ void RefreshUiFeedbackTicker() {
         const ModeGuidanceSpec spec = ModeGuidancePopupAvailable() ? BuildModeGuidanceSpec() : ModeGuidanceSpec{};
         if (spec.title.empty() || spec.sections.empty()) {
             modeGuidanceRect_ = modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
+            const bool wasActive = modeGuidancePopupOpen_ || modeGuidancePopupAnimating_;
             modeGuidancePopupOpen_ = false;
             modeGuidancePopupAnimating_ = false;
+            if (wasActive) SyncModeGuidanceTooltipActivation();
             modeGuidanceScrollOffset_ = modeGuidanceScrollMaximum_ = 0.0f;
             return;
         }
 
         modeGuidanceStartedAt_ = 1u;
+        const bool fullEditor = FullEditorVisible();
+        const D2D1_RECT_F rail = fullEditor ? EditorToolRailAnimatedRect() : D2D1::RectF();
+        modeGuidanceTriggerRect_ = D2D1::RectF();
+        if (fullEditor) {
+            if (rail.right > rail.left && rail.bottom > rail.top)
+                modeGuidanceTriggerRect_ = EditorModeGuidanceControlRect(rail);
+        } else {
+            const auto panel = ToolbarPanelRect();
+            RECT helpRect{};
+            if (panel.right > panel.left && panel.bottom > panel.top && modeHelpButton_ &&
+                GetWindowRect(modeHelpButton_, &helpRect)) {
+                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+                modeGuidanceTriggerRect_ = D2D1::RectF(static_cast<float>(helpRect.left),
+                    static_cast<float>(helpRect.top), static_cast<float>(helpRect.right),
+                    static_cast<float>(helpRect.bottom));
+            }
+        }
+        if (modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left ||
+            modeGuidanceTriggerRect_.bottom <= modeGuidanceTriggerRect_.top ||
+            (modeHelpButton_ && !modeGuidancePopupOpen_ && !modeGuidancePopupAnimating_)) {
+            // Native button paints its own glyph; closed help needs no text layouts.
+            modeGuidanceRect_ = modeGuidanceTriggerRect_;
+            modeGuidancePopupRect_ = D2D1::RectF();
+            return;
+        }
         const RECT viewport = OverlaySafeViewportRect();
         const float padH = UiF(14.0f);
         const float padV = UiF(10.0f);
@@ -44778,14 +46160,17 @@ void RefreshUiFeedbackTicker() {
                 EditorToolRailAnimatedRect().right - UiF(14.0f)
             : viewportWidth;
         const float availableWidth = std::max(UiF(1.0f), std::min(viewportWidth, canvasWidth));
-        const float baseFont = std::max(UiF(11.0f), timelineTextFormat_->GetFontSize());
+        const float baseFont = UiF(fasticc::UiTypography::body);
+        const float titleFont = UiF(fasticc::UiTypography::title);
+        const float sectionFont = UiF(fasticc::UiTypography::section);
+        const float keyFont = UiF(fasticc::UiTypography::auxiliary);
+        const float noteFont = UiF(fasticc::UiTypography::compact);
         const float keyPadH = UiF(6.0f);
-        const float keyHeight = UiF(18.0f);
-        const float rowHeight = UiF(22.0f);
+        const float minimumKeyHeight = UiF(20.0f);
+        const float minimumRowHeight = UiF(24.0f);
         const float rowGap = UiF(4.0f);
         const float colGap = UiF(16.0f);
-        const float headingHeight = UiF(18.0f);
-        const float sectionGap = UiF(8.0f);
+        const float sectionGap = UiF(12.0f);
 
         auto createTextLayout = [&](const std::wstring& text, float maxW, float fontSize,
                                     DWRITE_FONT_WEIGHT weight, DWRITE_WORD_WRAPPING wrap,
@@ -44806,25 +46191,42 @@ void RefreshUiFeedbackTicker() {
             return layout;
         };
 
+        // Use the same font roles for measuring and painting. Do not estimate keycap
+        // width from a different text format or truncate a remapped shortcut.
+        const auto measureText = [&](const std::wstring& text, float width, float fontSize,
+                                     DWRITE_WORD_WRAPPING wrap) {
+            DWRITE_TEXT_METRICS metrics{};
+            IDWriteTextLayout* layout = createTextLayout(text, width, fontSize,
+                DWRITE_FONT_WEIGHT_NORMAL, wrap);
+            if (layout) {
+                layout->GetMetrics(&metrics);
+                SafeRelease(layout);
+            }
+            return metrics;
+        };
+        const auto naturalWidth = [&](const std::wstring& text, float fontSize) {
+            return measureText(text, 32768.0f, fontSize,
+                DWRITE_WORD_WRAPPING_NO_WRAP).widthIncludingTrailingWhitespace;
+        };
         std::size_t totalItems = 0u;
         float maxItemNeed = 0.0f;
         float maxNoteNatural = 0.0f;
         float maxHeadingWidth = 0.0f;
-        const float titleWidth = MeasureSingleLineTextWidth(spec.title, timelineTextFormat_) * 1.15f;
+        const float titleWidth = naturalWidth(spec.title, titleFont);
         for (const auto& section : spec.sections) {
             if (!section.heading.empty()) {
                 maxHeadingWidth = std::max(maxHeadingWidth,
-                    MeasureSingleLineTextWidth(section.heading, timelineTextFormat_));
+                    naturalWidth(section.heading, sectionFont));
             }
             totalItems += section.items.size();
             for (const auto& item : section.items) {
-                const float labelW = MeasureSingleLineTextWidth(item.label, timelineTextFormat_);
-                const float keyW = MeasureSingleLineTextWidth(item.key, timelineTextFormat_) * 0.92f + keyPadH * 2.0f;
+                const float labelW = naturalWidth(item.label, baseFont);
+                const float keyW = naturalWidth(item.key, keyFont) + keyPadH * 2.0f;
                 maxItemNeed = std::max(maxItemNeed, labelW + UiF(12.0f) + keyW);
             }
             for (const auto& note : section.notes) {
                 maxNoteNatural = std::max(maxNoteNatural,
-                    MeasureSingleLineTextWidth(note, timelineTextFormat_) * 0.94f + UiF(8.0f));
+                    naturalWidth(note, noteFont) + UiF(8.0f));
             }
         }
 
@@ -44844,9 +46246,20 @@ void RefreshUiFeedbackTicker() {
             std::wstring text;
             float height = 0.0f;
         };
+        struct MeasuredItem {
+            ModeGuidanceEntry entry;
+            float labelWidth = 0.0f;
+            float labelHeight = 0.0f;
+            float keyWidth = 0.0f;
+            float keyHeight = 0.0f;
+            float height = 0.0f;
+            bool stacked = false;
+        };
         struct MeasuredSection {
             std::wstring heading;
-            std::vector<ModeGuidanceEntry> items;
+            float headingHeight = 0.0f;
+            std::vector<MeasuredItem> items;
+            std::vector<float> rowHeights;
             std::vector<MeasuredNote> notes;
             int columns = 1;
             float colWidth = 0.0f;
@@ -44855,7 +46268,7 @@ void RefreshUiFeedbackTicker() {
                                    float& outTitleHeight) -> float {
             outSections.clear();
             IDWriteTextLayout* titleLayout = createTextLayout(
-                spec.title, layoutInnerWidth, baseFont * 1.15f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                spec.title, layoutInnerWidth, titleFont, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_WORD_WRAPPING_WRAP);
             DWRITE_TEXT_METRICS tm{};
             if (titleLayout) {
@@ -44871,24 +46284,44 @@ void RefreshUiFeedbackTicker() {
                 if (src.items.empty() && src.notes.empty()) continue;
                 MeasuredSection ms;
                 ms.heading = src.heading;
-                ms.items = src.items;
                 ms.columns = (twoCols && src.items.size() >= 2u) ? 2 : 1;
                 ms.colWidth = ms.columns == 2
                     ? std::max(UiF(1.0f), (layoutInnerWidth - colGap) * 0.5f)
                     : layoutInnerWidth;
 
+                if (!outSections.empty()) y += sectionGap;
                 if (!ms.heading.empty()) {
-                    y += headingHeight + UiF(3.0f);
+                    ms.headingHeight = std::max(UiF(18.0f), measureText(ms.heading,
+                        layoutInnerWidth, sectionFont, DWRITE_WORD_WRAPPING_CHARACTER).height);
+                    y += ms.headingHeight + UiF(3.0f);
                 }
-                if (!ms.items.empty()) {
-                    const std::size_t rows = (ms.items.size() + static_cast<std::size_t>(ms.columns) - 1u) /
-                        static_cast<std::size_t>(ms.columns);
-                    y += static_cast<float>(rows) * (rowHeight + rowGap);
+                for (const auto& item : src.items) {
+                    MeasuredItem measured;
+                    measured.entry = item;
+                    const float naturalKey = naturalWidth(item.key, keyFont) + 2.0f * keyPadH;
+                    const float naturalLabel = naturalWidth(item.label, baseFont);
+                    measured.stacked = naturalKey + naturalLabel + UiF(10.0f) > ms.colWidth;
+                    measured.keyWidth = std::min(ms.colWidth, std::max(UiF(24.0f), naturalKey));
+                    measured.labelWidth = measured.stacked ? ms.colWidth :
+                        std::max(UiF(1.0f), ms.colWidth - measured.keyWidth - UiF(8.0f));
+                    measured.labelHeight = std::max(baseFont, measureText(item.label,
+                        measured.labelWidth, baseFont, DWRITE_WORD_WRAPPING_CHARACTER).height);
+                    measured.keyHeight = std::max(minimumKeyHeight, measureText(item.key,
+                        std::max(UiF(1.0f), measured.keyWidth - 2.0f * keyPadH), keyFont,
+                        DWRITE_WORD_WRAPPING_CHARACTER).height + UiF(4.0f));
+                    measured.height = std::max(minimumRowHeight, measured.stacked
+                        ? measured.labelHeight + UiF(3.0f) + measured.keyHeight
+                        : std::max(measured.labelHeight, measured.keyHeight));
+                    const auto row = ms.items.size() / static_cast<std::size_t>(ms.columns);
+                    if (row == ms.rowHeights.size()) ms.rowHeights.push_back(0.0f);
+                    ms.rowHeights[row] = std::max(ms.rowHeights[row], measured.height);
+                    ms.items.push_back(std::move(measured));
                 }
+                for (const float rowHeight : ms.rowHeights) y += rowHeight + rowGap;
                 for (const auto& note : src.notes) {
                     IDWriteTextLayout* nl = createTextLayout(
-                        note, layoutInnerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_WORD_WRAPPING_WRAP);
+                        note, layoutInnerWidth, noteFont, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_WORD_WRAPPING_CHARACTER);
                     DWRITE_TEXT_METRICS nm{};
                     if (nl) {
                         nl->GetMetrics(&nm);
@@ -44899,7 +46332,6 @@ void RefreshUiFeedbackTicker() {
                     y += nh + UiF(3.0f);
                 }
                 outSections.push_back(std::move(ms));
-                if (sIdx + 1u < spec.sections.size()) y += sectionGap;
             }
             return y + padV;
         };
@@ -44909,12 +46341,17 @@ void RefreshUiFeedbackTicker() {
         float totalContentHeight = measureSections(innerWidth, measuredSections, titleHeight);
 
         const float width = std::min(innerWidth + padH * 2.0f, availableWidth);
-        const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelRect();
+        const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelBaseRect();
         const float popupBottom = FullEditorVisible()
             ? static_cast<float>(viewport.bottom) - UiF(6.0f)
             : std::min(static_cast<float>(viewport.bottom) - UiF(6.0f), panelForHeight.top - UiF(6.0f));
-        const float maxPopupHeight = std::max(UiF(28.0f),
+        const float maxPopupHeight = std::max(0.0f,
             popupBottom - static_cast<float>(viewport.top) - UiF(6.0f));
+        if (maxPopupHeight < UiF(28.0f) || availableWidth < UiF(40.0f)) {
+            modeGuidancePopupRect_ = D2D1::RectF();
+            modeGuidanceRect_ = modeGuidanceTriggerRect_;
+            return;
+        }
         float height = std::min(maxPopupHeight, std::max(UiF(28.0f), totalContentHeight));
 
         const float diameter = UiF(22.0f);
@@ -44922,16 +46359,6 @@ void RefreshUiFeedbackTicker() {
         D2D1_RECT_F finalPopupRect{};
 
         if (FullEditorVisible()) {
-            const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
-            if (rail.right <= rail.left || rail.bottom <= rail.top) {
-                modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
-                return;
-            }
-            modeGuidanceTriggerRect_ = EditorModeGuidanceControlRect(rail);
-            if (modeGuidanceTriggerRect_.bottom <= modeGuidanceTriggerRect_.top) {
-                modeGuidancePopupRect_ = D2D1::RectF();
-                return;
-            }
             anchor = D2D1::Point2F(rail.right + UiF(8.0f), modeGuidanceTriggerRect_.top);
             const auto canvas = CurrentEditorShellLayout().safeCanvas;
             const float canvasRight = std::max(anchor.x + UiF(1.0f),
@@ -44948,26 +46375,18 @@ void RefreshUiFeedbackTicker() {
                     static_cast<float>(viewport.bottom) - height - UiF(6.0f)));
             finalPopupRect = D2D1::RectF(left, top, left + visibleWidth, top + height);
         } else {
-            const D2D1_RECT_F panel = ToolbarPanelRect();
-            if (panel.right <= panel.left || panel.bottom <= panel.top) {
-                modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
-                return;
-            }
-            RECT helpRect{};
-            if (!modeHelpButton_ || !GetWindowRect(modeHelpButton_, &helpRect)) {
-                return;
-            }
-            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
-            modeGuidanceTriggerRect_ = D2D1::RectF(
-                static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
-                static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
-            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, panel.top - UiF(6.0f));
+            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, popupBottom);
             const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.left) + UiF(6.0f),
                     static_cast<float>(viewport.right) - width - UiF(6.0f)));
             const float bottom = std::max(static_cast<float>(viewport.top) + height + UiF(6.0f),
                 std::min(anchor.y, static_cast<float>(viewport.bottom) - UiF(6.0f)));
             finalPopupRect = D2D1::RectF(left, bottom - height, left + width, bottom);
+            const D2D1_RECT_F bounds = D2D1::RectF(
+                static_cast<float>(viewport.left) + UiF(6.0f),
+                static_cast<float>(viewport.top) + UiF(6.0f),
+                static_cast<float>(viewport.right) - UiF(6.0f), popupBottom);
+            finalPopupRect = KeepMetadataHudClearOfPersistentOverlays(finalPopupRect, bounds, true);
         }
 
         modeGuidanceScrollMaximum_ = std::max(0.0f, totalContentHeight - height);
@@ -44984,17 +46403,17 @@ void RefreshUiFeedbackTicker() {
         if (advancedPreviewHost_.Browse2DActive() &&
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) SyncAdvancedPreviewToolbarOcclusion();
         modeGuidanceRect_ = D2D1::RectF(
-            modeGuidanceTriggerRect_.left,
+            std::min(modeGuidanceTriggerRect_.left, finalPopupRect.left),
             std::min(modeGuidanceTriggerRect_.top, finalPopupRect.top),
             std::max(modeGuidanceTriggerRect_.right, finalPopupRect.right),
             std::max(modeGuidanceTriggerRect_.bottom, finalPopupRect.bottom));
 
         ID2D1SolidColorBrush* triggerBackground = GetCachedSolidColorBrush(
             modeGuidancePopupOpen_
-                ? D2D1::ColorF(0.85f, 0.45f, 0.15f, 1.0f)
-                : D2D1::ColorF(1.0f, 0.55f, 0.20f, 0.85f));
+                ? PaletteColor(fasticc::UiPalette::kBrandLightFill)
+                : PaletteColor(fasticc::UiPalette::kSurfaceCard));
         ID2D1SolidColorBrush* triggerText = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            PaletteColor(fasticc::UiPalette::kNeutralIcon));
         if (!modeHelpButton_ && triggerBackground) renderTarget_->FillEllipse(
             D2D1::Ellipse(
                 D2D1::Point2F((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f,
@@ -45018,25 +46437,25 @@ void RefreshUiFeedbackTicker() {
         }
 
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), progress * 0.95f);
+            PaletteColor(fasticc::UiPalette::kSurfaceCard, 1.0f), progress);
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.35f);
+            PaletteColor(fasticc::UiPalette::kControlBorder, 1.0f), progress);
         ID2D1SolidColorBrush* titleBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.97f, 0.97f, 0.97f, 1.0f), progress * 0.98f);
+            PaletteColor(fasticc::UiPalette::kTextPrimary, 1.0f), progress);
         ID2D1SolidColorBrush* dividerBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.12f);
+            PaletteColor(fasticc::UiPalette::kDivider, 1.0f), progress);
         ID2D1SolidColorBrush* headingBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 0.70f, 0.34f, 1.0f), progress * 0.95f);
+            PaletteColor(fasticc::UiPalette::kTextSecondary, 1.0f), progress);
         ID2D1SolidColorBrush* itemTextBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.92f, 0.92f, 0.92f, 1.0f), progress * 0.96f);
+            PaletteColor(fasticc::UiPalette::kTextPrimary, 1.0f), progress);
         ID2D1SolidColorBrush* noteBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.76f, 0.76f, 0.76f, 1.0f), progress * 0.94f);
+            PaletteColor(fasticc::UiPalette::kTextSecondary, 1.0f), progress);
         ID2D1SolidColorBrush* keyBgBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.10f);
+            PaletteColor(fasticc::UiPalette::kQuietControlFill, 1.0f), progress);
         ID2D1SolidColorBrush* keyBorderBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.36f);
+            PaletteColor(fasticc::UiPalette::kControlBorder, 1.0f), progress);
         ID2D1SolidColorBrush* keyTextBrush = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 0.87f, 0.66f, 1.0f), progress * 0.98f);
+            PaletteColor(fasticc::UiPalette::kTextPrimary, 1.0f), progress);
 
         renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (background) {
@@ -45052,7 +46471,7 @@ void RefreshUiFeedbackTicker() {
         float cursorY = finalPopupRect.top + padV - modeGuidanceScrollOffset_;
         if (titleBrush) {
             IDWriteTextLayout* titleLayout = createTextLayout(
-                spec.title, innerWidth, baseFont * 1.15f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                spec.title, innerWidth, titleFont, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_WORD_WRAPPING_WRAP);
             if (titleLayout) {
                 renderTarget_->DrawTextLayout(
@@ -45072,11 +46491,18 @@ void RefreshUiFeedbackTicker() {
 
         for (std::size_t sIdx = 0u; sIdx < measuredSections.size(); ++sIdx) {
             const auto& sec = measuredSections[sIdx];
+            if (sIdx > 0u) {
+                if (dividerBrush) renderTarget_->DrawLine(
+                    D2D1::Point2F(contentLeft, cursorY + sectionGap * 0.5f),
+                    D2D1::Point2F(contentLeft + innerWidth, cursorY + sectionGap * 0.5f),
+                    dividerBrush, UiF(1.0f));
+                cursorY += sectionGap;
+            }
             if (!sec.heading.empty()) {
                 if (headingBrush) {
                     IDWriteTextLayout* headLayout = createTextLayout(
-                        sec.heading, innerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        DWRITE_WORD_WRAPPING_NO_WRAP);
+                        sec.heading, innerWidth, sectionFont, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_WORD_WRAPPING_CHARACTER);
                     if (headLayout) {
                         renderTarget_->DrawTextLayout(
                             D2D1::Point2F(contentLeft, cursorY),
@@ -45084,12 +46510,11 @@ void RefreshUiFeedbackTicker() {
                         SafeRelease(headLayout);
                     }
                 }
-                cursorY += headingHeight + UiF(3.0f);
+                cursorY += sec.headingHeight + UiF(3.0f);
             }
             if (!sec.items.empty()) {
-                const std::size_t rows = (sec.items.size() + static_cast<std::size_t>(sec.columns) - 1u) /
-                    static_cast<std::size_t>(sec.columns);
-                for (std::size_t r = 0u; r < rows; ++r) {
+                for (std::size_t r = 0u; r < sec.rowHeights.size(); ++r) {
+                    const float rowHeight = sec.rowHeights[r];
                     for (int c = 0; c < sec.columns; ++c) {
                         const std::size_t idx = r * static_cast<std::size_t>(sec.columns) +
                             static_cast<std::size_t>(c);
@@ -45097,46 +46522,36 @@ void RefreshUiFeedbackTicker() {
                         const auto& item = sec.items[idx];
                         const float cellLeft = contentLeft + static_cast<float>(c) * (sec.colWidth + colGap);
                         const float cellRight = cellLeft + sec.colWidth;
-                        const float rawKeyW = MeasureSingleLineTextWidth(item.key, timelineTextFormat_) * 0.90f;
-                        const float pillW = std::clamp(rawKeyW + keyPadH * 2.0f,
-                            UiF(24.0f), std::max(UiF(24.0f), sec.colWidth * 0.56f));
-                        const float pillTop = cursorY + (rowHeight - keyHeight) * 0.5f;
+                        const float labelY = item.stacked ? cursorY :
+                            cursorY + (rowHeight - item.labelHeight) * 0.5f;
+                        const float pillTop = item.stacked ? cursorY + item.labelHeight + UiF(3.0f) :
+                            cursorY + (rowHeight - item.keyHeight) * 0.5f;
+                        const float pillLeft = item.stacked ? cellLeft : cellRight - item.keyWidth;
                         const D2D1_RECT_F pillRect = D2D1::RectF(
-                            cellRight - pillW, pillTop, cellRight, pillTop + keyHeight);
-                        const D2D1_ROUNDED_RECT pillRRect = D2D1::RoundedRect(pillRect, UiF(4.0f), UiF(4.0f));
+                            pillLeft, pillTop, pillLeft + item.keyWidth, pillTop + item.keyHeight);
+                        const auto pillRRect = D2D1::RoundedRect(pillRect, UiF(4.0f), UiF(4.0f));
                         if (keyBgBrush) renderTarget_->FillRoundedRectangle(pillRRect, keyBgBrush);
                         if (keyBorderBrush) renderTarget_->DrawRoundedRectangle(pillRRect, keyBorderBrush, UiF(1.0f));
-
                         if (itemTextBrush) {
-                            const float labelMaxW = std::max(UiF(24.0f), pillRect.left - cellLeft - UiF(8.0f));
                             IDWriteTextLayout* labelLayout = createTextLayout(
-                                item.label, labelMaxW, baseFont, DWRITE_FONT_WEIGHT_NORMAL,
-                                DWRITE_WORD_WRAPPING_NO_WRAP);
+                                item.entry.label, item.labelWidth, baseFont, DWRITE_FONT_WEIGHT_NORMAL,
+                                DWRITE_WORD_WRAPPING_CHARACTER);
                             if (labelLayout) {
-                                renderTarget_->PushAxisAlignedClip(
-                                    D2D1::RectF(cellLeft, cursorY, pillRect.left - UiF(6.0f), cursorY + rowHeight),
-                                    D2D1_ANTIALIAS_MODE_ALIASED);
-                                DWRITE_TEXT_METRICS lm{};
-                                labelLayout->GetMetrics(&lm);
-                                const float textY = cursorY + std::max(0.0f, (rowHeight - lm.height) * 0.5f);
-                                renderTarget_->DrawTextLayout(
-                                    D2D1::Point2F(cellLeft, textY),
+                                renderTarget_->DrawTextLayout(D2D1::Point2F(cellLeft, labelY),
                                     labelLayout, itemTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                                renderTarget_->PopAxisAlignedClip();
                                 SafeRelease(labelLayout);
                             }
                         }
                         if (keyTextBrush) {
                             IDWriteTextLayout* keyLayout = createTextLayout(
-                                item.key, std::max(UiF(1.0f), pillW - UiF(4.0f)), baseFont * 0.88f,
-                                DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_WORD_WRAPPING_NO_WRAP,
+                                item.entry.key, std::max(UiF(1.0f), item.keyWidth - 2.0f * keyPadH),
+                                keyFont, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_CHARACTER,
                                 DWRITE_TEXT_ALIGNMENT_CENTER);
                             if (keyLayout) {
                                 DWRITE_TEXT_METRICS km{};
                                 keyLayout->GetMetrics(&km);
-                                const float ky = pillTop + std::max(0.0f, (keyHeight - km.height) * 0.5f);
-                                renderTarget_->DrawTextLayout(
-                                    D2D1::Point2F(pillRect.left + UiF(2.0f), ky),
+                                const float ky = pillTop + std::max(0.0f, (item.keyHeight - km.height) * 0.5f);
+                                renderTarget_->DrawTextLayout(D2D1::Point2F(pillLeft + keyPadH, ky),
                                     keyLayout, keyTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                                 SafeRelease(keyLayout);
                             }
@@ -45148,8 +46563,8 @@ void RefreshUiFeedbackTicker() {
             for (const auto& note : sec.notes) {
                 if (noteBrush) {
                     IDWriteTextLayout* noteLayout = createTextLayout(
-                        note.text, innerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_WORD_WRAPPING_WRAP);
+                        note.text, innerWidth, noteFont, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_WORD_WRAPPING_CHARACTER);
                     if (noteLayout) {
                         renderTarget_->DrawTextLayout(
                             D2D1::Point2F(contentLeft, cursorY),
@@ -45159,7 +46574,23 @@ void RefreshUiFeedbackTicker() {
                 }
                 cursorY += note.height + UiF(3.0f);
             }
-            if (sIdx + 1u < measuredSections.size()) cursorY += sectionGap;
+        }
+        // The indicator reflects the existing wheel scroll offset; it is not a
+        // new draggable control and never changes the help input owner.
+        if (modeGuidanceScrollMaximum_ > 0.0f && dividerBrush && keyBorderBrush &&
+            finalWidth > UiF(40.0f) && height > UiF(30.0f)) {
+            const float trackHeight = height - UiF(12.0f);
+            const float thumbHeight = std::min(trackHeight,
+                std::max(UiF(16.0f), trackHeight * height / totalContentHeight));
+            const float thumbTop = finalPopupRect.top + UiF(6.0f) +
+                (trackHeight - thumbHeight) * modeGuidanceScrollOffset_ / modeGuidanceScrollMaximum_;
+            const float x = finalPopupRect.right - UiF(6.0f);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+                x, finalPopupRect.top + UiF(6.0f), x + UiF(3.0f),
+                finalPopupRect.bottom - UiF(6.0f)), UiF(1.5f), UiF(1.5f)), dividerBrush);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+                x, thumbTop, x + UiF(3.0f), thumbTop + thumbHeight),
+                UiF(1.5f), UiF(1.5f)), keyBorderBrush);
         }
         renderTarget_->PopAxisAlignedClip();
 
@@ -45293,36 +46724,22 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(darkBase);
     }
 
-    void DrawEditorTopStatusPill(const std::wstring& label, float topOffsetDip = 12.0f) {
-        if (!renderTarget_ || !timelineTextFormat_ || label.empty()) return;
+    D2D1_RECT_F DrawEditorTopStatusPill(const std::wstring& label, float topOffsetDip = 12.0f,
+                                         const std::array<D2D1_RECT_F, 8>& localObstacles = {}) {
+        if (!renderTarget_ || !timelineTextFormat_ || label.empty()) return {};
         const RECT viewport = OverlaySafeViewportRect();
-        const float maxW = std::max(UiF(160.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
-        const float width = std::clamp(MeasureSingleLineTextWidth(label) + UiF(28.0f), UiF(150.0f), maxW);
+        const float maxW = static_cast<float>(viewport.right - viewport.left) - UiF(24.0f);
+        if (maxW < UiF(24.0f)) return {};
+        const float width = std::min(maxW, std::max(UiF(150.0f), MeasureSingleLineTextWidth(label) + UiF(28.0f)));
         const float height = UiF(28.0f);
         const float centerX = (static_cast<float>(viewport.left) + static_cast<float>(viewport.right)) * 0.5f;
         const float top = static_cast<float>(viewport.top) + UiF(topOffsetDip);
-        const D2D1_RECT_F box = D2D1::RectF(centerX - width * 0.5f, top, centerX + width * 0.5f, top + height);
-        ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f);
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.96f, 0.94f, 0.91f, 0.96f));
-        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f));
-        if (background) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), background);
-        if (accent) renderTarget_->FillRectangle(
-            D2D1::RectF(box.left, box.top, box.left + UiF(3.0f), box.bottom), accent);
-        if (text) {
-            const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
-            const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            timelineTextFormat_->SetTextAlignment(oldAlignment);
-            timelineTextFormat_->SetParagraphAlignment(oldParagraph);
-        }
-        SafeRelease(accent); SafeRelease(text); SafeRelease(background);
+        if (top + height > viewport.bottom) return {};
+        const auto desired = D2D1::RectF(centerX - width * 0.5f, top, centerX + width * 0.5f, top + height);
+        const auto bounds = D2D1::RectF(static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+            static_cast<float>(viewport.right), static_cast<float>(viewport.bottom));
+        return DrawGestureStatusCard(renderTarget_, label, desired, bounds, 1.0f,
+            FullEditorVisible() ? EditorInspectionOverlayRect() : D2D1_RECT_F{}, localObstacles);
     }
 
     D2D1_RECT_F EditorInspectionOverlayRect() const {
@@ -45360,11 +46777,11 @@ void RefreshUiFeedbackTicker() {
         const auto rect = EditorInspectionOverlayRect();
         if (rect.right <= rect.left || rect.bottom <= rect.top) return;
 
-        auto* bg = GetCachedSolidColorBrush(D2D1::ColorF(248.0f / 255.0f, 249.0f / 255.0f, 250.0f / 255.0f, 0.94f));
-        auto* border = GetCachedSolidColorBrush(D2D1::ColorF(203.0f / 255.0f, 210.0f / 255.0f, 217.0f / 255.0f, 0.96f));
-        auto* text = GetCachedSolidColorBrush(D2D1::ColorF(42.0f / 255.0f, 52.0f / 255.0f, 65.0f / 255.0f, 1.0f));
-        auto* mutedText = GetCachedSolidColorBrush(D2D1::ColorF(82.0f / 255.0f, 96.0f / 255.0f, 114.0f / 255.0f, 1.0f));
-        auto* activeLightText = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+        auto* bg = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfacePanel, 0.94f));
+        auto* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kShellBorder, 0.96f));
+        auto* text = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
+        auto* mutedText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextSecondary));
+        auto* activeText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightText));
         if (bg && text && border) {
             const float hudRadius = UiF(9.0f);
             const auto outerRounded = D2D1::RoundedRect(rect, hudRadius, hudRadius);
@@ -45377,7 +46794,7 @@ void RefreshUiFeedbackTicker() {
             const float pillRadius = UiF(6.0f);
 
             if (editEffectsHidden_) {
-                if (auto* origPill = GetCachedSolidColorBrush(D2D1::ColorF(190.0f / 255.0f, 125.0f / 255.0f, 61.0f / 255.0f, 0.95f))) {
+                if (auto* origPill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.98f))) {
                     const auto leftPill = D2D1::RoundedRect(
                         D2D1::RectF(rect.left + pillInset, rect.top + pillInset, mid - UiF(1.5f), headerBottom - pillInset),
                         pillRadius, pillRadius);
@@ -45386,7 +46803,7 @@ void RefreshUiFeedbackTicker() {
                 }
             }
             if (editorHistogramExpanded_) {
-                if (auto* rgbPill = GetCachedSolidColorBrush(D2D1::ColorF(234.0f / 255.0f, 238.0f / 255.0f, 243.0f / 255.0f, 1.0f))) {
+                if (auto* rgbPill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightFill))) {
                     const auto rightPill = D2D1::RoundedRect(
                         D2D1::RectF(mid + UiF(1.5f), rect.top + pillInset, rect.right - pillInset, headerBottom - pillInset),
                         pillRadius, pillRadius);
@@ -45395,7 +46812,7 @@ void RefreshUiFeedbackTicker() {
                 }
             }
 
-            if (auto* sepBrush = GetCachedSolidColorBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f, 1.0f))) {
+            if (auto* sepBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider))) {
                 renderTarget_->DrawLine(
                     D2D1::Point2F(mid, rect.top + UiF(7.0f)),
                     D2D1::Point2F(mid, headerBottom - UiF(7.0f)), sepBrush, 1.0f);
@@ -45409,11 +46826,11 @@ void RefreshUiFeedbackTicker() {
 
             DrawThumbnailText(editEffectsHidden_ ? L"原图中 · 恢复" : L"查看原图",
                 D2D1::RectF(rect.left + pillInset, rect.top, mid - UiF(1.5f), headerBottom),
-                (editEffectsHidden_ && activeLightText) ? activeLightText : text,
+                (editEffectsHidden_ && activeText) ? activeText : text,
                 DWRITE_TEXT_ALIGNMENT_CENTER);
             DrawThumbnailText(editorHistogramExpanded_ ? L"RGB ▴" : L"RGB ▾",
                 D2D1::RectF(mid + UiF(1.5f), rect.top, rect.right - pillInset, headerBottom),
-                editorHistogramExpanded_ ? text : (mutedText ? mutedText : text),
+                editorHistogramExpanded_ ? (activeText ? activeText : text) : (mutedText ? mutedText : text),
                 DWRITE_TEXT_ALIGNMENT_CENTER);
 
             if (editorHistogramExpanded_) {
@@ -45443,11 +46860,11 @@ void RefreshUiFeedbackTicker() {
                     rect.left + UiF(8.0f), rect.top + UiF(36.0f),
                     rect.right - UiF(8.0f), rect.top + UiF(122.0f));
                 const float wellRadius = UiF(6.0f);
-                if (auto* wellBg = GetCachedSolidColorBrush(D2D1::ColorF(238.0f / 255.0f, 241.0f / 255.0f, 244.0f / 255.0f, 1.0f))) {
+                if (auto* wellBg = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kQuietControlFill))) {
                     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(well, wellRadius, wellRadius), wellBg);
                     SafeRelease(wellBg);
                 }
-                if (auto* wellBorder = GetCachedSolidColorBrush(D2D1::ColorF(214.0f / 255.0f, 220.0f / 255.0f, 226.0f / 255.0f, 1.0f))) {
+                if (auto* wellBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder))) {
                     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(well, wellRadius, wellRadius), wellBorder, 1.0f);
                     SafeRelease(wellBorder);
                 }
@@ -45459,7 +46876,7 @@ void RefreshUiFeedbackTicker() {
                 const float plotWidth = std::max(1.0f, plotRight - plotLeft);
                 const float plotHeight = std::max(1.0f, plotBottom - plotTop);
 
-                if (auto* gridBrush = GetCachedSolidColorBrush(D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 0.30f))) {
+                if (auto* gridBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kNeutralDisabled, 0.30f))) {
                     for (float frac : {0.25f, 0.50f, 0.75f}) {
                         const float gx = well.left + (well.right - well.left) * frac;
                         renderTarget_->DrawLine(
@@ -45592,7 +47009,7 @@ void RefreshUiFeedbackTicker() {
                     D2D1::ColorF(185.0f / 255.0f, 28.0f / 255.0f, 28.0f / 255.0f, 1.0f));
             }
         }
-        SafeRelease(activeLightText); SafeRelease(mutedText); SafeRelease(text); SafeRelease(border); SafeRelease(bg);
+        SafeRelease(activeText); SafeRelease(mutedText); SafeRelease(text); SafeRelease(border); SafeRelease(bg);
     }
 
     void DrawEditorClippingOverlay(const D2D1_RECT_F& destination) {
@@ -45632,9 +47049,9 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void DrawRawPreviewStatus() {
+    D2D1_RECT_F DrawRawPreviewStatus() {
         if (!renderTarget_ || editWorkspaceRuntime_.Active() || !currentImage_ ||
-            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) return;
+            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) return {};
         const auto& img = *currentImage_;
         const bool quick = img.fromRawPreview || img.displayProxy || img.firstFrameOnly || img.progressiveDraft;
         const auto generation = imageLoad_.CurrentGeneration();
@@ -45647,7 +47064,7 @@ void RefreshUiFeedbackTicker() {
             rawReadyUntil_ = quick ? 0u : now + 1800u;
             if (!quick) SetTimer(hwnd_, kRawStatusExpiryTimerId, 1800u, nullptr);
         }
-        if (!quick && now >= rawReadyUntil_) return;
+        if (!quick && now >= rawReadyUntil_) return {};
         const auto dims = [](UINT w, UINT h) { return w && h ? std::to_wstring(w) + L"×" + std::to_wstring(h) : std::wstring(L"未知"); };
         std::wstring label = quick ? L"快速预览" : L"高清图已就绪";
         // A RAW proxy's source dimensions may describe its embedded JPEG,
@@ -45669,24 +47086,31 @@ void RefreshUiFeedbackTicker() {
         const float half = std::min(UiF(215.0f), static_cast<float>(v.right-v.left)*0.5f);
         const float bottom = static_cast<float>(v.bottom) - UiF(8.0f);
         const auto rect = D2D1::RectF(cx-half,bottom-UiF(28.0f),cx+half,bottom);
-        auto* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.08f,0.08f,0.78f));
-        auto* text = GetCachedSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White));
-        if (bg && text) { renderTarget_->FillRectangle(rect,bg); DrawThumbnailText(label,rect,text,DWRITE_TEXT_ALIGNMENT_CENTER); }
-        SafeRelease(bg); SafeRelease(text);
+        return DrawGestureStatusCard(renderTarget_, label, rect, D2D1::RectF(
+            static_cast<float>(v.left), static_cast<float>(v.top),
+            static_cast<float>(v.right), static_cast<float>(v.bottom)));
     }
 
-    void DrawEditorEffectsHiddenPill() {
-        if (!renderTarget_ || !editWorkspaceRuntime_.Active() || !editEffectsHidden_) return;
+    D2D1_RECT_F DrawEditorEffectsHiddenPill(const D2D1_RECT_F& cropRect) {
+        if (!renderTarget_ || !editWorkspaceRuntime_.Active() || !editEffectsHidden_) return {};
         const float offset = QuickCropModeHintVisible() ? 48.0f : 12.0f;
-        DrawEditorTopStatusPill(L"原图对比中 · 按 Ctrl+H 恢复", offset);
+        return DrawEditorTopStatusPill(L"原图对比中 · 按 Ctrl+H 恢复", offset, {{cropRect}});
     }
 
-    void DrawCenteredStatusOverlay() {
-        if (!renderTarget_ || !timelineTextFormat_) return;
+    D2D1_RECT_F DrawCenteredStatusOverlay(const std::array<D2D1_RECT_F, 8>& localObstacles) {
+        if (!renderTarget_ || !timelineTextFormat_) return {};
         std::wstring label;
         if (ocrBusy_) {
             label = L"正在识别文字…";
         } else if (chromaBusy_) {
+            if (!chromaCommitPending_ && chromaSample_.valid && (chromaPendingPreview_ ||
+                ChromaParameterGestureActive(chromaToleranceScrubButton_) ||
+                ChromaParameterGestureActive(chromaConnectivityScrubButton_) ||
+                ChromaParameterGestureActive(chromaToleranceEdit_) ||
+                ChromaParameterGestureActive(chromaConnectivityEdit_))) {
+                // Do not obscure the very image being adjusted by an interactive proxy request.
+                return DrawEditorTopStatusPill(L"正在更新抠像预览…", editEffectsHidden_ ? 48.0f : 12.0f, localObstacles);
+            }
             label = chromaCommitPending_
                 ? L"正在生成最终抠像结果…"
                 : L"正在生成抠像预览…";
@@ -45699,50 +47123,63 @@ void RefreshUiFeedbackTicker() {
             if (editWorkspaceRuntime_.Active() && pendingRestorePreviewToken_.generation != 0u) {
                 const float offset = (QuickCropModeHintVisible() ? 36.0f : 0.0f) +
                     (editEffectsHidden_ ? 36.0f : 0.0f) + 12.0f;
-                DrawEditorTopStatusPill(L"正在恢复预览…", offset);
+                return DrawEditorTopStatusPill(L"正在恢复预览…", offset, localObstacles);
             }
-            return;
+            return {};
         }
 
 
-        if (!dwriteFactory_) return;
-        const RECT viewport = ImageViewportRect();
-        const float viewportWidth = static_cast<float>(std::max<LONG>(1, viewport.right - viewport.left));
-        const float maximumWidth = std::min(UiF(430.0f),
-            std::max(UiF(178.0f), viewportWidth - UiF(24.0f)));
+        if (!dwriteFactory_) return {};
+        const RECT viewport = OverlaySafeViewportRect();
+        const float viewportWidth = static_cast<float>(viewport.right - viewport.left);
+        const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
+        const float maximumWidth = std::min(UiF(430.0f), viewportWidth - UiF(24.0f));
+        const float maximumHeight = viewportHeight - UiF(24.0f);
+        if (maximumWidth < UiF(40.0f) || maximumHeight < UiF(36.0f)) return {};
 
-        // Vertical layout: enlarged logo on top, text below.
-        const float logoSize = UiF(64.0f);
-        const float sidePad = UiF(24.0f);
-        const float topPad = UiF(20.0f);
-        const float gap = UiF(10.0f);
-        const float bottomPad = UiF(16.0f);
+        // Reduce decorative geometry before sacrificing the status text.
+        const float sidePad = std::min(UiF(24.0f), maximumWidth * 0.15f);
+        const float topPad = std::min(UiF(20.0f), maximumHeight * 0.12f);
+        const float bottomPad = std::min(UiF(16.0f), maximumHeight * 0.10f);
+        const float logoSize = std::min({UiF(64.0f), maximumWidth - sidePad * 2.0f,
+            std::max(0.0f, maximumHeight - topPad - bottomPad - UiF(36.0f))});
+        const float gap = logoSize > 0.0f ? UiF(6.0f) : 0.0f;
+        const float textMaximumHeight = std::max(1.0f, std::min(UiF(120.0f),
+            maximumHeight - topPad - bottomPad - logoSize - gap));
 
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_,
-                maximumWidth - sidePad * 2.0f, UiF(120.0f), &layout)) || !layout) return;
+                maximumWidth - sidePad * 2.0f, textMaximumHeight, &layout)) || !layout) return {};
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
+        if (timelineEllipsisSign_) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+            layout->SetTrimming(&trimming, timelineEllipsisSign_);
+        }
+        if (FAILED(layout->GetMetrics(&metrics))) { SafeRelease(layout); return {}; }
         const float textWidth = std::max(metrics.width, metrics.widthIncludingTrailingWhitespace);
         const float width = std::clamp(
             std::max(logoSize, textWidth) + sidePad * 2.0f,
-            UiF(120.0f), maximumWidth);
-        const float height = topPad + logoSize + gap + metrics.height + bottomPad;
+            std::min(UiF(120.0f), maximumWidth), maximumWidth);
+        const float textHeight = std::min(metrics.height, textMaximumHeight);
+        const float height = topPad + logoSize + gap + textHeight + bottomPad;
         layout->SetMaxWidth(std::max(UiF(1.0f), width - sidePad * 2.0f));
-        layout->SetMaxHeight(std::max(UiF(1.0f), metrics.height));
+        layout->SetMaxHeight(std::max(1.0f, textHeight));
         const float centerX = static_cast<float>(viewport.left + viewport.right) * 0.5f;
         const float centerY = static_cast<float>(viewport.top + viewport.bottom) * 0.5f;
-        const D2D1_RECT_F rect = D2D1::RectF(
+        const D2D1_RECT_F rect = KeepMetadataHudClearOfPersistentOverlays(D2D1::RectF(
             centerX - width * 0.5f, centerY - height * 0.5f,
-            centerX + width * 0.5f, centerY + height * 0.5f);
+            centerX + width * 0.5f, centerY + height * 0.5f), D2D1::RectF(
+                static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+                static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)), true,
+            FullEditorVisible() ? EditorInspectionOverlayRect() : D2D1_RECT_F{}, localObstacles);
         const float cornerRadius = UiF(12.0f);
         ID2D1SolidColorBrush* shadow = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f));
-        ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.84f));
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
+        ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
         if (shadow) {
             const D2D1_RECT_F shadowRect = D2D1::RectF(
                 rect.left, rect.top + UiF(2.0f), rect.right, rect.bottom + UiF(2.0f));
@@ -45753,10 +47190,14 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(rect, cornerRadius, cornerRadius), background);
         }
+        auto* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider));
+        if (border) renderTarget_->DrawRoundedRectangle(
+            D2D1::RoundedRect(rect, cornerRadius, cornerRadius), border, UiF(1.0f));
+        SafeRelease(border);
         // Logo: centered horizontally, at the top of the card.
-        const float logoLeft = centerX - logoSize * 0.5f;
+        const float logoLeft = (rect.left + rect.right - logoSize) * 0.5f;
         const float logoTop = rect.top + topPad;
-        DrawProcessingStatusMark(D2D1::RectF(
+        if (logoSize > 0.0f) DrawProcessingStatusMark(D2D1::RectF(
             logoLeft, logoTop, logoLeft + logoSize, logoTop + logoSize));
         // Text: centered below logo.
         if (text) {
@@ -45768,6 +47209,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(text);
         SafeRelease(background);
         SafeRelease(shadow);
+        return rect;
     }
 
     void EnsureSequenceSecondMarkerCache() {
@@ -45805,7 +47247,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         const D2D1_RECT_F rect = SequenceTimelineRect();
-        const float width = std::max(1.0f, rect.right - rect.left);
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const float width = rect.right - rect.left;
         const size_t frameCount = sequenceSession_.Frames().size();
         if (frameCount < 2) {
             return;
@@ -45818,13 +47261,13 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* accentBrush = nullptr;
         ID2D1SolidColorBrush* bufferBrush = nullptr;
         ID2D1SolidColorBrush* fpsMarkerBrush = nullptr;
-        backgroundBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.955f, 0.952f, 0.948f, 0.98f));
-        borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.78f, 0.76f, 0.74f, 0.55f));
-        lineBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.32f, 0.30f, 0.28f, 0.85f));
-        minorBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.62f, 0.60f, 0.58f, 0.72f));
-        accentBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f));
-        bufferBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.24f));
-        fpsMarkerBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.48f, 0.08f, 1.0f));
+        backgroundBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f));
+        borderBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder));
+        lineBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kNeutralIcon));
+        minorBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextSecondary, 0.72f));
+        accentBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit));
+        bufferBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 0.24f));
+        fpsMarkerBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightText));
 
         if (backgroundBrush) {
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(6.0f), UiF(6.0f)), backgroundBrush);
@@ -45832,6 +47275,7 @@ void RefreshUiFeedbackTicker() {
         if (borderBrush) {
             renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, UiF(6.0f), UiF(6.0f)), borderBrush, UiF(1.0f));
         }
+        renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         const float baselineY = rect.bottom - UiF(3.5f);
         if (lineBrush) {
             renderTarget_->DrawLine(
@@ -45936,9 +47380,11 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (accentBrush) {
-            renderTarget_->FillRectangle(
-                D2D1::RectF(rect.left + UiF(4.0f), rect.bottom - UiF(4.0f), currentX, rect.bottom - UiF(2.0f)),
-                accentBrush);
+            if (currentX > rect.left) {
+                renderTarget_->FillRectangle(
+                    D2D1::RectF(rect.left, rect.bottom - UiF(4.0f), currentX, rect.bottom - UiF(2.0f)),
+                    accentBrush);
+            }
             renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(
                     D2D1::RectF(currentX - UiF(2.0f), rect.top + UiF(1.5f), currentX + UiF(2.0f), rect.bottom - UiF(1.5f)),
@@ -45949,23 +47395,27 @@ void RefreshUiFeedbackTicker() {
 
         if (timelineTextFormat_ && fpsMarkerBrush) {
             float lastLabelRight = -std::numeric_limits<float>::infinity();
-            const float minimumLabelSpacing = UiF(34.0f);
+            const float labelGap = UiF(6.0f);
             for (const size_t index : secondMarkerIndices) {
                 const float ratio = static_cast<float>(index) / static_cast<float>(frameCount - 1u);
                 const float centerX = rect.left + ratio * width;
-                if (index != 0u && centerX - lastLabelRight < minimumLabelSpacing) {
-                    continue;
-                }
+                // Reject crowded markers before allocating a text layout. Only
+                // labels that could fit are measured, even for long sequences.
+                if (centerX < lastLabelRight + labelGap) continue;
                 const std::wstring text = std::to_wstring(index);
-                renderTarget_->DrawTextW(
-                    text.c_str(), static_cast<UINT32>(text.size()), timelineTextFormat_,
-                    D2D1::RectF(centerX - UiF(28.0f), rect.top,
-                        centerX + UiF(28.0f), rect.top + UiF(13.0f)),
-                    fpsMarkerBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                lastLabelRight = centerX;
+                const float labelWidth = std::min(width,
+                    std::max(UiF(16.0f), std::ceil(MeasureSingleLineTextWidth(text)) + UiF(4.0f)));
+                const float labelLeft = std::clamp(centerX - labelWidth * 0.5f,
+                    rect.left, rect.right - labelWidth);
+                if (labelLeft < lastLabelRight + labelGap) continue;
+                const D2D1_RECT_F labelRect = D2D1::RectF(labelLeft, rect.top,
+                    labelLeft + labelWidth, rect.top + UiF(13.0f));
+                DrawThumbnailText(text, labelRect, fpsMarkerBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+                lastLabelRight = labelRect.right;
             }
         }
 
+        renderTarget_->PopAxisAlignedClip();
         SafeRelease(fpsMarkerBrush);
         SafeRelease(bufferBrush);
         SafeRelease(accentBrush);
@@ -46080,22 +47530,10 @@ void RefreshUiFeedbackTicker() {
                 const D2D1_RECT_F hud = D2D1::RectF(
                     cropCenter.x - badgeW * 0.5f, cropCenter.y - badgeH * 0.5f,
                     cropCenter.x + badgeW * 0.5f, cropCenter.y + badgeH * 0.5f);
-                ID2D1SolidColorBrush* hudBg = GetCachedSolidColorBrushWithOpacity(
-                    D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.80f);
-                if (hudBg) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(hud, UiF(6.0f), UiF(6.0f)), hudBg);
-                    SafeRelease(hudBg);
-                }
-                if (timelineTextFormat_) {
-                    const auto oldA = timelineTextFormat_->GetTextAlignment();
-                    const auto oldP = timelineTextFormat_->GetParagraphAlignment();
-                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    renderTarget_->DrawTextW(angleText.c_str(), static_cast<UINT32>(angleText.size()),
-                        timelineTextFormat_, hud, lineBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    timelineTextFormat_->SetTextAlignment(oldA);
-                    timelineTextFormat_->SetParagraphAlignment(oldP);
-                }
+                const RECT viewport = OverlaySafeViewportRect();
+                DrawGestureStatusCard(renderTarget_, angleText, hud, D2D1::RectF(
+                    static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+                    static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)));
             }
         }
         SafeRelease(handleBrush); SafeRelease(gridBrush); SafeRelease(lineBrush); SafeRelease(dimBrush);
@@ -46109,8 +47547,8 @@ void RefreshUiFeedbackTicker() {
         const float y1 = static_cast<float>(std::max(ocrBoxStart_.y, ocrBoxCurrent_.y));
         if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) return;
         const D2D1_RECT_F box = D2D1::RectF(x0, y0, x1, y1);
-        ID2D1SolidColorBrush* fillBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.48f, 1.0f, 0.18f));
-        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.48f, 1.0f, 0.90f));
+        ID2D1SolidColorBrush* fillBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandAccent, 0.18f));
+        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit, 0.90f));
         ID2D1SolidColorBrush* whiteBrush = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.70f));
         if (fillBrush) renderTarget_->FillRectangle(box, fillBrush);
         if (whiteBrush) renderTarget_->DrawRectangle(D2D1::RectF(box.left - 1.0f, box.top - 1.0f, box.right + 1.0f, box.bottom + 1.0f), whiteBrush, 1.0f);
@@ -48861,6 +50299,7 @@ void RefreshUiFeedbackTicker() {
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
         dialog.hwndOwner = hwnd_;
+        dialog.lpstrTitle = IsCompareVisualMode() ? L"选择对比图片" : L"打开文件";
         dialog.lpstrFile = buffer.data();
         dialog.nMaxFile = static_cast<DWORD>(buffer.size());
         dialog.lpstrFilter =
@@ -49456,6 +50895,10 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailRecursiveSearchStartedAt_ = 0u;
         normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
         if (!SamePath(directory, ThumbnailCommittedDirectory()) || refresh) {
+            // Availability and dimension probes belong to the committed folder
+            // snapshot. Retire the previous directory's batch before a new
+            // snapshot is allowed to enqueue its own visible-card probes.
+            CancelThumbnailDimensionProbes();
             normalThumbnailRecursiveSearchActive_ = false;
             normalThumbnailRecursiveSearchFiles_.clear();
             normalThumbnailRecursiveSearchSeen_.clear();
@@ -52939,8 +54382,8 @@ void RefreshUiFeedbackTicker() {
             const auto preset = ModelMaterialPresetForMenuId(id);
             const bool available = preset != qiewer::preview::ModelMaterialPreset::Original ||
                 advancedPreviewHost_.HasOriginalModelMaterial();
-            const std::wstring selected = advancedPreviewHost_.ModelMaterialPreview() == preset ? L"✓  " : L"    ";
-            items.push_back({id, selected + labels[id - kModelMaterialMenuFirst], available, false});
+            items.push_back({id, labels[id - kModelMaterialMenuFirst], available, false,
+                advancedPreviewHost_.ModelMaterialPreview() == preset});
         }
         return items;
     }
@@ -52973,6 +54416,16 @@ void RefreshUiFeedbackTicker() {
 
     void ShowPbrMenu(std::vector<ContextPopupItem> items) {
         if (!previewPbrControlsButton_ || items.empty()) return;
+        for (auto& item : items) {
+            // Preserve every original command and its enable/checked state.
+            // Only existing value-only rows gain a right-aligned value column.
+            if (item.id != 0u || item.separator) continue;
+            const auto colon = item.text.find(L'：');
+            if (colon != std::wstring::npos && colon + 1 < item.text.size()) {
+                item.valueText = item.text.substr(colon + 1);
+                item.text.resize(colon);
+            }
+        }
         RECT button{};
         GetWindowRect(previewPbrControlsButton_, &button);
         ShowRoundedContextPopup(std::move(items), button.left, button.top, false, true);
@@ -52999,7 +54452,8 @@ void RefreshUiFeedbackTicker() {
         items.push_back({0u, L"", false, true});
         items.push_back({kPbrMenuPreview, L"预览 / Debug", true, false});
         items.push_back({kPbrMenuEnvironment, L"环境 / 灯光", true, false});
-        items.push_back({kPbrMenuExport, L"导出", advancedPreviewHost_.HasResolvedPbrMapSet(), false});
+        items.push_back({kPbrMenuExport, advancedPreviewHost_.PbrExportBusy() ? L"导出（处理中…）" : L"导出",
+            advancedPreviewHost_.HasResolvedPbrMapSet() && !advancedPreviewHost_.PbrExportBusy(), false});
         items.push_back({0u, L"", false, true});
         items.push_back({kPbrRegenerate, L"重新生成", true, false});
         items.push_back({kPbrResetGenerator, L"重置生成参数", true, false});
@@ -53113,6 +54567,38 @@ void RefreshUiFeedbackTicker() {
             }
             default: return;
         }
+        // Reflect the existing generator and preview state; do not create a second owner.
+        using qiewer::preview::pbr::ViewMode;
+        using qiewer::preview::pbr::BackgroundMode;
+        using qiewer::preview::pbr::ExportFormat;
+        for (auto& item : items) {
+            switch (item.id) {
+                case kPbrSeamlessToggle: item.checked = p.seamlessEnabled; break;
+                case kPbrDelightToggle: item.checked = p.delightEnabled; break;
+                case kPbrHeightInvert: item.checked = p.heightInvert; break;
+                case kPbrNormalSharpen: item.checked = p.normalSharpen; break;
+                case kPbrNormalInvertX: item.checked = p.invertNormalX; break;
+                case kPbrNormalInvertY: item.checked = p.invertNormalY; break;
+                case kPbrRoughnessInvert: item.checked = p.roughnessInvertLuma; break;
+                case kPbrMetallicInfer: item.checked = p.inferMetallic; break;
+                case kPbrEnvironmentBackgroundToggle: item.checked = s.showEnvironmentBackground; break;
+                case kPbrViewPbr: item.checked = s.viewMode == ViewMode::Pbr; break;
+                case kPbrViewDiffuse: item.checked = s.viewMode == ViewMode::Diffuse; break;
+                case kPbrViewNormal: item.checked = s.viewMode == ViewMode::Normal; break;
+                case kPbrViewRoughness: item.checked = s.viewMode == ViewMode::Roughness; break;
+                case kPbrViewAo: item.checked = s.viewMode == ViewMode::Ao; break;
+                case kPbrViewMetallic: item.checked = s.viewMode == ViewMode::Metallic; break;
+                case kPbrViewHeight: item.checked = s.viewMode == ViewMode::Height; break;
+                case kPbrBackgroundDark: item.checked = s.background == BackgroundMode::Dark; break;
+                case kPbrBackgroundLight: item.checked = s.background == BackgroundMode::Light; break;
+                case kPbrBackgroundChecker: item.checked = s.background == BackgroundMode::Checker; break;
+                case kPbrBackgroundCustom: item.checked = s.background == BackgroundMode::CustomColor; break;
+                case kPbrExportFormatPng: item.checked = pbrExportFormat_ == ExportFormat::Png; break;
+                case kPbrExportFormatJpeg: item.checked = pbrExportFormat_ == ExportFormat::Jpeg; break;
+                case kPbrExportFormatTga: item.checked = pbrExportFormat_ == ExportFormat::Tga; break;
+                default: break;
+            }
+        }
         ShowPbrMenu(std::move(items));
     }
 
@@ -53191,6 +54677,7 @@ void RefreshUiFeedbackTicker() {
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
         dialog.hwndOwner = hwnd_;
+        dialog.lpstrTitle = L"保存 PBR 导出文件";
         dialog.lpstrFile = fileBuffer;
         dialog.nMaxFile = static_cast<DWORD>(std::size(fileBuffer));
         dialog.lpstrFilter = filter;
@@ -53210,6 +54697,10 @@ void RefreshUiFeedbackTicker() {
 
     void BeginPbrZipExport() {
         if (!IsPbrPreviewActive() || !advancedPreviewHost_.HasResolvedPbrMapSet()) return;
+        if (advancedPreviewHost_.PbrExportBusy()) {
+            ShowToast(L"已有 PBR 导出任务正在进行");
+            return;
+        }
         std::wstring output;
         const std::wstring suggested = PbrSuggestedProjectName() + L".zip";
         if (!ChoosePbrSavePath(suggested, L"ZIP 压缩包 (*.zip)\0*.zip\0\0", L"zip", output)) return;
@@ -53226,6 +54717,11 @@ void RefreshUiFeedbackTicker() {
 
     void BeginPbrSingleExport(qiewer::preview::pbr::Map map, const wchar_t* suffix) {
         if (!IsPbrPreviewActive() || !advancedPreviewHost_.HasResolvedPbrMapSet()) return;
+        if (advancedPreviewHost_.PbrExportBusy()) {
+            ShowToast(L"已有 PBR 导出任务正在进行");
+            return;
+        }
+        if (!advancedPreviewHost_.HasResolvedPbrMap(map)) return;
         const wchar_t* ext = pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Png ? L"png" :
             (pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Jpeg ? L"jpg" : L"tga");
         const wchar_t* filter = pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Png
@@ -53472,7 +54968,7 @@ void RefreshUiFeedbackTicker() {
              advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
              (navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty()));
         if (metadataEligible) {
-            appendOcclusion(currentImageInfoHitRect_, Ui(5));
+            appendOcclusion(currentImageInfoHitRect_, Ui(6));
             appendOcclusion(currentImageFormatBadgeRect_, Ui(5));
             appendOcclusion(normalViewLockPillRect_, Ui(5));
         }
@@ -54292,7 +55788,7 @@ void RefreshUiFeedbackTicker() {
         RECT client{};
         GetClientRect(hwnd_, &client);
         RECT dirty{client.left, client.top, client.right,
-            std::min<LONG>(client.bottom, client.top + Ui(52))};
+            std::min<LONG>(client.bottom, client.top + Ui(100))};
         InvalidateRect(hwnd_, &dirty, FALSE);
     }
 
@@ -54331,9 +55827,9 @@ void RefreshUiFeedbackTicker() {
         if (opacity <= 0.0f) return;
 
         ID2D1SolidColorBrush* track = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.78f, 0.78f, 0.78f, 0.72f * opacity));
+            PaletteColor(fasticc::UiPalette::kProgressTrack, 0.92f * opacity));
         ID2D1SolidColorBrush* brush = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 0.36f, 0.0f, opacity));
+            PaletteColor(fasticc::UiPalette::kBrandAccent, opacity));
         if (track) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(m.railLeft, m.top, m.railRight, m.top + m.height),
                 m.height * 0.5f, m.height * 0.5f), track);
@@ -54344,28 +55840,32 @@ void RefreshUiFeedbackTicker() {
         }
         if (timelineTextFormat_) {
             std::wstring label = std::to_wstring(page + 1u);
-            if (pdfRuntime_.Spread()) label += L"–" + std::to_wstring(page + 2u);
+            if (pdfRuntime_.Spread() && page + 1u < pdfRuntime_.Document().PageCount())
+                label += L"–" + std::to_wstring(page + 2u);
             label += L" / " + std::to_wstring(pdfRuntime_.Document().PageCount());
-            const float badgeWidth = UiF(112.0f);
-            const float badgeHeight = UiF(30.0f);
+            const float badgeWidth = std::min(clientWidth,
+                std::max(UiF(64.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(20.0f)));
+            const float badgeHeight = UiF(28.0f);
             const float center = static_cast<float>(client.left) + clientWidth * 0.5f;
-            const D2D1_RECT_F badge = D2D1::RectF(center - badgeWidth * 0.5f,
-                m.top + UiF(8.0f), center + badgeWidth * 0.5f,
-                m.top + UiF(8.0f) + badgeHeight);
+            float badgeLeft = center - badgeWidth * 0.5f;
+            float badgeTop = m.top + UiF(8.0f);
+            if (pdfRuntime_.SearchPanelActive()) {
+                const auto search = PdfSearchPanelRect();
+                if (search.right + UiF(8.0f) + badgeWidth <= client.right) {
+                    badgeLeft = search.right + UiF(8.0f);
+                } else {
+                    badgeTop = std::max(badgeTop, search.bottom + UiF(6.0f));
+                }
+            }
+            const D2D1_RECT_F badge = D2D1::RectF(badgeLeft, badgeTop,
+                badgeLeft + badgeWidth, badgeTop + badgeHeight);
             ID2D1SolidColorBrush* badgeBg = GetCachedSolidColorBrush(
-                D2D1::ColorF(0.12f, 0.13f, 0.15f, 0.90f * opacity));
+                PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f * opacity));
             ID2D1SolidColorBrush* badgeText = GetCachedSolidColorBrush(
-                D2D1::ColorF(0.97f, 0.97f, 0.97f, opacity));
+                PaletteColor(fasticc::UiPalette::kTextPrimary, opacity));
             if (badgeBg) renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(badge, UiF(7.0f), UiF(7.0f)), badgeBg);
-            const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
-            const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            if (badgeText) renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                timelineTextFormat_, badge, badgeText, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            timelineTextFormat_->SetTextAlignment(oldAlignment);
-            timelineTextFormat_->SetParagraphAlignment(oldParagraph);
+            DrawThumbnailText(label, badge, badgeText, DWRITE_TEXT_ALIGNMENT_CENTER);
             SafeRelease(badgeText);
             SafeRelease(badgeBg);
         }
@@ -54513,21 +56013,22 @@ void RefreshUiFeedbackTicker() {
     void DrawPdfPageSelection() {
         if (!renderTarget_ || !pdfRuntime_.DocumentActive() || !pdfRuntime_.PageSelectionActive()) return;
         auto items = PdfGalleryLayout(true);
-        ID2D1SolidColorBrush* pageBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.985f, 0.985f, 0.985f));
-        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.62f, 0.62f, 0.62f));
-        ID2D1SolidColorBrush* selectedBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.78f, 0.43f, 0.12f));
-        ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.15f, 0.15f, 0.15f));
-        IDWriteTextFormat* format = timelineTextFormat_;
-        if (format) {
-            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+        ID2D1SolidColorBrush* pageBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard));
+        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder));
+        ID2D1SolidColorBrush* selectedBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit));
+        ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
+        ID2D1SolidColorBrush* selectedLabelBg = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightFill));
+        ID2D1SolidColorBrush* selectedLabelText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kBrandLightText));
+        ID2D1SolidColorBrush* placeholderText = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextSecondary));
         const float progress = PdfSelectionTransitionProgress();
         const float chromeOpacity = std::clamp(progress, 0.0f, 1.0f);
         if (pageBrush) pageBrush->SetOpacity(chromeOpacity);
         if (borderBrush) borderBrush->SetOpacity(chromeOpacity);
         if (selectedBrush) selectedBrush->SetOpacity(chromeOpacity);
         if (textBrush) textBrush->SetOpacity(chromeOpacity);
+        if (selectedLabelBg) selectedLabelBg->SetOpacity(chromeOpacity);
+        if (selectedLabelText) selectedLabelText->SetOpacity(chromeOpacity);
+        if (placeholderText) placeholderText->SetOpacity(chromeOpacity);
         const D2D1_RECT_F sourceRect = DestinationRect();
         for (const auto& item : items) {
             D2D1_RECT_F preview = item.preview;
@@ -54549,22 +56050,29 @@ void RefreshUiFeedbackTicker() {
                     0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height));
                 DrawBitmapScaled(thumbnail, preview, opacity,
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &srcRect);
+            } else {
+                DrawThumbnailText(L"暂无预览", preview, placeholderText, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             const bool selected = item.pageIndex < pdfRuntime_.PageSelection().size() && pdfRuntime_.PageSelection()[item.pageIndex];
-            if (selected && selectedBrush) renderTarget_->DrawRectangle(preview, selectedBrush, UiF(3.0f));
+            if (selected && selectedBrush) renderTarget_->DrawRectangle(preview, selectedBrush, UiF(1.5f));
             else if (borderBrush) renderTarget_->DrawRectangle(preview, borderBrush, UiF(1.0f));
-            if (format && textBrush) {
-                const std::wstring label = std::to_wstring(item.pageIndex + 1u);
-                const D2D1_RECT_F labelRect = D2D1::RectF(item.cell.left, item.preview.bottom + UiF(3.0f),
-                    item.cell.right, item.cell.bottom);
-                renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), format, labelRect,
-                    textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            const std::wstring label = std::to_wstring(item.pageIndex + 1u);
+            const D2D1_RECT_F labelRect = D2D1::RectF(item.cell.left, item.preview.bottom + UiF(3.0f),
+                item.cell.right, item.cell.bottom);
+            if (selected && selectedLabelBg && labelRect.bottom > labelRect.top) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(labelRect, UiF(4.0f), UiF(4.0f)), selectedLabelBg);
             }
+            DrawThumbnailText(label, labelRect, selected && selectedLabelText ? selectedLabelText : textBrush,
+                DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         if (textBrush) textBrush->SetOpacity(1.0f);
         if (selectedBrush) selectedBrush->SetOpacity(1.0f);
         if (borderBrush) borderBrush->SetOpacity(1.0f);
         if (pageBrush) pageBrush->SetOpacity(1.0f);
+        if (placeholderText) placeholderText->SetOpacity(1.0f);
+        if (selectedLabelText) selectedLabelText->SetOpacity(1.0f);
+        if (selectedLabelBg) selectedLabelBg->SetOpacity(1.0f);
+        SafeRelease(placeholderText); SafeRelease(selectedLabelText); SafeRelease(selectedLabelBg);
         SafeRelease(textBrush); SafeRelease(selectedBrush); SafeRelease(borderBrush); SafeRelease(pageBrush);
 
         if (pdfPageSelectionDragging_ && pdfPageSelectionDragMoved_) {
@@ -54573,9 +56081,9 @@ void RefreshUiFeedbackTicker() {
                 static_cast<float>(drag.left), static_cast<float>(drag.top),
                 static_cast<float>(drag.right), static_cast<float>(drag.bottom));
             ID2D1SolidColorBrush* fillBrush = GetCachedSolidColorBrush(
-                D2D1::ColorF(1.0f, 0.48f, 0.0f, 0.14f));
+                PaletteColor(fasticc::UiPalette::kBrandAccent, 0.14f));
             ID2D1SolidColorBrush* outlineBrush = GetCachedSolidColorBrush(
-                D2D1::ColorF(1.0f, 0.36f, 0.0f, 0.92f));
+                PaletteColor(fasticc::UiPalette::kPrimarySubmit, 0.92f));
             if (fillBrush) renderTarget_->FillRectangle(marquee, fillBrush);
             if (outlineBrush) renderTarget_->DrawRectangle(marquee, outlineBrush, UiF(1.5f));
             SafeRelease(outlineBrush);
@@ -57189,7 +58697,15 @@ void RefreshUiFeedbackTicker() {
             fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT",
                 effect.redraw ? L"event=toggle-submitted" : L"event=toggle-unavailable");
         }
-        if (effect.redraw) InvalidateImageViewport();
+        if (effect.redraw) {
+            // Keyboard and pointer commands share the same checked projection.
+            // Do not disturb Model3D's independent auto-hide behavior.
+            using Command = qiewer::preview::PreviewCommand;
+            if (command == Command::ShapeSphere || command == Command::ShapePlane ||
+                command == Command::ShapeCube || command == Command::ShapeCylinder ||
+                command == Command::ToggleHdr360) UpdateToolbarState();
+            InvalidateImageViewport();
+        }
     }
 
     void FailAdvancedPreviewActivation(qiewer::preview::AdvancedPreviewMode requestedMode,
@@ -62164,20 +63680,23 @@ void RefreshUiFeedbackTicker() {
     }
 
     D2D1_RECT_F ColorSamplerOverlayRectForPointInBounds(
-        int x, int y, const D2D1_RECT_F& bounds, bool compact) const {
-        const float width = UiF(compact ? 146.0f : 162.0f);
-        const float height = UiF(compact ? 80.0f : 92.0f);
-        const float gap = UiF(compact ? 10.0f : 16.0f);
+        int x, int y, const D2D1_RECT_F& bounds, bool compact,
+        const std::array<D2D1_RECT_F, 8>& localObstacles = {}) const {
         const float margin = UiF(6.0f);
+        const auto safe = D2D1::RectF(bounds.left + margin, bounds.top + margin,
+            bounds.right - margin, bounds.bottom - margin);
+        const float width = std::min(UiF(compact ? 146.0f : 162.0f), safe.right - safe.left);
+        const float height = std::min(UiF(compact ? 80.0f : 92.0f), safe.bottom - safe.top);
+        if (width < UiF(24.0f) || height < UiF(18.0f)) return {};
+        const float gap = UiF(compact ? 10.0f : 16.0f);
         float left = static_cast<float>(x) + gap;
         float top = static_cast<float>(y) + gap;
-        if (left + width > bounds.right - margin) left = static_cast<float>(x) - width - gap;
-        if (top + height > bounds.bottom - margin) top = static_cast<float>(y) - height - gap;
-        left = std::clamp(left, bounds.left + margin,
-            std::max(bounds.left + margin, bounds.right - width - margin));
-        top = std::clamp(top, bounds.top + margin,
-            std::max(bounds.top + margin, bounds.bottom - height - margin));
-        return D2D1::RectF(left, top, left + width, top + height);
+        if (left + width > safe.right) left = static_cast<float>(x) - width - gap;
+        if (top + height > safe.bottom) top = static_cast<float>(y) - height - gap;
+        const float px = static_cast<float>(x), py = static_cast<float>(y);
+        const auto sample = D2D1::RectF(px - UiF(2.0f), py - UiF(2.0f), px + UiF(2.0f), py + UiF(2.0f));
+        return KeepMetadataHudClearOfPersistentOverlays(D2D1::RectF(left, top, left + width, top + height),
+            safe, !compact, sample, localObstacles);
     }
 
     D2D1_RECT_F ColorSamplerOverlayRectForPoint(int x, int y) const {
@@ -62185,6 +63704,25 @@ void RefreshUiFeedbackTicker() {
         return ColorSamplerOverlayRectForPointInBounds(
             x, y, D2D1::RectF(static_cast<float>(viewport.left), static_cast<float>(viewport.top),
                 static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)), false);
+    }
+
+    void RecordFeedbackPaintRect(D2D1_RECT_F& previous, const D2D1_RECT_F& current,
+                                 bool feedbackTickerActive = false) {
+        if (previous.left == current.left && previous.top == current.top &&
+            previous.right == current.right && previous.bottom == current.bottom) return;
+        // Small slide motion is already covered by the feedback ticker's dirty
+        // halo. Do not turn a timed animation into an unpaced WM_PAINT loop.
+        const float halo = UiF(3.0f);
+        const bool smallMove = feedbackTickerActive &&
+            previous.right > previous.left && previous.bottom > previous.top &&
+            current.right > current.left && current.bottom > current.top &&
+            std::fabs(previous.left - current.left) <= halo &&
+            std::fabs(previous.top - current.top) <= halo &&
+            std::fabs(previous.right - current.right) <= halo &&
+            std::fabs(previous.bottom - current.bottom) <= halo;
+        if (!smallMove) InvalidateOverlayRect(previous);
+        previous = current;
+        if (!smallMove) InvalidateOverlayRect(current);
     }
 
     void InvalidateOverlayRect(const D2D1_RECT_F& rect) {
@@ -62282,7 +63820,8 @@ void RefreshUiFeedbackTicker() {
             const int sampleY = static_cast<int>(std::lround(destination.top +
                 v * (destination.bottom - destination.top)));
             reading.clientPoint = POINT{sampleX, sampleY};
-            reading.overlayRect = ColorSamplerOverlayRectForPointInBounds(sampleX, sampleY, side, true);
+            reading.overlayRect = ColorSamplerOverlayRectForPointInBounds(sampleX, sampleY, side, true,
+                {{compareInfoHitRects_[index], compareFormatBadgeRects_[index], compareHudFilenameRects_[index]}});
             compareColorSamplerReadings_[index] = std::move(reading);
         }
         colorSamplerReading_ = compareColorSamplerReadings_[sourceIndex];
@@ -62419,25 +63958,39 @@ void RefreshUiFeedbackTicker() {
     void DrawColorSamplerReadingPanel(const ColorSamplerReading& reading, bool compact, bool copied) {
         if (!reading.valid || !renderTarget_ || !timelineTextFormat_) return;
         const D2D1_RECT_F box = reading.overlayRect;
-        ID2D1SolidColorBrush* panel = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.88f));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.64f, 0.08f, 0.92f));
+        if (box.right <= box.left || box.bottom <= box.top) return;
+        renderTarget_->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_ALIASED);
+        ID2D1SolidColorBrush* panel = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.98f));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kPrimarySubmit));
         ID2D1SolidColorBrush* swatch = nullptr;
         renderTarget_->CreateSolidColorBrush(MapColorForTarget(D2D1::ColorF(
             reading.red / 255.0f, reading.green / 255.0f, reading.blue / 255.0f, 1.0f)), &swatch);
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kTextPrimary));
         const auto rounded = D2D1::RoundedRect(box, UiF(compact ? 6.0f : 8.0f), UiF(compact ? 6.0f : 8.0f));
         if (panel) renderTarget_->FillRoundedRectangle(rounded, panel);
         if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
+        if (box.bottom - box.top < UiF(compact ? 49.0f : 56.0f)) {
+            // Preserve the value used by the existing click-to-copy action when
+            // the pane cannot accommodate the full swatch and RGB/HEX rows.
+            DrawThumbnailText(reading.hex, D2D1::RectF(box.left + UiF(3.0f), box.top,
+                box.right - UiF(3.0f), box.bottom), text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            SafeRelease(text); SafeRelease(swatch); SafeRelease(border); SafeRelease(panel);
+            renderTarget_->PopAxisAlignedClip();
+            return;
+        }
         const float inset = UiF(compact ? 7.0f : 8.0f);
-        const float swatchHeight = UiF(compact ? 24.0f : 30.0f);
+        const float swatchHeight = std::max(0.0f, std::min(UiF(compact ? 24.0f : 30.0f),
+            box.bottom - box.top - inset - UiF(compact ? 45.0f : 52.0f)));
         const D2D1_RECT_F swatchRect = D2D1::RectF(
             box.left + inset, box.top + inset, box.right - inset, box.top + inset + swatchHeight);
-        if (swatch) renderTarget_->FillRoundedRectangle(
+        if (swatch && swatchHeight > 0.0f) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(swatchRect, UiF(5.0f), UiF(5.0f)), swatch);
+        auto* swatchBorder = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kControlBorder));
+        if (swatchBorder && swatchHeight > 0.0f) renderTarget_->DrawRoundedRectangle(
+            D2D1::RoundedRect(swatchRect, UiF(5.0f), UiF(5.0f)), swatchBorder, UiF(1.0f));
+        SafeRelease(swatchBorder);
         wchar_t rgb[64]{};
         swprintf_s(rgb, L"RGB  %u, %u, %u", reading.red, reading.green, reading.blue);
-        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         if (text) {
             const float rgbTop = swatchRect.bottom + UiF(compact ? 2.0f : 4.0f);
             const float rgbBottom = rgbTop + UiF(compact ? 19.0f : 22.0f);
@@ -62445,12 +63998,12 @@ void RefreshUiFeedbackTicker() {
                 box.left + UiF(9.0f), rgbTop, box.right - UiF(7.0f), rgbBottom);
             const D2D1_RECT_F hexRect = D2D1::RectF(
                 box.left + UiF(9.0f), rgbBottom, box.right - UiF(7.0f), box.bottom - UiF(4.0f));
-            renderTarget_->DrawTextW(rgb, static_cast<UINT32>(wcslen(rgb)), timelineTextFormat_, rgbRect, text,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            renderTarget_->DrawTextW(reading.hex.c_str(), static_cast<UINT32>(reading.hex.size()),
-                timelineTextFormat_, hexRect, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawThumbnailText(rgb, rgbRect, text);
+            auto hexTextRect = hexRect;
+            if (copied) hexTextRect.right -= UiF(16.0f);
+            DrawThumbnailText(reading.hex, hexTextRect, text);
             if (copied) {
-                ID2D1SolidColorBrush* check = GetCachedSolidColorBrush(D2D1::ColorF(0.57f, 0.91f, 0.70f));
+                ID2D1SolidColorBrush* check = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kFeedbackSuccess));
                 if (check) {
                     const float x = hexRect.right - UiF(8.0f);
                     const float y = (hexRect.top + hexRect.bottom) * 0.5f;
@@ -62461,12 +64014,11 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         }
-        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         SafeRelease(text);
         SafeRelease(swatch);
         SafeRelease(border);
         SafeRelease(panel);
+        renderTarget_->PopAxisAlignedClip();
     }
 
     void DrawColorSamplerOverlay() {
@@ -63187,9 +64739,16 @@ void RefreshUiFeedbackTicker() {
             if (route != fasticc::PointerDownRoute::Compare) return;
             const std::size_t index = CompareStorageIndexForPane(pane);
             if (!compareSession_.PaneImage()[index]) {
-                if (workspaceMode_ == WorkspaceMode::Compare && ComparePaneIsEmptyReplaceable(pane)) {
+                if (workspaceMode_ == WorkspaceMode::Compare && ComparePaneIsEmptyReplaceable(pane) &&
+                    !CompareFamilyLookupPendingForPane(pane)) {
                     if (autoCompareTransferActive_) {
                         ShowToast(L"正在接入其他 Qiewer 窗口，请稍候");
+                        return;
+                    }
+                    if (!ComparePaneShowsThumbnailBrowser(pane)) {
+                        ToggleCompareThumbnailBrowser(pane);
+                        suppressViewportDoubleClickUntil_ = GetTickCount64() +
+                            static_cast<ULONGLONG>(GetDoubleClickTime()) + 80u;
                         return;
                     }
                     std::wstring selectedPath;
@@ -65931,10 +67490,10 @@ void RefreshUiFeedbackTicker() {
         editorCardResetFeedback_ = fasticc::EditorCardId::None;
         std::wstring autoOptimizeReason;
         const bool autoOptimizeEligible = CurrentAutoOptimizeEligible(&autoOptimizeReason);
-        UpdateTooltipText(editorToolAutoButton_, editorAutoOptimizeTooltipText_,
-            autoOptimizeEligible ? L"自动优化：仅支持 JPG/PNG 且不超过 30MP" : autoOptimizeReason);
         const auto& state = CurrentEditSessionState();
         const bool autoOptEnabled = state.autoOptimize.enabled;
+        UpdateTooltipText(editorToolAutoButton_, editorAutoOptimizeTooltipText_,
+            autoOptimizeEligible ? (autoOptEnabled ? L"自动优化：已开启；点击查看参数" : L"自动优化：仅支持 JPG/PNG 且不超过 30MP") : autoOptimizeReason);
         SetControlTextIfChanged(editorAutoToggleButton_, autoOptEnabled ? L"自动优化：已开启 ✓" : L"点击开启自动优化");
         UpdateTooltipText(editorAutoToggleButton_, editorAutoToggleTooltipText_, autoOptEnabled ? L"点击关闭自动优化" : L"点击开启自动优化（先行应用后叠加其他修改）");
         SetControlTextIfChanged(editorColorInvertButton_, state.color.invert ? L"反相 ✓" : L"反相");
@@ -67615,7 +69174,7 @@ void RefreshUiFeedbackTicker() {
             CancelEditorCrop(false, false);
         } else if (editActiveTool_ == fasticc::EditTool::Mask) {
             if (HasPendingChromaAction()) CancelPendingChromaAction();
-            KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+            ClearChromaParameterPreviewQueue();
             ++chromaGeneration_;
             chromaBusy_ = false;
             chromaCommitPending_ = false;
@@ -68437,6 +69996,8 @@ void RefreshUiFeedbackTicker() {
                 SetToolbarAutoHideStateImmediate(true, false);
                 if (!settings_.toolbarAutoHideEnabled) {
                     SetToolbarAutoHideTarget(false, true);
+                } else {
+                    ArmToolbarRevealAfterEditorExit();
                 }
             }
             return;
@@ -68452,6 +70013,8 @@ void RefreshUiFeedbackTicker() {
             LeaveEditWorkspaceNow();
             if (!settings_.toolbarAutoHideEnabled) {
                 SetToolbarAutoHideTarget(false, true);
+            } else {
+                ArmToolbarRevealAfterEditorExit();
             }
             return;
         }
@@ -71081,18 +72644,172 @@ void RefreshUiFeedbackTicker() {
         if (!editorLayoutRedrawBarrierActive_) LayoutToolbarButtons();
     }
 
+    RECT ChromaParameterTrackRect(const RECT& bounds, bool connectivity) const noexcept {
+        const int label = FullEditorVisible() ? Ui(70) : Ui(connectivity ? 70 : 46);
+        const auto span = fasticc::BuildParameterTrackSpan(
+            static_cast<int>(bounds.right - bounds.left), label, Ui(6), Ui(7), Ui(28));
+        if (span.right <= span.left || bounds.bottom <= bounds.top) return {};
+        return RECT{bounds.left + span.left, bounds.top, bounds.left + span.right, bounds.bottom};
+    }
+
+    void PaintLinearParameterTrack(HDC dc, const RECT& track, int value, int minimum, int maximum,
+        bool enabled, bool hovered, bool pressed, COLORREF base) {
+        if (track.right <= track.left || track.bottom <= track.top || maximum <= minimum) return;
+        const int cy = (track.top + track.bottom) / 2;
+        const int half = std::max(1, Ui(1));
+        const int thumbRadius = std::max(4, Ui(5));
+        const int x = track.left + static_cast<int>(std::lround(
+            static_cast<double>(track.right - track.left) * (std::clamp(value, minimum, maximum) - minimum) / (maximum - minimum)));
+        using namespace qiewer::editorshell;
+        PaintSmoothRoundRect(dc, RECT{track.left, cy - half, track.right, cy + half + 1},
+            static_cast<float>(half), base, true, ToColorRef(fasticc::UiPalette::kProgressTrack), false, 0);
+        if (x > track.left) {
+            PaintSmoothRoundRect(dc, RECT{track.left, cy - half, x, cy + half + 1},
+                static_cast<float>(half), base, true, enabled ? kBrandAccent : kTextDisabled, false, 0);
+        }
+        if (enabled && (hovered || pressed)) {
+            PaintSmoothCircle(dc, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(thumbRadius + Ui(2)),
+                pressed ? kBrandPressedFill : kBrandHoverFill, false, 0, 0.0f);
+        }
+        PaintSmoothCircle(dc, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(thumbRadius),
+            enabled ? (pressed ? kPrimarySubmitPress : kBrandAccent) : kTextDisabled,
+            true, enabled ? kPrimarySubmit : kTextDisabled, 1.0f);
+    }
+
+    bool ChromaParameterGestureActive(HWND control) const noexcept {
+        if (!control || GetCapture() != control) return false;
+        if (control == chromaToleranceScrubButton_ || control == chromaConnectivityScrubButton_) {
+            return GetPropW(control, L"QiewerChromaTrackStart") != nullptr;
+        }
+        return fasticc::numeric_scrub::IsNumericScrubDragging(control);
+    }
+
+    bool CanAdjustChromaParameter(HWND control) const noexcept {
+        if (!control || !IsChromaMode() || chromaCommitPending_) return false;
+        if ((control == chromaConnectivityScrubButton_ || control == chromaConnectivityEdit_) &&
+            chromaToolMode_ != ChromaToolMode::Local) return false;
+        // The existing busy gate still covers every other command. Only the
+        // parameter already owning capture may continue during a proxy preview.
+        return !chromaBusy_ || (chromaSample_.valid && ChromaParameterGestureActive(control));
+    }
+
+    void ClearChromaParameterPreviewQueue() noexcept {
+        chromaParameterPreviewQueued_ = false;
+        KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+    }
+
+    void FlushChromaParameterPreview() {
+        if (!chromaParameterPreviewQueued_ || !IsChromaMode() || !chromaSample_.valid || chromaCommitPending_) {
+            ClearChromaParameterPreviewQueue();
+            return;
+        }
+        if (chromaBusy_) return; // retain newest parameter values until the one worker is idle
+        ClearChromaParameterPreviewQueue();
+        StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
+    }
+
+    void QueueChromaParameterPreview() {
+        if (!IsChromaMode() || !chromaSample_.valid || chromaCommitPending_ || chromaParameterPreviewQueued_) return;
+        chromaParameterPreviewQueued_ = true;
+        // Throttle instead of restarting on every mouse move. The existing
+        // owner-completion drain also flushes a queued value if SetTimer fails.
+        if (SetTimer(hwnd_, kChromaToleranceDebounceTimerId, 70u, nullptr) == 0u) {
+            FlushChromaParameterPreview();
+        }
+    }
+
+    // Track and numeric edits use the same parameter values and preview lane.
+    // Neither gesture commits to document history; Apply remains authoritative.
+    bool HandleChromaParameterTrack(HWND control, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) {
+        const bool connectivity = control == chromaConnectivityScrubButton_;
+        constexpr wchar_t startProp[] = L"QiewerChromaTrackStart";
+        const auto start = reinterpret_cast<INT_PTR>(GetPropW(control, startProp));
+        RECT bounds{};
+        GetClientRect(control, &bounds);
+        const RECT track = ChromaParameterTrackRect(bounds, connectivity);
+        const bool usable = CanAdjustChromaParameter(control) && IsWindowEnabled(control) && IsWindowVisible(control);
+        const auto set = [&](int v, bool preview) {
+            if (connectivity) SetChromaConnectivityValue(v, preview);
+            else SetChromaToleranceValue(v, preview);
+        };
+        const auto update = [&](int x) {
+            if (usable && track.right > track.left) {
+                set(static_cast<int>(std::lround(100.0 * std::clamp(
+                    static_cast<double>(x - track.left) / (track.right - track.left), 0.0, 1.0))), true);
+            }
+        };
+        const auto finish = [&](bool cancel, bool release) {
+            RemovePropW(control, startProp);
+            // Capture may already belong to another HWND on WM_CAPTURECHANGED.
+            // Roll back the value even when a proxy request is still busy.
+            if (start != 0 && cancel && IsChromaMode() && !chromaCommitPending_) {
+                set(static_cast<int>(start - 1), true);
+            }
+            if (release && GetCapture() == control) ReleaseCapture();
+            if (chromaBusy_) SetControlEnabledIfChanged(control, false);
+            InvalidateRect(control, nullptr, FALSE);
+        };
+        if (message == WM_NCDESTROY) { RemovePropW(control, startProp); return false; }
+        if (message == WM_CAPTURECHANGED && start) { finish(true, false); return false; }
+        if (message == WM_CANCELMODE && start) { finish(true, true); result = 0; return true; }
+        if ((message == WM_SHOWWINDOW || message == WM_ENABLE) && !wParam && start) {
+            finish(true, true); return false;
+        }
+        if (message == WM_KEYDOWN && wParam == VK_ESCAPE && start) { finish(true, true); result = 0; return true; }
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT hit = track;
+            if (track.right > track.left) InflateRect(&hit, Ui(5), 0);
+            if (usable && track.right > track.left && PtInRect(&hit, point)) {
+                if (message == WM_LBUTTONDBLCLK) {
+                    set(connectivity ? 50 : 30, true);
+                } else {
+                    SetFocus(control);
+                    const int value = connectivity ? chromaConnectivityStrictness_ : chromaTolerance_;
+                    if (SetPropW(control, startProp, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(value + 1)))) {
+                        SetCapture(control);
+                        if (GetCapture() == control) {
+                            update(point.x);
+                        } else RemovePropW(control, startProp);
+                    }
+                }
+            }
+            result = 0; return true;
+        }
+        if (message == WM_MOUSEMOVE && start && GetCapture() == control) {
+            update(GET_X_LPARAM(lParam)); result = 0; return true;
+        }
+        if (message == WM_LBUTTONUP) {
+            if (start) { update(GET_X_LPARAM(lParam)); finish(false, true); }
+            result = 0; return true;
+        }
+        const bool numericKey = wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END;
+        if ((message == WM_KEYDOWN || message == WM_KEYUP) && numericKey && usable &&
+            track.right > track.left && !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (message == WM_KEYDOWN && !start) {
+                const int current = connectivity ? chromaConnectivityStrictness_ : chromaTolerance_;
+                set(wParam == VK_HOME ? 0 : wParam == VK_END ? 100 : current + (wParam == VK_LEFT ? -1 : 1), true);
+            }
+            result = 0; return true;
+        }
+        if (message == WM_SETCURSOR && usable && track.right > track.left) {
+            POINT point{};
+            GetCursorPos(&point); ScreenToClient(control, &point);
+            RECT hit = track; InflateRect(&hit, Ui(5), 0);
+            SetCursor(LoadCursorW(nullptr, PtInRect(&hit, point) ? IDC_SIZEWE : IDC_ARROW));
+            result = TRUE; return true;
+        }
+        return false;
+    }
+
     void SetChromaToleranceValue(int value, bool rebuildPreview = true) {
         value = std::clamp(value, 0, 100);
         SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
         if (value == chromaTolerance_) return;
         chromaTolerance_ = value;
+        if (chromaToleranceScrubButton_) InvalidateRect(chromaToleranceScrubButton_, nullptr, FALSE);
         SetControlTextIfChanged(chromaToleranceEdit_, std::to_wstring(value));
-        if (rebuildPreview && IsChromaMode() && chromaSample_.valid) {
-            KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-            if (SetTimer(hwnd_, kChromaToleranceDebounceTimerId, 70u, nullptr) == 0u && !chromaBusy_) {
-                StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-            }
-        }
+        if (rebuildPreview) QueueChromaParameterPreview();
     }
 
     void ReadChromaTolerance(bool normalizeText) {
@@ -71114,14 +72831,9 @@ void RefreshUiFeedbackTicker() {
         SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
         if (value == chromaConnectivityStrictness_) return;
         chromaConnectivityStrictness_ = value;
+        if (chromaConnectivityScrubButton_) InvalidateRect(chromaConnectivityScrubButton_, nullptr, FALSE);
         SetControlTextIfChanged(chromaConnectivityEdit_, std::to_wstring(value));
-        if (rebuildPreview && IsChromaMode() && chromaSample_.valid &&
-            chromaToolMode_ == ChromaToolMode::Local) {
-            KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-            if (SetTimer(hwnd_, kChromaToleranceDebounceTimerId, 70u, nullptr) == 0u && !chromaBusy_) {
-                StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-            }
-        }
+        if (rebuildPreview && chromaToolMode_ == ChromaToolMode::Local) QueueChromaParameterPreview();
     }
 
     void ReadChromaConnectivity(bool normalizeText) {
@@ -71141,7 +72853,7 @@ void RefreshUiFeedbackTicker() {
         cb.forwardWheelToParent = true;
         if (cid == kEditChromaTolerance) {
             cb.canInteract = [this, edit] {
-                return IsChromaMode() && !chromaBusy_ && IsWindowEnabled(edit) != FALSE;
+                return CanAdjustChromaParameter(edit) && IsWindowEnabled(edit) != FALSE;
             };
             cb.getSpec = [] {
                 fasticc::numeric_scrub::NumericScrubStepSpec spec{};
@@ -71161,24 +72873,18 @@ void RefreshUiFeedbackTicker() {
                 SetChromaToleranceValue(static_cast<int>(std::lround(val)), true);
                 RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
             };
-            cb.onEndScrub = [this](bool commit, bool changed, double startValue) {
-                if (!changed) return;
-                if (!commit) {
+            cb.onEndScrub = [this, edit](bool commit, bool changed, double startValue) {
+                if (changed && !commit && IsChromaMode() && !chromaCommitPending_) {
                     SetChromaToleranceValue(static_cast<int>(std::lround(startValue)), true);
-                    return;
                 }
-                if (IsChromaMode() && chromaSample_.valid) {
-                    KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-                    StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-                }
+                if (chromaBusy_) SetControlEnabledIfChanged(edit, false);
             };
             cb.onReset = [this] {
                 SetChromaToleranceValue(30, true);
             };
         } else {
             cb.canInteract = [this, edit] {
-                return IsChromaMode() && !chromaBusy_ &&
-                    chromaToolMode_ == ChromaToolMode::Local && IsWindowEnabled(edit) != FALSE;
+                return CanAdjustChromaParameter(edit) && IsWindowEnabled(edit) != FALSE;
             };
             cb.getSpec = [] {
                 fasticc::numeric_scrub::NumericScrubStepSpec spec{};
@@ -71198,16 +72904,11 @@ void RefreshUiFeedbackTicker() {
                 SetChromaConnectivityValue(static_cast<int>(std::lround(val)), true);
                 RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
             };
-            cb.onEndScrub = [this](bool commit, bool changed, double startValue) {
-                if (!changed) return;
-                if (!commit) {
+            cb.onEndScrub = [this, edit](bool commit, bool changed, double startValue) {
+                if (changed && !commit && IsChromaMode() && !chromaCommitPending_) {
                     SetChromaConnectivityValue(static_cast<int>(std::lround(startValue)), true);
-                    return;
                 }
-                if (IsChromaMode() && chromaSample_.valid && chromaToolMode_ == ChromaToolMode::Local) {
-                    KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-                    StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-                }
+                if (chromaBusy_) SetControlEnabledIfChanged(edit, false);
             };
             cb.onReset = [this] {
                 SetChromaConnectivityValue(50, true);
@@ -71415,7 +73116,7 @@ void RefreshUiFeedbackTicker() {
         }
     }
     void ClearChromaPendingPreview() {
-        KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+        ClearChromaParameterPreviewQueue();
         ++chromaGeneration_;
         chromaBusy_ = false;
         chromaCommitPending_ = false;
@@ -71755,6 +73456,7 @@ void RefreshUiFeedbackTicker() {
         const auto source = chromaWorkingImage_;
         const ChromaToolMode toolMode = chromaToolMode_;
         const ChromaCombineMode combineMode = chromaCombineMode_;
+        ClearChromaParameterPreviewQueue(); // this request snapshots the newest values
         result->generation = ++chromaGeneration_;
         result->source = source;
         result->baseline = chromaSessionBaseline_ ? chromaSessionBaseline_ : source;
@@ -71801,7 +73503,10 @@ void RefreshUiFeedbackTicker() {
             std::lock_guard<std::mutex> lock(chromaPreviewMutex_);
             result = std::move(chromaPreviewCompletion_);
         }
-        if (result) HandleChromaReady(result.release());
+        if (result) {
+            HandleChromaReady(result.release());
+            if (chromaParameterPreviewQueued_) FlushChromaParameterPreview();
+        }
     }
 
     void HandleChromaReady(ChromaAsyncResult* rawResult) {
@@ -71821,6 +73526,17 @@ void RefreshUiFeedbackTicker() {
                 *result->previewDistanceCache, *result->previewSource, result->sample)) {
             chromaPreviewSource_ = result->previewSource;
             chromaPreviewDistanceCache_ = result->previewDistanceCache;
+        }
+        const bool supersededParameterPreview = !result->commit && chromaParameterPreviewQueued_ &&
+            (result->tolerance != chromaTolerance_ || result->connectivityStrictness != chromaConnectivityStrictness_);
+        if (supersededParameterPreview) {
+            // Keep LastGood (and reusable source/distance caches), not an obsolete
+            // preview. The existing owner-completion drain starts the newest request.
+            UpdateChromaControlTexts();
+            UpdateToolbarState();
+            UpdateTitle();
+            InvalidateImageViewport();
+            return;
         }
         if (!result->preview) {
             if (!result->error.empty() && result->error.find(L"取消") == std::wstring::npos) {
@@ -71925,7 +73641,7 @@ void RefreshUiFeedbackTicker() {
         EndEditorParameterScrub();
         DisarmInvertToggle();
         DisarmFlipToggle();
-        KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+        ClearChromaParameterPreviewQueue();
         ++chromaGeneration_;
         if (workspaceMode_ == WorkspaceMode::Chroma) SetWorkspaceMode(WorkspaceMode::Normal);
         chromaBusy_ = false;
@@ -83417,7 +85133,8 @@ void RefreshUiFeedbackTicker() {
 
     void ActivatePendingOperationReasonTooltip() {
         KillTimer(hwnd_, kOperationTooltipHoverTimerId);
-        if (!tooltipWindow_ || !contextPopupWindow_ || pendingOperationTooltipText_.empty() ||
+        if (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_ ||
+            !tooltipWindow_ || !contextPopupWindow_ || pendingOperationTooltipText_.empty() ||
             pendingOperationTooltipMenuId_ == 0u || pendingOperationTooltipMenuId_ != operationHoverMenuId_ ||
             contextPopupHover_ < 0 || !contextPopupOperationMode_) {
             pendingOperationTooltipText_.clear();
@@ -83445,7 +85162,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ShowOperationReasonTooltip(const std::wstring& text) {
-        if (!tooltipWindow_ || !contextPopupWindow_ || text.empty()) {
+        if (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_ ||
+            !tooltipWindow_ || !contextPopupWindow_ || text.empty()) {
             HideOperationReasonTooltip();
             return;
         }
@@ -84376,16 +86094,15 @@ void RefreshUiFeedbackTicker() {
         const std::uint16_t angleDeg = realtimeModel
             ? advancedPreviewHost_.ModelShadingAngleDeg()
             : qiewer::preview::kDefaultModelShadingAngleDeg;
-        auto mark = [&](qiewer::preview::ModelShadingMode mode) {
-            return activeMode == mode ? std::wstring(L"✓  ") : std::wstring(L"    ");
-        };
         std::vector<ContextPopupItem> items;
         items.reserve(5u);
         items.push_back({kContextModelShadingAngle,
-            mark(qiewer::preview::ModelShadingMode::Angle) + L"平滑着色（" + std::to_wstring(angleDeg) + L"°）",
-            canRecompute, false});
-        items.push_back({kContextModelShadingFlat, mark(qiewer::preview::ModelShadingMode::Flat) + L"平直着色", canRecompute, false});
-        items.push_back({kContextModelShadingOriginal, mark(qiewer::preview::ModelShadingMode::Original) + L"原始着色", true, false});
+            L"平滑着色（" + std::to_wstring(angleDeg) + L"°）",
+            canRecompute, false, activeMode == qiewer::preview::ModelShadingMode::Angle});
+        items.push_back({kContextModelShadingFlat, L"平直着色", canRecompute, false,
+            activeMode == qiewer::preview::ModelShadingMode::Flat});
+        items.push_back({kContextModelShadingOriginal, L"原始着色", true, false,
+            activeMode == qiewer::preview::ModelShadingMode::Original});
         items.push_back({0u, L"", false, true});
         items.push_back({kContextModelShadingAngleCustom, L"    设置平滑角度…（0–180°）", canRecompute, false});
         return items;
@@ -84505,7 +86222,7 @@ void RefreshUiFeedbackTicker() {
 
         state.font = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+            DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
         HFONT font = state.font ? state.font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
         HWND label = CreateWindowExW(0, L"STATIC", L"平滑夹角阈值（0–180°）：",
@@ -88596,10 +90313,14 @@ void RefreshUiFeedbackTicker() {
                         if (requestEpochCurrent && !cancelled() && !identityChanged &&
                             (!decoded || identityUnavailable)) {
                             // Runtime owns retry timing, terminal failure state and
-                            // sequence failure accounting.
+                            // sequence failure accounting. A missing path is kept as
+                            // a separate epoch-scoped thumbnail state so the browser
+                            // can distinguish it from an unreadable existing file.
+                            const bool missingThumbnailSource = thumbnailRequest &&
+                                IsMissingThumbnailSourcePath(request.path);
                             reportFailure = imageCache_.RecordPrefetchFailure(
                                 request.key, request.epoch, request.sequenceProxy,
-                                thumbnailRequest, GetTickCount64());
+                                thumbnailRequest, GetTickCount64(), missingThumbnailSource);
                         } else if (requestCurrent && decoded) {
                             if (thumbnailRequest) {
                                 const auto key = decodedIdentity.logicalPathKey.empty()
@@ -89809,6 +91530,7 @@ private:
     std::atomic<std::uint64_t> thumbnailSidebarProbeGeneration_{0u};
     std::atomic<std::uint64_t> thumbnailDimensionProbeGeneration_{0u};
     std::unordered_set<LogicalPathKey> thumbnailDimensionProbeQueued_;
+    std::uint64_t thumbnailDimensionProbeEpoch_ = 0u;
     bool thumbnailDimensionProbeInFlight_ = false;
     std::wstring thumbnailContextSimilarPath_;
     std::wstring thumbnailSidebarContextPath_;
@@ -90679,6 +92401,9 @@ private:
     // Once this session overwrites the source, keep the pre-commit disk image
     // as the immutable full-resolution Original until the workspace exits.
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
+    HWND editorParameterTitlePressed_ = nullptr;
+    POINT editorParameterTitlePressPoint_{};
+    bool editorParameterTitleMoved_ = false;
     D2D1_RECT_F cropScrubStartRect_{};
     bool cropScrubStartHasSelection_ = false;
     unsigned int editorTransformScrubStartDpi_ = 72u;
@@ -90701,6 +92426,7 @@ private:
         HWND collapse = nullptr;
         HWND minimum = nullptr;
         HWND maximum = nullptr;
+        std::wstring rangeTooltip;
         bool expanded = false;
         bool valueDraftDirty = false;
         bool syncingValueText = false;
@@ -90726,6 +92452,11 @@ private:
     std::wstring pendingEditWorkspaceRequestPath_;
     std::wstring saveStatusWarning_;
     std::wstring loadStatusOverlayText_;
+    // Paint footprints only; task lifetime is still owned by the existing leases.
+    D2D1_RECT_F rawStatusPaintRect_{};
+    D2D1_RECT_F gestureHintPaintRect_{};
+    D2D1_RECT_F centeredStatusPaintRect_{};
+    D2D1_RECT_F toastPaintRect_{};
     fasticc::OverlayLeaseManager overlayLeaseManager_;
     fasticc::OverlayLease aggregateRecipeSaveLease_{};
     fasticc::OverlayLease closeDrainOverlayLease_{};
@@ -90986,6 +92717,7 @@ private:
     std::atomic<uint64_t> chromaGeneration_{0};
     bool chromaBusy_ = false;
     bool chromaCommitPending_ = false;
+    bool chromaParameterPreviewQueued_ = false; // UI timer only; parameter values stay in the existing owner
     fasticc::ChromaKeySample chromaSample_{};
     std::shared_ptr<fasticc::ChromaKeyDistanceCache> chromaDistanceCache_;
     std::shared_ptr<DecodedImage> chromaPreviewSource_;
@@ -91242,6 +92974,7 @@ private:
     ULONGLONG contextPopupFadeStartedAt_ = 0u;
     std::vector<ContextPopupItem> contextPopupItems_;
     int contextPopupHover_ = -1;
+    int contextPopupScroll_ = 0; // visual offset only, actual item indices are stable
     bool contextPopupOperationMode_ = false;
     bool contextPopupSpacious_ = false;
     bool contextPopupGestureLoopMode_ = false;

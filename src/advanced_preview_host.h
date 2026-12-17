@@ -185,6 +185,8 @@ public:
         return fasticc::ipc::model3d::ModelWorkerClient::WorkerExecutableAvailable();
     }
     bool HasEnvironment() const { return bridge_.HasEnvironment(); }
+    qiewer::preview::PreviewShape CurrentPbrShape() const noexcept { return bridge_.Shape(); }
+    bool Hdr360ViewEnabled() const noexcept { return bridge_.Hdr360ViewEnabled(); }
     bool SurfaceVisible() const noexcept;
     HWND SurfaceWindow() const noexcept { return surface_; }
 

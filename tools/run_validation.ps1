@@ -14,6 +14,17 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Windows PowerShell launched from pwsh/cmd/MSVC can inherit a module path
+# without its own inbox modules. Repair only this validation process and its
+# children; keep the caller paths and the existing SHA256 checks intact.
+function Initialize-ValidationPowerShellModulePath {
+    if ($PSVersionTable.PSEdition -ne "Desktop") { return }
+    $inboxModules = Join-Path $PSHOME "Modules"
+    $paths = @($env:PSModulePath -split ";" | Where-Object { $_ -and $_ -ne $inboxModules })
+    $env:PSModulePath = (@($inboxModules) + $paths) -join ";"
+}
+Initialize-ValidationPowerShellModulePath
+
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PolicyPath = Join-Path $PSScriptRoot "validation_policy.json"
 if (-not (Test-Path -LiteralPath $PolicyPath)) {

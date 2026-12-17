@@ -197,11 +197,12 @@ constexpr float kColorInspectorContentTopInsetDip = 32.0f;
 constexpr float kColorInspectorCardPaddingDip = 5.0f;
 constexpr float kColorInspectorHeaderHeightDip = 18.0f;
 constexpr float kColorInspectorHeaderGapDip = 4.0f;
-constexpr float kColorInspectorRowHeightDip = 25.0f;
+constexpr float kColorInspectorRowHeightDip = 26.0f;
 constexpr float kColorInspectorRowGapDip = 3.0f;
 constexpr float kColorInspectorCardGapDip = 6.0f;
 constexpr float kColorInspectorTrailingRowHeightDip = 28.0f;
 constexpr float kColorInspectorValueVerticalInsetDip = 0.0f;
+constexpr float kColorInspectorWrappedSliderHeightDip = 22.0f;
 constexpr float kMarginFieldLabelHeightDip = 16.0f;
 constexpr float kMarginFieldLabelGapDip = 2.0f;
 constexpr float kMarginFieldWidthDip = 84.0f;
@@ -243,6 +244,12 @@ InspectorVerticalMetrics ResolveInspectorVerticalMetrics(
     const float baseRowHeight = NonNegative(requestedRowHeightDip);
     metrics.rowHeightDip = baseRowHeight;
     metrics.trailingRowHeightDip = baseRowHeight;
+    if (tool == EditTool::CropTransform) {
+        // All three transform pages share the same native input/control height.
+        // Preserve row order and scrolling; the four-edge labels add their own height.
+        metrics.rowHeightDip = std::min(baseRowHeight, static_cast<float>(qiewer::editorshell::kInputHeight));
+        metrics.trailingRowHeightDip = metrics.rowHeightDip;
+    }
     if (tool == EditTool::ColorAdjustment) {
         const float t = ClampTo((availableContentHeightDip - 740.0f) / (1000.0f - 740.0f), 0.0f, 1.0f);
         const auto lerp = [t](float a, float b) noexcept { return a + (b - a) * t; };
@@ -250,11 +257,15 @@ InspectorVerticalMetrics ResolveInspectorVerticalMetrics(
         metrics.cardPaddingDip = lerp(5.0f, 9.0f);
         metrics.headerHeightDip = lerp(18.0f, 20.0f);
         metrics.headerGapDip = lerp(4.0f, 8.0f);
-        metrics.rowHeightDip = std::min(baseRowHeight, lerp(25.0f, 32.0f));
+        metrics.rowHeightDip = std::min(baseRowHeight, lerp(kColorInspectorRowHeightDip, 32.0f));
         metrics.rowGapDip = lerp(3.0f, 7.0f);
         metrics.cardGapDip = lerp(6.0f, 12.0f);
         metrics.trailingRowHeightDip = std::min(baseRowHeight, lerp(28.0f, 34.0f));
-        metrics.valueVerticalInsetDip = lerp(0.0f, 2.0f);
+        // Keep the numeric field at 26–28 DIP even as taller viewports
+        // increase the row spacing. Shorter caller-requested rows stay bounded.
+        const float valueHeight = std::min(metrics.rowHeightDip,
+            lerp(kColorInspectorRowHeightDip, static_cast<float>(qiewer::editorshell::kInputHeight)));
+        metrics.valueVerticalInsetDip = (metrics.rowHeightDip - valueHeight) * 0.5f;
     }
     return metrics;
 }
@@ -371,7 +382,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             EditorCardId::TransformUnitDpi, L"单位与分辨率", false, {
                 LabeledActionRow(Shape::UnitDpi, {Action::TransformUnit, Action::TransformDpi}, {nullptr, L"DPI"})}};
         const InspectorCardDefinition cropCard{
-            EditorCardId::CropModule, L"裁剪", true, {
+            EditorCardId::CropModule, L"裁剪 (px)", true, {
                 ActionRow(Shape::Full, {Action::CropAspect}),
                 ActionRow(Shape::CropDimensions,
                     {Action::CropWidth, Action::CropAspectLock, Action::CropHeight}),
@@ -416,7 +427,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         result[6] = {
             modeTabsCard,
             imageParametersCard,
-            {EditorCardId::CanvasTransformModule, L"扩展画布", true, {
+            {EditorCardId::CanvasTransformModule, L"扩展画布 (px)", true, {
                 LabeledActionRow(Shape::CanvasMarginCross, {Action::TransformExpandTop}, {L"上"}),
                 LabeledActionRow(Shape::CanvasMarginCross,
                     {Action::TransformExpandLeft, Action::TransformExpandRight}, {L"左", L"右"}),
@@ -521,6 +532,12 @@ float InspectorCardHeightDip(const InspectorCardDefinition& card,
         if (ParameterUsesInlineSlider(input.tool, card.id, row.parameter, innerWidthDip)) {
             continue;
         }
+        if (input.tool == EditTool::ColorAdjustment) {
+            // At narrow widths keep the slider resident on a second line,
+            // without reserving a minimum/maximum or collapse-controls row.
+            expandedHeight += kColorInspectorWrappedSliderHeightDip + metrics.rowGapDip;
+            continue;
+        }
         const auto index = static_cast<std::size_t>(row.parameter);
         if (index < input.expandedParameters.size() && input.expandedParameters[index]) {
             expandedHeight += kInspectorSliderRowHeightDip;
@@ -595,17 +612,23 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
         return;
     }
 
+    // Both the four-edge and total-size rows share the same field width.
+    // On a narrow inspector, preserve room for the labels and both edits.
+    const float pairGap = std::min(Scale(8.0f, uiScale), boundedWidth * 0.2f);
+    const float pairColumnWidth = std::max(0.0f, (boundedWidth - pairGap) * 0.5f);
+    const float pairLabelWidth = std::min(Scale(18.0f, uiScale), std::max(0.0f, pairColumnWidth * 0.4f));
+    const float pairLabelGap = std::min(Scale(2.0f, uiScale), std::max(0.0f, pairColumnWidth - pairLabelWidth));
+    const float marginFieldWidth = std::min({Scale(kMarginFieldWidthDip, uiScale), boundedWidth / 3.0f,
+        std::max(0.0f, pairColumnWidth - pairLabelWidth - pairLabelGap)});
     if (shape == InspectorActionRowShape::LabeledPair && count == 2u) {
-        const float pairGap = std::min(Scale(8.0f, uiScale), boundedWidth * 0.2f);
-        const float columnWidth = std::max(0.0f, (boundedWidth - pairGap) * 0.5f);
-        const float labelWidth = std::min(Scale(18.0f, uiScale), std::max(0.0f, columnWidth * 0.4f));
-        const float labelGap = std::min(Scale(2.0f, uiScale), std::max(0.0f, columnWidth - labelWidth));
         for (std::size_t i = 0; i < 2u; ++i) {
-            const float colLeft = i == 0u ? innerLeft : innerLeft + columnWidth + pairGap;
-            const float colRight = i == 0u ? innerLeft + columnWidth : innerLeft + boundedWidth;
-            const ToolbarRectF labelBounds{colLeft, y, colLeft + labelWidth, y + rowHeight};
-            const float fieldLeft = labelBounds.right + labelGap;
-            const ToolbarRectF fieldBounds{fieldLeft, y, std::max(fieldLeft, colRight), y + rowHeight};
+            const float colLeft = i == 0u ? innerLeft : innerLeft + pairColumnWidth + pairGap;
+            const float colRight = i == 0u ? innerLeft + pairColumnWidth : innerLeft + boundedWidth;
+            const float groupWidth = pairLabelWidth + pairLabelGap + marginFieldWidth;
+            const float groupLeft = colLeft + std::max(0.0f, (colRight - colLeft - groupWidth) * 0.5f);
+            const ToolbarRectF labelBounds{groupLeft, y, groupLeft + pairLabelWidth, y + rowHeight};
+            const float fieldLeft = labelBounds.right + pairLabelGap;
+            const ToolbarRectF fieldBounds{fieldLeft, y, fieldLeft + marginFieldWidth, y + rowHeight};
             if (fieldLabels[i] && *fieldLabels[i]) {
                 layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
                     cardId, labelBounds, fieldLabels[i],
@@ -620,7 +643,7 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
     if (shape == InspectorActionRowShape::CanvasMarginCross && (count == 1u || count == 2u)) {
         const float labelHeight = std::min(rowHeight, Scale(kMarginFieldLabelHeightDip, uiScale));
         const float labelGap = std::min(std::max(0.0f, rowHeight - labelHeight), Scale(kMarginFieldLabelGapDip, uiScale));
-        const float width = std::min(Scale(kMarginFieldWidthDip, uiScale), boundedWidth / 3.0f);
+        const float width = marginFieldWidth;
         for (std::size_t i = 0u; i < count; ++i) {
             const float left = count == 1u ? innerLeft + (boundedWidth - width) * 0.5f
                 : (i == 0u ? innerLeft : innerLeft + boundedWidth - width);
@@ -663,8 +686,8 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
         widths[0] = std::max(0.0f, boundedWidth - swapWidth - gap);
         widths[1] = swapWidth;
     } else if (shape == InspectorActionRowShape::CropDimensions && count == 3u) {
-        const float lockWidth = std::min(Scale(32.0f, uiScale),
-            std::max(0.0f, boundedWidth - 2.0f * gap));
+        const float lockWidth = std::min(Scale(28.0f, uiScale),
+            std::max(0.0f, boundedWidth - 2.0f * gap) * 0.25f);
         const float editWidth = std::max(0.0f, (boundedWidth - lockWidth - 2.0f * gap) * 0.5f);
         widths[0] = editWidth;
         widths[1] = lockWidth;
@@ -830,7 +853,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                 const auto parameterIndex = static_cast<std::size_t>(row.parameter);
                 const bool sliderInline = ParameterUsesInlineSlider(
                     input.tool, card.id, row.parameter, innerWidthDip);
-                const bool expanded = !sliderInline &&
+                const bool colorWrapped = !sliderInline && input.tool == EditTool::ColorAdjustment;
+                const bool expanded = !sliderInline && !colorWrapped &&
                     parameterIndex < input.expandedParameters.size() &&
                     input.expandedParameters[parameterIndex];
                 const float inlineSliderGap = Scale(kInspectorValueGapDip, uiScale);
@@ -875,6 +899,15 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                     parameter.sliderVisible = parameter.visible &&
                         parameter.slider.right > parameter.slider.left;
                     rowY += rowHeight + rowGap;
+                } else if (colorWrapped) {
+                    const float sliderY = rowY + rowHeight + rowGap;
+                    const float sliderHeight = Scale(kColorInspectorWrappedSliderHeightDip, uiScale);
+                    // Geometry only: the same native trackbar remains usable.
+                    // No extra range labels, collapse button or persisted state.
+                    parameter.slider = ToolbarRectF{innerLeft, sliderY, innerRight, sliderY + sliderHeight};
+                    parameter.sliderVisible = innerWidth > 0.0f &&
+                        FitsVertical(layout.controlClip, sliderY, sliderHeight);
+                    rowY += rowHeight + rowGap + sliderHeight + rowGap;
                 } else if (expanded) {
                     const float sliderY = rowY + rowHeight + rowGap;
                     const float collapseWidth = std::min(Scale(kInspectorSliderCollapseWidthDip, uiScale), innerWidth);

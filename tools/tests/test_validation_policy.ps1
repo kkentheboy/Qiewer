@@ -21,6 +21,26 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
+# G0 must recover its inbox Utility module path when launched through a
+# caller with an incompatible inherited PSModulePath. Preserve other entries.
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    $savedModulePath = $env:PSModulePath
+    try {
+        $inboxModules = Join-Path $PSHOME "Modules"
+        $callerModulePath = Join-Path $repo "test_artifacts/caller_modules"
+        $env:PSModulePath = $callerModulePath
+        Initialize-ValidationPowerShellModulePath
+        $expectedModulePath = "$inboxModules;$callerModulePath"
+        Assert-True ($env:PSModulePath -eq $expectedModulePath) "G0 did not restore its inbox module path"
+        Initialize-ValidationPowerShellModulePath
+        Assert-True ($env:PSModulePath -eq $expectedModulePath) "G0 duplicated its inbox module path"
+        $digest = Get-FileHash -LiteralPath (Join-Path $repo "tools/validation_policy.json") -Algorithm SHA256
+        Assert-True ($digest.Hash -match "^[0-9A-Fa-f]{64}$") "G0 SHA256 check is unavailable"
+    } finally {
+        $env:PSModulePath = $savedModulePath
+    }
+}
+
 # Auto must never run soak, even for worker changes and explicit force.
 $realInvokeNative = (Get-Item Function:Invoke-Native).ScriptBlock
 $realGetChangedFiles = (Get-Item Function:Get-ChangedFiles).ScriptBlock

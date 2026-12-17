@@ -93,6 +93,7 @@ public:
     const std::shared_ptr<qiewer::preview::pbr::Result>& ResolvedPbrMapSet() const noexcept { return session_.ResolvedPbr(); }
     const std::wstring& PbrProjectName() const noexcept { return session_.PbrProjectName(); }
     qiewer::preview::PreviewShape Shape() const noexcept { return session_.Shape(); }
+    bool Hdr360ViewEnabled() const noexcept { return session_.Renderer().Hdr360(); }
 
     void LeaveAdvanced();
     bool RestoreHdrBrowse2D() { return session_.RestoreHdrBrowse2D(); }

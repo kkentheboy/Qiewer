@@ -31,9 +31,9 @@ void DrawEditorInspectorCards(
         if (bounds.bottom <= clip.top || bounds.top >= clip.bottom) continue;
 
         const auto fill = brush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
-        const auto border = brush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-        const auto title = brush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
-        const auto divider = brush(D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f));
+        const auto border = brush(D2D1::ColorF(fasticc::UiPalette::kDivider.Rf(), fasticc::UiPalette::kDivider.Gf(), fasticc::UiPalette::kDivider.Bf(), 1.0f));
+        const auto title = brush(D2D1::ColorF(fasticc::UiPalette::kTextPrimary.Rf(), fasticc::UiPalette::kTextPrimary.Gf(), fasticc::UiPalette::kTextPrimary.Bf(), 1.0f));
+        const auto divider = brush(D2D1::ColorF(fasticc::UiPalette::kDivider.Rf(), fasticc::UiPalette::kDivider.Gf(), fasticc::UiPalette::kDivider.Bf(), 1.0f));
         const auto rounded = D2D1::RoundedRect(bounds, cornerRadius, cornerRadius);
         if (fill) target.FillRoundedRectangle(rounded, fill.Get());
         if (border) target.DrawRoundedRectangle(rounded, border.Get(), 1.0f);
@@ -58,7 +58,7 @@ void DrawEditorInspectorCards(
             // Keep the smaller reset hint readable against the white card.
             const bool reset = card.id == resetFeedback;
             const auto hint = brush(reset ? D2D1::ColorF(41.0f / 255.0f, 110.0f / 255.0f, 77.0f / 255.0f)
-                : D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
+                : D2D1::ColorF(fasticc::UiPalette::kTextMuted.Rf(), fasticc::UiPalette::kTextMuted.Gf(), fasticc::UiPalette::kTextMuted.Bf(), 1.0f));
             if (hint) {
                 const wchar_t* resetHint = reset ? L"✓ 已重置" : L"双击重置";
                 // Reserve only the helper's own column; the title is painted
@@ -110,8 +110,6 @@ void DrawEditorInspectorCards(
                     target.FillRoundedRectangle(D2D1::RoundedRect(group, segRadius, segRadius), segBgBrush.Get());
                 }
             };
-            paintGroup({EditorInspectorActionId::CropWidth, EditorInspectorActionId::CropAspectLock,
-                EditorInspectorActionId::CropHeight});
             paintGroup({EditorInspectorActionId::MaskGlobal, EditorInspectorActionId::MaskLocal});
             paintGroup({EditorInspectorActionId::MaskBackgroundTransparent, EditorInspectorActionId::MaskBackgroundColor});
             paintGroup({EditorInspectorActionId::AnnotationBrush, EditorInspectorActionId::AnnotationRect,
@@ -121,7 +119,7 @@ void DrawEditorInspectorCards(
         }
     }
     if (!layout.fieldLabels.empty()) {
-        const auto labelBrush = brush(D2D1::ColorF(71.0f / 255.0f, 85.0f / 255.0f, 105.0f / 255.0f));
+        const auto labelBrush = brush(D2D1::ColorF(fasticc::UiPalette::kTextSecondary.Rf(), fasticc::UiPalette::kTextSecondary.Gf(), fasticc::UiPalette::kTextSecondary.Bf(), 1.0f));
         if (labelBrush) {
             const auto prevAlignment = hintFormat.GetTextAlignment();
             const auto prevParagraph = hintFormat.GetParagraphAlignment();
@@ -139,9 +137,10 @@ void DrawEditorInspectorCards(
         }
     }
     // Text-only rows share the existing Inspector card paint and clip. Use
-    // the standard text format, with a bold run for the modified value.
+    // the standard text format; numeric emphasis comes from spacing and alignment.
     Microsoft::WRL::ComPtr<IDWriteFactory> factory;
-    const auto valueBrush = brush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
+    const auto valueBrush = brush(D2D1::ColorF(fasticc::UiPalette::kTextPrimary.Rf(), fasticc::UiPalette::kTextPrimary.Gf(), fasticc::UiPalette::kTextPrimary.Bf(), 1.0f));
+    const auto dimensionLabelBrush = brush(D2D1::ColorF(UiPalette::kTextSecondary.Rf(), UiPalette::kTextSecondary.Gf(), UiPalette::kTextSecondary.Bf(), 1.0f));
     const auto previousAlignment = textFormat.GetTextAlignment();
     const auto previousParagraph = textFormat.GetParagraphAlignment();
     textFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -152,11 +151,13 @@ void DrawEditorInspectorCards(
         auto valueRect = labelRect;
         // Reserve the same three-character label column on both rows.
         const float available = std::max(0.0f, labelRect.right - labelRect.left);
-        const float labelWidth = std::min(available * 0.32f, textFormat.GetFontSize() * 3.7f);
+        const float labelWidth = std::min(available * 0.32f, textFormat.GetFontSize() * 3.25f);
         labelRect.right = labelRect.left + labelWidth;
         valueRect.left = labelRect.right;
+        textFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         target.DrawTextW(action.readOnlyLabel.c_str(), static_cast<UINT32>(action.readOnlyLabel.size()),
-            &textFormat, labelRect, valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            &textFormat, labelRect, dimensionLabelBrush ? dimensionLabelBrush.Get() : valueBrush.Get(),
+            D2D1_DRAW_TEXT_OPTIONS_CLIP);
         const float width = valueRect.right - valueRect.left;
         const float height = valueRect.bottom - valueRect.top;
         if (width <= 0.0f || height <= 0.0f) continue;
@@ -169,7 +170,9 @@ void DrawEditorInspectorCards(
         if (factory && SUCCEEDED(factory->CreateTextLayout(action.readOnlyValue.c_str(), length,
                 &textFormat, width, height, &textLayout)) && textLayout) {
             textLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if (action.emphasizeValue) textLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {0u, length});
+            textLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            textLayout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, {0u, length});
+            // Dimensions and DPI use the regular numeric role.
             DWRITE_TEXT_METRICS metrics{};
             if (SUCCEEDED(textLayout->GetMetrics(&metrics)) && metrics.widthIncludingTrailingWhitespace > width) {
                 // Allow compact numerical values in the narrowest supported
@@ -182,6 +185,7 @@ void DrawEditorInspectorCards(
             target.DrawTextLayout(D2D1::Point2F(valueRect.left, valueRect.top),
                 textLayout.Get(), valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         } else {
+            textFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             target.DrawTextW(action.readOnlyValue.c_str(), length, &textFormat, valueRect,
                 valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }

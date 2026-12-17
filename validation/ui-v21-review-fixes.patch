@@ -1,0 +1,791 @@
+diff --git a/docs/QIEWER_UI_V2_1_TASKS_03_05_AUDIT.md b/docs/QIEWER_UI_V2_1_TASKS_03_05_AUDIT.md
+--- a/docs/QIEWER_UI_V2_1_TASKS_03_05_AUDIT.md
++++ b/docs/QIEWER_UI_V2_1_TASKS_03_05_AUDIT.md
+@@ -1,6 +1,6 @@
+ # Qiewer UI v2.1 — Tasks 03–05 source audit
+ 
+-**Basis:** `Qiewer_UI_Execution_Spec_v2.1`, the original 4.5.201 source audit, and the non-PSD cumulative UI patch rebased onto `main` at `89d975796ebec5262aa534913a4aedc69a25d4ee`. External-editor implementation and tests are inherited from main and are not modified by this patch.
++**Basis:** `Qiewer_UI_Execution_Spec_v2.1`, the original 4.5.201 source audit, and the non-PSD cumulative UI patch rebased onto `main` at `89d975796ebec5262aa534913a4aedc69a25d4ee`. This record covers tasks 03–05 only. The final cumulative non-PSD candidate also modifies `external/AiElementEdit` implementation and tests (task 24); PSD/PSB-specific changes are excluded. Source PASS here does not establish GUI acceptance.
+ 
+ **Scope:** Task 03 (ordinary viewing / thumbnail wall / file browsing), Task 04 (toolbar matrix A), Task 05 (toolbar matrix B). This audit checks the real command owners and their current capability gates. The concept images are treated as visual references, not as permission to invent commands.
+ 
+diff --git a/docs/QIEWER_UI_V2_1_TASKS_06_08_AUDIT.md b/docs/QIEWER_UI_V2_1_TASKS_06_08_AUDIT.md
+--- a/docs/QIEWER_UI_V2_1_TASKS_06_08_AUDIT.md
++++ b/docs/QIEWER_UI_V2_1_TASKS_06_08_AUDIT.md
+@@ -6,7 +6,7 @@
+ - Source version: `4.5.201`
+ - Original patch base: `a148e7a6ee1ce6ce2f33a692876cfd9de40a5495`
+ - Rebased main target: `89d975796ebec5262aa534913a4aedc69a25d4ee`
+-- External-editor implementation and its mainline tests are inherited unchanged.
++- External editors are outside this tasks 06–08 record; the final non-PSD cumulative patch does modify AI implementation and tests (task 24). PSD/PSB-specific work is excluded.
+ - Existing cumulative state applied before this batch: v2.1 tasks 01–05 cumulative patch.
+ - This batch covers only plan sections 06, 07 and 08. No UI framework, Session owner, decode pipeline, color pipeline, or process boundary was replaced.
+ 
+diff --git a/docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md b/docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md
+--- a/docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md
++++ b/docs/QIEWER_UI_V2_1_TASK_09_AUDIT.md
+@@ -2,7 +2,7 @@
+ 
+ **Plan:** `Qiewer_UI_Execution_Spec_v2.1`, page 11, `09｜对比临时区：独立底部候选条` (`CT-01…14`).
+ 
+-**Baseline:** the 4.5.201 source audit with cumulative tasks 01–08, rebased onto main at `89d975796ebec5262aa534913a4aedc69a25d4ee`. External-editor implementation remains owned by main and is excluded from this patch.
++**Baseline:** the 4.5.201 source audit with cumulative tasks 01–08, rebased onto main at `89d975796ebec5262aa534913a4aedc69a25d4ee`. This record covers task 09 only; the final cumulative non-PSD candidate separately changes AI implementation and tests. PSD/PSB-specific changes are excluded.
+ 
+ ## Scope retained from the existing implementation
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -32056,13 +32056,17 @@
+         }
+         const std::wstring dispositionLine = CurrentCompressionSavePresentation().detail;
+         const std::wstring targetName = targetPath.filename().wstring();
+-        const float targetRowHeight = targetName.empty() ? 0.0f : UiF(20.0f);
+         const float width = std::min(UiF(360.0f),
+             resultPane.right - resultPane.left - UiF(20.0f));
+-        if (width < UiF(24.0f)) return;
+-        const float height = UiF(68.0f) + targetRowHeight;
+         const float left = resultPane.left + UiF(10.0f);
+         const float top = resultPane.top + UiF(44.0f);
++        const float rowHeight = UiF(18.0f);
++        const float verticalPadding = UiF(5.0f);
++        const float availableHeight = resultPane.bottom - top - UiF(10.0f);
++        if (width < UiF(24.0f) || availableHeight < rowHeight + 2.0f * verticalPadding) return;
++        const int maxRows = targetName.empty() ? 3 : 4;
++        const int visibleRows = std::min(maxRows, static_cast<int>((availableHeight - 2.0f * verticalPadding) / rowHeight));
++        const float height = static_cast<float>(visibleRows) * rowHeight + 2.0f * verticalPadding;
+         const std::wstring roleLabel = L"压缩结果";
+         const float minimumRoleWidth = UiF(64.0f);
+         const float maximumRoleWidth = std::max(minimumRoleWidth,
+@@ -32089,21 +32093,25 @@
+ 
+         if (textBrush || secondaryBrush) {
+             const float padding = UiF(8.0f);
+-            const float rowHeight = UiF(18.0f);
+-            const float targetRowTop = box.bottom - targetRowHeight;
+-            const float contentRight = box.right - padding;
+-            if (textBrush) {
+-                DrawThumbnailText(sizeLine, D2D1::RectF(box.left + padding, box.top + UiF(5.0f),
+-                    contentRight, box.top + UiF(5.0f) + rowHeight), textBrush);
+-            }
+-            if (secondaryBrush) {
+-                DrawThumbnailText(formatLine, D2D1::RectF(box.left + padding, box.top + UiF(5.0f) + rowHeight,
+-                    contentRight, box.top + UiF(5.0f) + rowHeight * 2.0f), secondaryBrush);
+-                DrawThumbnailText(outputLine + L" · " + dispositionLine,
+-                    D2D1::RectF(box.left + padding, box.top + UiF(5.0f) + rowHeight * 2.0f,
+-                        contentRight, targetRowTop), secondaryBrush);
+-                if (!targetName.empty()) DrawThumbnailAddressText(L"目标文件  " + targetName,
+-                    D2D1::RectF(box.left + padding, targetRowTop, contentRight, box.bottom), secondaryBrush);
++            const auto rowRect = [&](int row) {
++                const float y = box.top + verticalPadding + static_cast<float>(row) * rowHeight;
++                return D2D1::RectF(box.left + padding, y, box.right - padding,
++                    std::min(y + rowHeight, box.bottom - verticalPadding));
++            };
++            auto* primaryInk = textBrush ? textBrush : secondaryBrush;
++            auto* secondaryInk = secondaryBrush ? secondaryBrush : textBrush;
++            if (visibleRows == 1) {
++                DrawThumbnailText(dispositionLine + L" · " + sizeLine, rowRect(0), primaryInk);
++            } else {
++                DrawThumbnailText(sizeLine, rowRect(0), primaryInk);
++                if (visibleRows == 2) {
++                    DrawThumbnailText(dispositionLine + L" · " + outputLine, rowRect(1), secondaryInk);
++                } else {
++                    DrawThumbnailText(formatLine, rowRect(1), secondaryInk);
++                    DrawThumbnailText(dispositionLine + L" · " + outputLine, rowRect(2), secondaryInk);
++                    if (visibleRows == 4) DrawThumbnailAddressText(L"目标文件  " + targetName,
++                        rowRect(3), secondaryInk);
++                }
+             }
+         }
+         SafeRelease(secondaryBrush);
+@@ -36858,6 +36866,12 @@
+         const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+         if (sourceFiles.empty()) return;
+         const std::uint64_t prefetchEpoch = imageCache_.CurrentPrefetchEpoch();
++        // The de-duplication set must have the same lifetime as the missing markers.
++        // This is the existing UI probe admission state, not a second cache owner.
++        if (thumbnailDimensionProbeEpoch_ != prefetchEpoch) {
++            thumbnailDimensionProbeQueued_.clear();
++            thumbnailDimensionProbeEpoch_ = prefetchEpoch;
++        }
+ 
+         struct ProbeRequest {
+             std::wstring path;
+@@ -36940,4 +36954,10 @@
+         thumbnailDimensionProbeInFlight_ = false;
++        if (result->prefetchEpoch != imageCache_.CurrentPrefetchEpoch()) {
++            // This generation may still be current after a cache epoch change.
++            // Never publish stale availability/dimensions or strand the new epoch.
++            QueueMissingThumbnailDimensionsProbe();
++            return;
++        }
+         bool changed = false;
+         for (const auto& entry : result->entries) {
+             const LogicalPathKey key = LogicalCacheKey(entry.path);
+@@ -43563,6 +43583,15 @@
+             // the complete HUD as one unit instead of letting the two overlays
+             // overlap while each remains individually in bounds.
+             const auto relocated = KeepMetadataHudClearOfPersistentOverlays(occupied, spec.bounds, true);
++            if (!fasticc::SameOverlayExtent(occupied, relocated)) {
++                // The HUD consists of several independently hit-tested rectangles.
++                // Suppress optional metadata in a too-small pane rather than
++                // painting/clicking stale rectangles outside its safe bounds.
++                SafeRelease(detailLayout);
++                SafeRelease(layout);
++                SafeRelease(badgeLayout);
++                return;
++            }
+             const float dx = relocated.left - occupied.left;
+             const float dy = relocated.top - occupied.top;
+             auto shift = [dx, dy](D2D1_RECT_F& r) {
+@@ -43745,4 +43774,9 @@
++        const auto requestedPill = pillRect;
+         pillRect = KeepMetadataHudClearOfPersistentOverlays(pillRect, bounds);
++        if (!fasticc::SameOverlayExtent(requestedPill, pillRect)) {
++            SafeRelease(textLayout);
++            return;
++        }
+         normalViewLockPillRect_ = pillRect;
+ 
+         DrawZoomScalePill(pillRect, textLayout, measuredTextWidth, measuredTextHeight,
+@@ -54193,7 +54227,7 @@
+         items.push_back({kPbrMenuPreview, L"预览 / Debug", true, false});
+         items.push_back({kPbrMenuEnvironment, L"环境 / 灯光", true, false});
+         items.push_back({kPbrMenuExport, advancedPreviewHost_.PbrExportBusy() ? L"导出（处理中…）" : L"导出",
+-            advancedPreviewHost_.HasResolvedPbrMapSet(), false});
++            advancedPreviewHost_.HasResolvedPbrMapSet() && !advancedPreviewHost_.PbrExportBusy(), false});
+         items.push_back({0u, L"", false, true});
+         items.push_back({kPbrRegenerate, L"重新生成", true, false});
+         items.push_back({kPbrResetGenerator, L"重置生成参数", true, false});
+@@ -54437,6 +54471,10 @@
+ 
+     void BeginPbrZipExport() {
+         if (!IsPbrPreviewActive() || !advancedPreviewHost_.HasResolvedPbrMapSet()) return;
++        if (advancedPreviewHost_.PbrExportBusy()) {
++            ShowToast(L"已有 PBR 导出任务正在进行");
++            return;
++        }
+         std::wstring output;
+         const std::wstring suggested = PbrSuggestedProjectName() + L".zip";
+         if (!ChoosePbrSavePath(suggested, L"ZIP 压缩包 (*.zip)\0*.zip\0\0", L"zip", output)) return;
+@@ -54453,6 +54491,11 @@
+ 
+     void BeginPbrSingleExport(qiewer::preview::pbr::Map map, const wchar_t* suffix) {
+         if (!IsPbrPreviewActive() || !advancedPreviewHost_.HasResolvedPbrMapSet()) return;
++        if (advancedPreviewHost_.PbrExportBusy()) {
++            ShowToast(L"已有 PBR 导出任务正在进行");
++            return;
++        }
++        if (!advancedPreviewHost_.HasResolvedPbrMap(map)) return;
+         const wchar_t* ext = pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Png ? L"png" :
+             (pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Jpeg ? L"jpg" : L"tga");
+         const wchar_t* filter = pbrExportFormat_ == qiewer::preview::pbr::ExportFormat::Png
+@@ -73259,9 +73302,18 @@
+             chromaPreviewDistanceCache_ = result->previewDistanceCache;
+         }
++        const bool supersededParameterPreview = !result->commit && chromaParameterPreviewQueued_ &&
++            (result->tolerance != chromaTolerance_ || result->connectivityStrictness != chromaConnectivityStrictness_);
++        if (supersededParameterPreview) {
++            // Keep LastGood (and reusable source/distance caches), not an obsolete
++            // preview. The existing owner-completion drain starts the newest request.
++            UpdateChromaControlTexts();
++            UpdateToolbarState();
++            UpdateTitle();
++            InvalidateImageViewport();
++            return;
++        }
+         if (!result->preview) {
+-            const bool supersededParameterPreview = !result->commit && chromaParameterPreviewQueued_ &&
+-                (result->tolerance != chromaTolerance_ || result->connectivityStrictness != chromaConnectivityStrictness_);
+-            if (!supersededParameterPreview && !result->error.empty() && result->error.find(L"取消") == std::wstring::npos) {
++            if (!result->error.empty() && result->error.find(L"取消") == std::wstring::npos) {
+                 ShowCenteredMessageBox(hwnd_, result->error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);
+             }
+             // Keep the current sample and last valid preview so the user can
+@@ -91252,6 +91304,7 @@
+     std::atomic<std::uint64_t> thumbnailSidebarProbeGeneration_{0u};
+     std::atomic<std::uint64_t> thumbnailDimensionProbeGeneration_{0u};
+     std::unordered_set<LogicalPathKey> thumbnailDimensionProbeQueued_;
++    std::uint64_t thumbnailDimensionProbeEpoch_ = 0u;
+     bool thumbnailDimensionProbeInFlight_ = false;
+     std::wstring thumbnailContextSimilarPath_;
+     std::wstring thumbnailSidebarContextPath_;
+diff --git a/src/thumbnail_badge.h b/src/thumbnail_badge.h
+--- a/src/thumbnail_badge.h
++++ b/src/thumbnail_badge.h
+@@ -1,218 +1,217 @@
+-#pragma once
+-
+-#include <windows.h>
+-#include "ui_theme.h"
+-
+-#include <algorithm>
+-#include <cstddef>
+-#include <cstdint>
+-#include <cstring>
+-#include <cstdlib>
+-#include <cwchar>
+-#include <string>
+-
+-namespace fasticc::thumbnail_badge {
+-
+-enum class BadgeCategory {
+-    StaticImage,
+-    DynamicImage,
+-    Model3D,
+-    Pdf,
+-    HighDynamic,
+-};
+-
+-struct BadgeLayout {
+-    int left = 0;
+-    int top = 0;
+-    int right = 0;
+-    int bottom = 0;
+-    int cornerRadius = 0;
+-
+-    bool IsValid() const noexcept {
+-        return right > left && bottom > top;
+-    }
+-};
+-
+-inline bool LabelEquals(const std::wstring& label, const wchar_t* value) noexcept {
+-    return _wcsicmp(label.c_str(), value) == 0;
+-}
+-
+-inline bool IsModelLabel(const std::wstring& label) noexcept {
+-    return LabelEquals(label, L"FBX") || LabelEquals(label, L"OBJ") ||
+-        LabelEquals(label, L"STL") || LabelEquals(label, L"GLB") ||
+-        LabelEquals(label, L"GLTF") || LabelEquals(label, L"BLEND") ||
+-        LabelEquals(label, L"3DS") || LabelEquals(label, L"DAE") ||
+-        LabelEquals(label, L"PLY");
+-}
+-
+-inline bool IsDynamicLabel(const std::wstring& label) noexcept {
+-    return LabelEquals(label, L"GIF") || LabelEquals(label, L"APNG") ||
+-        LabelEquals(label, L"WEBP");
+-}
+-
+-inline bool IsHighDynamicLabel(const std::wstring& label) noexcept {
+-    return LabelEquals(label, L"EXR") || LabelEquals(label, L"HDR") ||
+-        LabelEquals(label, L"PIC");
+-}
+-
+-inline BadgeCategory CategoryForLabel(const std::wstring& label) noexcept {
+-    if (LabelEquals(label, L"PDF")) return BadgeCategory::Pdf;
+-    if (IsModelLabel(label)) return BadgeCategory::Model3D;
+-    if (IsHighDynamicLabel(label)) return BadgeCategory::HighDynamic;
+-    if (IsDynamicLabel(label)) return BadgeCategory::DynamicImage;
+-    return BadgeCategory::StaticImage;
+-}
+-
+-inline COLORREF ColorForLabel(const std::wstring& label) noexcept {
+-    switch (CategoryForLabel(label)) {
+-    case BadgeCategory::DynamicImage:
+-        return RGB(245, 166, 35);
+-    case BadgeCategory::Model3D:
+-        return RGB(75, 85, 99);
+-    case BadgeCategory::Pdf:
+-        return RGB(225, 75, 59);
+-    case BadgeCategory::HighDynamic:
+-        return RGB(33, 191, 212);
+-    case BadgeCategory::StaticImage:
+-    default:
+-        return RGB(47, 128, 237);
+-    }
+-}
+-
+-inline int CalculateBadgeFontHeight(int bitmapWidth, int bitmapHeight) noexcept {
+-    if (bitmapWidth <= 0 || bitmapHeight <= 0) return 0;
+-    const int longEdge = std::max(bitmapWidth, bitmapHeight);
+-    const int shortEdge = std::min(bitmapWidth, bitmapHeight);
+-    if (shortEdge < 9) return shortEdge;
+-
+-    // Preserve the established long-edge scale for ordinary thumbnails, then
+-    // cap only pathological aspect ratios against their short edge.
+-    const std::int64_t legacyFont =
+-        (static_cast<std::int64_t>(longEdge) * 23ll + 128ll) / 256ll;
+-    const std::int64_t shortEdgeCap = std::max<std::int64_t>(9ll, shortEdge / 4);
+-    const std::int64_t scaledFont =
+-        std::min(legacyFont, shortEdgeCap);
+-    return static_cast<int>(std::clamp<std::int64_t>(
+-        scaledFont, 9ll, shortEdge));
+-}
+-
+-inline BadgeLayout CalculateBadgeLayout(
+-    int bitmapWidth,
+-    int bitmapHeight,
+-    int textWidth,
+-    int textHeight,
+-    int fontHeight) noexcept {
+-    BadgeLayout layout{};
+-    if (bitmapWidth <= 0 || bitmapHeight <= 0 || fontHeight <= 0) return layout;
+-
+-    const int availableSize = std::min(bitmapWidth, bitmapHeight);
+-    const int margin = std::clamp(availableSize / 24, 1, std::max(1, availableSize / 4));
+-    const int padX = std::max(3, fontHeight / 4);
+-    const int padY = std::max(2, fontHeight / 6);
+-
+-    const int maxWidth = std::max(1, bitmapWidth - margin * 2);
+-    const int maxHeight = std::max(1, bitmapHeight - margin * 2);
+-    const int desiredWidth = std::max(1, textWidth + padX * 2);
+-    const int desiredHeight = std::max(textHeight + padY * 2, fontHeight + padY * 2);
+-    const int width = std::min(desiredWidth, maxWidth);
+-    const int height = std::min(desiredHeight, maxHeight);
+-
+-    layout.left = std::clamp(margin, 0, std::max(0, bitmapWidth - 1));
+-    layout.bottom = std::clamp(bitmapHeight - margin, 1, bitmapHeight);
+-    layout.right = std::min(bitmapWidth, layout.left + width);
+-    layout.top = std::max(0, layout.bottom - height);
+-
+-    if (layout.right <= layout.left) {
+-        layout.left = 0;
+-        layout.right = bitmapWidth;
+-    }
+-    if (layout.bottom <= layout.top) {
+-        layout.top = 0;
+-        layout.bottom = bitmapHeight;
+-    }
+-    const int badgeHeight = std::max(1, layout.bottom - layout.top);
+-    layout.cornerRadius = std::max(2, std::min(badgeHeight / 4, availableSize / 2));
+-    return layout;
+-}
+-
+-inline bool Draw(HBITMAP bitmap, const std::wstring& label) noexcept {
+-    if (!bitmap || label.empty()) return false;
+-    BITMAP details{};
+-    if (GetObjectW(bitmap, sizeof(details), &details) != sizeof(details) ||
+-        details.bmWidth <= 0 || details.bmHeight == 0) return false;
+-    HDC dc = CreateCompatibleDC(nullptr);
+-    if (!dc) return false;
+-    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+-    const int bitmapWidth = static_cast<int>(details.bmWidth);
+-    const int bitmapHeight = std::abs(details.bmHeight);
+-    const int fontHeight = CalculateBadgeFontHeight(bitmapWidth, bitmapHeight);
+-    if (fontHeight <= 0) {
+-        SelectObject(dc, oldBitmap);
+-        DeleteDC(dc);
+-        return false;
+-    }
+-
+-    HFONT font = CreateFontW(-fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+-        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+-    if (!font) {
+-        SelectObject(dc, oldBitmap);
+-        DeleteDC(dc);
+-        return false;
+-    }
+-    HGDIOBJ oldFont = SelectObject(dc, font);
+-    SetBkMode(dc, TRANSPARENT);
+-    SetTextColor(dc, RGB(255, 255, 255));
+-    const COLORREF fillColor = ColorForLabel(label);
+-    SIZE text{};
+-    GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &text);
+-
+-    const BadgeLayout layout = CalculateBadgeLayout(
+-        bitmapWidth, bitmapHeight, text.cx, text.cy, fontHeight);
+-    if (!layout.IsValid()) {
+-        SelectObject(dc, oldFont);
+-        SelectObject(dc, oldBitmap);
+-        DeleteObject(font);
+-        DeleteDC(dc);
+-        return false;
+-    }
+-    RECT badge{layout.left, layout.top, layout.right, layout.bottom};
+-
+-    HBRUSH fill = CreateSolidBrush(fillColor);
+-    HRGN fillRegion = CreateRoundRectRgn(
+-        badge.left, badge.top, badge.right + 1, badge.bottom + 1,
+-        layout.cornerRadius * 2, layout.cornerRadius * 2);
+-    if (fillRegion) {
+-        FillRgn(dc, fillRegion, fill);
+-    } else {
+-        FillRect(dc, &badge, fill);
+-    }
+-    DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &badge,
+-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+-    if (fillRegion && details.bmBits && details.bmBitsPixel == 32 && details.bmWidthBytes > 0) {
+-        auto* pixels = static_cast<BYTE*>(details.bmBits);
+-        for (int y = std::max(0L, badge.top); y < std::min<LONG>(bitmapHeight, badge.bottom); ++y) {
+-            BYTE* row = pixels + static_cast<std::size_t>(y) * details.bmWidthBytes;
+-            for (int x = std::max(0L, badge.left); x < std::min<LONG>(bitmapWidth, badge.right); ++x) {
+-                if (PtInRegion(fillRegion, x, y)) row[x * 4u + 3u] = 255u;
+-            }
+-        }
+-    } else if (details.bmBits && details.bmBitsPixel == 32 && details.bmWidthBytes > 0) {
+-        auto* pixels = static_cast<BYTE*>(details.bmBits);
+-        for (int y = std::max(0L, badge.top); y < std::min<LONG>(bitmapHeight, badge.bottom); ++y) {
+-            BYTE* row = pixels + static_cast<std::size_t>(y) * details.bmWidthBytes;
+-            for (int x = std::max(0L, badge.left); x < std::min<LONG>(bitmapWidth, badge.right); ++x) {
+-                row[x * 4u + 3u] = 255u;
+-            }
+-        }
+-    }
+-    SelectObject(dc, oldFont);
+-    SelectObject(dc, oldBitmap);
+-    if (fillRegion) DeleteObject(fillRegion);
+-    DeleteObject(fill);
+-    DeleteObject(font);
+-    DeleteDC(dc);
+-    return true;
+-}
+-
+-}  // namespace fasticc::thumbnail_badge
++#pragma once
++
++#include <windows.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <cstdlib>
++#include <cwchar>
++#include <string>
++
++namespace fasticc::thumbnail_badge {
++
++enum class BadgeCategory {
++    StaticImage,
++    DynamicImage,
++    Model3D,
++    Pdf,
++    HighDynamic,
++};
++
++struct BadgeLayout {
++    int left = 0;
++    int top = 0;
++    int right = 0;
++    int bottom = 0;
++    int cornerRadius = 0;
++
++    bool IsValid() const noexcept {
++        return right > left && bottom > top;
++    }
++};
++
++inline bool LabelEquals(const std::wstring& label, const wchar_t* value) noexcept {
++    return _wcsicmp(label.c_str(), value) == 0;
++}
++
++inline bool IsModelLabel(const std::wstring& label) noexcept {
++    return LabelEquals(label, L"FBX") || LabelEquals(label, L"OBJ") ||
++        LabelEquals(label, L"STL") || LabelEquals(label, L"GLB") ||
++        LabelEquals(label, L"GLTF") || LabelEquals(label, L"BLEND") ||
++        LabelEquals(label, L"3DS") || LabelEquals(label, L"DAE") ||
++        LabelEquals(label, L"PLY");
++}
++
++inline bool IsDynamicLabel(const std::wstring& label) noexcept {
++    return LabelEquals(label, L"GIF") || LabelEquals(label, L"APNG") ||
++        LabelEquals(label, L"WEBP");
++}
++
++inline bool IsHighDynamicLabel(const std::wstring& label) noexcept {
++    return LabelEquals(label, L"EXR") || LabelEquals(label, L"HDR") ||
++        LabelEquals(label, L"PIC");
++}
++
++inline BadgeCategory CategoryForLabel(const std::wstring& label) noexcept {
++    if (LabelEquals(label, L"PDF")) return BadgeCategory::Pdf;
++    if (IsModelLabel(label)) return BadgeCategory::Model3D;
++    if (IsHighDynamicLabel(label)) return BadgeCategory::HighDynamic;
++    if (IsDynamicLabel(label)) return BadgeCategory::DynamicImage;
++    return BadgeCategory::StaticImage;
++}
++
++inline COLORREF ColorForLabel(const std::wstring& label) noexcept {
++    switch (CategoryForLabel(label)) {
++    case BadgeCategory::DynamicImage:
++        return RGB(245, 166, 35);
++    case BadgeCategory::Model3D:
++        return RGB(75, 85, 99);
++    case BadgeCategory::Pdf:
++        return RGB(225, 75, 59);
++    case BadgeCategory::HighDynamic:
++        return RGB(33, 191, 212);
++    case BadgeCategory::StaticImage:
++    default:
++        return RGB(47, 128, 237);
++    }
++}
++
++inline int CalculateBadgeFontHeight(int bitmapWidth, int bitmapHeight) noexcept {
++    if (bitmapWidth <= 0 || bitmapHeight <= 0) return 0;
++    const int longEdge = std::max(bitmapWidth, bitmapHeight);
++    const int shortEdge = std::min(bitmapWidth, bitmapHeight);
++    if (shortEdge < 9) return shortEdge;
++
++    // Preserve the established long-edge scale for ordinary thumbnails, then
++    // cap only pathological aspect ratios against their short edge.
++    const std::int64_t legacyFont =
++        (static_cast<std::int64_t>(longEdge) * 23ll + 128ll) / 256ll;
++    const std::int64_t shortEdgeCap = std::max<std::int64_t>(9ll, shortEdge / 4);
++    const std::int64_t scaledFont =
++        std::min(legacyFont, shortEdgeCap);
++    return static_cast<int>(std::clamp<std::int64_t>(
++        scaledFont, 9ll, shortEdge));
++}
++
++inline BadgeLayout CalculateBadgeLayout(
++    int bitmapWidth,
++    int bitmapHeight,
++    int textWidth,
++    int textHeight,
++    int fontHeight) noexcept {
++    BadgeLayout layout{};
++    if (bitmapWidth <= 0 || bitmapHeight <= 0 || fontHeight <= 0) return layout;
++
++    const int availableSize = std::min(bitmapWidth, bitmapHeight);
++    const int margin = std::clamp(availableSize / 24, 1, std::max(1, availableSize / 4));
++    const int padX = std::max(3, fontHeight / 4);
++    const int padY = std::max(2, fontHeight / 6);
++
++    const int maxWidth = std::max(1, bitmapWidth - margin * 2);
++    const int maxHeight = std::max(1, bitmapHeight - margin * 2);
++    const int desiredWidth = std::max(1, textWidth + padX * 2);
++    const int desiredHeight = std::max(textHeight + padY * 2, fontHeight + padY * 2);
++    const int width = std::min(desiredWidth, maxWidth);
++    const int height = std::min(desiredHeight, maxHeight);
++
++    layout.left = std::clamp(margin, 0, std::max(0, bitmapWidth - 1));
++    layout.bottom = std::clamp(bitmapHeight - margin, 1, bitmapHeight);
++    layout.right = std::min(bitmapWidth, layout.left + width);
++    layout.top = std::max(0, layout.bottom - height);
++
++    if (layout.right <= layout.left) {
++        layout.left = 0;
++        layout.right = bitmapWidth;
++    }
++    if (layout.bottom <= layout.top) {
++        layout.top = 0;
++        layout.bottom = bitmapHeight;
++    }
++    const int badgeHeight = std::max(1, layout.bottom - layout.top);
++    layout.cornerRadius = std::max(2, std::min(badgeHeight / 4, availableSize / 2));
++    return layout;
++}
++
++inline bool Draw(HBITMAP bitmap, const std::wstring& label) noexcept {
++    if (!bitmap || label.empty()) return false;
++    BITMAP details{};
++    if (GetObjectW(bitmap, sizeof(details), &details) != sizeof(details) ||
++        details.bmWidth <= 0 || details.bmHeight == 0) return false;
++    HDC dc = CreateCompatibleDC(nullptr);
++    if (!dc) return false;
++    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
++    const int bitmapWidth = static_cast<int>(details.bmWidth);
++    const int bitmapHeight = std::abs(details.bmHeight);
++    const int fontHeight = CalculateBadgeFontHeight(bitmapWidth, bitmapHeight);
++    if (fontHeight <= 0) {
++        SelectObject(dc, oldBitmap);
++        DeleteDC(dc);
++        return false;
++    }
++
++    HFONT font = CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
++        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
++        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
++    if (!font) {
++        SelectObject(dc, oldBitmap);
++        DeleteDC(dc);
++        return false;
++    }
++    HGDIOBJ oldFont = SelectObject(dc, font);
++    SetBkMode(dc, TRANSPARENT);
++    SetTextColor(dc, RGB(255, 255, 255));
++    const COLORREF fillColor = ColorForLabel(label);
++    SIZE text{};
++    GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &text);
++
++    const BadgeLayout layout = CalculateBadgeLayout(
++        bitmapWidth, bitmapHeight, text.cx, text.cy, fontHeight);
++    if (!layout.IsValid()) {
++        SelectObject(dc, oldFont);
++        SelectObject(dc, oldBitmap);
++        DeleteObject(font);
++        DeleteDC(dc);
++        return false;
++    }
++    RECT badge{layout.left, layout.top, layout.right, layout.bottom};
++
++    HBRUSH fill = CreateSolidBrush(fillColor);
++    HRGN fillRegion = CreateRoundRectRgn(
++        badge.left, badge.top, badge.right + 1, badge.bottom + 1,
++        layout.cornerRadius * 2, layout.cornerRadius * 2);
++    if (fillRegion) {
++        FillRgn(dc, fillRegion, fill);
++    } else {
++        FillRect(dc, &badge, fill);
++    }
++    DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &badge,
++        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
++    if (fillRegion && details.bmBits && details.bmBitsPixel == 32 && details.bmWidthBytes > 0) {
++        auto* pixels = static_cast<BYTE*>(details.bmBits);
++        for (int y = std::max(0L, badge.top); y < std::min<LONG>(bitmapHeight, badge.bottom); ++y) {
++            BYTE* row = pixels + static_cast<std::size_t>(y) * details.bmWidthBytes;
++            for (int x = std::max(0L, badge.left); x < std::min<LONG>(bitmapWidth, badge.right); ++x) {
++                if (PtInRegion(fillRegion, x, y)) row[x * 4u + 3u] = 255u;
++            }
++        }
++    } else if (details.bmBits && details.bmBitsPixel == 32 && details.bmWidthBytes > 0) {
++        auto* pixels = static_cast<BYTE*>(details.bmBits);
++        for (int y = std::max(0L, badge.top); y < std::min<LONG>(bitmapHeight, badge.bottom); ++y) {
++            BYTE* row = pixels + static_cast<std::size_t>(y) * details.bmWidthBytes;
++            for (int x = std::max(0L, badge.left); x < std::min<LONG>(bitmapWidth, badge.right); ++x) {
++                row[x * 4u + 3u] = 255u;
++            }
++        }
++    }
++    SelectObject(dc, oldFont);
++    SelectObject(dc, oldBitmap);
++    if (fillRegion) DeleteObject(fillRegion);
++    DeleteObject(fill);
++    DeleteObject(font);
++    DeleteDC(dc);
++    return true;
++}
++
++}  // namespace fasticc::thumbnail_badge
+diff --git a/src/ui/overlay_placement.h b/src/ui/overlay_placement.h
+--- a/src/ui/overlay_placement.h
++++ b/src/ui/overlay_placement.h
+@@ -27,16 +27,27 @@
+     return Rect{x, y, x + dw, y + dh};
+ }
+ 
++template <class Rect>
++bool SameOverlayExtent(const Rect& before, const Rect& after) noexcept {
++    return after.right > after.left && after.bottom > after.top &&
++        std::abs((before.right - before.left) - (after.right - after.left)) <= 0.01f &&
++        std::abs((before.bottom - before.top) - (after.bottom - after.top)) <= 0.01f;
++}
++
+ // Stateless presentation geometry. Keep the requested anchor if it fits;
+ // otherwise prefer vertical displacement, with a lateral fallback. The owner
+-// retains its original size and input rectangle. Never resize image content.
++// retains its original size whenever it fits. A too-large presentation rectangle
++// is bounded to the available area; compound hit-tested callers must reflow or
++// omit their optional card rather than translating an unbounded rectangle.
++// Never resize image content.
+ template <class Rect, std::size_t N>
+ Rect PlaceOverlay(Rect desired, const Rect& bounds,
+                   const std::array<Rect, N>& obstacles, float gap) noexcept {
+     const auto hasArea = [](const Rect& r) { return r.right > r.left && r.bottom > r.top; };
+-    if (!hasArea(desired) || !hasArea(bounds)) return desired;
+-    const float width = desired.right - desired.left, height = desired.bottom - desired.top;
+-    if (width > bounds.right - bounds.left || height > bounds.bottom - bounds.top) return desired;
++    if (!hasArea(bounds)) return {};
++    if (!hasArea(desired)) return {};
++    const float width = std::min(desired.right - desired.left, bounds.right - bounds.left);
++    const float height = std::min(desired.bottom - desired.top, bounds.bottom - bounds.top);
+     const float maxX = bounds.right - width, maxY = bounds.bottom - height;
+     const float anchorX = std::clamp(desired.left, bounds.left, maxX);
+     const float anchorY = std::clamp(desired.top, bounds.top, maxY);
+diff --git a/src/ui_theme.h b/src/ui_theme.h
+--- a/src/ui_theme.h
++++ b/src/ui_theme.h
+@@ -104,9 +104,8 @@
+     static constexpr unsigned statusDurationMs = 1000u;
+     static constexpr unsigned undoableDurationMs = 2000u;
+     static constexpr unsigned warningDurationMs = 3000u;
+-    // Installed Explorer selection errors have their own documented lifetime.
+-    // They share the Viewer presentation, not the ordinary status timer.
+-    static constexpr unsigned shellSelectionErrorDurationMs = 1600u;
++    // Preserve the established independent Shell notification lifetime.
++    static constexpr unsigned shellSelectionErrorDurationMs = statusDurationMs;
+     static constexpr unsigned fadeInDurationMs = 80u;
+     static constexpr unsigned fadeOutDurationMs = 80u;
+     static constexpr float maximumWidth = 460.0f;
+diff --git a/tools/test_thumbnail_browser_ui_revision_contract.py b/tools/test_thumbnail_browser_ui_revision_contract.py
+--- a/tools/test_thumbnail_browser_ui_revision_contract.py
++++ b/tools/test_thumbnail_browser_ui_revision_contract.py
+@@ -150,6 +150,10 @@
+         'the metadata probe must publish/clear missing state through the existing cache owner')
+ require('result->prefetchEpoch = prefetchEpoch',
+         'asynchronous missing-state results must retain the prefetch epoch they were created under')
++require('thumbnailDimensionProbeEpoch_ != prefetchEpoch',
++        'probe de-duplication must reset when the cache epoch changes')
++require('result->prefetchEpoch != imageCache_.CurrentPrefetchEpoch()',
++        'an old-epoch completion must be retired before metadata publication')
+ require('CancelThumbnailDimensionProbes();',
+         'folder changes and a new browser session must retire stale availability probes')
+ probe_queue = fn_slice('void QueueMissingThumbnailDimensionsProbe()',
+diff --git a/tools/test_ui_interaction_contract.py b/tools/test_ui_interaction_contract.py
+--- a/tools/test_ui_interaction_contract.py
++++ b/tools/test_ui_interaction_contract.py
+@@ -1102,9 +1102,8 @@
+ require('enabled ? qiewer::editorshell::kNeutralIcon : kDisabledTextColor' in batch_glyphs and
+         'hovered ? kAccentPressedColor : qiewer::editorshell::kNeutralIcon' in batch_glyphs,
+         'batch-conversion neutral glyphs must use the default-icon token, not secondary text ink')
+-require('FW_NORMAL' in thumbnail_badge and 'fasticc::UiTypography::family' in thumbnail_badge and
+-        'FW_SEMIBOLD' not in thumbnail_badge and 'Segoe UI' not in thumbnail_badge,
+-        'format badge text must use the shared regular UI family without synthetic semibold')
++require('FW_SEMIBOLD' in thumbnail_badge and 'fasticc::UiTypography::family' not in thumbnail_badge,
++        'Explorer baked badge pixels must not inherit an application UI font change without a Provider revision')
+ switch_subclass = block(settings, 'LRESULT CALLBACK SettingsOwnerDrawSubclassProc(', 'void PaintSettingsCards(')
+ switch_paint = block(settings, 'if (IsSettingsSwitch(*state, draw->hwndItem)) {', 'if (draw->CtlType == ODT_BUTTON)')
+ require('case WM_ERASEBKGND:' in switch_subclass and 'IsSettingsSwitch(*state, hwnd)' in switch_subclass and
+@@ -1240,6 +1239,10 @@
+         'ChromaParameterGestureActive(control)' in chroma_gate and 'chromaCommitPending_' in chroma_gate and
+         'if (chromaParameterPreviewQueued_) FlushChromaParameterPreview();' in main,
+         'live chroma drag must retain only captured input and coalesce into the existing preview lane')
++chroma_ready = main[main.index('    void HandleChromaReady('):]
++require(chroma_ready.index('if (supersededParameterPreview)') < chroma_ready.index('if (!result->preview)') and
++        'return;' in chroma_ready[chroma_ready.index('if (supersededParameterPreview)'):chroma_ready.index('if (!result->preview)')],
++        'superseded parameter completions must return before preview/error publication')
+ require('case kButtonRedactRect: icon = Icon::AnnotationRectangle;' in main and
+         'case kButtonRedactLasso: icon = Icon::LassoSelect;' in main and
+         'case kEditorAnnotationEraser: icon = Icon::AnnotationEraser;' in main,
+@@ -1568,8 +1571,8 @@
+         'item.valueText = item.text.substr(colon + 1);' in pbr_menu and
+         'DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS' in main and
+         'advancedPreviewHost_.PbrExportBusy() ? L"导出（处理中…）"' in pbr_root and
+-        'advancedPreviewHost_.HasResolvedPbrMapSet()' in pbr_root,
+-        'PBR value rows and busy label must retain existing action availability')
++        'advancedPreviewHost_.HasResolvedPbrMapSet() && !advancedPreviewHost_.PbrExportBusy()' in pbr_root,
++        'PBR value rows and busy label must project the existing export admission gate')
+ require('UiF(spec.modelActive ? 460.0f : 360.0f)' in main and
+         'Ui(CurrentBrowseContentIsModel() ? 650 : 500)' in main and
+         'appendOcclusion(currentImageInfoHitRect_, Ui(6));' in main,
+diff --git a/tools/tests/test_overlay_placement.cpp b/tools/tests/test_overlay_placement.cpp
+--- a/tools/tests/test_overlay_placement.cpp
++++ b/tools/tests/test_overlay_placement.cpp
+@@ -20,6 +20,18 @@
+     assert(stable.left == preferred.left && stable.top == preferred.top);
+     const auto clamped = fasticc::PlaceOverlay(Rect{-50,-40,30,20},bounds,none,0);
+     assert(clamped.left == 0 && clamped.top == 0);
++    const Rect oversized{-20,-10,900,800};
++    const auto bounded = fasticc::PlaceOverlay(oversized,bounds,none,0);
++    assert(bounded.left == 0 && bounded.top == 0 && bounded.right == 600 && bounded.bottom == 400);
++    assert(!fasticc::SameOverlayExtent(oversized,bounded));
++    assert(fasticc::SameOverlayExtent(preferred,stable));
++    const auto empty = fasticc::PlaceOverlay(preferred,Rect{20,20,20,20},none,0);
++    assert(empty.right == empty.left && empty.bottom == empty.top);
++    assert(!fasticc::SameOverlayExtent(preferred,empty));
++    const auto wide = fasticc::PlaceOverlay(Rect{-20,80,700,110},bounds,none,0);
++    assert(wide.left == 0 && wide.right == 600 && wide.bottom - wide.top == 30);
++    const auto tall = fasticc::PlaceOverlay(Rect{20,-20,50,700},bounds,none,0);
++    assert(tall.top == 0 && tall.bottom == 400 && tall.right - tall.left == 30);
+     const std::array<Rect,1> all{{bounds}};
+     const auto cramped = fasticc::PlaceOverlay(preferred,bounds,all,0);
+     assert(cramped.left == preferred.left && cramped.top == preferred.top);
+diff --git a/tools/tests/test_toolbar_layout.cpp b/tools/tests/test_toolbar_layout.cpp
+--- a/tools/tests/test_toolbar_layout.cpp
++++ b/tools/tests/test_toolbar_layout.cpp
+@@ -1234,10 +1234,10 @@
+     CHECK(fasticc::UiToastStyle::statusDurationMs == 1000u);
+     CHECK(fasticc::UiToastStyle::undoableDurationMs == 2000u);
+     CHECK(fasticc::UiToastStyle::warningDurationMs == 3000u);
+-    CHECK(fasticc::UiToastStyle::shellSelectionErrorDurationMs == 1600u);
++    CHECK(fasticc::UiToastStyle::shellSelectionErrorDurationMs == 1000u);
++    CHECK(NearlyEqual(fasticc::ToastFrame(500u,
++        fasticc::UiToastStyle::shellSelectionErrorDurationMs, true).opacity, 1.0f));
+     CHECK(NearlyEqual(fasticc::ToastFrame(1000u,
+-        fasticc::UiToastStyle::shellSelectionErrorDurationMs, true).opacity, 1.0f));
+-    CHECK(NearlyEqual(fasticc::ToastFrame(1600u,
+         fasticc::UiToastStyle::shellSelectionErrorDurationMs, true).opacity, 0.0f));
+     CHECK(fasticc::UiToastStyle::fadeInDurationMs == 80u);
+     CHECK(fasticc::UiToastStyle::fadeOutDurationMs == 80u);

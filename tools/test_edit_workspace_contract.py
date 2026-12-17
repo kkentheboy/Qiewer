@@ -377,7 +377,7 @@ assert 'EditorCropOrientation()' in crop_proposal and 'EditorCropOverlayProposal
 assert 'ResetEditorCropDraft();' in VIEWER_APP_IMPL
 
 # 02A: crop hints must use committed source-canvas dimensions, not proxy pixels.
-quick_hint_start = MAIN.index('void DrawQuickCropModeHint()')
+quick_hint_start = MAIN.index('D2D1_RECT_F DrawQuickCropModeHint()')
 quick_hint_end = MAIN.index('const RECT viewport = OverlaySafeViewportRect()', quick_hint_start)
 assert 'CropSelectionLogicalDimensions()' in MAIN[quick_hint_start:quick_hint_end]
 crop_confirm = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')

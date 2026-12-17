@@ -15,9 +15,8 @@ struct UiRgb {
     constexpr float Bf() const noexcept { return static_cast<float>(b) / 255.0f; }
 };
 
-// Shared dual-accent palette (amber for brand & primary submit; low-saturation
-// blue for tool/mode/toggle selection). Platform-independent so layout/contract
-// tests can consume it without pulling in Windows/D2D headers.
+// Shared presentation palette. Tool and focus accents use the brand hue;
+// file badges, pixels and semantic feedback retain their own contracts.
 struct UiPalette {
     // Brand & Primary Submit (Amber)
     static constexpr UiRgb kBrandAccent{0xB5, 0x73, 0x35};         // #B57335
@@ -26,41 +25,70 @@ struct UiPalette {
     static constexpr UiRgb kPrimarySubmitPress{0x83, 0x4C, 0x21};  // #834C21
     static constexpr UiRgb kPrimarySubmitDisabled{0xDF, 0xCC, 0xB8};
 
-    // Tool / Mode / Toggle Accent (Low-saturation Blue)
-    static constexpr UiRgb kToolAccent{0x48, 0x6C, 0x95};          // #486C95
-    static constexpr UiRgb kToolSelectedFill{0xED, 0xF3, 0xFA};    // #EDF3FA
-    static constexpr UiRgb kToolSelectedHover{0xE1, 0xEB, 0xF6};   // #E1EBF6
-    static constexpr UiRgb kToolSelectedPress{0xD5, 0xE3, 0xF2};   // #D5E3F2
-    static constexpr UiRgb kToolSelectedBorder{0xCA, 0xDB, 0xEC};  // #CADBEC
-    static constexpr UiRgb kToolSelectedText{0x36, 0x5D, 0x86};    // #365D86
+    // Shared brand-light roles. The tool roles below alias these values.
+    static constexpr UiRgb kBrandLightFill{0xFB, 0xF4, 0xEC};
+    static constexpr UiRgb kBrandLightBorder{0xE7, 0xCE, 0xB2};
+    static constexpr UiRgb kBrandLightText{0x8F, 0x54, 0x20};
+    static constexpr UiRgb kBrandHoverFill{0xF8, 0xEE, 0xE3};
+    static constexpr UiRgb kBrandPressedFill{0xF0, 0xDF, 0xCC};
 
-    // Brand Light Selection (History current item, etc.)
-    static constexpr UiRgb kBrandLightFill{0xFB, 0xF4, 0xEC};      // #FBF4EC
-    static constexpr UiRgb kBrandLightBorder{0xE7, 0xCE, 0xB2};    // #E7CEB2
-    static constexpr UiRgb kBrandLightText{0x8F, 0x54, 0x20};      // #8F5420
+    // Tool / Mode / Toggle Accent
+    static constexpr UiRgb kToolAccent = kPrimarySubmit;
+    static constexpr UiRgb kToolSelectedFill = kBrandLightFill;
+    static constexpr UiRgb kToolSelectedHover = kBrandHoverFill;
+    static constexpr UiRgb kToolSelectedPress = kBrandPressedFill;
+    static constexpr UiRgb kToolSelectedBorder = kBrandLightBorder;
+    static constexpr UiRgb kToolSelectedText = kBrandLightText;
+
+    // v2.1 neutral and interaction roles.
+    static constexpr UiRgb kNeutralText{0x33, 0x33, 0x38};
+    static constexpr UiRgb kNeutralIcon{0x52, 0x52, 0x5B};
+    static constexpr UiRgb kNeutralSecondary{0x66, 0x66, 0x6E};
+    static constexpr UiRgb kNeutralDisabled{0xA1, 0xA1, 0xAA};
 
     // Surfaces & Text
     static constexpr UiRgb kSurfacePanel{0xF6, 0xF6, 0xF6};        // #F6F6F6
     static constexpr UiRgb kSurfaceCard{0xFF, 0xFF, 0xFF};         // #FFFFFF
-    static constexpr UiRgb kTextPrimary{0x33, 0x41, 0x55};         // #334155
-    static constexpr UiRgb kTextSecondary{0x47, 0x55, 0x69};       // #475569
-    static constexpr UiRgb kTextMuted{0x64, 0x74, 0x8B};           // #64748B
-    static constexpr UiRgb kTextDisabled{0x9A, 0xA3, 0xB8};        // #9AA3B8
-    static constexpr UiRgb kControlBorder{0xCB, 0xD5, 0xE1};       // #CBD5E1
+    static constexpr UiRgb kTextPrimary = kNeutralText;
+    static constexpr UiRgb kTextSecondary = kNeutralSecondary;
+    static constexpr UiRgb kTextMuted = kNeutralSecondary;
+    static constexpr UiRgb kTextDisabled = kNeutralDisabled;
+    static constexpr UiRgb kControlBorder{0xD0, 0xD0, 0xD4};
 
     // Neutrals & Dividers
-    static constexpr UiRgb kGroupBg{0xE8, 0xEA, 0xED};             // #E8EAED
-    static constexpr UiRgb kQuietControlFill{0xF1, 0xF3, 0xF5};    // #F1F3F5
-    static constexpr UiRgb kQuietControlHover{0xE9, 0xED, 0xF1};   // #E9EDF1
-    static constexpr UiRgb kQuietControlPress{0xDF, 0xE5, 0xEB};   // #DFE5EB
-    static constexpr UiRgb kDivider{0xDE, 0xE2, 0xE6};             // #DEE2E6
+    static constexpr UiRgb kGroupBg{0xEA, 0xEA, 0xEC};
+    static constexpr UiRgb kQuietControlFill{0xF1, 0xF1, 0xF2};
+    static constexpr UiRgb kQuietControlHover = kBrandHoverFill;
+    static constexpr UiRgb kQuietControlPress = kBrandPressedFill;
+    static constexpr UiRgb kDivider{0xE0, 0xE0, 0xE2};
     static constexpr UiRgb kShellBorder{0xCD, 0xCD, 0xCD};         // #CDCDCD
-    static constexpr UiRgb kProgressTrack{0xDC, 0xE2, 0xE8};       // #DCE2E8
-    static constexpr UiRgb kTableHeaderBg{0xF8, 0xFA, 0xFC};       // #F8FAFC
+    static constexpr UiRgb kProgressTrack{0xDC, 0xDC, 0xDF};
+    static constexpr UiRgb kTableHeaderBg{0xF6, 0xF6, 0xF6};
 
     // Feedback
     static constexpr UiRgb kFeedbackSuccess{0x29, 0x6E, 0x4D};     // #296E4D
     static constexpr UiRgb kFeedbackError{0xB8, 0x36, 0x2C};       // #B8362C
+};
+
+// UI font roles are logical DIP; document/image text has separate ownership.
+struct UiTypography {
+    static constexpr const wchar_t* family = L"Microsoft YaHei UI";
+    static constexpr int title = 16;
+    static constexpr int section = 15;
+    static constexpr int body = 14;
+    static constexpr int compact = 13;
+    static constexpr int auxiliary = 12;
+    static constexpr int numeric = body;
+};
+
+// Native Tooltip controls retain the Windows theme and accessibility colors.
+// Share their DIP metrics and dwell timing across the Viewer and Settings.
+struct UiTooltipStyle {
+    static constexpr int viewerMaximumWidth = 360;
+    static constexpr int settingsMaximumWidth = 420;
+    static constexpr int horizontalMargin = 6;
+    static constexpr int verticalMargin = 4;
+    static constexpr unsigned hoverDelayMs = 500u;
 };
 
 enum class UiToastKind {
@@ -76,21 +104,37 @@ struct UiToastStyle {
     static constexpr unsigned statusDurationMs = 1000u;
     static constexpr unsigned undoableDurationMs = 2000u;
     static constexpr unsigned warningDurationMs = 3000u;
-    static constexpr unsigned durationMs = statusDurationMs;
+    // Preserve the established independent Shell notification lifetime.
+    static constexpr unsigned shellSelectionErrorDurationMs = statusDurationMs;
     static constexpr unsigned fadeInDurationMs = 80u;
     static constexpr unsigned fadeOutDurationMs = 80u;
     static constexpr float maximumWidth = 460.0f;
     static constexpr float minimumWidth = 88.0f;
     static constexpr float minimumHeight = 34.0f;
     static constexpr float horizontalPadding = 10.0f;
+    static constexpr float glyphExtent = 16.0f;
+    static constexpr float glyphGap = 7.0f;
     static constexpr float verticalPadding = 6.0f;
     static constexpr float bottomMargin = 18.0f;
     static constexpr float radius = 7.0f;
-    static constexpr float backgroundGray = 0.10f;
-    static constexpr float backgroundAlpha = 0.82f;
+    // Light-card presentation; timing and notification ownership are unchanged.
+    static constexpr float backgroundGray = 1.0f;
+    static constexpr float backgroundAlpha = 0.98f;
     static constexpr float textAlpha = 0.98f;
-    static constexpr float fontSize = 13.0f;
-    static constexpr const wchar_t* fontFamily = L"Microsoft YaHei UI";
+    static constexpr UiRgb textColor = UiPalette::kNeutralText;
+    static constexpr UiRgb borderColor = UiPalette::kDivider;
+    static constexpr float borderWidth = 1.0f;
+    static constexpr UiRgb Accent(UiToastKind kind) noexcept {
+        switch (kind) {
+            case UiToastKind::ActionSuccess: return UiPalette::kFeedbackSuccess;
+            case UiToastKind::Undoable: return UiPalette::kPrimarySubmit;
+            case UiToastKind::WarningOrError: return UiPalette::kFeedbackError;
+            case UiToastKind::Status: return UiPalette::kNeutralSecondary;
+        }
+        return UiPalette::kNeutralSecondary;
+    }
+    static constexpr float fontSize = UiTypography::compact;
+    static constexpr const wchar_t* fontFamily = UiTypography::family;
 };
 
 constexpr unsigned ToastDurationMs(UiToastKind kind) noexcept {
@@ -131,7 +175,7 @@ enum class UiPanelChromeVariant {
 };
 
 struct UiPanelChromeStyle {
-    float backgroundGray = 0.965f;
+    float backgroundGray = UiPalette::kSurfacePanel.Rf();
     float backgroundAlpha = 1.0f;
     float borderGray = 0.78f;
     float borderAlpha = 0.72f;
@@ -142,9 +186,9 @@ struct UiPanelChromeStyle {
 
 constexpr UiPanelChromeStyle PanelChromeStyle(UiPanelChromeVariant variant) noexcept {
     if (variant == UiPanelChromeVariant::Workspace) {
-        return UiPanelChromeStyle{0.965f, 0.98f, 0.78f, 0.72f, 18.0f, 1.0f, true};
+        return UiPanelChromeStyle{UiPalette::kSurfacePanel.Rf(), 1.0f, 0.85f, 0.72f, 18.0f, 1.0f, true};
     }
-    return UiPanelChromeStyle{0.965f, 1.0f, 0.78f, 0.0f, 18.0f, 0.0f, false};
+    return UiPanelChromeStyle{UiPalette::kSurfacePanel.Rf(), 1.0f, 0.85f, 0.0f, 18.0f, 0.0f, false};
 }
 
 } // namespace fasticc

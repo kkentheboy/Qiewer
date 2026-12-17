@@ -284,6 +284,7 @@ struct WorkspaceState {
     RECT rightPanelRect{};
     RECT bottomPanelRect{};
     HFONT uiFont = nullptr;
+    HFONT sectionFont = nullptr;
     HDC backbufferDc = nullptr;
     HBITMAP backbufferBitmap = nullptr;
     HGDIOBJ backbufferOldBitmap = nullptr;
@@ -374,6 +375,7 @@ struct WorkspaceState {
     bool animateEntry = true;
     int propertyScroll = 0;
     int propertyScrollMaximum = 0;
+    RECT propertyViewportRect{};
     HWND exposureLabel = nullptr;
     HWND contrastLabel = nullptr;
     HWND saturationLabel = nullptr;
@@ -464,6 +466,7 @@ void Layout(WorkspaceState& s);
 void TrackOwnerDrawButton(WorkspaceState& s, HWND button) noexcept;
 void InvalidateCanvasOnly(const WorkspaceState& s);
 void EnsureSelectionVisible(WorkspaceState& s);
+void ApplyWorkspaceFonts(WorkspaceState& s);
 
 void SetFont(HWND control, HFONT font) {
     if (control) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -483,11 +486,24 @@ HFONT UiFont(const WorkspaceState& s) noexcept {
 }
 
 void RecreateUiFont(WorkspaceState& s) {
-    if (s.uiFont) { DeleteObject(s.uiFont); s.uiFont = nullptr; }
     const int fontHeight = -std::max(12, UiPx(s.hwnd, editorshell::kBodyFontLogicalPx));
-    s.uiFont = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    HFONT replacement = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
+        fasticc::UiTypography::family);
+    if (!replacement) return;
+    // Controls can still hold the old HFONT. Apply the replacement first so a
+    // failed allocation never leaves a child referencing a deleted GDI object.
+    HFONT section = CreateFontW(-std::max(12, UiPx(s.hwnd, fasticc::UiTypography::section)),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT previous = s.uiFont;
+    HFONT previousSection = s.sectionFont;
+    s.uiFont = replacement;
+    s.sectionFont = section;
+    ApplyWorkspaceFonts(s);
+    if (previous) DeleteObject(previous);
+    if (previousSection) DeleteObject(previousSection);
 }
 
 void SetStatus(WorkspaceState& s, const std::wstring& text) {
@@ -826,7 +842,7 @@ void RebuildElementIndex(WorkspaceState& s) {
 
 void SetVisible(HWND h, bool visible) {
     if (!h) return;
-    if ((IsWindowVisible(h) != FALSE) == visible) return;
+    if (((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0) == visible) return;
     if (!visible && GetFocus() == h) SetFocus(GetParent(h));
     ShowWindow(h, visible ? SW_SHOWNA : SW_HIDE);
 }
@@ -867,7 +883,11 @@ void SyncColorControls(WorkspaceState& s) {
         SetWindowTextW(s.colorValueEdit, text.c_str());
         s.syncingColorText = false;
     }
-    if (s.opacity) SendMessageW(s.opacity, TBM_SETPOS, TRUE, color.valid ? static_cast<LPARAM>(color.a * 100 / 255) : 100);
+    if (s.opacity) {
+        const int percent = color.valid ? color.a * 100 / 255 : 100;
+        SendMessageW(s.opacity, TBM_SETPOS, TRUE, percent);
+        if (s.opacityLabel) SetWindowTextW(s.opacityLabel, (L"透明 " + std::to_wstring(percent) + L"%").c_str());
+    }
     InvalidateRect(s.colorSwatchButton, nullptr, TRUE);
 }
 
@@ -923,7 +943,8 @@ void UpdateButtons(WorkspaceState& s) {
         EnableWindow(h, s.opened && hasElements && s.supportsFillColorEditing && !s.busy);
     EnableWindow(s.transformToolButton, s.opened && s.supportsTransform && !s.busy);
     for (HWND h : {s.colorValueEdit, s.colorFormatCombo, s.colorSwatchButton, s.opacity,
-                   s.clusterRange, s.resetButton}) EnableWindow(h, hasEditableColor && !s.busy);
+                   s.clusterRange, s.resetButton, s.opacityLabel, s.clusterLabel})
+        EnableWindow(h, hasEditableColor && !s.busy);
     UpdateSelectionCount(s);
     if (s.hwnd) InvalidateRect(s.hwnd,&s.rightPanelRect,FALSE);
 }
@@ -1618,7 +1639,7 @@ void Layout(WorkspaceState& s) {
 
     const int rightTop = 0;
     const auto split = editorshell::BuildInspectorSplit(RECT{rightX, rightTop, rightX+rightW, bottomY},
-        s.historyHeight, s.historyCollapsed);
+        s.historyHeight, s.historyCollapsed, 1.0f, 316);
     s.inspectorSplit = {makeRect(split.upper.left,split.upper.top,split.upper.right,split.upper.bottom),
         makeRect(split.divider.left,split.divider.top,split.divider.right,split.divider.bottom),
         makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
@@ -1631,36 +1652,53 @@ void Layout(WorkspaceState& s) {
     move(s.pageLabel, rightX + 48, rightTop + 34, rightW - 96, 24, TRUE);
     move(s.nextButton, rightX + rightW - 42, rightTop + 32, 30, 28, TRUE);
     for (HWND control : {s.prevButton, s.pageLabel, s.nextButton}) setVisible(control, true);
-    move(s.searchEdit, rightX + 12, rightTop + 66, rightW - 24, 28, TRUE);
-    const int treeHeight = std::max(50, rightH * 2 / 5 - 68);
+    move(s.searchEdit, rightX + 12, rightTop + 66, rightW - 24, editorshell::kInputHeight, TRUE);
+    const int treeHeight = std::clamp(rightH * 2 / 5 - 68, 36, std::max(36, rightH - 228));
     move(s.tree, rightX + 12, rightTop + 100, rightW - 24, treeHeight, TRUE);
     const int propertyTop = rightTop + 108 + treeHeight;
     const int propertyBottom = rightBottom - 78;
     const int propertyViewport = std::max(1, propertyBottom - propertyTop);
+    s.propertyViewportRect = makeRect(rightX, propertyTop, rightX + rightW, std::max(propertyTop, propertyBottom));
     if (!s.propertyScrollBar)
         s.propertyScrollBar = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
             0, 0, 0, 0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPropertyScroll)), s.instance, nullptr);
-    std::vector<std::pair<HWND, int>> properties{{s.adjustmentTitle, 24}};
+    struct PropertyRow { HWND control; int height; HWND label = nullptr; HWND swatch = nullptr; };
+    std::vector<PropertyRow> properties{{s.adjustmentTitle, 24}};
     if (colorMode) {
-        properties.insert(properties.end(), {{s.colorSwatchButton, 32}, {s.colorValueEdit, 28},
-            {s.colorFormatCombo, 28}, {s.opacityLabel, 18}, {s.opacity, 24}});
+        // Keep the actual editable color value and its swatch on one row.
+        // The format selector remains native and owns its existing input route.
+        properties.insert(properties.end(), {{s.colorValueEdit, editorshell::kInputHeight, nullptr, s.colorSwatchButton},
+            {s.colorFormatCombo, editorshell::kInputHeight}, {s.opacity, editorshell::kInputHeight, s.opacityLabel}});
         if (s.toolMode == ToolMode::ColorCluster)
-            properties.insert(properties.end(), {{s.clusterLabel, 18}, {s.clusterRange, 24}});
+            properties.push_back({s.clusterRange, editorshell::kInputHeight, s.clusterLabel});
         properties.push_back({s.resetButton, 32});
     }
-    properties.push_back({s.scaleCombo, 28});
+    properties.push_back({s.scaleCombo, editorshell::kInputHeight});
     properties.push_back({s.status, 48});
     int propertyContent = 8;
-    for (const auto& row : properties) propertyContent += row.second + 8;
+    for (const auto& row : properties) propertyContent += row.height + 6;
     s.propertyScrollMaximum = std::max(0, propertyContent - propertyViewport);
     s.propertyScroll = std::clamp(s.propertyScroll, 0, s.propertyScrollMaximum);
     int propertyY = propertyTop - s.propertyScroll;
-    for (const auto& [control, height] : properties) {
+    const int propertyWidth = rightW - 24 - (s.propertyScrollMaximum > 0 ? 20 : 0);
+    for (const auto& [control, height, label, swatch] : properties) {
         const bool fits = propertyY >= propertyTop && propertyY + height <= propertyBottom;
         const bool combo = control == s.colorFormatCombo || control == s.scaleCombo;
-        move(control, rightX + 12, propertyY, rightW - 44, combo ? 220 : height, TRUE);
+        const int labelWidth = label ? std::min(104, propertyWidth / 2) : 0;
+        if (label) {
+            move(label, rightX + 12, propertyY, labelWidth - 6, height, TRUE);
+            setVisible(label, fits);
+        }
+        const int swatchWidth = swatch ? std::min(editorshell::kInputHeight, std::max(1, propertyWidth / 3)) : 0;
+        const int swatchGap = swatch ? editorshell::kControlGap : 0;
+        if (swatch) {
+            move(swatch, rightX + 12, propertyY, swatchWidth, height, TRUE);
+            setVisible(swatch, fits);
+        }
+        move(control, rightX + 12 + labelWidth + swatchWidth + swatchGap, propertyY,
+            propertyWidth - labelWidth - swatchWidth - swatchGap, combo ? 220 : height, TRUE);
         setVisible(control, fits);
-        propertyY += height + 8;
+        propertyY += height + 6;
     }
     move(s.propertyScrollBar, rightX + rightW - 24, propertyTop, 14, propertyViewport, TRUE);
     setVisible(s.propertyScrollBar, s.propertyScrollMaximum > 0);
@@ -1698,8 +1736,9 @@ void Layout(WorkspaceState& s) {
     // Property rows can occupy a previous control's pixels after a tool switch.
     // Invalidate every visible row, including the newly shown color controls.
     for (const auto& row : properties) {
-        if (row.first && IsWindowVisible(row.first))
-            RedrawWindow(row.first, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE);
+        for (HWND control : {row.control, row.label, row.swatch})
+            if (control && IsWindowVisible(control))
+                RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE);
     }
     for (HWND control : {s.prevButton, s.pageLabel, s.nextButton,
                          s.selectToolButton, s.colorToolButton, s.clusterToolButton, s.transformToolButton,
@@ -2434,7 +2473,7 @@ bool EnsureD2DTarget(WorkspaceState& s) noexcept {
             return D2D1::ColorF(static_cast<float>(c & 0xFFu) / 255.0f, static_cast<float>((c >> 8u) & 0xFFu) / 255.0f, static_cast<float>((c >> 16u) & 0xFFu) / 255.0f);
         };
         if (FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(canvasRef), s.d2dCanvasBrush.ReleaseAndGetAddressOf())) ||
-            FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 145.0f / 255.0f, 42.0f / 255.0f), s.d2dSelectionBrush.ReleaseAndGetAddressOf())) ||
+            FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(editorshell::kBrandAccent), s.d2dSelectionBrush.ReleaseAndGetAddressOf())) ||
             FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(47.0f / 255.0f, 111.0f / 255.0f, 235.0f / 255.0f), s.d2dTransformBrush.ReleaseAndGetAddressOf())) ||
             FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f), s.d2dHandleFillBrush.ReleaseAndGetAddressOf()))) {
             ReleaseD2DResources(s);
@@ -2584,7 +2623,7 @@ bool PaintWithD2D(WorkspaceState& s) {
         if (SUCCEEDED(s.d2dGdiInterop->GetDC(D2D1_DC_INITIALIZE_MODE_COPY, &interopDc)) && interopDc) {
             if (s.preview.Empty()) {
                 SetBkMode(interopDc, TRANSPARENT);
-                SetTextColor(interopDc, RGB(82, 82, 82));
+                SetTextColor(interopDc, editorshell::kTextSecondary);
                 SelectObject(interopDc, UiFont(s));
                 RECT messageRect = s.canvasRect;
                 const bool openTimedOut = s.openWatchdogExpired &&
@@ -2664,7 +2703,7 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
             // Never paint a captured browser/XMP bitmap in AI edit mode.  Until the
             // first PDFium vector-source render is ready, show an explicit loading
             // state so a raster preview can never masquerade as editable artwork.
-            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(82, 82, 82));
+            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, editorshell::kTextSecondary);
             SelectObject(dc, UiFont(s));
             RECT messageRect = s.canvasRect;
             const bool openTimedOut = s.openWatchdogExpired &&
@@ -2735,7 +2774,7 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
                     CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
             const auto* page = CurrentPage(s);
             if (page) {
-            HPEN pen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 2)), RGB(255, 145, 42));
+            HPEN pen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 2)), editorshell::kBrandAccent);
             const HGDIOBJ oldPen = SelectObject(dc, pen);
             const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
             for (const auto id : s.selection) {
@@ -3514,10 +3553,13 @@ void CreateControls(WorkspaceState& s) {
             0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr);
         SetFont(h, font); TrackOwnerDrawButton(s, h); return h; };
     auto label = [&](int id, const wchar_t* text) {
-        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+        // Status is a multiline summary; SS_CENTERIMAGE would force a single line.
+        const DWORD style = id == kIdStatus ? SS_LEFT :
+            (id == kIdPage ? SS_CENTER | SS_CENTERIMAGE : SS_LEFT | SS_CENTERIMAGE);
+        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX | style,
             0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr); SetFont(h, font); return h; };
     auto slider = [&](int id, int lo, int hi, int pos) {
-        HWND h = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
+        HWND h = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
             0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr);
         SendMessageW(h, TBM_SETRANGE, TRUE, MAKELONG(lo, hi)); SendMessageW(h, TBM_SETPOS, TRUE, pos); return h; };
     auto edit = [&](int id) {
@@ -3548,7 +3590,7 @@ void CreateControls(WorkspaceState& s) {
     s.exposure = slider(kIdExposure, -200, 200, 0); s.contrast = slider(kIdContrast, -100, 100, 0);
     s.saturation = slider(kIdSaturation, 0, 200, 100); s.hue = slider(kIdHue, -180, 180, 0);
 
-    s.colorSwatchButton = button(kIdColorSwatch, L"");
+    s.colorSwatchButton = button(kIdColorSwatch, L"选择颜色");
     s.colorValueEdit = edit(kIdColorValue);
     s.colorFormatCombo = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
         0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdColorFormat)), s.instance, nullptr); SetFont(s.colorFormatCombo, font);
@@ -3557,14 +3599,14 @@ void CreateControls(WorkspaceState& s) {
     for (const wchar_t* text : {L"HEX", L"RGB", L"HSL", L"HSV", L"CMYK*", L"Lab D65", L"OKLCH"})
         SendMessageW(s.colorFormatCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     SendMessageW(s.colorFormatCombo, CB_SETCURSEL, 0, 0);
-    s.opacityLabel = label(0, L"透明");
+    s.opacityLabel = label(0, L"透明 100%");
     s.opacity = slider(kIdOpacity, 0, 100, 100);
     s.clusterLabel = label(kIdClusterLabel, L"范围 35");
     s.clusterRange = slider(kIdClusterRange, 0, 100, 35);
     s.resetButton = button(kIdReset, L"重置");
 
     s.tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-        TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_CHECKBOXES | TVS_FULLROWSELECT,
+        TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_CHECKBOXES | TVS_FULLROWSELECT | TVS_INFOTIP,
         0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdTree)), s.instance, nullptr);
     SetFont(s.tree, font);
     TreeView_SetBkColor(s.tree, editorshell::kPanelColor);
@@ -3584,6 +3626,7 @@ void CreateControls(WorkspaceState& s) {
     s.exportGroupChildrenButton = button(kIdExportGroupChildren, L"导出子项");
     s.photoshopButton = button(kIdPhotoshop, L"Photoshop");
     s.status = label(kIdStatus, L"正在解析 AI 元素…");
+    ApplyWorkspaceFonts(s);
     UpdateClusterLabel(s);
     ApplyToolMode(s, ToolMode::SelectMove);
     UpdateButtons(s);
@@ -3625,6 +3668,12 @@ bool DrawOwnerButton(const WorkspaceState& s, DRAWITEMSTRUCT* dis) {
         DeleteObject(brush);
     }
 
+    if (id == kIdColorSwatch && !s.targetColor.valid) {
+        const int extent = UiPx(s.hwnd, 18);
+        RECT glyph{(r.left+r.right-extent)/2, (r.top+r.bottom-extent)/2,
+            (r.left+r.right+extent)/2, (r.top+r.bottom+extent)/2};
+        editorshell::DrawToolGlyph(dis->hDC, glyph, visual.text, editorshell::ToolGlyph::Color);
+    }
     if (id != kIdColorSwatch) {
         editorshell::ToolGlyph glyph = editorshell::ToolGlyph::Select;
         bool drawGlyph = true;
@@ -3642,7 +3691,7 @@ bool DrawOwnerButton(const WorkspaceState& s, DRAWITEMSTRUCT* dis) {
             default: drawGlyph = false; break;
         }
         if (drawGlyph) {
-            const int glyphSize = UiPx(s.hwnd, editorshell::kToolGlyphExtent);
+            const int glyphSize = UiPx(s.hwnd, (id == kIdPrevPage || id == kIdNextPage) ? 18 : editorshell::kToolGlyphExtent);
             RECT glyphRect{(r.left+r.right-glyphSize)/2,(r.top+r.bottom-glyphSize)/2,
                 (r.left+r.right+glyphSize)/2,(r.top+r.bottom+glyphSize)/2};
             editorshell::DrawToolGlyph(dis->hDC,glyphRect,visual.text,glyph);
@@ -3666,8 +3715,13 @@ void ApplyWorkspaceFonts(WorkspaceState& s) {
                    s.opacity, s.resetButton, s.status, s.pageLabel, s.adjustmentTitle, s.selectToolButton,
                    s.colorToolButton, s.clusterToolButton, s.transformToolButton, s.elementsTitle, s.searchEdit,
                    s.colorFormatCombo, s.colorValueEdit, s.colorSwatchButton, s.clusterRange, s.clusterLabel,
-                   s.fitViewButton, s.zoom100Button, s.selectionCount, s.exposureLabel, s.contrastLabel,
+                   s.fitViewButton, s.fitArtworkButton, s.zoom100Button, s.exportGroupChildrenButton,
+                   s.moreCommandsButton, s.selectionCount, s.exposureLabel, s.contrastLabel,
                    s.saturationLabel, s.hueLabel, s.opacityLabel}) SetFont(h, font);
+    for (HWND title : {s.elementsTitle, s.adjustmentTitle}) SetFont(title, s.sectionFont ? s.sectionFont : font);
+    const int margin = std::max(1, UiPx(s.hwnd, 6));
+    for (HWND edit : {s.searchEdit, s.colorValueEdit})
+        if (edit) SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
     if (s.tree) TreeView_SetItemHeight(s.tree, std::max(28, UiPx(s.hwnd, 36)));
 }
 
@@ -3684,6 +3738,12 @@ RECT TreeExportRect(const WorkspaceState& s, HTREEITEM item) {
     return RECT{client.right - size - inset, top, client.right - inset, top + size};
 }
 
+bool TreeHighContrastEnabled() noexcept {
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
 void DrawTreeRowActions(const WorkspaceState& s, NMTVCUSTOMDRAW* draw) {
     if (!draw || !draw->nmcd.hdc) return;
     const auto item = reinterpret_cast<HTREEITEM>(draw->nmcd.dwItemSpec);
@@ -3692,15 +3752,45 @@ void DrawTreeRowActions(const WorkspaceState& s, NMTVCUSTOMDRAW* draw) {
     const bool selected = std::find(s.selection.begin(), s.selection.end(), it->second) != s.selection.end();
     RECT action = TreeExportRect(s, item);
     if (action.right <= action.left || action.bottom <= action.top) return;
-    HBRUSH bg = CreateSolidBrush(selected ? RGB(232, 226, 218) : RGB(246, 246, 246));
+    // The export affordance is a real existing row action, not a text glyph.
+    const bool highContrast = TreeHighContrastEnabled();
+    const COLORREF background = highContrast ? GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW) :
+        (selected ? editorshell::kToolSelectedFill : editorshell::kPanelColor);
+    const COLORREF ink = highContrast ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT) :
+        (selected ? editorshell::kToolSelectedText : editorshell::kTextPrimary);
+    // Native tree labels can extend underneath the existing row-export action.
+    // Ellipsize only the text rectangle; leave disclosure/checkbox hit areas intact.
+    RECT labelRect{};
+    if (TreeView_GetItemRect(s.tree, item, &labelRect, TRUE) &&
+        labelRect.left < action.left && labelRect.right > action.left) {
+        const auto* element = FindElement(s, it->second);
+        if (element) {
+            labelRect.right = action.left;
+            const int saved = SaveDC(draw->nmcd.hdc);
+            if (saved) {
+                IntersectClipRect(draw->nmcd.hdc, labelRect.left, labelRect.top, labelRect.right, labelRect.bottom);
+                HBRUSH labelBg = CreateSolidBrush(background);
+                if (labelBg) { FillRect(draw->nmcd.hdc, &labelRect, labelBg); DeleteObject(labelBg); }
+                SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+                SelectObject(draw->nmcd.hdc, UiFont(s));
+                SetTextColor(draw->nmcd.hdc, ink);
+                labelRect.right = std::max(labelRect.left, labelRect.right - UiPx(s.hwnd, 3));
+                const auto label = TreeElementLabel(*element);
+                DrawTextW(draw->nmcd.hdc, label.c_str(), -1, &labelRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if ((draw->nmcd.uItemState & CDIS_FOCUS) && GetFocus() == s.tree)
+                    DrawFocusRect(draw->nmcd.hdc, &labelRect);
+                RestoreDC(draw->nmcd.hdc, saved);
+            }
+        }
+    }
+    HBRUSH bg = CreateSolidBrush(background);
     FillRect(draw->nmcd.hdc, &action, bg); DeleteObject(bg);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(205, 205, 205));
-    const HGDIOBJ oldPen = SelectObject(draw->nmcd.hdc, pen);
-    const HGDIOBJ oldBrush = SelectObject(draw->nmcd.hdc, GetStockObject(HOLLOW_BRUSH));
-    RoundRect(draw->nmcd.hdc, action.left, action.top, action.right, action.bottom, UiPx(s.hwnd, 6), UiPx(s.hwnd, 6));
-    SelectObject(draw->nmcd.hdc, oldBrush); SelectObject(draw->nmcd.hdc, oldPen); DeleteObject(pen);
-    SetBkMode(draw->nmcd.hdc, TRANSPARENT); SetTextColor(draw->nmcd.hdc, RGB(80,80,80)); SelectObject(draw->nmcd.hdc, UiFont(s));
-    DrawTextW(draw->nmcd.hdc, L"⇩", -1, &action, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    RECT glyph = action;
+    const int pad = std::max(2, UiPx(s.hwnd, 4));
+    InflateRect(&glyph, -pad, -pad);
+    qiewer::lucide::Draw(draw->nmcd.hdc, glyph, qiewer::lucide::Icon::Download,
+        highContrast ? ink : (selected ? editorshell::kToolSelectedText : editorshell::kNeutralIcon));
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -3820,18 +3910,32 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 #ifdef WM_DPICHANGED_AFTERPARENT
         case WM_DPICHANGED_AFTERPARENT:
             RecreateUiFont(*s);
-            ApplyWorkspaceFonts(*s);
             Layout(*s);
             InvalidateCanvasOnly(*s);
             return 0;
 #endif
         case WM_ERASEBKGND: return 1;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, IsWindowEnabled(reinterpret_cast<HWND>(lParam)) ?
+                editorshell::kTextPrimary : editorshell::kTextDisabled);
+            SetBkColor(dc, editorshell::kSurfaceCard);
+            return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+        }
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, RGB(42, 42, 42));
-            SetBkColor(dc, RGB(246, 246, 246));
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            const bool secondary = control == s->status || control == s->selectionCount;
+            SetTextColor(dc, IsWindowEnabled(control) ?
+                (secondary ? editorshell::kTextSecondary : editorshell::kTextPrimary) : editorshell::kTextDisabled);
+            if (control == s->searchEdit || control == s->colorValueEdit) {
+                SetBkColor(dc, editorshell::kSurfaceCard);
+                return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+            }
+            SetBkColor(dc, editorshell::kPanelColor);
             SetBkMode(dc, TRANSPARENT);
-            static HBRUSH panelBrush = CreateSolidBrush(RGB(246, 246, 246));
+            static HBRUSH panelBrush = CreateSolidBrush(editorshell::kPanelColor);
             return reinterpret_cast<LRESULT>(panelBrush);
         }
         case WM_DRAWITEM:
@@ -3845,6 +3949,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 const int maximum=std::max(0,UiPx(hwnd,static_cast<int>(s->history.size()+1)*30+8)-RectHeightInt(s->inspectorSplit.history));
                 s->historyScroll=std::clamp(s->historyScroll-(GET_WHEEL_DELTA_WPARAM(wParam)>0?UiPx(hwnd,60):-UiPx(hwnd,60)),0,maximum);
                 InvalidateRect(hwnd,&s->rightPanelRect,FALSE); return 0;
+            }
+            if (s->propertyScrollMaximum > 0 && PtInRect(&s->propertyViewportRect, p)) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (delta) {
+                    const int steps = std::max(1, std::abs(delta) / WHEEL_DELTA);
+                    s->propertyScroll += (delta > 0 ? -36 : 36) * steps;
+                    Layout(*s);
+                }
+                return 0;
             }
             if (PointOverPanel(*s, p)) break;
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -3950,6 +4063,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             break;
         case WM_NOTIFY: {
             auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+            if (hdr && hdr->code == NM_CUSTOMDRAW &&
+                (hdr->hwndFrom == s->opacity || hdr->hwndFrom == s->clusterRange))
+                return editorshell::DrawPropertyTrackbar(reinterpret_cast<NMCUSTOMDRAW*>(lParam), WorkspaceDpi(hwnd));
             if (!hdr || hdr->hwndFrom != s->tree) break;
             if (hdr->code == NM_CUSTOMDRAW) {
                 auto* draw = reinterpret_cast<NMTVCUSTOMDRAW*>(lParam);
@@ -3959,8 +4075,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     const auto it = s->idByItem.find(item);
                     if (it != s->idByItem.end() &&
                         std::find(s->selection.begin(), s->selection.end(), it->second) != s->selection.end()) {
-                        draw->clrTextBk = RGB(232, 226, 218);
-                        draw->clrText = RGB(42, 42, 42);
+                        const bool highContrast = TreeHighContrastEnabled();
+                        draw->clrTextBk = highContrast ? GetSysColor(COLOR_HIGHLIGHT) : editorshell::kToolSelectedFill;
+                        draw->clrText = highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : editorshell::kToolSelectedText;
+                    }
+                    else if (TreeHighContrastEnabled()) {
+                        draw->clrTextBk = GetSysColor(COLOR_WINDOW);
+                        draw->clrText = GetSysColor(COLOR_WINDOWTEXT);
                     }
                     return CDRF_NOTIFYPOSTPAINT;
                 }
@@ -3968,6 +4089,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     DrawTreeRowActions(*s, draw);
                     return CDRF_DODEFAULT;
                 }
+            }
+            if (hdr->code == TVN_GETINFOTIPW) {
+                auto* tip = reinterpret_cast<NMTVGETINFOTIPW*>(lParam);
+                const auto found = s->idByItem.find(tip->hItem);
+                if (tip->pszText && tip->cchTextMax > 0 && found != s->idByItem.end()) {
+                    if (const auto* element = FindElement(*s, found->second)) {
+                        const auto label = TreeElementLabel(*element);
+                        lstrcpynW(tip->pszText, label.c_str(), tip->cchTextMax);
+                    }
+                }
+                return 0;
             }
             if (hdr->code == TVN_ITEMEXPANDINGW) {
                 auto* expand=reinterpret_cast<NMTREEVIEWW*>(lParam);
@@ -4057,6 +4189,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (source == s->opacity) {
+                const int percent = static_cast<int>(SendMessageW(s->opacity, TBM_GETPOS, 0, 0));
+                if (s->opacityLabel) SetWindowTextW(s->opacityLabel,
+                    (L"透明 " + std::to_wstring(percent) + L"%").c_str());
                 if (!s->syncingControls && (s->toolMode == ToolMode::SingleColor || s->toolMode == ToolMode::ColorCluster)) {
                     KillTimer(hwnd, kTimerColorApply);
                     s->colorApplyPending = true;
@@ -4497,6 +4632,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (g_workspaceHwnd == hwnd) g_workspaceHwnd = nullptr;
             s->hoveredOwnerDrawButton = nullptr;
             if (s->uiFont) { DeleteObject(s->uiFont); s->uiFont = nullptr; }
+            if (s->sectionFont) { DeleteObject(s->sectionFont); s->sectionFont = nullptr; }
             const bool deleteState = s->windowOwnsState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if (deleteState) delete s;

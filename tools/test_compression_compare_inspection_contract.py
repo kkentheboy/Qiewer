@@ -27,9 +27,19 @@ assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRig
     'reserved compression result pane must remain fully blank before result commit'
 
 summary = section('void DrawCompressionSummary()', 'struct CompareEmptyPickerLayout')
-assert 'compression_.outputWidth' in summary and 'compression_.outputHeight' in summary and \
-       'L"\\n输出 "' in summary, \
-    'compression summary must include the committed output dimensions when available'
+assert all(token in summary for token in (
+    'compression_.sourceBytes', 'compression_.candidateBytes',
+    'compression_.outputWidth', 'compression_.outputHeight',
+    'targetPath.extension()', 'targetPath.filename().wstring()',
+    'compression_.jpegQuality', 'compression_.pngQuality',
+    'CurrentCompressionSavePresentation().detail', 'L"输出 "')), \
+    'compression summary must report actual size, format, quality, dimensions, target name and save disposition'
+assert 'const auto paneRects = ComparePaneRects();' in summary and \
+       'CompressionResultVisualSide(paneRects[1])' in summary, \
+    'compression output summary must be anchored to the result pane, not the whole canvas'
+assert 'KeepMetadataHudClearOfPersistentOverlays(' in summary and \
+       '), resultPane, true, roleBox)' in summary, \
+    'compression output summary must use the existing overlay avoidance helper within the result pane'
 
 # Derive the separation check from the geometry expressions that the renderer
 # actually uses. Do not duplicate the UI offsets as independent test constants.
@@ -49,12 +59,26 @@ role_height = ui_offset(
     'compare role badge height')
 summary_top_offset = ui_offset(
     summary,
-    r'const float top\s*=\s*static_cast<float>\(viewport\.top\)\s*\+\s*UiF\(([-+]?\d+(?:\.\d+)?)f\)',
+    r'const float top\s*=\s*resultPane\.top\s*\+\s*UiF\(([-+]?\d+(?:\.\d+)?)f\)',
     'compression summary top')
 assert summary_top_offset >= role_top_offset + role_height, \
     'compression summary must start below the role badge footprint'
-assert draw.rfind('DrawCompressionSummary();') > draw.rfind('DrawComparePaneInfo(pane, side, roleBox);'), \
-    'compression summary must be painted after pane chrome so its reserved row is explicit'
+assert 'const float left = resultPane.left + UiF(10.0f);' in summary and \
+       'resultPane.right - resultPane.left - UiF(20.0f)' in summary and \
+       'const D2D1_RECT_F roleBox' in summary, \
+    'compression summary must remain within the result pane width and align to its left inset'
+assert 'DrawCompressionSummary();' in draw, \
+    'compression summary must remain part of the CompressionCompare paint pass'
+
+compression_layout = section('if (compression) {', 'if (split) {')
+assert compression_layout.index('place(compressionSaveButton_') < \
+       compression_layout.index('place(compressionCopyButton_') < \
+       compression_layout.index('place(compressionCancelButton_'), \
+    'compression action row must order primary Save, secondary Create Copy, then Cancel'
+assert 'compressionSecondaryAction' in MAIN and \
+       'id == kButtonCompressionSave && workspaceMode_ == WorkspaceMode::CompressionCompare' in MAIN and \
+       '((id == kButtonCompressionSave || id == kButtonCompressionCopy)' not in MAIN, \
+    'compression Save must be primary while Create Copy stays secondary'
 
 compare_side = section('D2D1_RECT_F CurrentCompareVisualSide', 'float CompareEnterVisualOpacity')
 result_side = section('D2D1_RECT_F CompressionResultVisualSide', 'float CompressionResultVisualOpacity')

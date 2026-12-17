@@ -41,7 +41,7 @@
         pdfPageEdit_ = CreateWindowExW(
             0, L"EDIT", L"1",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(36), Ui(24), hwnd_,
+            0, 0, Ui(36), Ui(qiewer::editorshell::kInputHeight), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kPdfEditPage)), instance_, nullptr);
         if (pdfPageEdit_) {
             SetPropW(pdfPageEdit_, L"QiewerOwner", reinterpret_cast<HANDLE>(this));
@@ -49,6 +49,7 @@
             oldPdfPageEditWndProc_ = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrW(pdfPageEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfPageEditSubclassProc)));
             fasticc::MakeEditControlVerticallyCentered(pdfPageEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(pdfPageEdit_, qiewer::editorshell::kPanelColor);
             fasticc::numeric_scrub::NumericScrubCallbacks cb;
             cb.unfocusTarget = hwnd_;
             cb.forwardWheelToParent = false;
@@ -125,7 +126,7 @@
             SendMessageW(pdfSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索 PDF 文字"));
             oldPdfSearchEditWndProc_ = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrW(pdfSearchEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfSearchEditSubclassProc)));
-            fasticc::MakeEditControlVerticallyCentered(pdfSearchEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(pdfSearchEdit_, qiewer::editorshell::kPanelColor);
         }
         pdfSearchGoButton_ = CreateOwnerButton(L"查找", kPdfSearchGo);
         pdfSearchCloseButton_ = CreateOwnerButton(L"关闭搜索", kPdfSearchClose);

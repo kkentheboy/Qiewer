@@ -639,7 +639,31 @@ int main() {
     runtime.ClearPrefetchFailureForPath(K(L"retry"));
     assert(!runtime.IsPrefetchFailedForEpoch(K(L"retry"), taken.epoch));
 
-    assert(runtime.RecordPrefetchFailure(K(L"seq"), taken.epoch, true, false, 0u));
+    // A missing source is distinct from a decoder failure while it is being
+    // retried. The marker is epoch/path scoped and is retired by recovery.
+    const auto missingPath = K(L"missing-thumbnail.jpg");
+    assert(runtime.RecordPrefetchFailure(missingPath, taken.epoch, false, true, 0u, true));
+    assert(runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+    assert(!runtime.IsPrefetchFailedForEpoch(missingPath, taken.epoch));
+    assert(runtime.RecordPrefetchFailure(missingPath, taken.epoch, false, true, 3000u, false));
+    assert(!runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+    assert(runtime.RecordPrefetchFailure(missingPath, taken.epoch, false, true, 6000u, true));
+    assert(runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+    runtime.RecordPrefetchSuccess(missingPath, false);
+    assert(!runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+    runtime.SetPrefetchMissingForEpoch(missingPath, taken.epoch, true);
+    assert(runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+    runtime.SetPrefetchMissingForEpoch(missingPath, taken.epoch, false);
+    assert(!runtime.IsPrefetchMissingForEpoch(missingPath, taken.epoch));
+
+    const auto missingEpoch = runtime.CurrentPrefetchEpoch();
+    assert(runtime.RecordPrefetchFailure(missingPath, missingEpoch, false, true, 9000u, true));
+    const auto recoveredEpoch = runtime.AdvancePrefetchEpoch();
+    assert(!runtime.IsPrefetchMissingForEpoch(missingPath, recoveredEpoch));
+    runtime.SetPrefetchMissingForEpoch(missingPath, missingEpoch, true);
+    assert(!runtime.IsPrefetchMissingForEpoch(missingPath, recoveredEpoch));
+
+    assert(runtime.RecordPrefetchFailure(K(L"seq"), recoveredEpoch, true, false, 0u));
     assert(runtime.IsSequencePrefetchFailed(K(L"seq")));
     assert(runtime.SequencePrefetchFailedCount() == 1u);
     runtime.RecordPrefetchSuccess(K(L"seq"), true);
