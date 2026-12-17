@@ -3107,7 +3107,15 @@ void HandleDpiChanged(DialogState& state, WPARAM wParam, LPARAM lParam) {
     RECT client{};
     GetClientRect(state.hwnd, &client);
     LayoutControls(state, client.right - client.left, client.bottom - client.top, true);
-    RebuildList(state);
+    // DPI changes only the presentation, not the row order. Updating the
+    // existing items retains selection, focus and native list state instead
+    // of deleting them and firing spurious selection-change notifications.
+    if (state.fileList && static_cast<std::size_t>(ListView_GetItemCount(state.fileList)) == state.rows.size()) {
+        for (std::size_t i = 0; i < state.rows.size(); ++i) UpdateListItem(state, i);
+        UpdateEmptyState(state);
+    } else {
+        RebuildList(state);
+    }
 }
 
 HWND CreateLabel(DialogState& state, const wchar_t* text, DWORD style = SS_LEFT) {

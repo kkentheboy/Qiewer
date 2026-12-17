@@ -34,6 +34,8 @@ def record_raster_desktop_context(root: Path, phase: str, viewer_pid=None, hwnd=
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         u = ctypes.WinDLL("user32", use_last_error=True)
 
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+
         def api(dll, name, result, *args):
             fn = getattr(dll, name)
             fn.restype = result
@@ -56,11 +58,32 @@ def record_raster_desktop_context(root: Path, phase: str, viewer_pid=None, hwnd=
                             wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         metrics = api(u, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
 
+        query_session = api(wts, "WTSQuerySessionInformationW", wintypes.BOOL,
+                            wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD))
+        free_session = api(wts, "WTSFreeMemory", None, ctypes.c_void_p)
+
         def session(pid):
             value = wintypes.DWORD()
             if session_id(pid, ctypes.byref(value)):
                 return value.value
             return {"winerror": ctypes.get_last_error()}
+
+        def session_connect_state(session_number):
+            if type(session_number) is not int:
+                return {"error": "session id unavailable"}
+            buffer = ctypes.c_void_p()
+            size = wintypes.DWORD()
+            # WTS_CURRENT_SERVER_HANDLE = NULL; WTSConnectState = 8.
+            if not query_session(None, session_number, 8, ctypes.byref(buffer), ctypes.byref(size)):
+                return {"winerror": ctypes.get_last_error()}
+            try:
+                if not buffer.value or size.value < ctypes.sizeof(ctypes.c_int):
+                    return {"error": "invalid WTSConnectState buffer", "bytes": size.value}
+                return ctypes.cast(buffer, ctypes.POINTER(ctypes.c_int)).contents.value
+            finally:
+                if buffer.value:
+                    free_session(buffer)
 
         def object_name(handle):
             if not handle:
@@ -76,6 +99,7 @@ def record_raster_desktop_context(root: Path, phase: str, viewer_pid=None, hwnd=
                         ("flags", wintypes.DWORD)]
 
         snapshot["harness_session"] = session(os.getpid())
+        snapshot["harness_connect_state"] = session_connect_state(snapshot["harness_session"])
         console = active_console()
         snapshot["active_console_session"] = None if console == 0xffffffff else console
         snapshot["monitor_count"] = metrics(80)  # SM_CMONITORS

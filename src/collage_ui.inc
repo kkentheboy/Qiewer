@@ -157,7 +157,7 @@
         collageBackgroundButton_ = CreateOwnerButton(L"白底", kButtonCollageBackground, 58);
         collageUndoButton_ = CreateOwnerButton(L"撤销", kButtonCollageUndo, 50);
         collageCancelButton_ = CreateOwnerButton(L"取消", kButtonCollageCancel, 50);
-        collageExportButton_ = CreateOwnerButton(L"导出拼图", kButtonCollageExport, 78);
+        collageExportButton_ = CreateOwnerButton(L"导出", kButtonCollageExport, 78);
 
         for (HWND edit : {collageRowsEdit_, collageColsEdit_}) {
             if (!edit) continue;

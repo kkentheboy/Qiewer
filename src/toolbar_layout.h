@@ -265,10 +265,12 @@ struct EditorInspectorCardLayout {
     const wchar_t* title = L"";
     ToolbarRectF bounds{};
     ToolbarRectF titleText{};
-    // The header hit area includes card padding and the title divider gap.
+    // Normal headers include padding and divider gap; an inline brush-size
+    // card restricts reset hit testing to its title column.
     ToolbarRectF headerHit{};
     ToolbarRectF divider{};
     bool canReset = false;
+    bool inlineBrushSize = false;
 };
 
 struct EditorInspectorParameterLayout {
@@ -305,6 +307,7 @@ struct EditorInspectorFieldLabelLayout {
     ToolbarRectF bounds{};
     const wchar_t* text = L"";
     bool visible = false;
+    bool sectionHeading = false;
 };
 
 struct EditorInspectorLayout {

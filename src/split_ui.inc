@@ -849,7 +849,7 @@
         splitUndoButton_ = CreateOwnerButton(L"撤销", kButtonSplitUndo, 50);
         splitRedetectButton_ = CreateOwnerButton(L"重新识别", kButtonSplitRedetect, 76);
         splitCancelButton_ = CreateOwnerButton(L"取消", kButtonSplitCancel, 50);
-        splitConfirmButton_ = CreateOwnerButton(L"确认切割", kButtonSplitConfirm, 78);
+        splitConfirmButton_ = CreateOwnerButton(L"导出", kButtonSplitConfirm, 78);
         splitRowsEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitRows)), instance_, nullptr);

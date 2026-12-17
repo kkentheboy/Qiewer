@@ -1370,7 +1370,10 @@
                     check(pointerInteractionOwner_ == fasticc::PointerInteractionOwner::ViewportPan,
                         L"OCR left-pane drag starts viewport pan");
                     DispatchPointerInteractionMove(static_cast<int>(viewCx) + 24, static_cast<int>(viewCy), MK_LBUTTON);
-                    DispatchPointerInteractionUp(static_cast<int>(viewCx) + 24, static_cast<int>(viewCy));
+                    const float panBeforeRelease = panX_;
+                    DispatchPointerInteractionUp(static_cast<int>(viewCx) + 40, static_cast<int>(viewCy));
+                    check(std::fabs(panX_ - std::min(bounds.maxX, panBeforeRelease + 16.0f)) <= 0.5f,
+                        L"pan release commits the coalesced last pointer coordinate within the same bounds");
                     check(panX_ > 1.0f && panX_ <= bounds.maxX + 0.5f,
                         L"OCR left-pane drag pans image horizontally within left-pane bounds");
 
@@ -1596,6 +1599,13 @@
             ClearCompareRoleContent(CompareRole::Compare2);
             compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare2)].Reset(true);
             const int bottomLeftPane = ComparePaneForRole(CompareRole::Compare2);
+            compareSession_.SetActivePane(ComparePaneForRole(CompareRole::Original));
+            SetFocus(hwnd_);
+            check(ComparePaneShowsThumbnailBrowser(bottomLeftPane) &&
+                !ComparePaneExplicitThumbnailBrowser(bottomLeftPane) &&
+                !ThumbnailInputActive() && !BuildCurrentKeyRouteContext().thumbnailBrowserVisible &&
+                ThumbnailEscapeInputActive() && BuildCurrentEscapeContext().thumbnailBrowserVisible,
+                L"automatic peer picker keeps Escape ownership without intercepting loaded-pane shortcuts");
             const auto fourGridChrome = BuildCompareThumbnailBrowserChromeLayout(bottomLeftPane);
             const std::wstring longInfoName = (root / L"very_long_wrapped_compare_reference_filename_for_sidebar_tree_budget_check_2026.png").wstring();
             const float infoCardH = ThumbnailSidebarInfoCardHeightForLayout(fourGridChrome, true, longInfoName);
@@ -4450,7 +4460,7 @@
                     L"Compare thumbnail browser clears sibling display flag when sibling pane is also in thumbnail mode");
             }
 
-            // Verify updated Compare toolbar buttons: "同步缩放", "跟随", icon-only candidate strip, and SingleFlip button before TwoVertical.
+            // Verify updated Compare toolbar buttons: "同步", "跟随", icon-only candidate strip, and SingleFlip button before TwoVertical.
             {
                 normal();
                 compare();
@@ -4484,7 +4494,7 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kButtonCompareFollow, BN_CLICKED),
                     reinterpret_cast<LPARAM>(compareFollowButton_));
                 const bool followAfterToggle = compareSession_.FollowNavigation();
-                check(std::wstring(syncText) == L"同步缩放" &&
+                check(std::wstring(syncText) == L"同步" &&
                     std::wstring(followText) == L"跟随" &&
                     std::wstring(stripText).empty() &&
                     singleFlipRc.right <= twoVertRc.left &&

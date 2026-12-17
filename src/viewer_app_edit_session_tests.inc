@@ -4407,7 +4407,7 @@
                     ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(preparedRequestPath.c_str());
                 check(preparedCurrent && preparedResult->requestImagePath.size() != 0u &&
                     !SamePath(preparedResult->requestImagePath, sourcePath) &&
-                    preparedResult->deleteRequestImage &&
+                    preparedResult->requestImageOwner &&
                     std::filesystem::path(preparedResult->requestImagePath).extension().wstring() == L".jpg" &&
                     preparedAttributes != INVALID_FILE_ATTRIBUTES &&
                     (preparedAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u && ocrBusy_,
@@ -4415,7 +4415,7 @@
 
                 std::shared_ptr<DecodedImage> encodedOcrImage;
                 const HRESULT decodedPreparedImage = preparedCurrent &&
-                    preparedResult->deleteRequestImage &&
+                    preparedResult->requestImageOwner &&
                     !SamePath(preparedRequestPath, sourcePath) &&
                     preparedAttributes != INVALID_FILE_ATTRIBUTES
                     ? DecodeImageFile(wicFactory_, preparedRequestPath, L"", encodedOcrImage)
@@ -5982,7 +5982,16 @@
         check(editorTransformExpandTopPx_ == 0u && GetFocus() == hwnd_,
             L"transform expand top EDIT double-click resets margin to zero");
         // Mask tolerance EDIT in Full Editor supports scrub and double-click reset to 30.
+        const DWORD savedMaskDispatchDelay = controlledRestoreDelayMs_.exchange(220u);
+        const ULONGLONG ordinaryMaskDispatchStarted = GetTickCount64();
         SelectEditTool(fasticc::EditTool::Mask);
+        const ULONGLONG ordinaryMaskDispatchMs = GetTickCount64() - ordinaryMaskDispatchStarted;
+        check(ordinaryMaskDispatchMs < 150u && pendingRestorePreviewToken_.Valid() &&
+            !chromaWorkingImage_ && editWorkspaceRuntime_.RestoreRequestActive(),
+            L"Mask selection dispatches preparation without synchronous input rendering");
+        controlledRestoreDelayMs_.store(savedMaskDispatchDelay);
+        check(waitRestoreIdleForEditTest(10000u) && chromaWorkingImage_ && chromaSessionBaseline_,
+            L"Mask inputs become available through the owner-qualified worker");
         LayoutToolbarButtons();
         SetFocus(hwnd_);
         const int chromaDragPx = scrubDeadzonePx + 3 * std::max(1, Ui(3));

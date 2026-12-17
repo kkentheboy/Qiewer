@@ -383,6 +383,7 @@
 
     void RetireEditorAnnotationGesturePreview() noexcept {
         editorAnnotationGesturePreviewDirty_ = false;
+        lastPresentedAnnotationGesturePreview_ = {};
         if (!editorAnnotationGesturePreviewActive_) return;
         editorAnnotationGesturePreviewActive_ = false;
         editWorkspaceRuntime_.CancelPreviewRequest();
@@ -515,7 +516,7 @@
         // not a suffix which makes the four equal-width buttons clip at narrow DPI.
         SetControlTextIfChanged(redactRectButton_, L"矩形");
         SetControlTextIfChanged(redactLassoButton_, L"套索");
-        SetControlTextIfChanged(redactBrushButton_, L"手绘");
+        SetControlTextIfChanged(redactBrushButton_, L"画笔");
         SetControlTextIfChanged(redactEraserButton_, L"橡皮擦");
         SetControlTextIfChanged(editorAnnotationMoveButton_, L"移动对象");
     }
@@ -1238,11 +1239,11 @@
                 return transformApplyButton_;
             case EditorInspectorActionId::TransformTabCrop: return transformTabCropButton_;
             case EditorInspectorActionId::TransformTabFixedSize:
-                SetControlTextIfChanged(transformTabFixedSizeButton_, L"缩放变换");
+                SetControlTextIfChanged(transformTabFixedSizeButton_, L"变换");
                 UpdateAnnotationToolTooltip(transformTabFixedSizeButton_, L"缩放变换：按目标尺寸调整画布，保留原图内容");
                 return transformTabFixedSizeButton_;
             case EditorInspectorActionId::TransformTabExpand:
-                SetControlTextIfChanged(transformTabExpandButton_, L"扩展画布");
+                SetControlTextIfChanged(transformTabExpandButton_, L"扩展");
                 UpdateAnnotationToolTooltip(transformTabExpandButton_, L"扩展画布：调整四边边距，继承当前有效 DPI");
                 return transformTabExpandButton_;
             case EditorInspectorActionId::TransformFitContain: return transformFitContainButton_;

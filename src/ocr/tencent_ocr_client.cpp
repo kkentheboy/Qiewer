@@ -744,8 +744,15 @@ OcrResult TencentOcrClient::recognizeGeneralSync(
         }
         return MakeError(OcrErrorKind::Network, L"FileReadFailed", L"无法读取当前图片文件。");
     }
+    if (IsCancelled(state)) return MakeError(OcrErrorKind::Cancelled, L"Cancelled", L"OCR 请求已取消。");
+    if (bytes.empty()) {
+        return MakeError(OcrErrorKind::UnsupportedFormat, L"EmptyImage", L"当前图片文件为空，无法识别。");
+    }
     const std::string base64 = Base64Encode(bytes);
-    if (base64.empty() || base64.size() > kMaximumBase64Bytes) {
+    if (base64.empty()) {
+        return MakeError(OcrErrorKind::Internal, L"Base64EncodeFailed", L"OCR 图片编码失败。");
+    }
+    if (base64.size() > kMaximumBase64Bytes) {
         return MakeError(OcrErrorKind::ImageTooLarge, L"ImageTooLarge",
             L"图片经 Base64 编码后超过腾讯云 OCR 的 10 MB 限制。");
     }
