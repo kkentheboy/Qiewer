@@ -682,14 +682,15 @@
             modelMaterialMenu.size() == 7u && modelMaterialMenu[0].id == kModelMaterialMenuFirst &&
             modelMaterialMenu[0].text.find(L"原始材质") != std::wstring::npos && !modelMaterialMenu[0].enabled &&
             ModelMaterialPresetForMenuId(modelMaterialMenu[0].id) == qiewer::preview::ModelMaterialPreset::Original &&
-            modelMaterialMenu[1].id == kModelMaterialMenuFirst + 1u &&
-            modelMaterialMenu[1].text.find(L"✓") == 0u && modelMaterialMenu[1].text.find(L"灰模") != std::wstring::npos &&
-            ModelMaterialPresetForMenuId(modelMaterialMenu[1].id) == qiewer::preview::ModelMaterialPreset::Gray &&
-            modelMaterialMenu[2].text.find(L"白模") != std::wstring::npos &&
-            ModelMaterialPresetForMenuId(modelMaterialMenu[2].id) == qiewer::preview::ModelMaterialPreset::White &&
-            modelMaterialMenu[5].text == L"    皮肤" &&
-            advancedPreviewHost_.ModelMaterialPreview() == qiewer::preview::ModelMaterialPreset::Gray,
-            L"model-material menu puts disabled Original first, selects Gray and labels Skin without SSS");
+              modelMaterialMenu[1].id == kModelMaterialMenuFirst + 1u &&
+              !modelMaterialMenu[0].checked && modelMaterialMenu[1].checked &&
+              modelMaterialMenu[1].text == L"灰模" &&
+              ModelMaterialPresetForMenuId(modelMaterialMenu[1].id) == qiewer::preview::ModelMaterialPreset::Gray &&
+              modelMaterialMenu[2].text == L"白模" && !modelMaterialMenu[2].checked &&
+              ModelMaterialPresetForMenuId(modelMaterialMenu[2].id) == qiewer::preview::ModelMaterialPreset::White &&
+              modelMaterialMenu[5].text == L"皮肤" && !modelMaterialMenu[5].checked &&
+              advancedPreviewHost_.ModelMaterialPreview() == qiewer::preview::ModelMaterialPreset::Gray,
+              L"model-material menu puts disabled Original first, selects Gray and labels Skin without SSS");
         const auto materialBeforeNon3dCommand = advancedPreviewHost_.ModelMaterialPreview();
         check(HandleModelMaterialCommand(kModelMaterialMenuFirst + 3u) &&
             advancedPreviewHost_.ModelMaterialPreview() == materialBeforeNon3dCommand,
@@ -704,10 +705,10 @@
             !modelShadingMenu[1].enabled &&
             modelShadingMenu[1].text.find(L"平直着色") != std::wstring::npos &&
             modelShadingMenu[2].id == kContextModelShadingOriginal &&
-            modelShadingMenu[2].enabled &&
-            modelShadingMenu[2].text.find(L"✓") == 0u &&
-            modelShadingMenu[2].text.find(L"原始着色") != std::wstring::npos &&
-            modelShadingMenu[3].separator &&
+              modelShadingMenu[2].enabled && modelShadingMenu[2].checked &&
+              !modelShadingMenu[0].checked && !modelShadingMenu[1].checked &&
+              modelShadingMenu[2].text.find(L"原始着色") != std::wstring::npos &&
+              modelShadingMenu[3].separator &&
             modelShadingMenu[4].id == kContextModelShadingAngleCustom &&
             !modelShadingMenu[4].enabled &&
             advancedPreviewHost_.ModelShadingMode() == qiewer::preview::ModelShadingMode::Original &&
@@ -1539,8 +1540,14 @@
                 L"reopening the Compare picker restores the default expanded folder tree");
             CloseCompareThumbnailBrowser(emptyPane, true);
             SetThumbnailSidebarExpanded(false);
+            check(!ComparePaneShowsThumbnailBrowser(emptyPane) && !ViewportThumbnailBrowserActive(),
+                L"closing an automatic Compare empty picker leaves a suppressed empty pane");
+            ToggleCompareThumbnailBrowser(emptyPane);
+            check(ComparePaneExplicitThumbnailBrowser(emptyPane) && settings_.thumbnailSidebarExpanded,
+                L"the empty Compare pane can reopen its picker explicitly after suppression");
+            SetThumbnailSidebarExpanded(false);
             check(ViewportThumbnailBrowserActive() && ThumbnailInputActive(),
-                L"automatic Compare empty picker activates thumbnail browser and sidebar toggle");
+                L"reopened Compare empty picker activates thumbnail browser and sidebar toggle");
             SetThumbnailSidebarExpanded(false);
             const auto collapsedChrome = BuildCompareThumbnailBrowserChromeLayout(emptyPane);
             check(collapsedChrome.sidebar.right <= collapsedChrome.sidebar.left + UiF(1.0f) &&
@@ -1642,14 +1649,15 @@
                 UpdateWindow(hwnd_);
             }
             SetThumbnailSidebarExpanded(savedSidebarExpanded);
+            CloseCompareThumbnailBrowser(emptyPane, true);
         }
         key(hwnd_, 'F');
-        check(ComparePaneExplicitThumbnailBrowser(emptyPane), L"F opens the explicit wall from the automatic picker");
+        check(ComparePaneExplicitThumbnailBrowser(emptyPane), L"F opens the explicit wall from the suppressed empty pane");
         key(hwnd_, VK_ESCAPE);
         check(workspaceMode_ == WorkspaceMode::Compare, L"Esc closes the explicit wall before leaving Compare");
         CloseCompareThumbnailBrowser(emptyPane, true);
         key(hwnd_, VK_ESCAPE);
-        check(workspaceMode_ == WorkspaceMode::Normal, L"Esc exits Compare when only the automatic picker remains");
+        check(workspaceMode_ == WorkspaceMode::Normal, L"Esc exits Compare when the empty-pane picker is suppressed");
 
         normal();
         folderBrowse_.ThumbnailFilter().extension = L".jpg";
@@ -1761,12 +1769,14 @@
             check(ThumbnailMetadataPassesFilter(brokenPath), L"unprobed entry stays provisional");
             auto* probeBatch = new ThumbnailDimensionProbeAsyncResult();
             probeBatch->generation = thumbnailDimensionProbeGeneration_.load(std::memory_order_acquire);
-            probeBatch->entries.push_back({widePath, 3000u, 1000u, true});
-            probeBatch->entries.push_back({tallPath, 1200u, 2400u, true});
-            probeBatch->entries.push_back({brokenPath, 0u, 0u, false});
+            probeBatch->prefetchEpoch = imageCache_.CurrentPrefetchEpoch();
+            probeBatch->entries.push_back({widePath, 3000u, 1000u, true, true, false});
+            probeBatch->entries.push_back({tallPath, 1200u, 2400u, true, true, false});
+            probeBatch->entries.push_back({brokenPath, 0u, 0u, false, true, false});
             thumbnailDimensionProbeInFlight_ = true;
             HandleThumbnailDimensionProbeBatchReady(probeBatch);
-            check(ThumbnailMetadataPassesFilter(widePath) && ThumbnailMetadataPassesFilter(tallPath) &&
+            check(ThumbnailMetadataPassesFilter(widePath) &&
+                ThumbnailMetadataPassesFilter(tallPath) &&
                 !ThumbnailMetadataPassesFilter(brokenPath),
                 L"dimension probe backfill commits real sizes and filters probed-invalid entries");
 

@@ -331,46 +331,66 @@ def capture_owned_settings(settings: int, expected_pid: int) -> tuple[object | N
     """Capture only while the verified Settings HWND owns the foreground.
 
     The foreground check is repeated after Pillow returns.  A lost-focus image
-    is discarded before any caller can persist or inspect it.
+    is discarded before any caller can persist or inspect it.  A transient
+    focus loss is retried a bounded number of times; every returned frame is
+    still verified before and after capture.
     """
-    if not is_owned_foreground(settings, expected_pid):
-        return None, "Settings foreground was not verified before capture"
-    foreground_before = int(user32.GetForegroundWindow() or 0)
-    try:
-        # Pillow's window= path reads GetDC(hwnd), which is not the composed
-        # screen and may expose partial GDI backing or return black with
-        # WS_EX_COMPOSITED. Read only this owned window's screen client area.
-        client = wintypes.RECT()
-        origin = wintypes.POINT(0, 0)
-        if not user32.GetClientRect(settings, ctypes.byref(client)) or not user32.ClientToScreen(
-                settings, ctypes.byref(origin)):
-            return None, "could not locate the owned Settings screen client"
-        bbox = (origin.x, origin.y, origin.x + client.right, origin.y + client.bottom)
-        image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
-    except OSError as exc:
-        return None, str(exc)
-    foreground_after = int(user32.GetForegroundWindow() or 0)
-    if (foreground_before != int(settings) or foreground_after != int(settings) or
-            not is_owned_foreground(settings, expected_pid)):
-        return None, "Settings lost verified foreground during capture"
-    return image, ""
+    last_error = "Settings foreground was not verified before capture"
+    for _attempt in range(4):
+        if not is_owned_foreground(settings, expected_pid):
+            request_owned_foreground(settings, expected_pid)
+            if not is_owned_foreground(settings, expected_pid):
+                time.sleep(0.05)
+                continue
+        foreground_before = int(user32.GetForegroundWindow() or 0)
+        try:
+            # Pillow's window= path reads GetDC(hwnd), which is not the composed
+            # screen and may expose partial GDI backing or return black with
+            # WS_EX_COMPOSITED. Read only this owned window's screen client area.
+            client = wintypes.RECT()
+            origin = wintypes.POINT(0, 0)
+            if not user32.GetClientRect(settings, ctypes.byref(client)) or not user32.ClientToScreen(
+                    settings, ctypes.byref(origin)):
+                return None, "could not locate the owned Settings screen client"
+            bbox = (origin.x, origin.y, origin.x + client.right, origin.y + client.bottom)
+            image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+        except OSError as exc:
+            return None, str(exc)
+        foreground_after = int(user32.GetForegroundWindow() or 0)
+        if (foreground_before == int(settings) and foreground_after == int(settings) and
+                is_owned_foreground(settings, expected_pid)):
+            return image, ""
+        last_error = "Settings lost verified foreground during capture"
+        time.sleep(0.05)
+    return None, last_error
 
 
 def capture_owned_screen(settings: int, expected_pid: int,
                          bbox: tuple[int, int, int, int]) -> tuple[object | None, str]:
-    """Capture a non-client rectangle only while the verified Settings window is foreground."""
-    if not is_owned_foreground(settings, expected_pid):
-        return None, "Settings foreground was not verified before screen capture"
-    foreground_before = int(user32.GetForegroundWindow() or 0)
-    try:
-        image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
-    except OSError as exc:
-        return None, str(exc)
-    foreground_after = int(user32.GetForegroundWindow() or 0)
-    if (foreground_before != int(settings) or foreground_after != int(settings) or
-            not is_owned_foreground(settings, expected_pid)):
-        return None, "Settings lost verified foreground during screen capture"
-    return image, ""
+    """Capture a non-client rectangle while the verified Settings window is foreground.
+
+    Transient focus loss is retried a bounded number of times; every returned
+    frame is verified before and after capture.
+    """
+    last_error = "Settings foreground was not verified before screen capture"
+    for _attempt in range(4):
+        if not is_owned_foreground(settings, expected_pid):
+            request_owned_foreground(settings, expected_pid)
+            if not is_owned_foreground(settings, expected_pid):
+                time.sleep(0.05)
+                continue
+        foreground_before = int(user32.GetForegroundWindow() or 0)
+        try:
+            image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+        except OSError as exc:
+            return None, str(exc)
+        foreground_after = int(user32.GetForegroundWindow() or 0)
+        if (foreground_before == int(settings) and foreground_after == int(settings) and
+                is_owned_foreground(settings, expected_pid)):
+            return image, ""
+        last_error = "Settings lost verified foreground during screen capture"
+        time.sleep(0.05)
+    return None, last_error
 
 
 def client_rect(hwnd: int) -> tuple[int, int, int, int]:
@@ -861,7 +881,9 @@ def select_ocr_engine(settings: int, ids: dict[str, int], index: int, process, d
 def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, process,
                                 deadline: float) -> None:
     """Check all four painted edges using only the harness's empty OCR fixture."""
-    colors = ((203, 213, 225), (222, 226, 230), (72, 108, 149))
+    # Current v2.1 neutral field border, focused accent, disabled divider and
+    # conflict/error border roles. The v2.0 blue-gray field colors are retired.
+    colors = ((208, 208, 212), (150, 91, 40), (224, 224, 226), (184, 54, 44))
     groups = (
         ("viewing_tab", ("toolbar_delay",)),
         ("editing_tab", ("ocr_combo", "ocr_secret_id", "ocr_secret_key",

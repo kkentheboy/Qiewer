@@ -1319,6 +1319,16 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     DWORD_PTR refData) {
     auto* state = reinterpret_cast<SettingsWindowState*>(refData);
     switch (message) {
+    case WM_NCCALCSIZE: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            // The common hotkey control reserves a native 2px nonclient bevel.
+            // The rounded field is painted over the whole window, so that
+            // bevel is never erased and can reveal stale parent pixels after
+            // a tab switch. Keep the client equal to the window instead.
+            return 0;
+        }
+        break;
+    }
     case WM_ERASEBKGND: {
         // Keep the native HOTKEY class state/input behavior, but avoid its
         // square client bevel. The client is fully painted in WM_PAINT below.

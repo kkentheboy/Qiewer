@@ -10366,14 +10366,37 @@ private:
             }
             const EditorParameterKind editorParameter = app->EditorParameterForControl(hwnd);
             if (editorParameter != EditorParameterKind::None) {
-                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+                    app->editorParameterTitlePressed_ = hwnd;
+                    app->editorParameterTitlePressPoint_.x = GET_X_LPARAM(lParam);
+                    app->editorParameterTitlePressPoint_.y = GET_Y_LPARAM(lParam);
+                    app->editorParameterTitleMoved_ = false;
+                    if (GetCapture() != hwnd) SetCapture(hwnd);
                     return 0;
                 }
-                if (message == WM_LBUTTONDBLCLK) {
-                    if (app->EditorParameterInputAllowed() && IsWindowVisible(hwnd)) {
-                        app->ResetEditorParameter(hwnd);
+                if (message == WM_LBUTTONUP) {
+                    const bool pressed = app->editorParameterTitlePressed_ == hwnd;
+                    const bool moved = app->editorParameterTitleMoved_;
+                    app->editorParameterTitlePressed_ = nullptr;
+                    app->editorParameterTitleMoved_ = false;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    if (pressed && !moved && app->EditorParameterInputAllowed() &&
+                        IsWindowVisible(hwnd)) {
+                        app->ToggleEditorParameterExpanded(editorParameter);
                     }
                     return 0;
+                }
+                if (message == WM_MOUSEMOVE && app->editorParameterTitlePressed_ == hwnd) {
+                    const int dx = GET_X_LPARAM(lParam) - app->editorParameterTitlePressPoint_.x;
+                    const int dy = GET_Y_LPARAM(lParam) - app->editorParameterTitlePressPoint_.y;
+                    const int threshold = std::max(3, app->Ui(4));
+                    if (dx > threshold || dx < -threshold || dy > threshold || dy < -threshold)
+                        app->editorParameterTitleMoved_ = true;
+                }
+                if ((message == WM_CAPTURECHANGED || message == WM_CANCELMODE ||
+                     message == WM_NCDESTROY) && app->editorParameterTitlePressed_ == hwnd) {
+                    app->editorParameterTitlePressed_ = nullptr;
+                    app->editorParameterTitleMoved_ = false;
                 }
                 if (message == WM_MOUSEWHEEL && app->hwnd_) {
                     return SendMessageW(app->hwnd_, message, wParam, lParam);
@@ -14561,7 +14584,7 @@ private:
                 editorColorTemperatureButton_, editorColorTintButton_, editorColorVibranceButton_, editorColorSaturationButton_, editorColorHueButton_,
                 editorColorHslSaturationButton_, editorColorLightnessButton_,
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_}) {
-            AddToolbarTooltip(control, L"双击重置该参数");
+            AddToolbarTooltip(control, L"点击展开或收起滑轨详情");
         }
         EnsureEditorParameterWidgets();
         EnsureEditorPaneScrollBars();
@@ -22714,8 +22737,11 @@ void RefreshUiFeedbackTicker() {
             const int actionH = Ui(26);
             const int actionY = rowY + std::max(0, (buttonSize - actionH) / 2);
             const int segY = rowY + std::max(0, (buttonSize - segInnerH) / 2);
-            const int syncWidth = std::max(Ui(85), MeasureControlButtonTextWidth(L"同步缩放") + Ui(16));
-            const int followWidth = std::max(Ui(72), MeasureControlButtonTextWidth(L"跟随") + Ui(16));
+            const int unifiedActionWidth = std::max(Ui(85),
+                std::max(MeasureControlButtonTextWidth(L"同步缩放"),
+                    MeasureControlButtonTextWidth(L"跟随")) + Ui(16));
+            const int syncWidth = unifiedActionWidth;
+            const int followWidth = unifiedActionWidth;
             const int stripWidth = Ui(33);
             const int segGroupW = segInnerW * 4 + segInnerGap * 3;
             const int baseWidth = exitWidth + singleWidth + segGroupW + segPad * 2 +
@@ -33328,6 +33354,10 @@ void RefreshUiFeedbackTicker() {
             // produce a real empty pane rather than immediately reopening it.
             if (!ComparePaneShowsThumbnailBrowser(pane) || !ComparePaneIsEmptyReplaceable(pane) ||
                 CompareFamilyLookupPendingForPane(pane)) return;
+            // The picker filename tooltip belongs to the picker hover surface.
+            // Revoke it as soon as that surface starts closing, even if the
+            // pointer remains stationary.
+            ClearThumbnailFilenameTooltip();
             state.suppressAutomaticEmptyPicker = true;
             if (!immediate && settings_.uiAnimations) {
                 state.selectedPath.clear();
@@ -33361,6 +33391,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (ComparePaneIsEmptyReplaceable(pane)) state.suppressAutomaticEmptyPicker = true;
         if (!immediate) {
+            ClearThumbnailFilenameTooltip();
             const std::size_t storageIndex = CompareStorageIndexForPane(pane);
             const auto& folders = ThumbnailBrowserChildFolders();
             const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
@@ -33394,6 +33425,7 @@ void RefreshUiFeedbackTicker() {
             compareThumbnailBrowserStates_[roleIndex].transitionStartedAt != 0u) {
             return;
         }
+        ClearThumbnailFilenameTooltip();
         // Thumbnail selection is a navigation commit, not a cosmetic toggle.
         // Retire the browser synchronously before starting the replacement load so
         // the selected pane immediately returns to the large-image canvas even if
@@ -33528,6 +33560,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(normalThumbnailBrowserState_.frozenTransitionBitmap);
         normalThumbnailBrowserState_.transitionInitialPathGeneration = 0u;
         normalThumbnailBrowserState_.hoverItem.reset();
+        ClearThumbnailFilenameTooltip();
         normalThumbnailFocusedItem_.reset();
         normalThumbnailBrowserState_.selectedPath.clear();
         normalThumbnailBrowserState_.prefetchPending = false;
@@ -35151,12 +35184,10 @@ void RefreshUiFeedbackTicker() {
             ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
         const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
         if (ComparePaneShowsThumbnailBrowser(activePane)) return activePane;
-        if (thumbnailChromeActiveComparePane_ >= 0 && thumbnailChromeActiveComparePane_ < ComparePaneCount() &&
-            ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
         // Automatically displayed empty-pane pickers are still keyboard owners
         // before the user has focused the search edit or hovered the pane.
         for (int pane = 0; pane < ComparePaneCount(); ++pane) {
-            if (ComparePaneShowsThumbnailBrowser(pane)) return pane;
+            if (ComparePaneShowsThumbnailBrowser(pane) && !ComparePaneExplicitThumbnailBrowser(pane)) return pane;
         }
         return -1;
     }
@@ -41048,6 +41079,7 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailBrowserState_.closing = true;
                 CloseThumbnailPopupPanels(false);
                 HideThumbnailSearchEdit();
+                ClearThumbnailFilenameTooltip();
                 normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
                 normalThumbnailBrowserState_.hoverItem.reset();
                 RefreshUiFeedbackTicker();
@@ -92369,6 +92401,9 @@ private:
     // Once this session overwrites the source, keep the pre-commit disk image
     // as the immutable full-resolution Original until the workspace exits.
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
+    HWND editorParameterTitlePressed_ = nullptr;
+    POINT editorParameterTitlePressPoint_{};
+    bool editorParameterTitleMoved_ = false;
     D2D1_RECT_F cropScrubStartRect_{};
     bool cropScrubStartHasSelection_ = false;
     unsigned int editorTransformScrubStartDpi_ = 72u;
