@@ -46,6 +46,14 @@ struct UiPalette {
     static constexpr UiRgb kNeutralSecondary{0x66, 0x66, 0x6E};
     static constexpr UiRgb kNeutralDisabled{0xA1, 0xA1, 0xAA};
 
+    // Toolbar Optical Spec (O-03): neutral glyphs, warm hover/press/selected
+    static constexpr UiRgb kToolbarHoverFill{0xF8, 0xEE, 0xE3};    // #F8EEE3
+    static constexpr UiRgb kToolbarPressFill{0xF0, 0xDF, 0xCC};    // #F0DFCC
+    static constexpr UiRgb kToolbarSelectedFill{0xFB, 0xF4, 0xEC}; // #FBF4EC
+    static constexpr UiRgb kToolbarSelectedBorder{0xE7, 0xCE, 0xB2}; // #E7CEB2
+    static constexpr UiRgb kToolbarIconNeutral{0x52, 0x52, 0x5B};  // #52525B
+    static constexpr UiRgb kToolbarIconDisabled{0xA1, 0xA1, 0xAA}; // #A1A1AA
+
     // Surfaces & Text
     static constexpr UiRgb kSurfacePanel{0xF6, 0xF6, 0xF6};        // #F6F6F6
     static constexpr UiRgb kSurfaceCard{0xFF, 0xFF, 0xFF};         // #FFFFFF
@@ -72,7 +80,7 @@ struct UiPalette {
 
 struct UiSegmentVisual {
     UiRgb background = UiPalette::kGroupBg;
-    UiRgb text = UiPalette::kTextSecondary;
+    UiRgb text = UiPalette::kToolbarIconNeutral;
     UiRgb border = UiPalette::kControlBorder;
     bool drawSurface = false;
     bool drawBorder = false;
@@ -92,15 +100,15 @@ constexpr UiSegmentVisual ResolveSegmentVisual(bool enabled, bool selected,
             visual.drawBorder = true;
         }
     } else if (selected) {
-        visual.background = pressed ? UiPalette::kToolSelectedPress :
-            (hovered ? UiPalette::kToolSelectedHover : UiPalette::kToolSelectedFill);
-        visual.text = UiPalette::kToolSelectedText;
-        visual.border = UiPalette::kToolSelectedBorder;
+        visual.background = pressed ? UiPalette::kToolbarPressFill :
+            (hovered ? UiPalette::kToolbarHoverFill : UiPalette::kToolbarSelectedFill);
+        visual.text = UiPalette::kBrandLightText;
+        visual.border = UiPalette::kToolbarSelectedBorder;
         visual.drawSurface = true;
         visual.drawBorder = true;
     } else if (pressed || hovered) {
-        visual.background = pressed ? UiPalette::kBrandPressedFill : UiPalette::kBrandHoverFill;
-        visual.text = UiPalette::kTextPrimary;
+        visual.background = pressed ? UiPalette::kToolbarPressFill : UiPalette::kToolbarHoverFill;
+        visual.text = UiPalette::kBrandLightText;
         visual.drawSurface = true;
     }
     return visual;

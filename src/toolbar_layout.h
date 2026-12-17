@@ -307,6 +307,7 @@ struct EditorInspectorFieldLabelLayout {
     ToolbarRectF bounds{};
     const wchar_t* text = L"";
     bool visible = false;
+    bool sectionHeading = false;
 };
 
 struct EditorInspectorLayout {

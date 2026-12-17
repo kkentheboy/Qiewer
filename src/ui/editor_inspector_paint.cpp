@@ -134,8 +134,12 @@ void DrawEditorInspectorCards(
                 if (!label.visible || !label.text || !*label.text) continue;
                 const auto labelRect = rect(label.bounds);
                 if (labelRect.bottom <= clip.top || labelRect.top >= clip.bottom) continue;
+                const auto previousLabelAlignment = hintFormat.GetTextAlignment();
+                hintFormat.SetTextAlignment(label.sectionHeading
+                    ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER);
                 target.DrawTextW(label.text, static_cast<UINT32>(std::wcslen(label.text)),
                     &hintFormat, labelRect, labelBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                hintFormat.SetTextAlignment(previousLabelAlignment);
             }
             hintFormat.SetTextAlignment(prevAlignment);
             hintFormat.SetParagraphAlignment(prevParagraph);

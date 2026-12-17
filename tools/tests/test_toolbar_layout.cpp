@@ -482,16 +482,14 @@ void TestEditorInspectorGeometryAndStableIds() {
     auto compactInput = input;
     compactInput.shell.inspectorViewport.bottom = compactInput.shell.inspectorViewport.top + 400.0f;
     const auto compactCrop = fasticc::BuildEditorInspectorLayout(compactInput);
-    CHECK(compactCrop.cards.size() == 3u && compactCrop.cards[1].id == fasticc::EditorCardId::CropModule);
+    CHECK(compactCrop.cards.size() == 1u && compactCrop.cards[0].id == fasticc::EditorCardId::CropModule);
     const auto* compactConfirm = FindInspectorAction(compactCrop, fasticc::EditorInspectorActionId::CropConfirm);
     const auto* compactFlip = FindInspectorAction(compactCrop, fasticc::EditorInspectorActionId::CropFlipHorizontal);
     CHECK(compactConfirm && compactFlip && compactConfirm->bounds.top < compactFlip->bounds.top);
     CHECK(compactConfirm && compactConfirm->visible);
-    CHECK(crop.cards.size() == 3u);
-    CHECK(crop.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
-    CHECK(crop.cards[1].id == fasticc::EditorCardId::TransformImageParameters);
-    CHECK(crop.cards[2].id == fasticc::EditorCardId::CropModule);
-    CHECK(!crop.cards[0].canReset && !crop.cards[1].canReset && crop.cards[2].canReset);
+    CHECK(crop.cards.size() == 1u);
+    CHECK(crop.cards[0].id == fasticc::EditorCardId::CropModule);
+    CHECK(std::wstring(crop.cards[0].title) == L"裁剪" && crop.cards[0].canReset);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabCrop) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabFixedSize) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabExpand) != nullptr);
@@ -499,18 +497,17 @@ void TestEditorInspectorGeometryAndStableIds() {
     const auto checkImageParameters = [](const fasticc::EditorInspectorLayout& layout,
         unsigned int expectedOutputDpi) {
         using A = fasticc::EditorInspectorActionId;
+        (void)expectedOutputDpi;
         const auto* original = FindInspectorAction(layout, A::TransformImageOriginal);
         const auto* output = FindInspectorAction(layout, A::TransformImageOutput);
         CHECK(original && output);
         CHECK(FindInspectorAction(layout, A::TransformCurrentInfo) == nullptr);
         CHECK(FindInspectorAction(layout, A::TransformOutputHint) == nullptr);
         if (original && output) {
-            CHECK(original->cardId == fasticc::EditorCardId::TransformImageParameters);
             CHECK(output->cardId == original->cardId);
             CHECK(original->readOnlyLabel == L"原图" && output->readOnlyLabel == L"修改后");
-            CHECK(original->readOnlyValue == L"1050 × 1417 px · 72 DPI");
-            CHECK(output->readOnlyValue == L"1174 × 1584 px · " +
-                std::to_wstring(expectedOutputDpi) + L" DPI");
+            CHECK(original->readOnlyValue == L"1050 × 1417");
+            CHECK(output->readOnlyValue == L"1174 × 1584");
             CHECK(!original->emphasizeValue && output->emphasizeValue);
             CHECK(NearlyEqual(original->bounds.left, output->bounds.left));
             CHECK(NearlyEqual(original->bounds.right, output->bounds.right));
@@ -549,19 +546,19 @@ void TestEditorInspectorGeometryAndStableIds() {
         CHECK(cropReset->bounds.bottom <= cropConfirm->bounds.top);
         CHECK(NearlyEqual(cropConfirm->bounds.top, cropCancel->bounds.top));
     }
-    CHECK(crop.fieldLabels.empty());
+    CHECK(crop.fieldLabels.size() == 1u);
+    if (crop.fieldLabels.size() == 1u) {
+        CHECK(std::wstring(crop.fieldLabels[0].text) == L"图像参数" && crop.fieldLabels[0].sectionHeading);
+    }
 
     input.cropTransformMode = fasticc::CropTransformSubMode::FixedSize;
     input.transformOutputDpi = 300u;
     input.cropTransformResizeNeedsFitChoice = false;
     input.cropTransformResizeContain = true;
     const auto cropFixedExact = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(cropFixedExact.cards.size() == 4u);
-    CHECK(cropFixedExact.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
-    CHECK(cropFixedExact.cards[1].id == fasticc::EditorCardId::TransformImageParameters);
-    CHECK(cropFixedExact.cards[2].id == fasticc::EditorCardId::TransformUnitDpi);
-    CHECK(cropFixedExact.cards[3].id == fasticc::EditorCardId::CanvasTransformModule);
-    CHECK(std::wstring(cropFixedExact.cards[3].title) == L"缩放变换");
+    CHECK(cropFixedExact.cards.size() == 1u);
+    CHECK(cropFixedExact.cards[0].id == fasticc::EditorCardId::CanvasTransformModule);
+    CHECK(std::wstring(cropFixedExact.cards[0].title) == L"缩放变换");
     CHECK(!cropFixedExact.fieldLabels.empty());
     checkImageParameters(cropFixedExact, 300u);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformPreset) != nullptr);
@@ -576,18 +573,19 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformReset) == nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply)->visible);
-    CHECK(cropFixedExact.fieldLabels.size() == 1u);
-    if (cropFixedExact.fieldLabels.size() == 1u) {
-        CHECK(cropFixedExact.fieldLabels[0].cardId == fasticc::EditorCardId::TransformUnitDpi);
-        CHECK(std::wstring(cropFixedExact.fieldLabels[0].text) == L"DPI");
-        CHECK(cropFixedExact.fieldLabels[0].visible);
-        CHECK(cropFixedExact.fieldLabels[0].bounds.right > cropFixedExact.fieldLabels[0].bounds.left);
+    CHECK(cropFixedExact.fieldLabels.size() == 2u);
+    if (cropFixedExact.fieldLabels.size() == 2u) {
+        CHECK(std::wstring(cropFixedExact.fieldLabels[0].text) == L"图像参数");
+        CHECK(cropFixedExact.fieldLabels[1].cardId == fasticc::EditorCardId::CanvasTransformModule);
+        CHECK(std::wstring(cropFixedExact.fieldLabels[1].text) == L"DPI");
+        CHECK(cropFixedExact.fieldLabels[1].visible);
+        CHECK(cropFixedExact.fieldLabels[1].bounds.right > cropFixedExact.fieldLabels[1].bounds.left);
     }
 
     input.cropTransformResizeNeedsFitChoice = true;
     input.cropTransformResizeContain = true;
     const auto cropFixedContain = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(cropFixedContain.cards.size() == 4u);
+    CHECK(cropFixedContain.cards.size() == 1u);
     checkImageParameters(cropFixedContain, 300u);
     CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
     CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitCover) != nullptr);
@@ -600,7 +598,7 @@ void TestEditorInspectorGeometryAndStableIds() {
 
     input.cropTransformResizeContain = false;
     const auto cropFixedCover = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(cropFixedCover.cards.size() == 4u);
+    CHECK(cropFixedCover.cards.size() == 1u);
     checkImageParameters(cropFixedCover, 300u);
     CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
     CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformExpandBgWhite) == nullptr);
@@ -611,7 +609,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.cropTransformMode = fasticc::CropTransformSubMode::ExpandMargins;
     input.transformOutputDpi = 72u;
     const auto cropExpand = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(cropExpand.cards.size() == 3u);
+    CHECK(cropExpand.cards.size() == 1u);
     checkImageParameters(cropExpand, 72u);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformResizeWidth) == nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandWidth) != nullptr);
@@ -628,10 +626,10 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformDpi) == nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply)->visible);
-    CHECK(cropExpand.fieldLabels.size() == 6u);
-    if (cropExpand.fieldLabels.size() == 6u) {
-        const wchar_t* expectedLabels[] = {L"上", L"左", L"右", L"下", L"宽", L"高"};
-        for (std::size_t i = 0u; i < 6u; ++i) {
+    CHECK(cropExpand.fieldLabels.size() == 7u);
+    if (cropExpand.fieldLabels.size() == 7u) {
+        const wchar_t* expectedLabels[] = {L"图像参数", L"上", L"左", L"右", L"下", L"宽", L"高"};
+        for (std::size_t i = 0u; i < 7u; ++i) {
             const auto& label = cropExpand.fieldLabels[i];
             CHECK(label.cardId == fasticc::EditorCardId::CanvasTransformModule);
             CHECK(label.text != nullptr && std::wstring(label.text) == expectedLabels[i]);
@@ -650,9 +648,9 @@ void TestEditorInspectorGeometryAndStableIds() {
 
     input.tool = fasticc::EditTool::Mask;
     const auto mask = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(mask.cards.size() == 2u);
+    CHECK(mask.cards.size() == 1u);
     CHECK(mask.cards[0].id == fasticc::EditorCardId::MaskSampling);
-    CHECK(mask.cards[1].id == fasticc::EditorCardId::MaskRefinement);
+    CHECK(std::wstring(mask.cards[0].title) == L"抠像");
     CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskGlobal) != nullptr);
     const auto* maskTolerance = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskTolerance);
     const auto* maskToleranceValue = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskToleranceValue);
@@ -667,9 +665,9 @@ void TestEditorInspectorGeometryAndStableIds() {
     const auto* maskBgTransparent = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskBackgroundTransparent);
     const auto* maskBgColor = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskBackgroundColor);
     CHECK(maskBgTransparent != nullptr && maskBgTransparent->visible &&
-          maskBgTransparent->cardId == fasticc::EditorCardId::MaskRefinement);
+          maskBgTransparent->cardId == fasticc::EditorCardId::MaskSampling);
     CHECK(maskBgColor != nullptr && maskBgColor->visible &&
-          maskBgColor->cardId == fasticc::EditorCardId::MaskRefinement);
+          maskBgColor->cardId == fasticc::EditorCardId::MaskSampling);
     if (maskBgTransparent && maskBgColor) {
         CHECK(NearlyEqual(maskBgTransparent->bounds.top, maskBgColor->bounds.top));
         CHECK(maskBgTransparent->bounds.right < maskBgColor->bounds.left);
@@ -680,15 +678,10 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.annotationBrushActive = true;
     input.annotationMoveMode = false;
     const auto annotationBrush = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationBrush.cards.size() == 4u);
+    CHECK(annotationBrush.cards.size() == 1u);
     CHECK(annotationBrush.cards[0].id == fasticc::EditorCardId::AnnotationTool);
-    CHECK(annotationBrush.cards[1].id == fasticc::EditorCardId::AnnotationObjectTools);
-    CHECK(annotationBrush.cards[2].id == fasticc::EditorCardId::RedactionStyle);
-    CHECK(annotationBrush.cards[3].id == fasticc::EditorCardId::BrushSize);
-    CHECK(std::wstring(annotationBrush.cards[0].title) == L"绘制工具");
-    CHECK(std::wstring(annotationBrush.cards[1].title) == L"对象操作");
-    CHECK(std::wstring(annotationBrush.cards[2].title) == L"颜色 / 打码效果");
-    CHECK(!annotationBrush.cards[0].canReset && !annotationBrush.cards[1].canReset);
+    CHECK(std::wstring(annotationBrush.cards[0].title) == L"批注打码");
+    CHECK(!annotationBrush.cards[0].canReset);
     const auto* annotationBrushTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrush);
     const auto* annotationRectTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationRect);
     const auto* annotationLassoTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationLasso);
@@ -702,11 +695,11 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(annotationLassoTool != nullptr && annotationLassoTool->visible &&
         annotationLassoTool->cardId == fasticc::EditorCardId::AnnotationTool);
     CHECK(annotationMoveTool != nullptr && annotationMoveTool->visible &&
-        annotationMoveTool->cardId == fasticc::EditorCardId::AnnotationObjectTools);
+        annotationMoveTool->cardId == fasticc::EditorCardId::AnnotationTool);
     CHECK(annotationDeleteTool != nullptr && annotationDeleteTool->visible &&
-        annotationDeleteTool->cardId == fasticc::EditorCardId::None);
+        annotationDeleteTool->cardId == fasticc::EditorCardId::AnnotationTool);
     CHECK(annotationFillTool != nullptr && annotationFillTool->visible &&
-        annotationFillTool->cardId == fasticc::EditorCardId::RedactionStyle);
+        annotationFillTool->cardId == fasticc::EditorCardId::AnnotationTool);
     CHECK(annotationBrushTool && annotationRectTool && annotationLassoTool &&
         NearlyEqual(annotationBrushTool->bounds.top, annotationRectTool->bounds.top) &&
         NearlyEqual(annotationBrushTool->bounds.top, annotationLassoTool->bounds.top) &&
@@ -718,15 +711,15 @@ void TestEditorInspectorGeometryAndStableIds() {
         NearlyEqual(annotationLassoTool->bounds.top, annotationEraserTool->bounds.top) &&
         annotationLassoTool->bounds.right < annotationEraserTool->bounds.left);
     CHECK(annotationMoveTool &&
-        annotationMoveTool->bounds.left > annotationBrush.cards[1].bounds.left &&
-        annotationMoveTool->bounds.right < annotationBrush.cards[1].bounds.right &&
+        annotationMoveTool->bounds.left > annotationBrush.cards[0].bounds.left &&
+        annotationMoveTool->bounds.right < annotationBrush.cards[0].bounds.right &&
         annotationMoveTool->bounds.right - annotationMoveTool->bounds.left >
             annotationBrushTool->bounds.right - annotationBrushTool->bounds.left);
     CHECK(FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
     input.annotationBrushActive = false;
     input.annotationEraserActive = true;
     const auto annotationEraser = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationEraser.cards.size() == 3u);
+    CHECK(annotationEraser.cards.size() == 1u);
     CHECK(FindInspectorCard(annotationEraser, fasticc::EditorCardId::RedactionStyle) == nullptr);
     const auto* eraserSlider = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationBrushSize);
     const auto* eraserValue = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);
@@ -748,14 +741,14 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.annotationBrushActive = true;
     input.annotationMoveMode = true;
     const auto annotationMove = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationMove.cards.size() == 3u);
-    CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::AnnotationObjectTools) != nullptr);
+    CHECK(annotationMove.cards.size() == 1u);
+    CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::AnnotationTool) != nullptr);
     CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
     CHECK(FindInspectorAction(annotationMove, fasticc::EditorInspectorActionId::AnnotationMove) != nullptr);
     input.annotationBrushActive = false;
     input.annotationMoveMode = false;
     const auto annotationNoBrush = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationNoBrush.cards.size() == 3u);
+    CHECK(annotationNoBrush.cards.size() == 1u);
     CHECK(FindInspectorCard(annotationNoBrush, fasticc::EditorCardId::BrushSize) == nullptr);
 }
 
@@ -784,8 +777,8 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                 input.cropTransformResizeNeedsFitChoice = true;
                 const auto layout = fasticc::BuildEditorInspectorLayout(input);
                 CHECK(!layout.cards.empty());
-                CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformModeTabs) != nullptr);
-                CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformImageParameters) != nullptr);
+                CHECK(FindInspectorAction(layout, Action::TransformTabCrop) != nullptr);
+                CHECK(FindInspectorAction(layout, Action::TransformImageOriginal) != nullptr);
                 if (mode == Mode::FixedSize) {
                     input.cropTransformSingleMode = true;
                     const auto quick = fasticc::BuildEditorInspectorLayout(input);
@@ -793,7 +786,7 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                     CHECK(FindInspectorAction(quick, Action::TransformTabCrop) == nullptr);
                     CHECK(FindInspectorAction(quick, Action::TransformTabFixedSize) == nullptr);
                     CHECK(FindInspectorAction(quick, Action::TransformApply) != nullptr);
-                    CHECK(FindInspectorCard(quick, fasticc::EditorCardId::TransformImageParameters) != nullptr);
+                    CHECK(FindInspectorAction(quick, Action::TransformImageOriginal) != nullptr);
                     CHECK(quick.contentHeightDip < layout.contentHeightDip);
                     input.cropTransformSingleMode = false;
                 }
@@ -845,7 +838,7 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                     }
                 }
                 CHECK(FindInspectorAction(layout, Action::TransformReset) == nullptr);
-                CHECK((FindInspectorCard(layout, fasticc::EditorCardId::TransformUnitDpi) != nullptr) ==
+                CHECK((FindInspectorAction(layout, Action::TransformUnit) != nullptr) ==
                     (mode == Mode::FixedSize));
                 CHECK((FindInspectorAction(layout, Action::TransformDpi) != nullptr) ==
                     (mode == Mode::FixedSize));
@@ -1038,11 +1031,11 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
             annotationInput.annotationBrushActive = true;
             annotationInput.annotationMoveMode = false;
             const auto annotationDraw = fasticc::BuildEditorInspectorLayout(annotationInput);
-            CHECK(annotationDraw.cards.size() == 4u);
+            CHECK(annotationDraw.cards.size() == 1u);
             CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::AnnotationTool) != nullptr);
-            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::AnnotationObjectTools) != nullptr);
-            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::RedactionStyle) != nullptr);
-            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::BrushSize) != nullptr);
+            CHECK(FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationMove) != nullptr);
+            CHECK(FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationFill) != nullptr);
+            CHECK(FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
             const auto* brush = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationBrush);
             const auto* rect = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationRect);
             const auto* lasso = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationLasso);
@@ -1079,7 +1072,7 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
             annotationInput.annotationEraserActive = false;
             annotationInput.annotationMoveMode = true;
             const auto annotationMove = fasticc::BuildEditorInspectorLayout(annotationInput);
-            CHECK(annotationMove.cards.size() == 3u);
+            CHECK(annotationMove.cards.size() == 1u);
             CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
             CHECK(FindInspectorAction(annotationMove, fasticc::EditorInspectorActionId::AnnotationMove) != nullptr);
             for (const auto& action : annotationMove.actions) {

@@ -4460,7 +4460,7 @@
                     L"Compare thumbnail browser clears sibling display flag when sibling pane is also in thumbnail mode");
             }
 
-            // Verify updated Compare toolbar buttons: "同步缩放", "跟随", icon-only candidate strip, and SingleFlip button before TwoVertical.
+            // Verify updated Compare toolbar buttons: "同步", "跟随", icon-only candidate strip, and SingleFlip button before TwoVertical.
             {
                 normal();
                 compare();
@@ -4494,7 +4494,7 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kButtonCompareFollow, BN_CLICKED),
                     reinterpret_cast<LPARAM>(compareFollowButton_));
                 const bool followAfterToggle = compareSession_.FollowNavigation();
-                check(std::wstring(syncText) == L"同步缩放" &&
+                check(std::wstring(syncText) == L"同步" &&
                     std::wstring(followText) == L"跟随" &&
                     std::wstring(stripText).empty() &&
                     singleFlipRc.right <= twoVertRc.left &&
