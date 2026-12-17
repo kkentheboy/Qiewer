@@ -244,7 +244,8 @@ for command in projected_ids:
         raise AssertionError(f'projected toolbar command {command} has no command-handler route')
 
 # SVG-backed icon contract: all mapped Lucide names must exist in the checked-in
-# source package. The main toolbar remains 22-DIP/1.8-stroke with a bounded 4x cache.
+# source package. The main toolbar keeps a 22-DIP base box with 21/23-DIP optical
+# overrides, 1.8-DIP stroke, and a bounded 4x cache.
 glyph = block(MAIN, 'bool DrawToolbarGlyph(', 'void ReleaseOwnerButtonPresentationCaches(')
 icon_names = set(re.findall(r'icon = Icon::(\w+)', glyph))
 path_enum = re.search(r'enum class Icon \{([^}]+)\};', LUCIDE_PATHS)
@@ -254,7 +255,10 @@ source_icons = set(re.findall(r'[A-Za-z][A-Za-z0-9]*', path_enum.group(1)))
 missing_icons = sorted(icon_names - source_icons)
 if missing_icons:
     raise AssertionError(f'toolbar glyphs are missing source SVG paths: {missing_icons!r}')
-require('std::min<int>({Ui(22)', 'toolbar glyph box must remain 22 DIP', glyph)
+require('int targetDip = 22;', 'toolbar glyph box must keep its 22 DIP base', glyph)
+require('targetDip = 23;', 'settings glyph must keep its 23 DIP optical box', glyph)
+require('targetDip = 21;', 'chevron glyphs must keep their 21 DIP optical box', glyph)
+require('std::min<int>({Ui(targetDip)', 'toolbar glyphs must clamp their optical extent', glyph)
 require('constexpr float kToolbarStrokeWidth = 1.8f;', 'toolbar glyph stroke must remain 1.8 DIP', LUCIDE_H)
 require('const int sw = key.width * 4;', 'Lucide cache must rasterize at 4x width', LUCIDE_H)
 require('const int sh = key.height * 4;', 'Lucide cache must rasterize at 4x height', LUCIDE_H)

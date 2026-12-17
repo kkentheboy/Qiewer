@@ -931,7 +931,8 @@ require('Owned child keyboard activation is allowed to continue.' in wm_command 
 require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
         'GetNextDlgTabItem(' in button_subclass and
         'CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp' in main and
-        'id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0' in main and
+        'if (!normalGlyphState && id == kButtonModeGuidanceHelp && enabled &&' in main and
+        '(item->itemState & ODS_FOCUS) != 0' in main and
         'roundRectSurfaceCache_.Paint(' in main and
         'SetFocus(modeHelpButton_)' in main,
         'mode help needs an accessible tab-stop and Enter/Space button owner')

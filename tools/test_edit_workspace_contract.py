@@ -173,7 +173,7 @@ for section in (annotation_build, annotation_apply):
     assert 'MapRenderedPointToOriginal' not in section
     assert 'AppendRecipeOperation' not in section
 assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
-for label in ('移动对象', '手绘', '矩形', '套索', '橡皮擦'):
+for label in ('移动对象', '画笔', '矩形', '套索', '橡皮擦'):
     assert f'L"{label}")' in VIEWER_APP_IMPL
 assert 'HasErasableEditorAnnotations()' in MAIN
 check_ordered_tokens(body('void EndRedactGesture(', 'bool BeginRedactRightLoopGesture('),

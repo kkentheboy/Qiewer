@@ -33,7 +33,7 @@ need("UpdateToolbarState();\n        if (invalidate) InvalidateImageViewport();"
 close_owner = MAIN.split("void CloseThumbnailInputOwner() {", 1)[1].split(
     "bool HandleThumbnailSearchEscape() {", 1)[0]
 need("ToggleViewportThumbnailBrowserAtCursor(false, true)" in close_owner and
-     "ThumbnailInputComparePane()" in close_owner and "CloseCompareThumbnailBrowser(pane)" in close_owner and
+     "ThumbnailEscapeComparePane()" in close_owner and "CloseCompareThumbnailBrowser(pane)" in close_owner and
      "for (" not in close_owner,
      "Escape must close only the current Normal/Compare thumbnail input owner")
 thumbnail_key = MAIN.split("bool HandleThumbnailKey(WPARAM key) {", 1)[1].split(
