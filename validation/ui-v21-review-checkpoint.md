@@ -112,3 +112,23 @@ An authorized operator must restore an actual interactive runner/session for
 raster acceptance. Real AI fixture, five real DPI screenshots, 20-cycle
 animations, optical small-sample freeze and per-control semantic Census remain
 NOT RUN or incomplete. Do not reuse the previous PASS for this new candidate.
+
+## Follow-up: WP25 custom context-menu glyph coverage
+
+Gate 49827770162 attempt 1 stopped during dependency initialization; the
+candidate-apply step succeeded but the job did not reach compile/test, logs
+returned BlobNotFound, and no artifact was published. Attempt 2 was requested
+for the same 0d459c6 candidate; do not infer a compiler failure from attempt 1.
+
+Source review confirmed missing semantic glyphs on the custom rounded menu
+paint path. Add explicit existing-command mappings (162 IDs plus 13 material
+and preset range IDs), including all existing PBR menu IDs. Preserve action
+IDs, ordering, enable/checked values, hit/scroll geometry and native menus.
+Use existing Lucide paths and bounded bitmap cache with fallback; reserve a
+16 DIP glyph and 8 DIP gap in measurement and painting, suppress the column
+only if the row cannot accommodate it. No added command, icon resource,
+manager, renderer, or PSD-specific implementation. Verify mapping names,
+numeric uniqueness, existing icon paths, and source/test context replay;
+existing interaction contract gains regression assertions. Windows compile,
+actual menu screenshots, native menu coverage and optical acceptance still
+require verification. The new candidate supersedes the older CI attempt.

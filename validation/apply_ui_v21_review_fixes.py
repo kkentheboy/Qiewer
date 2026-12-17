@@ -23,7 +23,8 @@ def require(condition, why):
 def apply(audit):
     paths = ("validation/ui-v21-review-fixes.patch",
              "validation/ui-v21-review-input.patch",
-             "validation/ui-v21-review-callbacks.patch")
+             "validation/ui-v21-review-callbacks.patch",
+             "validation/ui-v21-review-menus.patch")
     # Use committed bytes; the badge reversal has intentional CRLF postimages.
     for name in paths:
         patch = audit / Path(name).name
