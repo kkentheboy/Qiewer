@@ -4407,7 +4407,7 @@
                     ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(preparedRequestPath.c_str());
                 check(preparedCurrent && preparedResult->requestImagePath.size() != 0u &&
                     !SamePath(preparedResult->requestImagePath, sourcePath) &&
-                    preparedResult->deleteRequestImage &&
+                    preparedResult->requestImageOwner &&
                     std::filesystem::path(preparedResult->requestImagePath).extension().wstring() == L".jpg" &&
                     preparedAttributes != INVALID_FILE_ATTRIBUTES &&
                     (preparedAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u && ocrBusy_,
@@ -4415,7 +4415,7 @@
 
                 std::shared_ptr<DecodedImage> encodedOcrImage;
                 const HRESULT decodedPreparedImage = preparedCurrent &&
-                    preparedResult->deleteRequestImage &&
+                    preparedResult->requestImageOwner &&
                     !SamePath(preparedRequestPath, sourcePath) &&
                     preparedAttributes != INVALID_FILE_ATTRIBUTES
                     ? DecodeImageFile(wicFactory_, preparedRequestPath, L"", encodedOcrImage)

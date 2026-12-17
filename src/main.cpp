@@ -19692,9 +19692,8 @@ void RefreshUiFeedbackTicker() {
         if (currentImage_) {
             const auto dimensions = CropSelectionLogicalDimensions();
             if (dimensions.width && dimensions.height) {
-                label += cropHasSelection_ ? L" · 选区 " : L" · 当前图 ";
-                label += std::to_wstring(dimensions.width) + L" × " +
-                    std::to_wstring(dimensions.height) + L" px";
+                label += L" · " + std::to_wstring(dimensions.width) + L" × " +
+                    std::to_wstring(dimensions.height);
             }
         }
         const RECT viewport = OverlaySafeViewportRect();
@@ -28685,9 +28684,9 @@ void RefreshUiFeedbackTicker() {
             case kButtonTransformResizeLock: icon = editorTransformResizeLocked_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
             case kButtonRedactFill: icon = Icon::ChevronDown; break;
             case kButtonRedactBrush: icon = Icon::Paintbrush; break;
-            case kButtonRedactRect: icon = Icon::AnnotationRectangle; break;
+            case kButtonRedactRect: icon = Icon::Square; break;
             case kButtonRedactLasso: icon = Icon::LassoSelect; break;
-            case kEditorAnnotationEraser: icon = Icon::AnnotationEraser; break;
+            case kEditorAnnotationEraser: icon = Icon::Eraser; break;
             case kButtonCompareExit: icon = Icon::LogOut; break;
             case kButtonChromaParameters: icon = Icon::SlidersHorizontal; break;
             default: return false;

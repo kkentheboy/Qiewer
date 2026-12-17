@@ -1252,10 +1252,10 @@ chroma_ready = main[main.index('    void HandleChromaReady('):]
 require(chroma_ready.index('if (supersededParameterPreview)') < chroma_ready.index('if (!result->preview)') and
         'return;' in chroma_ready[chroma_ready.index('if (supersededParameterPreview)'):chroma_ready.index('if (!result->preview)')],
         'superseded parameter completions must return before preview/error publication')
-require('case kButtonRedactRect: icon = Icon::AnnotationRectangle;' in main and
+require('case kButtonRedactRect: icon = Icon::Square;' in main and
         'case kButtonRedactLasso: icon = Icon::LassoSelect;' in main and
-        'case kEditorAnnotationEraser: icon = Icon::AnnotationEraser;' in main,
-        'annotation glyphs must resolve to the existing command IDs')
+        'case kEditorAnnotationEraser: icon = Icon::Eraser;' in main,
+        'annotation glyphs must match the demo icons')
 
 # Task 16: both tracks use bounded shared geometry; the native command names
 # and DocumentSession/preview paths remain separate from visual labels.
@@ -1552,8 +1552,11 @@ require('if (isSwapTarget && selectStroke)' in collage_draw and 'swapFill' not i
         'Collage swap feedback must not tint the image')
 quick_crop_hint = block(main, 'D2D1_RECT_F DrawQuickCropModeHint()', 'std::vector<D2D1_POINT_2F> ExtractClosedGestureLoop(')
 require('CropSelectionLogicalDimensions()' in quick_crop_hint and
-        'cropHasSelection_ ? L" · 选区 " : L" · 当前图 "' in quick_crop_hint,
-        'Quick crop hint must distinguish existing selection from current image dimensions')
+        'label += L" · " + std::to_wstring(dimensions.width) + L" × "' in quick_crop_hint and
+        'std::to_wstring(dimensions.height);' in quick_crop_hint and
+        'cropHasSelection_ ? L" · 选区 "' not in quick_crop_hint and
+        '+ L" px"' not in quick_crop_hint,
+        'Quick crop hint must show the mode, aspect and dimensions as in the demo')
 
 # Task 20: preview controls project the current geometry and HDR display state.
 preview_selected = block(main, 'bool AdvancedPreviewToolbarSelected(', 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec(')
