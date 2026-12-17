@@ -969,9 +969,8 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
         CHECK(action.bounds.right >= action.bounds.left);
     }
 
-    // Exercise the actual inspector viewport, independent of shell width
-    // negotiation. Brush and eraser share a row at 320 DIP, but a narrow
-    // inspector retains the full-width slider and separate reset header.
+    // The consolidated annotation card must keep the brush-size slider and
+    // numeric value visible and bounded at every supported DPI and width.
     for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
         for (const float width : {286.0f, 320.0f, 400.0f}) {
             for (const bool erasing : {false, true}) {
@@ -982,35 +981,29 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
                 sizeInput.annotationBrushActive = !erasing;
                 sizeInput.annotationEraserActive = erasing;
                 const auto sizes = fasticc::BuildEditorInspectorLayout(sizeInput);
-                const auto* card = FindInspectorCard(sizes, fasticc::EditorCardId::BrushSize);
+                const auto* card = FindInspectorCard(sizes, fasticc::EditorCardId::AnnotationTool);
                 const auto* track = FindInspectorAction(sizes, fasticc::EditorInspectorActionId::AnnotationBrushSize);
                 const auto* value = FindInspectorAction(sizes, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);
                 CHECK(card && track && value);
                 if (!card || !track || !value) continue;
-                CHECK(card->canReset && track->visible && value->visible);
-                CHECK(card->inlineBrushSize == (width >= 320.0f));
+                CHECK(!card->canReset && !card->inlineBrushSize);
+                CHECK(track->visible && value->visible);
                 CHECK(track->bounds.right - track->bounds.left >= 84.0f * scale - 0.001f);
                 CHECK(NearlyEqual(track->bounds.top + track->bounds.bottom,
                     value->bounds.top + value->bounds.bottom));
                 CHECK(track->bounds.right < value->bounds.left);
                 CHECK(value->bounds.right <= card->bounds.right);
+                CHECK(track->bounds.top >= card->titleText.bottom);
                 const auto center = [](float lo, float hi) { return (lo + hi) * 0.5f; };
                 CHECK(fasticc::HitTestEditorCardHeader(sizes,
                     center(card->titleText.left, card->titleText.right),
-                    center(card->titleText.top, card->titleText.bottom)) == fasticc::EditorCardId::BrushSize);
+                    center(card->titleText.top, card->titleText.bottom)) == fasticc::EditorCardId::AnnotationTool);
                 CHECK(fasticc::HitTestEditorCardHeader(sizes,
                     center(track->bounds.left, track->bounds.right),
                     center(track->bounds.top, track->bounds.bottom)) == fasticc::EditorCardId::None);
                 CHECK(fasticc::HitTestEditorCardHeader(sizes,
                     center(value->bounds.left, value->bounds.right),
                     center(value->bounds.top, value->bounds.bottom)) == fasticc::EditorCardId::None);
-                if (card->inlineBrushSize) {
-                    CHECK(card->titleText.right < track->bounds.left);
-                    CHECK(NearlyEqual(card->titleText.top, track->bounds.top));
-                    CHECK(NearlyEqual(card->titleText.bottom, track->bounds.bottom));
-                } else {
-                    CHECK(card->titleText.bottom < track->bounds.top);
-                }
             }
         }
     }
