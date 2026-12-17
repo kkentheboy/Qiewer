@@ -45548,11 +45548,6 @@ void RefreshUiFeedbackTicker() {
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonPreviewOpen), GetDlgItem(hwnd_, kButtonPrevious));
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonNext), GetDlgItem(hwnd_, kButtonPreviewFit));
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonPreviewReset), GetDlgItem(hwnd_, kButtonPreviewEnvironment));
-        } else if (spec.mode == fasticc::ToolbarLayoutMode::Normal) {
-            paintDividerBetweenControls(settingsButton_, sequenceButton_);
-            paintDividerBetweenControls(saveButton_, GetDlgItem(hwnd_, kButtonPrevious));
-            paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonNext), GetDlgItem(hwnd_, kButtonRotateLeft));
-            paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonRotateRight), operationsButton_);
         }
     }
 
