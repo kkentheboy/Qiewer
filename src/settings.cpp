@@ -2053,6 +2053,9 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const int navigationButtonHeight = std::max(1, std::min(38, navigationStride - 2));
     bool retireHiddenFocus = false;
 
+    // Native hover text cannot stay at its old screen position when its
+    // control is scrolled, resized, or moved into a different page.
+    if (state.tooltipWindow) SendMessageW(state.tooltipWindow, TTM_POP, 0, 0);
     CloseSettingsComboDropdowns(state);
     const HWND focused = GetFocus();
 
@@ -4145,6 +4148,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             break;
         }
 
+        case WM_NOTIFY: {
+            const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
+            if (notification && notification->hwndFrom == state->tooltipWindow &&
+                notification->code == TTN_SHOW &&
+                qiewer::editorshell::PositionNativeControlTooltip(hwnd, state->tooltipWindow,
+                    ScaleForSettings(*state, 8), 0, 0, true)) return TRUE;
+            break;
+        }
+
         case WM_COMMAND: {
             const UINT id = LOWORD(wParam);
             HWND sourceControl = reinterpret_cast<HWND>(lParam);
@@ -4362,10 +4374,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
 
         case WM_VSCROLL: {
+            // Match WM_HSCROLL: notifications from a native child must not
+            // move the settings page underneath that control.
+            if (lParam != 0) break;
             SCROLLINFO info{};
             info.cbSize = sizeof(info);
             info.fMask = SIF_ALL;
-            GetScrollInfo(hwnd, SB_VERT, &info);
+            if (!GetScrollInfo(hwnd, SB_VERT, &info)) return 0;
             int next = state->scrollY;
             switch (LOWORD(wParam)) {
                 case SB_LINEUP: next -= ScaleForSettings(*state, 32); break;
@@ -4512,8 +4527,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
 
         case WM_DPICHANGED: {
+            const UINT previousDpi = state->dpi == 0 ? 96u : state->dpi;
             state->dpi = HIWORD(wParam);
             if (state->dpi == 0) state->dpi = 96;
+            if (state->dpi != previousDpi) {
+                // Keep the same logical content position across monitors.
+                // Rescale before the synchronous WM_SIZE from SetWindowPos.
+                state->scrollX = std::max(0, MulDiv(state->scrollX,
+                    static_cast<int>(state->dpi), static_cast<int>(previousDpi)));
+                state->scrollY = std::max(0, MulDiv(state->scrollY,
+                    static_cast<int>(state->dpi), static_cast<int>(previousDpi)));
+                state->wheelRemainder = 0;
+            }
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
             if (suggested) {
                 RECT target = *suggested;

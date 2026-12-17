@@ -1690,6 +1690,20 @@ struct OcrEditInputSnapshot {
     FileIdentityRecord sourceIdentity{};
 };
 
+// A staged OCR input is retired only by its creator identity. The same lease
+// follows preparation, mailbox and controller completion (including cancellation).
+struct OcrStagedInputLease {
+    std::wstring path;
+    FileIdentityRecord identity{};
+    bool Remove() noexcept {
+        if (!identity.valid) return true;
+        if (!fasticc::FileCommitTransaction::DeleteOwnedFile(path, identity)) return false;
+        identity = {};
+        return true;
+    }
+    ~OcrStagedInputLease() noexcept { (void)Remove(); }
+};
+
 struct OcrPrepareAsyncResult {
     std::uint64_t generation = 0u;
     fasticc::UiAsyncTicket ticket;
@@ -1698,7 +1712,7 @@ struct OcrPrepareAsyncResult {
     std::wstring sourcePath;
     std::wstring requestImagePath;
     std::wstring error;
-    bool deleteRequestImage = false;
+    std::shared_ptr<OcrStagedInputLease> requestImageOwner;
     fasticc::ocr::OcrConfiguration configuration;
     bool sourceIsPdfPage = false;
     std::uint32_t pdfPageIndex = 0u;
@@ -11412,8 +11426,18 @@ private:
                 PauseSpeculativePrefetchForViewportInteraction();
                 if (IsRawExtension(CurrentSourcePath())) DemoteCurrentDetailToInteractiveProxyForGesture();
                 DemoteCompareDetailToInteractiveProxiesForGesture();
+                const UINT previousDpi = currentDpi_ == 0 ? 96u : currentDpi_;
                 currentDpi_ = HIWORD(wParam);
                 if (currentDpi_ == 0) currentDpi_ = 96;
+                if (currentDpi_ != previousDpi) {
+                    // Inspector and history offsets are device pixels. Preserve
+                    // their logical position before SetWindowPos can re-enter
+                    // layout; the new viewport will clamp the resulting offsets.
+                    const float ratio = static_cast<float>(currentDpi_) / static_cast<float>(previousDpi);
+                    editorInspectorScrollOffset_ *= ratio;
+                    editHistoryScrollOffset_ *= ratio;
+                    for (auto& offset : editorToolScrollOffsets_) offset *= ratio;
+                }
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 if (suggested) {
                     SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
@@ -12271,6 +12295,13 @@ private:
                     return TRUE;
                 }
                 break;
+
+            case WM_NOTIFY: {
+                const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
+                if (notification && notification->hwndFrom == tooltipWindow_ &&
+                    notification->code == TTN_SHOW && PositionNativeToolbarTooltip()) return TRUE;
+                break;
+            }
 
             case WM_DRAWITEM:
                 if (DrawOperationMenuItem(reinterpret_cast<DRAWITEMSTRUCT*>(lParam)) ||
@@ -14039,6 +14070,13 @@ private:
         return button;
     }
 
+    // TTN_SHOW is delivered before the native tooltip becomes visible. Keep
+    // its native text measurement and accessibility; only reposition it.
+    bool PositionNativeToolbarTooltip() {
+        return qiewer::editorshell::PositionNativeControlTooltip(hwnd_, tooltipWindow_,
+            Ui(8), Ui(84), Ui(90));
+    }
+
     void AddToolbarTooltip(HWND control, const wchar_t* text) {
         if (!tooltipWindow_ || !control || !text || !*text) return;
         TOOLINFOW tool{};
@@ -15803,16 +15841,34 @@ private:
         runningImagePanelScrollOffset_ = std::clamp(runningImagePanelScrollOffset_, 0.0f, std::max(0.0f, content - viewport));
     }
 
+    void DrawFloatingPanelShadow(const D2D1_RECT_F& rect, float radiusDip, float opacity,
+                                 bool compactFootprint = false) {
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top || !(opacity > 0.0f)) return;
+        const float alpha = std::min(opacity, 1.0f);
+        // One shadow palette for thumbnail docks and filter/sort popups.
+        // Keep each family's previous maximum paint footprint so existing
+        // invalidation rectangles, clipping and pointer hit targets stay valid.
+        const auto layer = [&](float spread, float top, float bottom, float radius, float strength) {
+            ID2D1SolidColorBrush* shadow = GetCachedSolidColorBrush(
+                D2D1::ColorF(0.08f, 0.10f, 0.14f, strength * alpha));
+            if (shadow) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(rect.left - UiF(spread), rect.top + UiF(top),
+                    rect.right + UiF(spread), rect.bottom + UiF(bottom)), UiF(radius), UiF(radius)), shadow);
+            SafeRelease(shadow);
+        };
+        layer(compactFootprint ? 1.0f : 2.0f, 2.0f, compactFootprint ? 4.0f : 6.0f,
+            radiusDip + (compactFootprint ? 0.0f : 2.0f), 0.06f);
+        layer(0.5f, 1.0f, compactFootprint ? 2.0f : 3.0f,
+            radiusDip + (compactFootprint ? 0.0f : 0.5f), 0.11f);
+    }
+
     void DrawWarmThumbnailPanelChrome(const D2D1_RECT_F& rect) {
-        ID2D1SolidColorBrush* shadow = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f));
-        if (shadow) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(rect.left - UiF(1.0f), rect.top + UiF(2.0f),
-                rect.right + UiF(1.0f), rect.bottom + UiF(4.0f)), UiF(16.0f), UiF(16.0f)), shadow);
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        DrawFloatingPanelShadow(rect, 16.0f, 1.0f, true);
         ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kSurfaceCard, 0.97f));
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(PaletteColor(fasticc::UiPalette::kDivider, 0.78f));
         if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(16.0f), UiF(16.0f)), fill);
         if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, UiF(16.0f), UiF(16.0f)), border, UiF(1.0f));
-        SafeRelease(shadow);
         SafeRelease(fill);
         SafeRelease(border);
     }
@@ -22438,7 +22494,8 @@ void RefreshUiFeedbackTicker() {
                 };
                 int groups = 0;
                 for (std::size_t n = 0; n < controls.size(); ++n) groups += groupBoundary(n) ? 1 : 0;
-                const int groupedGap = adaptiveGroupGap(total, groups, false);
+                const bool reserveHelp = ModeGuidancePopupAvailable() && !BuildModeGuidanceText().empty();
+                const int groupedGap = adaptiveGroupGap(total, groups, reserveHelp);
                 total += (groupedGap - gap) * groups;
                 int x = static_cast<int>(std::lround((panel.left + panel.right - total) * 0.5f));
                 for (std::size_t n = 0; n < controls.size(); ++n) {
@@ -23301,7 +23358,8 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonTransformExpandBgColor, interactive, bgEnabled && bgRgb != 0xFFFFFFu);
                     add(kButtonTransformApply, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::Mask) {
-                    const bool maskInteractive = interactive && !chromaBusy_;
+                    const bool maskInteractive = interactive && !chromaBusy_ &&
+                        chromaWorkingImage_ && chromaSessionBaseline_;
                     const bool canRestore = CanChromaRestore();
                     const bool matteEnabled = EffectiveChromaMatte().enabled;
                     add(kButtonChromaGlobal, maskInteractive);
@@ -24041,9 +24099,8 @@ void RefreshUiFeedbackTicker() {
         });
     }
 
-    static void DeleteOwnedOcrPreparation(const OcrPrepareAsyncResult& prepared) noexcept {
-        if (prepared.deleteRequestImage && !prepared.requestImagePath.empty())
-            DeleteFileW(prepared.requestImagePath.c_str());
+    static void DeleteOwnedOcrPreparation(OcrPrepareAsyncResult& prepared) noexcept {
+        prepared.requestImageOwner.reset();
     }
 
     struct OcrImageEncoderScope {
@@ -24055,15 +24112,40 @@ void RefreshUiFeedbackTicker() {
         }
     };
 
+    static bool IsOcrExclusiveNameCollision(HRESULT hr, const wchar_t* stage,
+                                             const FileIdentityRecord& identity) noexcept {
+        return !identity.valid && stage && wcscmp(stage, L"create-file-stream") == 0 &&
+            (hr == STG_E_FILEALREADYEXISTS || hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) ||
+             hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    }
+
+    static HRESULT EncodeOcrStagedJpeg(OcrStagedInputLease& staged, const DecodedImage& image,
+                                       int quality, IWICImagingFactory* factory,
+                                       const wchar_t** failedStage = nullptr) {
+        // Retry a genuinely colliding exclusive name, not an access denial,
+        // encoder failure, or a file that might already belong to this lease.
+        constexpr unsigned kMaximumAttempts = 4u;
+        for (unsigned attempt = 0; attempt < kMaximumAttempts; ++attempt) {
+            const wchar_t* stage = nullptr;
+            const HRESULT hr = EncodeImageToFile(staged.path, GUID_ContainerFormatJpeg,
+                image, quality, {}, factory, false, 0u, &staged.identity, nullptr, &stage);
+            if (failedStage) *failedStage = stage;
+            if (!IsOcrExclusiveNameCollision(hr, stage, staged.identity) ||
+                attempt + 1u == kMaximumAttempts) return hr;
+            // The colliding path was never ours. Do not delete it or reuse it.
+            staged.path = (std::filesystem::path(staged.path).parent_path() /
+                (L"qiewer_ocr_retry_" + CreateUniqueTempToken() + L".jpg")).wstring();
+        }
+        return E_UNEXPECTED;
+    }
+
     void StartPreparedOcrRequest(OcrPrepareAsyncResult prepared) try {
         if (prepared.generation != ocrGeneration_.load(std::memory_order_acquire) ||
             !ocrAsyncGate_.CanCommit(prepared.ticket) ||
             prepared.imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire) ||
             !SamePath(prepared.sourcePath, CurrentSourcePath()) ||
             !IsOcrEditInputSnapshotCurrent(prepared.editInput, prepared.sourcePath)) {
-            if (prepared.deleteRequestImage && !prepared.requestImagePath.empty()) {
-                DeleteFileW(prepared.requestImagePath.c_str());
-            }
+            DeleteOwnedOcrPreparation(prepared);
             RetireCurrentOcrRequestIfCurrent(prepared.generation, prepared.ticket);
             return;
         }
@@ -24079,15 +24161,13 @@ void RefreshUiFeedbackTicker() {
                 prepared.requestImagePath,
                 prepared.sourcePath,
                 prepared.imageGeneration,
-                prepared.deleteRequestImage},
+                false}, // The identity lease owns this staged file, not the pathname.
             prepared.configuration,
             [this, requestGeneration, ticket = prepared.ticket, sourceIsPdfPage, pdfPageIndex, regional,
-             editInput](std::uint64_t completedRequestId,
+             editInput, requestImageOwner = prepared.requestImageOwner](std::uint64_t completedRequestId,
                 fasticc::ocr::OcrRequestContext context,
-                fasticc::ocr::OcrResult result) {
-                if (context.deleteImageAfterRequest && !context.imagePath.empty()) {
-                    DeleteFileW(context.imagePath.c_str());
-                }
+                fasticc::ocr::OcrResult result) mutable {
+                requestImageOwner.reset();
                 if (shuttingDown_.load(std::memory_order_acquire)) return;
                 try {
                     auto message = std::make_unique<OcrAsyncResult>();
@@ -24108,9 +24188,7 @@ void RefreshUiFeedbackTicker() {
             },
             &requestId);
         if (requestStart != fasticc::ocr::OcrRequestStart::Started) {
-            if (prepared.deleteRequestImage && !prepared.requestImagePath.empty()) {
-                DeleteFileW(prepared.requestImagePath.c_str());
-            }
+            DeleteOwnedOcrPreparation(prepared);
             ocrBusy_ = false;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
@@ -24145,16 +24223,12 @@ void RefreshUiFeedbackTicker() {
             SamePath(result->sourcePath, CurrentSourcePath()) &&
             IsOcrEditInputSnapshotCurrent(result->editInput, result->sourcePath);
         if (!current) {
-            if (result->deleteRequestImage && !result->requestImagePath.empty()) {
-                DeleteFileW(result->requestImagePath.c_str());
-            }
+            DeleteOwnedOcrPreparation(*result);
             RetireCurrentOcrRequestIfCurrent(result->generation, result->ticket);
             return;
         }
         if (!result->error.empty() || result->requestImagePath.empty()) {
-            if (result->deleteRequestImage && !result->requestImagePath.empty()) {
-                DeleteFileW(result->requestImagePath.c_str());
-            }
+            DeleteOwnedOcrPreparation(*result);
             ocrBusy_ = false;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
@@ -24504,8 +24578,8 @@ void RefreshUiFeedbackTicker() {
                             } else {
                                 prepared->requestImagePath = (std::filesystem::path(tempDirectory) /
                                     (L"qiewer_ocr_" + CreateUniqueTempToken() + L".jpg")).wstring();
-                                prepared->deleteRequestImage = true;
-                                DeleteFileW(prepared->requestImagePath.c_str());
+                                prepared->requestImageOwner = std::make_shared<OcrStagedInputLease>();
+                                prepared->requestImageOwner->path = prepared->requestImagePath;
 
                                 OcrImageEncoderScope encoder;
                                 auto& factory = encoder.factory;
@@ -24630,29 +24704,59 @@ void RefreshUiFeedbackTicker() {
                                         }
                                     }
                                     if (proxy && prepared->error.empty()) {
+                                        enum class OcrEncodeOutcome { Ready, TooLarge, Failed };
                                         const auto encodeWithinLimit = [&](int quality) {
-                                            DeleteFileW(prepared->requestImagePath.c_str());
-                                            const HRESULT encodeHr = EncodeImageToFile(
-                                                prepared->requestImagePath,
-                                                GUID_ContainerFormatJpeg,
-                                                *proxy,
-                                                quality,
-                                                {},
-                                                factory);
-                                            if (FAILED(encodeHr)) return false;
-                                            std::error_code error;
-                                            const std::uintmax_t bytes = std::filesystem::file_size(
-                                                prepared->requestImagePath, error);
-                                            return !error && bytes > 0u && bytes <= kMaximumOcrRawBytes;
+                                            auto& staged = *prepared->requestImageOwner;
+                                            if (!staged.Remove()) {
+                                                prepared->error = L"无法清理已创建的 OCR 临时图片，已停止重试。";
+                                                return OcrEncodeOutcome::Failed;
+                                            }
+                                            const wchar_t* failedStage = nullptr;
+                                            const HRESULT encodeHr = EncodeOcrStagedJpeg(
+                                                staged, *proxy, quality, factory, &failedStage);
+                                            prepared->requestImagePath = staged.path;
+                                            if (FAILED(encodeHr)) {
+                                                wchar_t code[32]{};
+                                                swprintf_s(code, L"0x%08X", static_cast<unsigned>(encodeHr));
+                                                const bool creationFailed = failedStage &&
+                                                    (wcscmp(failedStage, L"create-file-stream") == 0 ||
+                                                     wcscmp(failedStage, L"pin-creator-identity") == 0);
+                                                prepared->error = creationFailed
+                                                    ? L"无法创建或确认 OCR 临时图片（" : L"OCR 图片编码失败（";
+                                                prepared->error += code;
+                                                prepared->error += L"）。";
+                                                return OcrEncodeOutcome::Failed;
+                                            }
+                                            if (!staged.identity.valid || !staged.identity.hasStableFileId) {
+                                                prepared->error = L"无法确认 OCR 临时图片的文件身份及大小。";
+                                                return OcrEncodeOutcome::Failed;
+                                            }
+                                            if (staged.identity.fileSize == 0u) {
+                                                prepared->error = L"OCR 编码生成了空图片文件。";
+                                                return OcrEncodeOutcome::Failed;
+                                            }
+                                            fasticc::AppendDiagnosticLog(L"OCR_PREPARE",
+                                                L"quality=" + std::to_wstring(quality) +
+                                                L" width=" + std::to_wstring(proxy->width) +
+                                                L" height=" + std::to_wstring(proxy->height) +
+                                                L" bytes=" + std::to_wstring(staged.identity.fileSize) +
+                                                L" limit=" + std::to_wstring(kMaximumOcrRawBytes));
+                                            return staged.identity.fileSize <= kMaximumOcrRawBytes
+                                                ? OcrEncodeOutcome::Ready : OcrEncodeOutcome::TooLarge;
                                         };
-                                        bool encoded = encodeWithinLimit(86);
-                                        if (!encoded && !cancelled()) encoded = encodeWithinLimit(74);
-                                        if (!encoded && !cancelled()) {
+                                        auto outcome = encodeWithinLimit(86);
+                                        if (outcome == OcrEncodeOutcome::TooLarge && !cancelled())
+                                            outcome = encodeWithinLimit(74);
+                                        if (outcome == OcrEncodeOutcome::TooLarge && !cancelled()) {
                                             proxy = fasticc::BuildPreviewProxy(
                                                 *ocrSource, kOcrFallbackEdge, cancelled, false);
-                                            if (proxy) encoded = encodeWithinLimit(72);
+                                            if (proxy && !cancelled()) outcome = encodeWithinLimit(72);
+                                            else if (!cancelled()) {
+                                                prepared->error = L"无法生成 OCR 压缩预览图。";
+                                                outcome = OcrEncodeOutcome::Failed;
+                                            }
                                         }
-                                        if (!encoded && !cancelled()) {
+                                        if (outcome == OcrEncodeOutcome::TooLarge && !cancelled()) {
                                             prepared->error = L"OCR 图片压缩后仍超过腾讯云上传限制。";
                                         }
                                     }
@@ -25162,7 +25266,7 @@ void RefreshUiFeedbackTicker() {
                 contextMenuTargetRole_.reset();
                 if (!captured.armed || workspaceMode_ != WorkspaceMode::Compare) return true;
                 const std::size_t idx = CompareRoleIndex(captured.role);
-                if (!compareSession_.PendingSourceByRole()[idx] &&
+                if (CanSwitchCompareFormat(idx) &&
                     SamePath(compareSession_.PanePath()[idx], captured.path)) {
                     if (const auto other = CompareRawJpegCounterpart(idx)) {
                         RequestReplaceCompareRole(captured.role, FileImageLoadSource(files_[*other]),
@@ -28930,7 +29034,14 @@ void RefreshUiFeedbackTicker() {
         bool drawSurface = false;
         bool drawBorder = false;
 
-        if (!enabled) {
+        if (inSegmentedGroup) {
+            const auto visual = fasticc::ResolveSegmentVisual(enabled, active, hovered, pressed);
+            background = qiewer::editorshell::ToColorRef(visual.background);
+            text = qiewer::editorshell::ToColorRef(visual.text);
+            border = qiewer::editorshell::ToColorRef(visual.border);
+            drawSurface = visual.drawSurface;
+            drawBorder = visual.drawBorder;
+        } else if (!enabled) {
             if (inspectorQuietAction) {
                 text = qiewer::editorshell::kTextDisabled;
             } else if (inspectorMaskScrub) {
@@ -28940,10 +29051,6 @@ void RefreshUiFeedbackTicker() {
                 background = quietFill;
                 text = qiewer::editorshell::kTextDisabled;
             } else if (isInspectorScrub && EditorParameterForControl(item->hwndItem) != EditorParameterKind::None) {
-                drawSurface = false;
-                drawBorder = false;
-                text = qiewer::editorshell::kTextDisabled;
-            } else if (inSegmentedGroup) {
                 drawSurface = false;
                 drawBorder = false;
                 text = qiewer::editorshell::kTextDisabled;
@@ -28957,29 +29064,6 @@ void RefreshUiFeedbackTicker() {
                 text = qiewer::editorshell::kTextDisabled;
             } else {
                 text = qiewer::editorshell::kTextDisabled;
-            }
-        } else if (inSegmentedGroup) {
-            if (active) {
-                background = pressed ? qiewer::editorshell::kToolSelectedPress
-                    : (hovered ? qiewer::editorshell::kToolSelectedHover : qiewer::editorshell::kToolSelectedFill);
-                border = qiewer::editorshell::kToolSelectedBorder;
-                text = qiewer::editorshell::kToolSelectedText;
-                drawSurface = true;
-                drawBorder = true;
-            } else if (pressed) {
-                background = qiewer::editorshell::kBrandPressedFill;
-                text = qiewer::editorshell::kTextPrimary;
-                drawSurface = true;
-                drawBorder = false;
-            } else if (hovered) {
-                background = qiewer::editorshell::kBrandHoverFill;
-                text = qiewer::editorshell::kTextPrimary;
-                drawSurface = true;
-                drawBorder = false;
-            } else {
-                drawSurface = false;
-                drawBorder = false;
-                text = qiewer::editorshell::kTextSecondary;
             }
         } else if (inspectorQuietAction) {
             drawSurface = hovered || pressed;
@@ -29247,6 +29331,16 @@ void RefreshUiFeedbackTicker() {
                 drawBorder,
                 border,
                 std::max(1.0f, UiF(1.0f)));
+        }
+        // The cached rounded surface is opaque, even for a border-only draw.
+        // Compose the help focus ring before drawing its glyph.
+        if (!normalGlyphState && id == kButtonModeGuidanceHelp && enabled &&
+            (item->itemState & ODS_FOCUS) != 0 && (item->itemState & ODS_NOFOCUSRECT) == 0) {
+            RECT focusRect = rect;
+            InflateRect(&focusRect, -Ui(1), -Ui(1));
+            roundRectSurfaceCache_.Paint(
+                item->hDC, focusRect, UiF(6.0f), drawSurface ? background : baseColor,
+                false, 0, true, RGB(196, 130, 68), std::max(1.0f, UiF(1.2f)));
         }
 
         SetBkMode(item->hDC, TRANSPARENT);
@@ -29636,13 +29730,6 @@ void RefreshUiFeedbackTicker() {
             InflateRect(&focusRect, -Ui(2), -Ui(2));
             if (focusRect.right > focusRect.left && focusRect.bottom > focusRect.top)
                 DrawFocusRect(item->hDC, &focusRect);
-        }
-        if (!normalGlyphState && id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0) {
-            RECT focusRect = rect;
-            InflateRect(&focusRect, -Ui(1), -Ui(1));
-            roundRectSurfaceCache_.Paint(
-                item->hDC, focusRect, UiF(6.0f), drawSurface ? background : baseColor,
-                false, 0, true, RGB(196, 130, 68), std::max(1.0f, UiF(1.2f)));
         }
         return true;
     }
@@ -33187,6 +33274,7 @@ void RefreshUiFeedbackTicker() {
     void BeginCompareThumbnailBrowserTransition(int pane, bool closing) {
         if (pane < 0 || pane >= ComparePaneCount()) return;
         const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
+        if (closing) ClearThumbnailFilenameTooltip();
         if (!settings_.uiAnimations) {
             ThumbnailBrowserState& state = compareThumbnailBrowserStates_[roleIndex];
             state.visible = true;
@@ -35184,11 +35272,6 @@ void RefreshUiFeedbackTicker() {
             ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
         const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
         if (ComparePaneShowsThumbnailBrowser(activePane)) return activePane;
-        // Automatically displayed empty-pane pickers are still keyboard owners
-        // before the user has focused the search edit or hovered the pane.
-        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
-            if (ComparePaneShowsThumbnailBrowser(pane) && !ComparePaneExplicitThumbnailBrowser(pane)) return pane;
-        }
         return -1;
     }
 
@@ -35197,16 +35280,32 @@ void RefreshUiFeedbackTicker() {
             ThumbnailInputComparePane() >= 0;
     }
 
+    int ThumbnailEscapeComparePane() const noexcept {
+        if (const int pane = ThumbnailInputComparePane(); pane >= 0) return pane;
+        if (workspaceMode_ != WorkspaceMode::Compare) return -1;
+        // Automatically displayed empty-pane pickers retain the Escape fallback
+        // without stealing ordinary image shortcuts from the active pane.
+        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+            if (ComparePaneShowsThumbnailBrowser(pane) && !ComparePaneExplicitThumbnailBrowser(pane)) return pane;
+        }
+        return -1;
+    }
+
+    bool ThumbnailEscapeInputActive() const noexcept {
+        return (workspaceMode_ == WorkspaceMode::Normal && normalThumbnailBrowserState_.visible) ||
+            ThumbnailEscapeComparePane() >= 0;
+    }
+
     void CloseThumbnailInputOwner() {
         pendingThumbnailCompareRestore_.reset();
         if (workspaceMode_ == WorkspaceMode::Normal) ToggleViewportThumbnailBrowserAtCursor(false, true);
-        else if (const int pane = ThumbnailInputComparePane(); pane >= 0) {
+        else if (const int pane = ThumbnailEscapeComparePane(); pane >= 0) {
             CloseCompareThumbnailBrowser(pane);
         }
     }
 
     bool HandleThumbnailSearchEscape() {
-        if (!ThumbnailInputActive()) return false;
+        if (!ThumbnailEscapeInputActive()) return false;
         const HWND focus = GetFocus();
         if (focus && EditImeComposing(focus)) return true;
         if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return true; }
@@ -38228,8 +38327,6 @@ void RefreshUiFeedbackTicker() {
             chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
             maxBottom, thumbnailFilterPopupScrollOffset_, compact);
 
-        ID2D1SolidColorBrush* shadowOuter = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
-        ID2D1SolidColorBrush* shadowInner = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
         ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
         ID2D1SolidColorBrush* headerBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.996f*progress));
         ID2D1SolidColorBrush* inputBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.99f*progress));
@@ -38254,12 +38351,7 @@ void RefreshUiFeedbackTicker() {
             d2dFactory_->CreateStrokeStyle(&props, nullptr, 0u, &dashStyle);
         }
 
-        if (shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left - UiF(2.0f), chrome.popupPanel.top + UiF(2.0f),
-            chrome.popupPanel.right + UiF(2.0f), chrome.popupPanel.bottom + UiF(6.0f)), UiF(14), UiF(14)), shadowOuter);
-        if (shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left - UiF(0.5f), chrome.popupPanel.top + UiF(1.0f),
-            chrome.popupPanel.right + UiF(0.5f), chrome.popupPanel.bottom + UiF(3.0f)), UiF(12.5f), UiF(12.5f)), shadowInner);
+        DrawFloatingPanelShadow(chrome.popupPanel, 12.0f, progress);
         if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(12), UiF(12)), bg);
 
         // Header
@@ -38461,7 +38553,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(active); SafeRelease(dimText);
         SafeRelease(muted); SafeRelease(text); SafeRelease(hairline); SafeRelease(border);
         SafeRelease(chipBorder); SafeRelease(chipBg); SafeRelease(inputBg); SafeRelease(headerBg);
-        SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
+        SafeRelease(bg);
     }
 
     bool HandleThumbnailFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome, int x, int y, bool compact) {
@@ -38584,8 +38676,6 @@ void RefreshUiFeedbackTicker() {
     void DrawThumbnailQuickFilterPanel(const NormalThumbnailBrowserChromeLayout& chrome, float progress) {
         if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::None ||
             chrome.popupPanel.right <= chrome.popupPanel.left) return;
-        ID2D1SolidColorBrush* shadowOuter = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
-        ID2D1SolidColorBrush* shadowInner = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
         ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
         ID2D1SolidColorBrush* hairline = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.16f*progress));
@@ -38595,12 +38685,7 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress));
         ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
 
-        if (shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left - UiF(2.0f), chrome.popupPanel.top + UiF(2.0f),
-            chrome.popupPanel.right + UiF(2.0f), chrome.popupPanel.bottom + UiF(6.0f)), UiF(12), UiF(12)), shadowOuter);
-        if (shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left - UiF(0.5f), chrome.popupPanel.top + UiF(1.0f),
-            chrome.popupPanel.right + UiF(0.5f), chrome.popupPanel.bottom + UiF(3.0f)), UiF(10.5f), UiF(10.5f)), shadowInner);
+        DrawFloatingPanelShadow(chrome.popupPanel, 10.0f, progress);
         if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(10), UiF(10)), bg);
         if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(10), UiF(10)), border, UiF(1));
 
@@ -38681,7 +38766,6 @@ void RefreshUiFeedbackTicker() {
 
         SafeRelease(accent); SafeRelease(hover); SafeRelease(active); SafeRelease(muted);
         SafeRelease(text); SafeRelease(hairline); SafeRelease(border); SafeRelease(bg);
-        SafeRelease(shadowInner); SafeRelease(shadowOuter);
     }
 
     bool HandleThumbnailQuickFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome, int x, int y) {
@@ -38790,8 +38874,6 @@ void RefreshUiFeedbackTicker() {
 
     void DrawThumbnailSortPanel(const NormalThumbnailBrowserChromeLayout& chrome,float progress) {
         if(!normalThumbnailSortExpanded_ || chrome.popupPanel.right<=chrome.popupPanel.left) return;
-        ID2D1SolidColorBrush* shadowOuter=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
-        ID2D1SolidColorBrush* shadowInner=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
         ID2D1SolidColorBrush* bg=GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
         ID2D1SolidColorBrush* border=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
         ID2D1SolidColorBrush* text=GetCachedSolidColorBrush(D2D1::ColorF(0.20f,0.20f,0.20f,0.94f*progress));
@@ -38799,12 +38881,7 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* hover=GetCachedSolidColorBrush(D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress));
         ID2D1SolidColorBrush* accent=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
         ID2D1SolidColorBrush* accentBorder=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.42f*progress));
-        if(shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left-UiF(2.0f),chrome.popupPanel.top+UiF(2.0f),
-            chrome.popupPanel.right+UiF(2.0f),chrome.popupPanel.bottom+UiF(6.0f)),UiF(12),UiF(12)),shadowOuter);
-        if(shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left-UiF(0.5f),chrome.popupPanel.top+UiF(1.0f),
-            chrome.popupPanel.right+UiF(0.5f),chrome.popupPanel.bottom+UiF(3.0f)),UiF(10.5f),UiF(10.5f)),shadowInner);
+        DrawFloatingPanelShadow(chrome.popupPanel, 10.0f, progress);
         if(bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),bg);
         if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),border,UiF(1));
         const auto state=ThumbnailSortVisualState();
@@ -38828,7 +38905,7 @@ void RefreshUiFeedbackTicker() {
                 state.first==static_cast<int>(i)&&accent?accent:text);
         }
         renderTarget_->PopAxisAlignedClip();
-        SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(hover); SafeRelease(active); SafeRelease(text); SafeRelease(border); SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
+        SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(hover); SafeRelease(active); SafeRelease(text); SafeRelease(border); SafeRelease(bg);
     }
 
     bool HandleThumbnailSortPanelClick(const NormalThumbnailBrowserChromeLayout& chrome,int x,int y) {
@@ -41679,7 +41756,8 @@ void RefreshUiFeedbackTicker() {
         const float cellSize = UiF(62.0f);
         const float gap = UiF(6.0f);
         const float leftPad = UiF(10.0f);
-        const float collageW = UiF(76.0f);
+        const float collageW = std::max(UiF(76.0f),
+            std::ceil(MeasureSingleLineTextWidth(L"拼合")) + UiF(32.0f));
         const float collageH = UiF(32.0f);
         const float actionGap = UiF(8.0f);
         const float railGap = UiF(8.0f);
@@ -42252,7 +42330,7 @@ void RefreshUiFeedbackTicker() {
         if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.0f));
         if (foreground) {
             const float iconExtent = UiF(15.0f);
-            const float labelWidth = UiF(24.0f);
+            const float labelWidth = std::ceil(MeasureSingleLineTextWidth(L"拼合")) + UiF(2.0f);
             const float gap = UiF(5.0f);
             const float contentWidth = iconExtent + gap + labelWidth;
             const float contentLeft = (rect.left + rect.right - contentWidth) * 0.5f;
@@ -45358,6 +45436,24 @@ void RefreshUiFeedbackTicker() {
         const int segPad = Ui(3);
         const int editPad = Ui(2);
         const HWND focused = GetFocus();
+        const auto paintGroupDivider = [&](const RECT& leftRc, const RECT& rightRc, int divH, int minGapPx) {
+            if (rightRc.left <= leftRc.right + minGapPx) return;
+            if (std::abs((leftRc.top + leftRc.bottom) - (rightRc.top + rightRc.bottom)) > Ui(6)) return;
+            const int divW = std::max(1, Ui(1));
+            const int divX = (leftRc.right + rightRc.left - divW) / 2;
+            const int cy = (leftRc.top + leftRc.bottom + rightRc.top + rightRc.bottom) / 4;
+            paintDivider(RECT{divX, cy - divH / 2, divX + divW, cy - divH / 2 + divH});
+        };
+        const auto paintDividerBetweenControls = [&](HWND leftControl, HWND rightControl,
+                int divH = -1, int minGapPx = -1) {
+            RECT leftRc{}, rightRc{};
+            if (ToolbarChildClientRect(leftControl, &leftRc) &&
+                ToolbarChildClientRect(rightControl, &rightRc)) {
+                paintGroupDivider(leftRc, rightRc,
+                    divH > 0 ? divH : Ui(18),
+                    minGapPx >= 0 ? minGapPx : Ui(4));
+            }
+        };
         if (spec.mode == fasticc::ToolbarLayoutMode::Collage) {
             RECT modeBox{};
             if (computeGroup({collageSmartButton_, collageGridButton_, collageLongButton_, collageWideButton_},
@@ -45378,25 +45474,24 @@ void RefreshUiFeedbackTicker() {
                         boxFocused ? qiewer::editorshell::kToolAccent : qiewer::editorshell::kControlBorder);
                 }
             }
-            RECT bgRc{}, undoRc{};
-            if (ToolbarChildClientRect(collageBackgroundButton_, &bgRc) &&
-                ToolbarChildClientRect(collageUndoButton_, &undoRc) &&
-                undoRc.left > bgRc.right + Ui(2)) {
-                const int divX = (bgRc.right + undoRc.left) / 2;
-                const int divH = Ui(20);
-                const int cy = (bgRc.top + bgRc.bottom) / 2;
-                paintDivider(RECT{divX, cy - divH / 2, divX + std::max(1, Ui(1)), cy + divH / 2});
-            }
+            paintDividerBetweenControls(collageBackgroundButton_, collageUndoButton_, Ui(20), Ui(2));
         } else if (spec.mode == fasticc::ToolbarLayoutMode::Split) {
             RECT modeBox{};
             if (computeGroup({splitLongButton_, splitWideButton_, splitGridButton_}, segPad, segPad, &modeBox)) {
                 paintBox(modeBox, UiF(7.0f), qiewer::editorshell::kGroupBg, false, 0);
             }
             RECT dimBox{};
-            if (computeGroup({splitRowsEdit_, splitColsEdit_}, editPad, editPad, &dimBox)) {
+            const bool hasDimBox = computeGroup({splitRowsEdit_, splitColsEdit_}, editPad, editPad, &dimBox);
+            if (hasDimBox) {
                 const bool boxFocused = focused && (focused == splitRowsEdit_ || focused == splitColsEdit_);
                 paintBox(dimBox, UiF(6.0f), RGB(255, 255, 255), true,
                     boxFocused ? qiewer::editorshell::kToolAccent : qiewer::editorshell::kControlBorder);
+            }
+            RECT actionRc{};
+            if (hasDimBox &&
+                (ToolbarChildClientRect(splitRedetectButton_, &actionRc) ||
+                 ToolbarChildClientRect(splitUndoButton_, &actionRc))) {
+                paintGroupDivider(dimBox, actionRc, Ui(18), Ui(4));
             }
         } else if (spec.mode == fasticc::ToolbarLayoutMode::Compare) {
             RECT layoutBox{};
@@ -45404,6 +45499,31 @@ void RefreshUiFeedbackTicker() {
                     compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_}, segPad, segPad, &layoutBox)) {
                 paintBox(layoutBox, UiF(7.0f), qiewer::editorshell::kGroupBg, false, 0);
             }
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::PdfReading) {
+            paintDividerBetweenControls(pdfZoomRatioButton_, pdfSpreadButton_);
+            paintDividerBetweenControls(pdfSearchButton_, pdfOcrButton_);
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::PdfPageSelection) {
+            paintDividerBetweenControls(pdfSelectionCancelButton_, pdfSelectionExportAllButton_);
+            paintDividerBetweenControls(pdfSelectionExportSelectedButton_, pdfSendPhotoshopButton_);
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Sequence) {
+            paintDividerBetweenControls(openButton_, buttons_[0]);
+            paintDividerBetweenControls(buttons_[1], frameEdit_);
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Chroma) {
+            paintDividerBetweenControls(chromaExitButton_, chromaGlobalButton_);
+            paintDividerBetweenControls(chromaSubtractButton_, chromaCancelSampleButton_);
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Compression) {
+            paintDividerBetweenControls(compressionCopyButton_, compressionCancelButton_);
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Redact) {
+            paintDividerBetweenControls(redactExitButton_, redactFillButton_);
+            RECT leftRc{}, confirmRc{};
+            if ((ToolbarChildClientRect(redactEraserSizeEdit_, &leftRc) ||
+                 ToolbarChildClientRect(redactBrushButton_, &leftRc)) &&
+                ToolbarChildClientRect(redactConfirmButton_, &confirmRc)) {
+                paintGroupDivider(leftRc, confirmRc, Ui(18), Ui(4));
+            }
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Crop) {
+            paintDividerBetweenControls(customCropCancelButton_, cropAspectButton_);
+            paintDividerBetweenControls(cropPixelHeightEdit_, customCropConfirmButton_);
         }
     }
 
@@ -48791,7 +48911,7 @@ void RefreshUiFeedbackTicker() {
             (IsEditorCanvasTransformDraftMode() ? HasEditorTransientAction() :
                 (editorCanvasTransformDraft_.has_value() || cropDragMode_ != CropDragMode::None || cropHasSelection_)));
 
-        ctx.thumbnailBrowserVisible = ThumbnailInputActive();
+        ctx.thumbnailBrowserVisible = ThumbnailEscapeInputActive();
 
         ctx.splitActive = IsSplitMode();
         ctx.collageActive = IsCollageMode();
@@ -58191,38 +58311,48 @@ void RefreshUiFeedbackTicker() {
                                     wchar_t tempDirectory[MAX_PATH + 1]{};
                                     const DWORD tempLength = GetTempPathW(static_cast<DWORD>(std::size(tempDirectory)), tempDirectory);
                                     if (tempLength > 0u && tempLength < std::size(tempDirectory)) {
-                                        const std::wstring tempJpg = (std::filesystem::path(tempDirectory) /
+                                        std::wstring tempJpg = (std::filesystem::path(tempDirectory) /
                                             (L"qiewer_ocr_doc_" + CreateUniqueTempToken() + L".jpg")).wstring();
-                                        struct StagedInput {
-                                            const std::wstring& path;
-                                            bool owned = true;
-                                            ~StagedInput() { if (owned) DeleteFileW(path.c_str()); }
-                                        } staged{tempJpg};
+                                        auto staged = std::make_shared<OcrStagedInputLease>();
+                                        staged->path = tempJpg;
+                                        HRESULT encodeHr = E_FAIL;
                                         {
                                             OcrImageEncoderScope encoder;
                                             const HRESULT factoryHr = CoCreateInstance(
                                                 CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                                 IID_PPV_ARGS(&encoder.factory));
                                             if (SUCCEEDED(factoryHr) && encoder.factory) {
-                                                EncodeImageToFile(tempJpg, GUID_ContainerFormatJpeg,
-                                                    *renderedPage, 86, {}, encoder.factory);
+                                                encodeHr = EncodeOcrStagedJpeg(*staged, *renderedPage,
+                                                    86, encoder.factory);
+                                                tempJpg = staged->path;
+                                            } else {
+                                                encodeHr = FAILED(factoryHr) ? factoryHr : E_FAIL;
                                             }
+                                        }
+                                        if (cancelled()) break;
+                                        if (FAILED(encodeHr) || !staged->identity.valid ||
+                                            !staged->identity.hasStableFileId || staged->identity.fileSize == 0u) {
+                                            wchar_t code[32]{};
+                                            swprintf_s(code, L"0x%08X", static_cast<unsigned>(
+                                                FAILED(encodeHr) ? encodeHr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA)));
+                                            lastError = std::wstring(L"PDF OCR 临时图片创建或编码失败（") + code + L"）。";
+                                            continue;
                                         }
 
                                         auto promise = std::make_shared<std::promise<fasticc::ocr::OcrResult>>();
                                         auto future = promise->get_future();
                                         const auto start = pageController.Start(
-                                            {tempJpg, sourcePath, imageGeneration, true}, configuration,
-                                            [promise](std::uint64_t, fasticc::ocr::OcrRequestContext context,
-                                                      fasticc::ocr::OcrResult res) {
-                                                if (context.deleteImageAfterRequest) DeleteFileW(context.imagePath.c_str());
+                                            {tempJpg, sourcePath, imageGeneration, false}, configuration,
+                                            [promise, staged](std::uint64_t, fasticc::ocr::OcrRequestContext,
+                                                      fasticc::ocr::OcrResult res) mutable {
+                                                staged.reset();
                                                 promise->set_value(std::move(res));
                                             });
                                         if (start != fasticc::ocr::OcrRequestStart::Started) {
                                             lastError = L"无法启动所选引擎的 OCR 请求。";
                                             continue;
                                         }
-                                        staged.owned = false;
+                                        staged.reset();
                                         while (future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
                                             if (cancelled()) {
                                                 pageController.Cancel();
@@ -60331,11 +60461,15 @@ void RefreshUiFeedbackTicker() {
         if (!CanSwitchRawJpegGroupMember()) return;
         const auto other = folderBrowse_.OtherMember(currentIndex_);
         if (other && *other < files_.size()) {
+            const std::wstring targetPath = files_[*other];
+            const bool targetRaw = IsRawExtension(targetPath);
             NavigateTo(*other, true);
-            // A cancelled dirty-edit prompt must not change any window's preference.
-            if (currentIndex_ == *other) {
-                folderBrowse_.SetRawJpegPreferRaw(IsRawExtension(files_[*other]));
-                ShowToast(IsRawExtension(files_[*other])
+            // Modal navigation can pump messages and rebuild the file list.
+            // Verify the accepted path, not a pre-navigation numeric index.
+            if (currentIndex_ < files_.size() && SamePath(files_[currentIndex_], targetPath) &&
+                SamePath(CurrentSourcePath(), targetPath)) {
+                folderBrowse_.SetRawJpegPreferRaw(targetRaw);
+                ShowToast(targetRaw
                     ? L"优先浏览 RAW · 全部 Qiewer 关闭后恢复 JPG"
                     : L"优先浏览 JPG · 同名 RAW 已跳过");
             }
@@ -60343,8 +60477,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::optional<std::size_t> CompareRawJpegCounterpart(std::size_t roleIndex) const {
-        if (!settings_.rawJpegGroupBrowse || !folderBrowse_.RawJpegGroupProjectionUsable()) return std::nullopt;
+        if (roleIndex >= fasticc::CompareSessionRuntime::kPaneCount ||
+            compareSession_.PaneSourceKind()[roleIndex] != ImageLoadSourceKind::File ||
+            !settings_.rawJpegGroupBrowse || !folderBrowse_.RawJpegGroupProjectionUsable()) return std::nullopt;
         const auto& path = compareSession_.PanePath()[roleIndex];
+        if (path.empty()) return std::nullopt;
         const auto index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(path));
         if (!index || *index >= files_.size() || !SamePath(files_[*index], path)) return std::nullopt;
         const auto other = folderBrowse_.OtherMember(*index);
@@ -60357,7 +60494,12 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CanSwitchCompareFormat(std::size_t index) const {
-        return !(index == CompareRoleIndex(CompareRole::Original) && dirty_) &&
+        // Shared by the painted badge, mouse hit test and context command.
+        return index < fasticc::CompareSessionRuntime::kPaneCount &&
+            workspaceMode_ == WorkspaceMode::Compare && !compareDifferencePreviewActive_ &&
+            !autoCompareTransferActive_ && !compareSession_.FamilyNavigationPlan().active &&
+            !compareSession_.PendingSourceByRole()[index] &&
+            !(index == CompareRoleIndex(CompareRole::Original) && dirty_) &&
             compareSession_.PaneImage()[index] && compareSession_.PaneSourceKind()[index] == ImageLoadSourceKind::File &&
             (CanSwitchCompareCmykProof(index) || CompareRawJpegCounterpart(index).has_value());
     }
@@ -64408,6 +64550,14 @@ void RefreshUiFeedbackTicker() {
             (x != advancedPreviewLastPoint_.x || y != advancedPreviewLastPoint_.y)) {
             DispatchPointerInteractionMove(x, y, 0);
         }
+        // WM_MOUSEMOVE may be coalesced before button-up. Commit the last
+        // pointer coordinate while the pan owner is still active; reuse the
+        // same bounds, overscroll and Compare synchronization as normal moves.
+        if ((owner == fasticc::PointerInteractionOwner::ViewportPan ||
+             owner == fasticc::PointerInteractionOwner::ComparePan) &&
+            (x != lastMouse_.x || y != lastMouse_.y)) {
+            DispatchPointerInteractionMove(x, y, 0);
+        }
         pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
         switch (owner) {
             case fasticc::PointerInteractionOwner::EditorHistoryDivider:
@@ -64712,7 +64862,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (IsChromaMode()) {
-            if (chromaToolMode_ == ChromaToolMode::None || chromaBusy_) return;
+            if (chromaToolMode_ == ChromaToolMode::None || chromaBusy_ ||
+                !currentImage_ || !chromaWorkingImage_) return;
             const D2D1_RECT_F destination = DestinationRect();
             if (!IsPointInsideRect(destination, static_cast<float>(x), static_cast<float>(y))) return;
             const D2D1_POINT_2F point = ScreenToImagePoint(static_cast<float>(x), static_cast<float>(y));
@@ -68388,6 +68539,10 @@ void RefreshUiFeedbackTicker() {
             chromaSessionBaseline_ = std::move(result->maskBaseline);
             chromaWorkingImage_ = std::move(result->maskWorking);
             chromaSessionOriginal_ = chromaWorkingImage_;
+            // Refresh the native control state when the asynchronous inputs
+            // become available, just as the standalone Chroma path does.
+            UpdateChromaControlTexts();
+            UpdateToolbarState();
         }
         if (cacheable) {
             editWorkspaceRuntime_.StoreRenderedPreview(result->previewKey, result->image);
@@ -69095,24 +69250,13 @@ void RefreshUiFeedbackTicker() {
     void InitializeEditorMaskTool() {
         if (!editWorkspaceRuntime_.Active() || !editWorkspaceRuntime_.OriginalPreview()) return;
         EnsureChromaControls();
-        fasticc::EditSessionState baselineState = CurrentEditSessionState();
-        fasticc::EditSessionState workingState = baselineState;
-        fasticc::ClearSessionMasks(baselineState);
-        baselineState.crop = {};
-        baselineState.annotation = {};
-        fasticc::EditSessionRenderOptions options{};
-        options.applyCropTransform = false;
-        options.applyAnnotations = false;
-        workingState.crop = {};
-        workingState.annotation = {};
-        workingState.matte = {};
+        // Both callers immediately refresh through the owner-qualified preview
+        // lane. An empty working image requests pre-crop/pre-annotation Mask
+        // inputs there, including ordinary (non-Restore) sessions. Do not run
+        // two full-resolution compositions on the input/UI thread.
         chromaSessionBaseline_.reset();
         chromaWorkingImage_.reset();
-        if (!EditStateRequestsRestore(workingState)) {
-            chromaSessionBaseline_ = fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), baselineState, options);
-            chromaWorkingImage_ = fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), workingState, options);
-        }
-        chromaSessionOriginal_ = chromaWorkingImage_;
+        chromaSessionOriginal_.reset();
         chromaSessionChanged_ = false;
         chromaBusy_ = false;
         chromaCommitPending_ = false;
@@ -71694,7 +71838,9 @@ void RefreshUiFeedbackTicker() {
         bool preservePngColorSemantics = false,
         unsigned int densityDpi = 0u,
         FileIdentityRecord* encodedIdentity = nullptr,
-        const BatchNativeColorInput* nativeColorInput = nullptr) {
+        const BatchNativeColorInput* nativeColorInput = nullptr,
+        const wchar_t** failedStage = nullptr) {
+        if (failedStage) *failedStage = nullptr;
         if (encodedIdentity) *encodedIdentity = {};
         if (!factory) {
             return E_FAIL;
@@ -72124,6 +72270,7 @@ void RefreshUiFeedbackTicker() {
             CloseHandle(identityHandle);
         }
         if (FAILED(hr)) {
+            if (failedStage) *failedStage = encodeStage;
             wchar_t code[32]{};
             swprintf_s(code, L"0x%08X", static_cast<unsigned>(hr));
             fasticc::AppendDiagnosticLog(L"IMAGE_ENCODE", std::wstring(L"stage=") + encodeStage +
@@ -85654,7 +85801,7 @@ void RefreshUiFeedbackTicker() {
             if (CompareRawJpegCounterpart(index).has_value()) {
                 items.push_back({kCompareContextRawJpegMember,
                     IsRawExtension(capturedPanePath) ? L"查看同组 JPG" : L"查看同组 RAW",
-                    !roleReplacementPending, false});
+                    CanSwitchCompareFormat(index), false});
             }
             items.push_back({kCompareContextAddToCandidateStrip, L"加入对比临时区", !roleReplacementPending, false});
         }

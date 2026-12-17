@@ -367,4 +367,21 @@ require('constexpr float widthsDip[] = {360.0f, 480.0f, 640.0f, 1280.0f};',
 require('TestToolbarModeHeightAndWidthProfiles();',
         'toolbar geometry tests must assert each mode-specific row height and width', LAYOUT_TEST)
 
-print('PASS: v2.1 toolbar census — 16 modes, 135 command routes, SVG glyphs, state visuals, row order, DPI/width geometry')
+# Verify toolbar grouping decorations and divider parity between GDI and Direct2D.
+decorations_fn = block(MAIN, 'void VisitToolbarDecorations(', 'void DrawToolbarDecorationsToGdi(')
+gdi_decorations_fn = block(MAIN, 'void DrawToolbarDecorationsToGdi(', 'void DrawToolbarDecorationsD2D(')
+d2d_decorations_fn = block(MAIN, 'void DrawToolbarDecorationsD2D(', 'void DrawToolbarBackground(')
+require('VisitToolbarDecorations(', 'GDI toolbar decorations must share VisitToolbarDecorations', gdi_decorations_fn)
+require('VisitToolbarDecorations(', 'Direct2D toolbar decorations must share VisitToolbarDecorations', d2d_decorations_fn)
+require('ToolbarChildClientRect(', 'toolbar decorations must derive from visible child HWND bounds', decorations_fn)
+require('rightRc.left <= leftRc.right + minGapPx', 'toolbar dividers must guard minimum gap', decorations_fn)
+require('std::abs((leftRc.top + leftRc.bottom) - (rightRc.top + rightRc.bottom)) > Ui(6)',
+        'toolbar dividers must not span across wrapped rows', decorations_fn)
+for decorated_mode in ('Collage', 'Split', 'Compare', 'PdfReading', 'PdfPageSelection',
+                       'Sequence', 'Chroma', 'Compression', 'Redact', 'Crop'):
+    require(f'fasticc::ToolbarLayoutMode::{decorated_mode}',
+            f'VisitToolbarDecorations must explicitly handle {decorated_mode}', decorations_fn)
+if 'fasticc::ToolbarLayoutMode::Normal' in decorations_fn:
+    raise AssertionError('Normal toolbar must remain borderless and divider-free per Spec v2.1')
+
+print('PASS: v2.1 toolbar census — 16 modes, 135 command routes, SVG glyphs, state visuals, row order, DPI/width geometry, GDI/D2D decorations')

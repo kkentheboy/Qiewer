@@ -70,6 +70,42 @@ struct UiPalette {
     static constexpr UiRgb kFeedbackError{0xB8, 0x36, 0x2C};       // #B8362C
 };
 
+struct UiSegmentVisual {
+    UiRgb background = UiPalette::kGroupBg;
+    UiRgb text = UiPalette::kTextSecondary;
+    UiRgb border = UiPalette::kControlBorder;
+    bool drawSurface = false;
+    bool drawBorder = false;
+};
+
+// Disable input without hiding the currently selected segment. Focus remains
+// the native owner's separate cue; it must not change the selected state.
+constexpr UiSegmentVisual ResolveSegmentVisual(bool enabled, bool selected,
+                                               bool hovered, bool pressed) noexcept {
+    UiSegmentVisual visual{};
+    if (!enabled) {
+        visual.text = UiPalette::kTextDisabled;
+        if (selected) {
+            visual.background = UiPalette::kSurfaceCard;
+            visual.border = UiPalette::kControlBorder;
+            visual.drawSurface = true;
+            visual.drawBorder = true;
+        }
+    } else if (selected) {
+        visual.background = pressed ? UiPalette::kToolSelectedPress :
+            (hovered ? UiPalette::kToolSelectedHover : UiPalette::kToolSelectedFill);
+        visual.text = UiPalette::kToolSelectedText;
+        visual.border = UiPalette::kToolSelectedBorder;
+        visual.drawSurface = true;
+        visual.drawBorder = true;
+    } else if (pressed || hovered) {
+        visual.background = pressed ? UiPalette::kBrandPressedFill : UiPalette::kBrandHoverFill;
+        visual.text = UiPalette::kTextPrimary;
+        visual.drawSurface = true;
+    }
+    return visual;
+}
+
 // UI font roles are logical DIP; document/image text has separate ownership.
 struct UiTypography {
     static constexpr const wchar_t* family = L"Microsoft YaHei UI";
@@ -90,6 +126,55 @@ struct UiTooltipStyle {
     static constexpr int verticalMargin = 4;
     static constexpr unsigned hoverDelayMs = 500u;
 };
+
+struct UiTooltipRect { int left, top, right, bottom; };
+struct UiTooltipPlacement {
+    int x = 0;
+    int y = 0;
+    bool valid = false;
+    bool avoidsAnchor = false;
+};
+
+// Device pixels, with an already measured native bubble and monitor/client
+// bounds. Clamp the orthogonal axis first, then try the opposite side; only
+// overlap the anchor when every side is too small. Negative monitor origins
+// are ordinary coordinates, not an error condition.
+constexpr UiTooltipPlacement PlaceUiTooltip(UiTooltipRect anchor, UiTooltipRect bounds,
+    int width, int height, int gap, bool preferRight) noexcept {
+    if (width <= 0 || height <= 0 || gap < 0 || anchor.right <= anchor.left ||
+        anchor.bottom <= anchor.top || bounds.right - bounds.left < width ||
+        bounds.bottom - bounds.top < height) return {};
+    const int maxX = bounds.right - width, maxY = bounds.bottom - height;
+    const int centerX = anchor.left + (anchor.right - anchor.left - width) / 2;
+    const int centerY = anchor.top + (anchor.bottom - anchor.top - height) / 2;
+    const int x = std::clamp(centerX, bounds.left, maxX);
+    const int y = std::clamp(centerY, bounds.top, maxY);
+    const UiTooltipPlacement right{anchor.right + gap, y, true, true};
+    const UiTooltipPlacement above{x, anchor.top - gap - height, true, true};
+    const UiTooltipPlacement below{x, anchor.bottom + gap, true, true};
+    const UiTooltipPlacement left{anchor.left - gap - width, y, true, true};
+    const UiTooltipPlacement candidates[] = {preferRight ? right : above,
+        preferRight ? above : below, preferRight ? below : right, left};
+    for (const auto& candidate : candidates) {
+        if (candidate.x >= bounds.left && candidate.x <= maxX &&
+            candidate.y >= bounds.top && candidate.y <= maxY) return candidate;
+    }
+    // Last resort: minimize the covered portion of the anchor within bounds.
+    UiTooltipPlacement best{};
+    long long bestOverlap = -1;
+    for (const auto& candidate : candidates) {
+        const int px = std::clamp(candidate.x, bounds.left, maxX);
+        const int py = std::clamp(candidate.y, bounds.top, maxY);
+        const int overlapX = std::max(0, std::min(px + width, anchor.right) - std::max(px, anchor.left));
+        const int overlapY = std::max(0, std::min(py + height, anchor.bottom) - std::max(py, anchor.top));
+        const long long overlap = static_cast<long long>(overlapX) * overlapY;
+        if (bestOverlap < 0 || overlap < bestOverlap) {
+            bestOverlap = overlap;
+            best = {px, py, true, overlap == 0};
+        }
+    }
+    return best;
+}
 
 enum class UiToastKind {
     ActionSuccess,
@@ -188,7 +273,7 @@ constexpr UiPanelChromeStyle PanelChromeStyle(UiPanelChromeVariant variant) noex
     if (variant == UiPanelChromeVariant::Workspace) {
         return UiPanelChromeStyle{UiPalette::kSurfacePanel.Rf(), 1.0f, 0.85f, 0.72f, 18.0f, 1.0f, true};
     }
-    return UiPanelChromeStyle{UiPalette::kSurfacePanel.Rf(), 1.0f, 0.85f, 0.0f, 18.0f, 0.0f, false};
+    return UiPanelChromeStyle{UiPalette::kSurfacePanel.Rf(), 1.0f, 0.85f, 0.72f, 18.0f, 1.0f, true};
 }
 
 } // namespace fasticc

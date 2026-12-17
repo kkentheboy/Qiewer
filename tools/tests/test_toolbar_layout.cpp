@@ -19,6 +19,53 @@ void Check(bool condition, const char* expression, int line) {
     }
 }
 
+// Verify all segment roles through the same stateless projection as ViewerApp.
+constexpr bool SameRgb(fasticc::UiRgb a, fasticc::UiRgb b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+constexpr bool SegmentRolesAreDistinct() {
+    using fasticc::ResolveSegmentVisual;
+    using P = fasticc::UiPalette;
+    const auto normal = ResolveSegmentVisual(true, false, false, false);
+    const auto hover = ResolveSegmentVisual(true, false, true, false);
+    const auto press = ResolveSegmentVisual(true, false, true, true);
+    const auto selected = ResolveSegmentVisual(true, true, false, false);
+    const auto selectedHover = ResolveSegmentVisual(true, true, true, false);
+    const auto selectedPress = ResolveSegmentVisual(true, true, true, true);
+    const auto disabled = ResolveSegmentVisual(false, false, true, true);
+    const auto disabledSelected = ResolveSegmentVisual(false, true, true, true);
+    return !normal.drawSurface && !normal.drawBorder &&
+        hover.drawSurface && SameRgb(hover.background, P::kBrandHoverFill) &&
+        press.drawSurface && SameRgb(press.background, P::kBrandPressedFill) &&
+        selected.drawSurface && selected.drawBorder && SameRgb(selected.background, P::kToolSelectedFill) &&
+        selectedHover.drawBorder && SameRgb(selectedHover.background, P::kToolSelectedHover) &&
+        selectedPress.drawBorder && SameRgb(selectedPress.background, P::kToolSelectedPress) &&
+        !disabled.drawSurface && SameRgb(disabled.text, P::kTextDisabled) &&
+        disabledSelected.drawSurface && disabledSelected.drawBorder &&
+        SameRgb(disabledSelected.text, P::kTextDisabled) &&
+        SameRgb(disabledSelected.background, P::kSurfaceCard);
+}
+static_assert(SegmentRolesAreDistinct(), "segment visual roles and disabled selection");
+
+constexpr bool NativeTooltipGeometryIsBounded() {
+    using fasticc::PlaceUiTooltip;
+    using fasticc::UiTooltipRect;
+    constexpr UiTooltipRect screen{-1200, 0, 0, 900};
+    const auto above = PlaceUiTooltip({-500, 840, -420, 880}, screen, 260, 80, 8, false);
+    const auto right = PlaceUiTooltip({-1190, 300, -1140, 340}, screen, 260, 80, 8, true);
+    const auto flip = PlaceUiTooltip({-90, 8, -20, 40}, screen, 260, 80, 8, true);
+    const auto left = PlaceUiTooltip({-130, 100, -20, 800}, screen, 260, 700, 8, true);
+    const auto impossible = PlaceUiTooltip({-500, 100, -400, 140}, screen, 1201, 80, 8, false);
+    const auto overlap = PlaceUiTooltip({0, 0, 100, 100}, {0, 0, 100, 100}, 80, 80, 8, false);
+    return above.valid && above.avoidsAnchor && above.y + 80 <= 840 &&
+        right.valid && right.avoidsAnchor && right.x >= -1140 &&
+        flip.valid && flip.avoidsAnchor && flip.y >= 40 &&
+        left.valid && left.avoidsAnchor && left.x + 260 <= -130 &&
+        !impossible.valid && overlap.valid && !overlap.avoidsAnchor &&
+        overlap.x >= 0 && overlap.y >= 0 && overlap.x + 80 <= 100 && overlap.y + 80 <= 100;
+}
+static_assert(NativeTooltipGeometryIsBounded(), "native tooltip screen/client placement");
+
 bool NearlyEqual(float left, float right) {
     return std::fabs(left - right) < 0.001f;
 }
@@ -929,9 +976,55 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
         CHECK(action.bounds.right >= action.bounds.left);
     }
 
+    // Exercise the actual inspector viewport, independent of shell width
+    // negotiation. Brush and eraser share a row at 320 DIP, but a narrow
+    // inspector retains the full-width slider and separate reset header.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+        for (const float width : {286.0f, 320.0f, 400.0f}) {
+            for (const bool erasing : {false, true}) {
+                fasticc::EditorInspectorLayoutInput sizeInput;
+                sizeInput.shell.inspectorViewport = {0.0f, 0.0f, width * scale, 1000.0f * scale};
+                sizeInput.uiScale = scale;
+                sizeInput.tool = fasticc::EditTool::Annotation;
+                sizeInput.annotationBrushActive = !erasing;
+                sizeInput.annotationEraserActive = erasing;
+                const auto sizes = fasticc::BuildEditorInspectorLayout(sizeInput);
+                const auto* card = FindInspectorCard(sizes, fasticc::EditorCardId::BrushSize);
+                const auto* track = FindInspectorAction(sizes, fasticc::EditorInspectorActionId::AnnotationBrushSize);
+                const auto* value = FindInspectorAction(sizes, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);
+                CHECK(card && track && value);
+                if (!card || !track || !value) continue;
+                CHECK(card->canReset && track->visible && value->visible);
+                CHECK(card->inlineBrushSize == (width >= 320.0f));
+                CHECK(track->bounds.right - track->bounds.left >= 84.0f * scale - 0.001f);
+                CHECK(NearlyEqual(track->bounds.top + track->bounds.bottom,
+                    value->bounds.top + value->bounds.bottom));
+                CHECK(track->bounds.right < value->bounds.left);
+                CHECK(value->bounds.right <= card->bounds.right);
+                const auto center = [](float lo, float hi) { return (lo + hi) * 0.5f; };
+                CHECK(fasticc::HitTestEditorCardHeader(sizes,
+                    center(card->titleText.left, card->titleText.right),
+                    center(card->titleText.top, card->titleText.bottom)) == fasticc::EditorCardId::BrushSize);
+                CHECK(fasticc::HitTestEditorCardHeader(sizes,
+                    center(track->bounds.left, track->bounds.right),
+                    center(track->bounds.top, track->bounds.bottom)) == fasticc::EditorCardId::None);
+                CHECK(fasticc::HitTestEditorCardHeader(sizes,
+                    center(value->bounds.left, value->bounds.right),
+                    center(value->bounds.top, value->bounds.bottom)) == fasticc::EditorCardId::None);
+                if (card->inlineBrushSize) {
+                    CHECK(card->titleText.right < track->bounds.left);
+                    CHECK(NearlyEqual(card->titleText.top, track->bounds.top));
+                    CHECK(NearlyEqual(card->titleText.bottom, track->bounds.bottom));
+                } else {
+                    CHECK(card->titleText.bottom < track->bounds.top);
+                }
+            }
+        }
+    }
+
     // Annotation has its own drawing/object-operation card composition.
-    // Exercise it at 100/125/150/200% and compact 300/360/640-DIP widths.
-    for (const float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+    // Exercise it at all five DPI scales and compact 300/360/640-DIP widths.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
         for (const float widthDip : {300.0f, 360.0f, 640.0f}) {
             fasticc::EditorShellLayoutInput annotationShellInput;
             annotationShellInput.client = {0.0f, 0.0f, widthDip * scale, 700.0f * scale};

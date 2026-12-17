@@ -15,6 +15,11 @@ def desktop_blockers(snapshot):
     session = snapshot.get("harness_session")
     if type(session) is not int or session <= 0:
         reasons.append("harness is not in a verified nonzero Windows session")
+    # OpenInputDesktop may return the future input desktop of a disconnected
+    # session. Matching desktop names alone do not prove an active connection.
+    connect_state = snapshot.get("harness_connect_state")
+    if type(connect_state) is not int or connect_state != 0:  # WTSActive
+        reasons.append("harness session is not verified WTSActive")
     if snapshot.get("window_station_visible") is not True:
         reasons.append("window station is not visible")
     station = snapshot.get("window_station")
@@ -25,10 +30,14 @@ def desktop_blockers(snapshot):
     if (not isinstance(desktop, str) or not desktop or
             not isinstance(thread_desktop, str) or desktop.casefold() != thread_desktop.casefold()):
         reasons.append("thread desktop does not match the accessible input desktop")
+    elif desktop.casefold() != "default":
+        reasons.append("input desktop is not the normal unlocked Default desktop")
     monitors = snapshot.get("monitor_count")
     if type(monitors) is not int or monitors <= 0:
         reasons.append("no verified monitor")
     console = snapshot.get("active_console_session")
+    if type(snapshot.get("remote_session")) is not bool:
+        reasons.append("remote session status is unavailable")
     if (snapshot.get("remote_session") is not True and
             (type(console) is not int or console != session)):
         reasons.append("local harness is not in the active console session")
@@ -38,7 +47,7 @@ def desktop_blockers(snapshot):
 
 
 def self_test():
-    ready = dict(harness_session=1, active_console_session=1,
+    ready = dict(harness_session=1, active_console_session=1, harness_connect_state=0,
                  window_station_visible=True, window_station="WinSta0",
                  input_desktop="Default", harness_thread_desktop="Default",
                  monitor_count=1, remote_session=False)
@@ -49,6 +58,20 @@ def self_test():
     assert desktop_blockers(dict(ready, active_console_session=2))
     assert desktop_blockers(dict(ready, probe_error="unavailable"))
     assert not desktop_blockers(dict(ready, harness_session=3, remote_session=True))
+    # The old classifier accepted matching names in disconnected RDP and
+    # secure desktops. All other values deliberately look ready here.
+    remote_ready = dict(ready, harness_session=3, remote_session=True)
+    for state in (1, 2, 3, 4, 5, 6, 7, 8, 9, None, False, "0", {"winerror": 5}):
+        assert desktop_blockers(dict(remote_ready, harness_connect_state=state))
+    missing_state = dict(remote_ready)
+    del missing_state["harness_connect_state"]
+    assert desktop_blockers(missing_state)
+    for name in ("Winlogon", "Screen-saver", "OtherDesktop"):
+        assert desktop_blockers(dict(ready, input_desktop=name, harness_thread_desktop=name))
+    assert not desktop_blockers(dict(ready, input_desktop="DEFAULT", harness_thread_desktop="default"))
+    assert desktop_blockers(dict(ready, remote_session=None))
+    assert desktop_blockers(dict(ready, monitor_count=0))
+    assert desktop_blockers(dict(ready, close_input_desktop_error=6))
     assert desktop_blockers({})
     print("PASS interactive desktop classification (synthetic snapshots only)")
 

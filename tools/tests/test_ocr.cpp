@@ -48,6 +48,37 @@ bool Check(bool condition, const char* message) {
     return false;
 }
 
+// All ordinary tests use the real configured TEMP, but never share fixed
+// fixture paths with another test process or truncate an existing directory.
+struct OcrTestTempDirectory {
+    std::filesystem::path path;
+    bool Create(std::error_code& error) {
+        const auto root = std::filesystem::temp_directory_path(error);
+        if (error) return false;
+        const auto prefix = L"qiewer_ocr_test_" + std::to_wstring(GetCurrentProcessId()) +
+            L"_" + std::to_wstring(GetTickCount64()) + L"_";
+        for (unsigned attempt = 0; attempt < 64; ++attempt) {
+            auto candidate = root / (prefix + std::to_wstring(attempt));
+            if (std::filesystem::create_directory(candidate, error)) {
+                path = std::move(candidate);
+                return true;
+            }
+            if (error && error != std::errc::file_exists) return false;
+            error.clear();
+        }
+        error = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
+    ~OcrTestTempDirectory() {
+        // Never recursively delete a directory: only its own fixture paths are
+        // removed explicitly by the tests, then the empty directory is removed.
+        if (!path.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    }
+};
+
 OcrResult WaitForResult(TencentOcrClient& client, const std::wstring& path) {
     auto promise = std::make_shared<std::promise<OcrResult>>();
     std::future<OcrResult> future = promise->get_future();
@@ -318,6 +349,20 @@ int main(int argc, char** argv) {
         }
         return RunWindowsLocalMode(std::filesystem::absolute(argv[2]).make_preferred());
     }
+    OcrTestTempDirectory tempDirectory;
+    std::error_code tempDirectoryError;
+    if (!tempDirectory.Create(tempDirectoryError)) {
+        std::cerr << "[FAIL] Cannot create test-owned directory under configured TEMP: "
+                  << tempDirectoryError.message() << '\n';
+        return 1;
+    }
+    // Prove that another allocation cannot claim the first live directory.
+    {
+        OcrTestTempDirectory peer;
+        std::error_code peerError;
+        if (!Check(peer.Create(peerError) && peer.path != tempDirectory.path,
+                   "concurrent OCR fixtures have distinct directories")) return 1;
+    }
     ok &= Check(NormalizeWindowsOcrSpacing(L"文 字 识 别") == L"文字识别",
         "Windows OCR compacts single separators between Han characters");
     ok &= Check(NormalizeWindowsOcrSpacing(L"中 文 ， 标 点 。 （ 测 试 ）") ==
@@ -504,10 +549,12 @@ int main(int argc, char** argv) {
         OcrController controller(std::move(hooks));
         std::atomic<bool> callbackEntered{false};
         const std::filesystem::path callbackCleanupPath =
-            std::filesystem::temp_directory_path() / L"qiewer_ocr_local_worker_test.tmp";
+            tempDirectory.path / L"local_worker.tmp";
         {
             std::ofstream output(callbackCleanupPath, std::ios::binary | std::ios::trunc);
             output << "temporary OCR input";
+            output.close();
+            if (!Check(output.good(), "local worker fixture created")) return 1;
         }
         const OcrRequestStart first = controller.Start(
             OcrRequestContext{callbackCleanupPath.wstring(), L"source.jpg", 1u, true},
@@ -602,11 +649,12 @@ int main(int argc, char** argv) {
     ok &= Check(!missingCode.success && missingCode.errorKind == OcrErrorKind::InvalidResponse,
         "missing error code fails");
 
-    const std::filesystem::path temp =
-        std::filesystem::temp_directory_path() / L"qiewer_ocr_test.jpg";
+    const std::filesystem::path temp = tempDirectory.path / L"input.jpg";
     {
         std::ofstream output(temp, std::ios::binary | std::ios::trunc);
         output << "test";
+        output.close();
+        if (!Check(output.good(), "OCR input fixture created")) return 1;
     }
 
     TencentOcrClient client;
@@ -617,6 +665,7 @@ int main(int argc, char** argv) {
         const OcrResult live = WaitForResult(client, temp.wstring());
         std::wcout << L"live error kind=" << static_cast<unsigned int>(live.errorKind)
             << L" code=" << live.errorCode << L" message=" << live.errorMessage << L"\n";
+        client.cancelAllAndJoin();
         std::error_code liveError;
         std::filesystem::remove(temp, liveError);
         return 0;
@@ -628,17 +677,31 @@ int main(int argc, char** argv) {
     ok &= Check(missingCredentials.errorKind == OcrErrorKind::CredentialsMissing,
         "missing credentials do not start network I/O");
 
-    const std::filesystem::path large =
-        std::filesystem::temp_directory_path() / L"qiewer_ocr_test_large.jpg";
+    const std::filesystem::path large = tempDirectory.path / L"large.jpg";
     {
         std::ofstream output(large, std::ios::binary | std::ios::trunc);
         output.seekp(static_cast<std::streamoff>((10u * 1024u * 1024u / 4u) * 3u));
         output.put('\0');
+        output.close();
+        if (!Check(output.good(), "oversized OCR fixture created")) return 1;
     }
     client.setCredentials(credentials);
     OcrResult tooLarge = WaitForResult(client, large.wstring());
     ok &= Check(tooLarge.errorKind == OcrErrorKind::ImageTooLarge,
         "oversized image has explicit error");
+    // Reuse the test-owned oversized fixture; an empty file must fail before
+    // any request is sent, and must not be reported as an upload-size error.
+    {
+        std::ofstream output(large, std::ios::binary | std::ios::trunc);
+        output.close();
+        const bool emptied = output.good();
+        ok &= Check(emptied, "empty OCR fixture created");
+        if (emptied) {
+            const OcrResult emptyImage = WaitForResult(client, large.wstring());
+            ok &= Check(!emptyImage.success && emptyImage.errorKind == OcrErrorKind::UnsupportedFormat &&
+                emptyImage.errorCode == L"EmptyImage", "zero-byte image is not oversized");
+        }
+    }
     client.setCredentials({});
     std::error_code largeError;
     std::filesystem::remove(large, largeError);
@@ -659,7 +722,7 @@ int main(int argc, char** argv) {
             "cancelled request returns explicit cancellation");
     }
 
-    client.cancelAll();
+    client.cancelAllAndJoin();
     std::error_code error;
     std::filesystem::remove(temp, error);
     if (ok) std::cout << "[OK] OCR native client tests passed\n";

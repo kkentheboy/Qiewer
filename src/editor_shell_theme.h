@@ -14,6 +14,48 @@
 
 namespace qiewer::editorshell {
 
+// Used only by HWND owners that explicitly handle TTN_SHOW. Tracked filename
+// tips retain their own placement, and tool text remains native and accessible.
+inline bool PositionNativeControlTooltip(HWND owner, HWND tooltip, int gap,
+    int leftRailWidth, int bottomGuard, bool preferRight = false) {
+    if (!owner || !tooltip) return false;
+    TOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    if (!SendMessageW(tooltip, TTM_GETCURRENTTOOLW, 0, reinterpret_cast<LPARAM>(&tool)) ||
+        (tool.uFlags & TTF_IDISHWND) == 0 || (tool.uFlags & TTF_TRACK) != 0) return false;
+    const HWND control = reinterpret_cast<HWND>(tool.uId);
+    RECT anchor{}, client{};
+    if (!IsChild(owner, control) || !IsWindowVisible(control) ||
+        !GetWindowRect(control, &anchor) || !GetClientRect(owner, &client)) return false;
+    POINT topLeft{client.left, client.top}, bottomRight{client.right, client.bottom};
+    if (!ClientToScreen(owner, &topLeft) || !ClientToScreen(owner, &bottomRight)) return false;
+    client = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    const LRESULT size = SendMessageW(tooltip, TTM_GETBUBBLESIZE, 0, reinterpret_cast<LPARAM>(&tool));
+    const int width = LOWORD(size), height = HIWORD(size);
+    const auto convert = [](const RECT& r) {
+        return fasticc::UiTooltipRect{static_cast<int>(r.left), static_cast<int>(r.top),
+            static_cast<int>(r.right), static_cast<int>(r.bottom)};
+    };
+    const bool right = preferRight || (leftRailWidth > 0 &&
+        anchor.left <= client.left + leftRailWidth && anchor.bottom < client.bottom - bottomGuard);
+    RECT inside{};
+    fasticc::UiTooltipPlacement placement{};
+    if (IntersectRect(&inside, &client, &monitor.rcWork)) {
+        placement = fasticc::PlaceUiTooltip(convert(anchor), convert(inside), width, height, gap, right);
+    }
+    // The monitor work area is preferable to obscuring the target control.
+    if (!placement.valid || !placement.avoidsAnchor) {
+        const auto outer = fasticc::PlaceUiTooltip(convert(anchor), convert(monitor.rcWork),
+            width, height, gap, right);
+        if (!placement.valid || outer.avoidsAnchor) placement = outer;
+    }
+    if (!placement.valid) return false;
+    return SetWindowPos(tooltip, nullptr, placement.x, placement.y, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+}
+
 inline constexpr COLORREF ToColorRef(const fasticc::UiRgb& rgb) noexcept {
     return RGB(rgb.r, rgb.g, rgb.b);
 }
