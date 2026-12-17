@@ -382,6 +382,10 @@
       ]
     },
     {
+      "paths": ["tools/test_thumbnail_toolbar_model_isolation_contract.py"],
+      "tests": ["tools/test_thumbnail_toolbar_model_isolation_contract.py"]
+    },
+    {
       "paths": ["tools/validate_source*.py", "tools/contract_effective_sources.py", "tools/test_installer_selected_default_associations_contract.py"],
       "tests": ["tools/validate_source.py", "tools/test_installer_selected_default_associations_contract.py"]
     }
