@@ -195,6 +195,15 @@ if 'function VerifyFormatConversionDropTargetClass: Boolean;' not in text or \
    'function VerifyFormatConversionVerbBindings: Boolean;' not in text:
     print('FAIL: installer conversion DropTarget verification is missing')
     sys.exit(1)
+# Shell feedback is presentation-only and must remain visible even if the
+# foreground HWND is too small. The monitor work area is the safe fallback.
+prompt = (root / 'src/shell_integration/qiewer_shell_drop_host.cpp').read_text(encoding='utf-8')
+assert 'measureArea(clipped)' in prompt and 'else if (!measureArea(area))' in prompt
+assert 'bottomSpace - 2 * slideSpace' in prompt
+assert 'WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE' in prompt
+assert 'WS_EX_TRANSPARENT | WS_EX_LAYERED' in prompt and 'SW_SHOWNOACTIVATE' in prompt
+assert 'case WM_NCHITTEST: return HTTRANSPARENT' in prompt
+assert 'case WM_MOUSEACTIVATE: return MA_NOACTIVATE' in prompt
 prompt_exe = 'QiewerShellDropHost.exe'
 if f'Source: "{{#PackageStageDir}}\\{prompt_exe}"' not in text:
     raise AssertionError('installed Shell error prompt must be shipped with the adapter')

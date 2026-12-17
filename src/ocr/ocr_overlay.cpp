@@ -19,9 +19,9 @@ constexpr COLORREF kPopupTransparentColor = RGB(1, 2, 3);
 constexpr COLORREF kCardColor = qiewer::editorshell::kSurfaceCard;
 constexpr COLORREF kTextColor = qiewer::editorshell::kTextPrimary;
 constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
-constexpr COLORREF kScrollbarTrackColor = RGB(229, 232, 236);
-constexpr COLORREF kScrollbarThumbColor = RGB(151, 158, 167);
-constexpr COLORREF kScrollbarThumbHoverColor = RGB(119, 127, 137);
+constexpr COLORREF kScrollbarTrackColor = qiewer::editorshell::ToColorRef(UiPalette::kProgressTrack);
+constexpr COLORREF kScrollbarThumbColor = qiewer::editorshell::kTextDisabled;
+constexpr COLORREF kScrollbarThumbHoverColor = qiewer::editorshell::kTextSecondary;
 
 BITMAPINFO CornerBitmapInfo(int extent) noexcept {
     BITMAPINFO info{};
@@ -117,53 +117,6 @@ int MeasureWrappedTextHeight(HDC dc, HFONT font, const std::wstring& text, int w
         &measured, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
     if (oldFont) SelectObject(dc, oldFont);
     return std::max(0, static_cast<int>(measured.bottom - measured.top));
-}
-
-std::vector<std::wstring> SplitOcrLines(const std::wstring& text) {
-    std::vector<std::wstring> lines;
-    std::size_t offset = 0u;
-    while (offset <= text.size()) {
-        const std::size_t end = text.find_first_of(L"\r\n", offset);
-        lines.push_back(text.substr(offset,
-            end == std::wstring::npos ? std::wstring::npos : end - offset));
-        if (end == std::wstring::npos) break;
-        offset = end + 1u;
-        if (offset < text.size() && text[end] == L'\r' && text[offset] == L'\n') ++offset;
-    }
-    return lines;
-}
-
-std::wstring JoinOcrLines(
-    const std::vector<std::wstring>& lines, std::size_t begin, std::size_t end) {
-    std::wstring joined;
-    for (std::size_t index = begin; index < end; ++index) {
-        if (index != begin) joined += L"\r\n";
-        joined += lines[index];
-    }
-    return joined;
-}
-
-bool BalanceOcrColumns(HDC dc, HFONT font, const std::wstring& text, int width,
-    std::wstring& left, std::wstring& right, int& maximumHeight) {
-    const std::vector<std::wstring> lines = SplitOcrLines(text);
-    if (lines.size() < 2u) return false;
-    int bestHeight = INT_MAX;
-    std::size_t bestSplit = 1u;
-    for (std::size_t split = 1u; split < lines.size(); ++split) {
-        const std::wstring candidateLeft = JoinOcrLines(lines, 0u, split);
-        const std::wstring candidateRight = JoinOcrLines(lines, split, lines.size());
-        const int height = std::max(
-            MeasureWrappedTextHeight(dc, font, candidateLeft, width),
-            MeasureWrappedTextHeight(dc, font, candidateRight, width));
-        if (height < bestHeight) {
-            bestHeight = height;
-            bestSplit = split;
-        }
-    }
-    left = JoinOcrLines(lines, 0u, bestSplit);
-    right = JoinOcrLines(lines, bestSplit, lines.size());
-    maximumHeight = bestHeight;
-    return true;
 }
 
 }  // namespace
@@ -340,22 +293,8 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
         return false;
     }
     const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(owner_));
-    textFont_ = CreateFontW(-MulDiv(11, static_cast<int>(dpi), 72), 0, 0, 0,
-        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
-    buttonFont_ = CreateFontW(-MulDiv(10, static_cast<int>(dpi), 72), 0, 0, 0,
-        FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
-    boldFont_ = CreateFontW(-MulDiv(10, static_cast<int>(dpi), 72), 0, 0, 0,
-        FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
-    tagFont_ = CreateFontW(-MulDiv(9, static_cast<int>(dpi), 72), 0, 0, 0,
-        FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
+    fontDpi_ = 0u;
+    RefreshFonts(dpi);
     backgroundBrush_ = CreateSolidBrush(kCardColor);
     // A standard multiline EDIT can otherwise retain a legacy text limit and
     // silently truncate longer multi-page PDF text. Raise the limit before
@@ -439,6 +378,7 @@ void OcrOverlay::Close() {
     boldFont_ = nullptr;
     tagFont_ = nullptr;
     backgroundBrush_ = nullptr;
+    fontDpi_ = 0u;
     text_.clear();
     documentPages_.clear();
     documentPageOffsets_.clear();
@@ -482,6 +422,43 @@ void OcrOverlay::UpdatePosition(const RECT& ownerClientRect) {
     if (!IsVisible() || !owner_ || !IsWindow(owner_)) return;
     ownerClientRect_ = ownerClientRect;
     LayoutChildren();
+}
+
+void OcrOverlay::RefreshFonts(UINT dpi) {
+    if (!dpi) dpi = 96u;
+    if (fontDpi_ == dpi && textFont_ && buttonFont_ && boldFont_ && tagFont_) return;
+    const auto make = [dpi](int dip) {
+        return CreateFontW(-MulDiv(dip, static_cast<int>(dpi), 96), 0, 0, 0,
+            FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            fasticc::UiTypography::family);
+    };
+    HFONT nextText = make(fasticc::UiTypography::body);
+    HFONT nextButton = make(fasticc::UiTypography::compact);
+    HFONT nextMatch = make(fasticc::UiTypography::body);
+    HFONT nextTag = make(fasticc::UiTypography::auxiliary);
+    if (!nextText || !nextButton || !nextMatch || !nextTag) {
+        for (HFONT font : {nextText, nextButton, nextMatch, nextTag}) if (font) DeleteObject(font);
+        return;
+    }
+    const std::array<HFONT, 4> previous{textFont_, buttonFont_, boldFont_, tagFont_};
+    textFont_ = nextText;
+    buttonFont_ = nextButton;
+    boldFont_ = nextMatch;
+    tagFont_ = nextTag;
+    fontDpi_ = dpi;
+    // Publish the new generation before any HWND can synchronously repaint;
+    // only release the old generation after every native control is switched.
+    for (HWND child : {edit_, secondEdit_, documentResultsList_}) {
+        if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(textFont_), TRUE);
+    }
+    if (searchEdit_) SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
+    for (HWND child : {edit_, secondEdit_}) if (child) SendMessageW(child, EM_SETMARGINS,
+        EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(MulDiv(4, static_cast<int>(dpi), 96),
+            MulDiv(12, static_cast<int>(dpi), 96)));
+    if (documentResultsList_) SendMessageW(documentResultsList_, LB_SETITEMHEIGHT, 0,
+        MulDiv(30, static_cast<int>(dpi), 96));
+    for (HFONT oldFont : previous) if (oldFont) DeleteObject(oldFont);
 }
 
 void OcrOverlay::LayoutDocumentChildren() {
@@ -537,7 +514,8 @@ void OcrOverlay::LayoutDocumentChildren() {
     const bool showResults = documentSearchActive_ && !documentSearchHits_.empty();
     int textLeft = static_cast<int>(cardRect_.left) + pad;
     if (showResults && documentResultsList_) {
-        const int sidebarWidth = std::clamp(contentWidth * 36 / 100, scale(180), scale(320));
+        const int sidebarWidth = std::max(1, std::min(std::clamp(contentWidth * 36 / 100, scale(180), scale(320)),
+            std::max(1, (contentWidth - gap) * 45 / 100)));
         MoveWindow(documentResultsList_, textLeft, contentTop, sidebarWidth,
             std::max<int>(1, contentBottom - contentTop), TRUE);
         ShowWindow(documentResultsList_, SW_SHOW);
@@ -570,20 +548,20 @@ void OcrOverlay::LayoutChildren() {
     const int height = std::max(1, static_cast<int>(client.bottom - client.top));
     if (!popup_ || !IsWindow(popup_)) return;
     SetWindowPos(popup_, HWND_TOP, origin.x, origin.y, width, height, SWP_NOACTIVATE);
+    const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(owner_));
+    RefreshFonts(dpi);
     if (documentMode_) {
         LayoutDocumentChildren();
         UpdateCornerArtwork();
         return;
     }
-
-    const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(owner_));
     const auto scale = [dpi](int value) { return MulDiv(value, static_cast<int>(dpi), 96); };
     const int viewportPadding = scale(24);
     const int availableWidth = std::max(1, width - std::min(width - 1, viewportPadding * 2));
     const int availableHeight = std::max(1, height - std::min(height - 1, viewportPadding * 2));
     const int maximumCardWidth = std::min(scale(1200), availableWidth);
     const int maximumCardHeight = std::min(scale(990), availableHeight);
-    const int outerPadding = scale(24);
+    const int outerPadding = std::min(scale(24), std::max(0, maximumCardWidth / 12));
     const int headerHeight = scale(50);
     const int bottomPadding = scale(18);
     const int buttonHeight = std::max(1, std::min(scale(36), maximumCardHeight / 5));
@@ -619,16 +597,10 @@ void OcrOverlay::LayoutChildren() {
         minimumCardWidth, maximumCardWidth);
     const int textWidth = std::max(1, cardWidth - outerPadding * 2);
 
-    HFONT sizingFont = CreateFontW(-MulDiv(11, static_cast<int>(dpi), 72),
-        0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    int desiredTextHeight = scale(72);
-    if (measurementDc && sizingFont) {
-        desiredTextHeight = std::max(scale(72), MeasureWrappedTextHeight(
-            measurementDc, sizingFont, text_, std::max(1, textWidth - scale(24))) + scale(8));
-    }
-    if (sizingFont) DeleteObject(sizingFont);
+    const HFONT sizingFont = textFont_ ? textFont_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    const int measuredHeight = MeasureWrappedTextHeight(measurementDc, sizingFont,
+        text_, std::max(1, textWidth - scale(24)));
+    const int desiredTextHeight = std::max(scale(72), std::min(measuredHeight, maximumCardHeight) + scale(8));
     const int fixedHeight = headerHeight + buttonAreaGap + buttonHeight + bottomPadding;
     const int minimumCardHeight = std::min(scale(210), maximumCardHeight);
     const int cardHeight = std::clamp(fixedHeight + desiredTextHeight,
@@ -639,91 +611,30 @@ void OcrOverlay::LayoutChildren() {
 
     const int topPadding = cardTop + headerHeight;
     const int buttonGap = std::min(scale(8), std::max(0, cardWidth / 10));
-    const int availableButtonsWidth = std::max(2, cardWidth - outerPadding * 2 - buttonGap);
-    // Copy/search/close used to be 118 DIP wide. Keep action buttons at 80%
-    // of that footprint and spend the recovered width on the actual query box.
-    const int buttonWidth = std::max(1, std::min(scale(94), availableButtonsWidth / 3));
+    const int availableButtonsWidth = std::max(1, cardWidth - outerPadding * 2 - buttonGap * 2);
+    // Allocate the actual visible width, not three independent minimums which
+    // can exceed the whole right pane when OCR is split with the image.
+    const int buttonWidth = std::max(1, std::min(scale(94), availableButtonsWidth / 5));
     const int editBottom = std::max(topPadding + 1,
         static_cast<int>(cardRect_.bottom) - bottomPadding - buttonHeight - buttonAreaGap);
     const int editHeight = std::max(1, editBottom - topPadding);
-    const int columnGap = scale(28);
-    const int minimumColumnWidth = scale(270);
-    const int twoColumnTextWidth = std::min(textWidth, scale(820));
-    // Keep OCR reading order stable. Long plain text scrolls in one column.
-    const bool canUseTwoColumns = false && twoColumnTextWidth >= minimumColumnWidth * 2 + columnGap;
-
-    int chosenColumns = 1;
-    int chosenTextWidth = textWidth;
-    int chosenMeasuredHeight = INT_MAX;
-    std::wstring firstColumn = text_;
-    std::wstring secondColumn;
-    HFONT chosenFont = nullptr;
-    for (int pointSize = 11; pointSize >= 9 && !chosenFont; --pointSize) {
-        HFONT candidate = CreateFontW(-MulDiv(pointSize, static_cast<int>(dpi), 72),
-            0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        if (!candidate) continue;
-        const int singleHeight = MeasureWrappedTextHeight(
-            measurementDc, candidate, text_, std::max(1, textWidth - scale(24)));
-        if (singleHeight <= editHeight) {
-            chosenColumns = 1;
-            chosenMeasuredHeight = singleHeight;
-            chosenFont = candidate;
-            break;
-        }
-        if (canUseTwoColumns) {
-            const int columnWidth = (twoColumnTextWidth - columnGap) / 2;
-            std::wstring left;
-            std::wstring right;
-            int twoColumnHeight = INT_MAX;
-            if (BalanceOcrColumns(measurementDc, candidate, text_,
-                    std::max(1, columnWidth - scale(24)), left, right, twoColumnHeight) &&
-                twoColumnHeight <= editHeight) {
-                    chosenColumns = 2;
-                chosenTextWidth = twoColumnTextWidth;
-                chosenMeasuredHeight = twoColumnHeight;
-                firstColumn = std::move(left);
-                secondColumn = std::move(right);
-                chosenFont = candidate;
-                break;
-            }
-        }
-        DeleteObject(candidate);
-    }
-    if (!chosenFont) {
-        chosenFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi), 72),
-            0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        if (chosenFont) {
-            chosenMeasuredHeight = MeasureWrappedTextHeight(measurementDc, chosenFont,
-                text_, std::max(1, textWidth - scale(24)));
-        }
-    }
+    // Keep OCR reading order and its readable font stable. Resize only the
+    // native text viewport; long content scrolls instead of shrinking to fit.
+    const bool canUseTwoColumns = false;
+    columnCount_ = canUseTwoColumns ? 2 : 1;
+    contentOverflow_ = measuredHeight > editHeight;
     if (measurementDc) ReleaseDC(popup_, measurementDc);
-    if (chosenFont) {
-        if (textFont_) DeleteObject(textFont_);
-        textFont_ = chosenFont;
-        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(textFont_), TRUE);
-        SendMessageW(secondEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(textFont_), TRUE);
-    }
-
-    columnCount_ = chosenColumns;
-    contentOverflow_ = chosenMeasuredHeight > editHeight;
-    const int textX = cardLeft + (cardWidth - chosenTextWidth) / 2;
-    const int scrollbarReserve = contentOverflow_ ? scale(20) : 0;
-    const int effectiveTextWidth = std::max(scale(96), chosenTextWidth - scrollbarReserve);
-    SetWindowTextW(edit_, firstColumn.c_str());
-    // The current reading layout intentionally stays single-column so reading
-    // order and text selection remain predictable. Keep secondEdit_ dormant.
+    const int textX = cardLeft + (cardWidth - textWidth) / 2;
+    const int scrollbarReserve = contentOverflow_ ? std::min(scale(20), textWidth / 4) : 0;
+    const int effectiveTextWidth = std::max(1, textWidth - scrollbarReserve);
+    // The text was assigned by ShowResult/UpdateStatus, not by layout. Keep
+    // selected search matches, caret and reading position during resize.
     MoveWindow(edit_, textX, topPadding, effectiveTextWidth, editHeight, TRUE);
-    SetWindowTextW(secondEdit_, L"");
     ShowWindow(secondEdit_, SW_HIDE);
 
     if (contentOverflow_) {
         const int trackWidth = std::max(scale(6), 4);
-        const int trackRight = textX + chosenTextWidth - scale(4);
+        const int trackRight = textX + textWidth - scale(4);
         scrollbarTrackRect_ = RECT{
             trackRight - trackWidth, topPadding + scale(2), trackRight, editBottom - scale(2)};
     } else {
@@ -733,11 +644,10 @@ void OcrOverlay::LayoutChildren() {
     UpdateScrollbarMetrics();
 
     const int buttonTop = static_cast<int>(cardRect_.bottom) - bottomPadding - buttonHeight;
-    const int searchIconWidth = std::max(scale(34), buttonHeight);
-    const int clearWidth = scale(28);
-    const int searchFieldWidth = std::clamp(scale(210), scale(130),
-        std::max(scale(130), cardWidth - outerPadding * 2 - buttonWidth * 2 -
-            searchIconWidth - buttonGap * 3));
+    const int searchIconWidth = std::max(1, std::min(std::max(scale(34), buttonHeight), availableButtonsWidth / 5));
+    const int searchFieldWidth = std::max(1, std::min(scale(210),
+        availableButtonsWidth - buttonWidth * 2 - searchIconWidth));
+    const int clearWidth = std::max(1, std::min(scale(28), searchFieldWidth / 3));
     const int searchClusterWidth = searchFieldWidth + searchIconWidth;
     const int groupWidth = pending_ ? buttonWidth :
         buttonWidth * 2 + searchClusterWidth + buttonGap * 2;
@@ -764,7 +674,7 @@ void OcrOverlay::LayoutChildren() {
             searchButtonRect_.right + buttonGap + buttonWidth, cardRect_.bottom - bottomPadding};
         if (searchEdit_) {
             const int inset = scale(9);
-            const int searchBoxEditHeight = std::min(scale(20), buttonHeight - scale(6));
+            const int searchBoxEditHeight = std::max(1, std::min(scale(20), buttonHeight - scale(6)));
             const int editTop = searchInputRect_.top + (buttonHeight - searchBoxEditHeight) / 2;
             MoveWindow(searchEdit_, searchInputRect_.left + inset, editTop,
                 std::max(1, searchFieldWidth - inset - clearWidth),
@@ -1225,12 +1135,12 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
     const auto scale = [dpi](int value) { return MulDiv(value, static_cast<int>(dpi), 96); };
 
     // Item background
-    HBRUSH bgBrush = CreateSolidBrush(selected ? RGB(232, 242, 255) : RGB(255, 255, 255));
+    HBRUSH bgBrush = CreateSolidBrush(selected ? qiewer::editorshell::kToolSelectedFill : kCardColor);
     FillRect(dc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
     if (selected) {
-        HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(180, 210, 245));
+        HPEN borderPen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kToolSelectedBorder);
         HGDIOBJ oldPen = SelectObject(dc, borderPen);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
@@ -1245,11 +1155,16 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
     std::wstring pageBadge = L"第 " + std::to_wstring(hit.pageIndex + 1u) + L" 页";
     RECT badgeRect = rc;
     badgeRect.left += scale(6);
-    badgeRect.right = badgeRect.left + scale(48);
+    HGDIOBJ oldFont = SelectObject(dc, tagFont_ ? tagFont_ : (buttonFont_ ? buttonFont_ : GetStockObject(DEFAULT_GUI_FONT)));
+    SIZE badgeSize{};
+    GetTextExtentPoint32W(dc, pageBadge.c_str(), static_cast<int>(pageBadge.size()), &badgeSize);
+    const LONG badgeBudget = std::max<LONG>(0, (rc.right - rc.left) / 2 - scale(6));
+    badgeRect.right = badgeRect.left + std::min<LONG>(badgeBudget,
+        std::max<LONG>(scale(48), badgeSize.cx + scale(10)));
     badgeRect.top += scale(4);
     badgeRect.bottom -= scale(4);
 
-    HBRUSH badgeBg = CreateSolidBrush(selected ? RGB(200, 222, 250) : RGB(240, 243, 246));
+    HBRUSH badgeBg = CreateSolidBrush(selected ? qiewer::editorshell::kToolSelectedPress : qiewer::editorshell::kPanelColor);
     HGDIOBJ oldBrush = SelectObject(dc, badgeBg);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
     RoundRect(dc, badgeRect.left, badgeRect.top, badgeRect.right, badgeRect.bottom, scale(6), scale(6));
@@ -1257,9 +1172,8 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
     SelectObject(dc, oldBrush);
     DeleteObject(badgeBg);
 
-    HGDIOBJ oldFont = SelectObject(dc, tagFont_ ? tagFont_ : (buttonFont_ ? buttonFont_ : GetStockObject(DEFAULT_GUI_FONT)));
-    SetTextColor(dc, selected ? RGB(24, 80, 160) : RGB(90, 96, 106));
-    DrawTextW(dc, pageBadge.c_str(), -1, &badgeRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(dc, selected ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextSecondary);
+    DrawTextW(dc, pageBadge.c_str(), -1, &badgeRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Text snippet area: prefix + [match] + suffix
     int curX = badgeRect.right + scale(6);
@@ -1267,18 +1181,24 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
     const int textH = rc.bottom - rc.top;
     const int maxX = rc.right - scale(6);
 
+    // Reserve the matched text before allocating space to its preceding context.
+    SelectObject(dc, boldFont_ ? boldFont_ : (textFont_ ? textFont_ : GetStockObject(DEFAULT_GUI_FONT)));
+    SIZE reservedMatch{};
+    if (!hit.match.empty()) GetTextExtentPoint32W(dc, hit.match.c_str(), static_cast<int>(hit.match.size()), &reservedMatch);
+    const int prefixEnd = std::max(curX, maxX - std::min(std::max(0, maxX - curX),
+        static_cast<int>(reservedMatch.cx) + scale(4)));
     // Draw prefix
     SelectObject(dc, textFont_ ? textFont_ : GetStockObject(DEFAULT_GUI_FONT));
-    SetTextColor(dc, RGB(90, 95, 102));
-    if (!hit.prefix.empty() && curX < maxX) {
+    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+    if (!hit.prefix.empty() && curX < prefixEnd) {
         SIZE prefSize{};
         GetTextExtentPoint32W(dc, hit.prefix.c_str(), static_cast<int>(hit.prefix.size()), &prefSize);
-        RECT prefRect{curX, textY, std::min<LONG>(maxX, curX + prefSize.cx), textY + textH};
-        DrawTextW(dc, hit.prefix.c_str(), -1, &prefRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        curX += prefSize.cx;
+        RECT prefRect{curX, textY, std::min<LONG>(prefixEnd, curX + prefSize.cx), textY + textH};
+        DrawTextW(dc, hit.prefix.c_str(), -1, &prefRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        curX = prefRect.right;
     }
 
-    // Draw match with highlighted background and bold text
+    // Draw match with highlighted background and regular role text
     if (!hit.match.empty() && curX < maxX) {
         SelectObject(dc, boldFont_ ? boldFont_ : (textFont_ ? textFont_ : GetStockObject(DEFAULT_GUI_FONT)));
         SIZE matchSize{};
@@ -1292,7 +1212,7 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
         DeleteObject(hlBrush);
 
         RECT matchRect{curX, textY, std::min<LONG>(maxX, curX + matchW), textY + textH};
-        SetTextColor(dc, RGB(180, 70, 0)); // Dark amber/orange bold text
+        SetTextColor(dc, RGB(180, 70, 0)); // Dark amber/orange match text
         DrawTextW(dc, hit.match.c_str(), -1, &matchRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         curX += matchW + scale(2);
     }
@@ -1300,12 +1220,17 @@ void OcrOverlay::DrawSearchResultItem(DRAWITEMSTRUCT* di) {
     // Draw suffix
     if (!hit.suffix.empty() && curX < maxX) {
         SelectObject(dc, textFont_ ? textFont_ : GetStockObject(DEFAULT_GUI_FONT));
-        SetTextColor(dc, RGB(90, 95, 102));
+        SetTextColor(dc, qiewer::editorshell::kTextSecondary);
         RECT sufRect{curX, textY, maxX, textY + textH};
         DrawTextW(dc, hit.suffix.c_str(), -1, &sufRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     if (oldFont) SelectObject(dc, oldFont);
+    if ((di->itemState & ODS_FOCUS) != 0 && (di->itemState & ODS_NOFOCUSRECT) == 0) {
+        RECT focusRect = rc;
+        InflateRect(&focusRect, -scale(2), -scale(2));
+        if (!IsRectEmpty(&focusRect)) DrawFocusRect(dc, &focusRect);
+    }
 }
 
 LRESULT CALLBACK OcrOverlay::PopupWndProc(
@@ -1390,46 +1315,47 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             RECT titleRect = overlay->cardRect_;
             titleRect.left += scale(24);
             titleRect.right -= scale(24);
+            if (overlay->documentMode_) {
+                titleRect.right = std::min(titleRect.right, overlay->closeButtonRect_.left - scale(8));
+            }
             titleRect.top += scale(14);
             titleRect.bottom = titleRect.top + scale(24);
-            DrawTextW(dc, overlay->searchNoMatch_ ? L"未找到匹配文字" : overlay->resultTitle_.c_str(), -1, &titleRect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (titleRect.right > titleRect.left) {
+                DrawTextW(dc, overlay->searchNoMatch_ ? L"未找到匹配文字" : overlay->resultTitle_.c_str(), -1, &titleRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
             if (oldHeaderFont) SelectObject(dc, oldHeaderFont);
 
+            const auto drawSearchField = [&] {
+                qiewer::editorshell::PaintSmoothRoundRect(dc, overlay->searchInputRect_,
+                    static_cast<float>(scale(12)) * 0.5f, kCardColor, true, kCardColor, true,
+                    GetFocus() == overlay->searchEdit_ ? qiewer::editorshell::kToolAccent
+                        : qiewer::editorshell::kControlBorder, static_cast<float>(cardStroke));
+            };
+            const auto drawControlGlyph = [&](const RECT& bounds, qiewer::lucide::Icon icon,
+                                               int extentDip, COLORREF color) {
+                const int extent = std::min({scale(extentDip),
+                    static_cast<int>(bounds.right - bounds.left),
+                    static_cast<int>(bounds.bottom - bounds.top)});
+                if (extent <= 0) return;
+                const int left = (bounds.left + bounds.right - extent) / 2;
+                const int top = (bounds.top + bounds.bottom - extent) / 2;
+                const RECT glyphRect{left, top, left + extent, top + extent};
+                qiewer::lucide::Draw(dc, glyphRect, icon, color);
+            };
+            const auto drawClearGlyph = [&] {
+                if (!overlay->searchEdit_ || GetWindowTextLengthW(overlay->searchEdit_) == 0) return;
+                drawControlGlyph(overlay->searchClearRect_, qiewer::lucide::Icon::X, 14,
+                    overlay->searchClearHovered_ ? kTextColor : qiewer::editorshell::kNeutralIcon);
+            };
             if (overlay->documentMode_) {
-                HBRUSH searchField = CreateSolidBrush(RGB(255, 255, 255));
-                HPEN searchBorder = CreatePen(PS_SOLID, std::max(1, scale(1)),
-                    GetFocus() == overlay->searchEdit_
-                        ? qiewer::editorshell::kToolAccent
-                        : qiewer::editorshell::kControlBorder);
-                HGDIOBJ oldSearchBrush = searchField ? SelectObject(dc, searchField) : nullptr;
-                HGDIOBJ oldSearchPen = searchBorder ? SelectObject(dc, searchBorder) : nullptr;
-                RoundRect(dc, overlay->searchInputRect_.left, overlay->searchInputRect_.top,
-                    overlay->searchInputRect_.right, overlay->searchInputRect_.bottom,
-                    scale(12), scale(12));
-                if (oldSearchPen) SelectObject(dc, oldSearchPen);
-                if (oldSearchBrush) SelectObject(dc, oldSearchBrush);
-                if (searchBorder) DeleteObject(searchBorder);
-                if (searchField) DeleteObject(searchField);
-                if (overlay->searchEdit_ && GetWindowTextLengthW(overlay->searchEdit_) > 0) {
-                    SetTextColor(dc, overlay->searchClearHovered_ ? kTextColor : qiewer::editorshell::kTextMuted);
-                    RECT clearRect = overlay->searchClearRect_;
-                    DrawTextW(dc, L"×", 1, &clearRect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                }
-                const COLORREF closeColor = overlay->closeButtonPressed_ ? RGB(226, 230, 235)
-                    : overlay->closeButtonHovered_ ? RGB(241, 245, 249) : RGB(255, 255, 255);
-                HBRUSH closeBrush = CreateSolidBrush(closeColor);
-                HPEN closeBorder = CreatePen(PS_SOLID, std::max(1, scale(1)), qiewer::editorshell::kControlBorder);
-                HGDIOBJ oldCloseBrush = closeBrush ? SelectObject(dc, closeBrush) : nullptr;
-                HGDIOBJ oldClosePen = closeBorder ? SelectObject(dc, closeBorder) : SelectObject(dc, GetStockObject(NULL_PEN));
-                RoundRect(dc, overlay->closeButtonRect_.left, overlay->closeButtonRect_.top,
-                    overlay->closeButtonRect_.right, overlay->closeButtonRect_.bottom,
-                    scale(14), scale(14));
-                if (oldClosePen) SelectObject(dc, oldClosePen);
-                if (oldCloseBrush) SelectObject(dc, oldCloseBrush);
-                if (closeBorder) DeleteObject(closeBorder);
-                if (closeBrush) DeleteObject(closeBrush);
+                drawSearchField();
+                drawClearGlyph();
+                const COLORREF closeColor = overlay->closeButtonPressed_ ? qiewer::editorshell::kBrandPressedFill
+                    : overlay->closeButtonHovered_ ? qiewer::editorshell::kBrandHoverFill : RGB(255, 255, 255);
+                qiewer::editorshell::PaintSmoothRoundRect(dc, overlay->closeButtonRect_,
+                    static_cast<float>(scale(7)), kCardColor, true, closeColor, true,
+                    qiewer::editorshell::kControlBorder, static_cast<float>(cardStroke));
                 SetTextColor(dc, kTextColor);
                 HGDIOBJ oldDocButtonFont = SelectObject(dc, overlay->buttonFont_
                     ? overlay->buttonFont_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)));
@@ -1473,18 +1399,11 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                 const COLORREF color = primary
                     ? (pressed ? qiewer::editorshell::kPrimarySubmitPress
                         : (hovered ? qiewer::editorshell::kPrimarySubmitHover : qiewer::editorshell::kPrimarySubmit))
-                    : (pressed ? RGB(226, 230, 235)
-                        : (hovered ? RGB(241, 245, 249) : RGB(255, 255, 255)));
-                HBRUSH brush = CreateSolidBrush(color);
-                HPEN pen = primary ? nullptr : CreatePen(PS_SOLID, std::max(1, scale(1)), qiewer::editorshell::kControlBorder);
-                HGDIOBJ oldBrush = brush ? SelectObject(dc, brush) : nullptr;
-                HGDIOBJ oldPen = pen ? SelectObject(dc, pen) : SelectObject(dc, GetStockObject(NULL_PEN));
-                const int diam = scale(radiusDip * 2);
-                RoundRect(dc, buttonRect.left, buttonRect.top, buttonRect.right, buttonRect.bottom, diam, diam);
-                if (oldPen) SelectObject(dc, oldPen);
-                if (oldBrush) SelectObject(dc, oldBrush);
-                if (pen) DeleteObject(pen);
-                if (brush) DeleteObject(brush);
+                    : (pressed ? qiewer::editorshell::kBrandPressedFill
+                        : (hovered ? qiewer::editorshell::kBrandHoverFill : RGB(255, 255, 255)));
+                qiewer::editorshell::PaintSmoothRoundRect(dc, buttonRect,
+                    static_cast<float>(scale(radiusDip)), kCardColor, true, color, !primary,
+                    qiewer::editorshell::kControlBorder, static_cast<float>(cardStroke));
                 SetTextColor(dc, primary ? RGB(255, 255, 255) : kTextColor);
                 RECT textRect = buttonRect;
                 DrawTextW(dc, caption, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1496,41 +1415,12 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             if (!overlay->pending_) {
                 drawButton(overlay->copyButtonRect_, overlay->copyButtonHovered_,
                     overlay->copyButtonPressed_, L"复制全部", true, 7);
-                HBRUSH searchField = CreateSolidBrush(RGB(255, 255, 255));
-                HPEN searchBorder = CreatePen(PS_SOLID, std::max(1, scale(1)),
-                    GetFocus() == overlay->searchEdit_
-                        ? qiewer::editorshell::kToolAccent
-                        : qiewer::editorshell::kControlBorder);
-                HGDIOBJ oldBrush = searchField ? SelectObject(dc, searchField) : nullptr;
-                HGDIOBJ oldPen = searchBorder ? SelectObject(dc, searchBorder) : nullptr;
-                RoundRect(dc, overlay->searchInputRect_.left, overlay->searchInputRect_.top,
-                    overlay->searchInputRect_.right, overlay->searchInputRect_.bottom,
-                    scale(12), scale(12));
-                if (oldPen) SelectObject(dc, oldPen);
-                if (oldBrush) SelectObject(dc, oldBrush);
-                if (searchBorder) DeleteObject(searchBorder);
-                if (searchField) DeleteObject(searchField);
-                if (overlay->searchEdit_ && GetWindowTextLengthW(overlay->searchEdit_) > 0) {
-                    RECT clearRect = overlay->searchClearRect_;
-                    SetTextColor(dc, overlay->searchClearHovered_ ? kTextColor : qiewer::editorshell::kTextMuted);
-                    DrawTextW(dc, L"×", 1, &clearRect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                }
+                drawSearchField();
+                drawClearGlyph();
                 drawButton(overlay->searchButtonRect_, overlay->searchButtonHovered_,
                     overlay->searchButtonPressed_, L"", false, 6);
-                const int cx = (overlay->searchButtonRect_.left + overlay->searchButtonRect_.right) / 2;
-                const int cy = (overlay->searchButtonRect_.top + overlay->searchButtonRect_.bottom) / 2;
-                const int radius = scale(5);
-                HPEN iconPen = CreatePen(PS_SOLID, std::max(1, scale(2)), qiewer::editorshell::kTextSecondary);
-                HGDIOBJ oldIconPen = iconPen ? SelectObject(dc, iconPen) : nullptr;
-                HGDIOBJ oldIconBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                Ellipse(dc, cx - radius - scale(2), cy - radius - scale(2),
-                    cx + radius - scale(2), cy + radius - scale(2));
-                MoveToEx(dc, cx + scale(2), cy + scale(2), nullptr);
-                LineTo(dc, cx + scale(7), cy + scale(7));
-                if (oldIconBrush) SelectObject(dc, oldIconBrush);
-                if (oldIconPen) SelectObject(dc, oldIconPen);
-                if (iconPen) DeleteObject(iconPen);
+                drawControlGlyph(overlay->searchButtonRect_, qiewer::lucide::Icon::Search, 18,
+                    qiewer::editorshell::kNeutralIcon);
             }
             drawButton(overlay->closeButtonRect_, overlay->closeButtonHovered_,
                 overlay->closeButtonPressed_, overlay->pending_ ? L"取消" : L"关闭", false, 7);
@@ -1731,6 +1621,11 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             break;
         }
         case WM_COMMAND:
+            if (overlay->searchEdit_ && reinterpret_cast<HWND>(lParam) == overlay->searchEdit_ &&
+                (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
+                InvalidateRect(hwnd, &overlay->searchInputRect_, FALSE);
+                return 0;
+            }
             if (reinterpret_cast<HWND>(lParam) == overlay->searchEdit_ && HIWORD(wParam) == EN_CHANGE) {
                 overlay->searchNoMatch_ = false;
                 if (!overlay->documentMode_ && overlay->edit_) SendMessageW(overlay->edit_, EM_SETSEL, 0, 0);

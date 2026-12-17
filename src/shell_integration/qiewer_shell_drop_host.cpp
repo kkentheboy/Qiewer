@@ -7,6 +7,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include "../ui_theme.h"
+#include "../ui/toast_glyph.h"
 #include <cmath>
 #include <algorithm>
 #include <atomic>
@@ -63,13 +64,33 @@ struct SelectionToast {
         MONITORINFO monitor{sizeof(monitor)};
         if (!GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
         area = monitor.rcWork;
-        RECT bounds{}, clipped{};
-        if (anchor && GetWindowRect(anchor, &bounds) && IntersectRect(&clipped, &area, &bounds)) area = clipped;
         scale = static_cast<float>(anchor ? GetDpiForWindow(anchor) : 96u) / 96.0f;
         if (scale <= 0.0f) scale = 1.0f;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-        const float maxWidth = std::min(ToastStyle::maximumWidth * scale,
-            std::max(120.0f * scale, static_cast<float>(area.right - area.left) - 32.0f * scale));
+        const float contentInset = (2.0f * ToastStyle::horizontalPadding + ToastStyle::glyphExtent + ToastStyle::glyphGap) * scale;
+        const LONG slideSpace = static_cast<LONG>(std::ceil(4.0f * scale));
+        const LONG bottomSpace = static_cast<LONG>(std::ceil(ToastStyle::bottomMargin * scale));
+        float maxWidth = 0.0f, maxHeight = 0.0f;
+        const auto measureArea = [&](const RECT& candidate) {
+            const float areaWidth = static_cast<float>(candidate.right - candidate.left);
+            maxWidth = std::floor(std::min(ToastStyle::maximumWidth * scale,
+                areaWidth - 32.0f * scale));
+            // Reserve both the transparent bitmap padding and the animated
+            // window's upward travel, including fractional-DPI rounding.
+            maxHeight = static_cast<float>(candidate.bottom - candidate.top - bottomSpace - 2 * slideSpace);
+            return maxWidth > contentInset + 12.0f * scale && maxHeight >= ToastStyle::minimumHeight * scale;
+        };
+        RECT bounds{}, clipped{};
+        if (anchor && GetWindowRect(anchor, &bounds) && IntersectRect(&clipped, &area, &bounds) &&
+            measureArea(clipped)) {
+            area = clipped;
+        } else if (!measureArea(area)) {
+            return false;
+        }
+        // A tiny/minimized anchor must not silently suppress selection errors:
+        // use its monitor work area, never extend the toast beyond the monitor.
+        const float textMaxHeight = std::min(120.0f * scale,
+            maxHeight - 2.0f * ToastStyle::verticalPadding * scale);
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
             FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(write.GetAddressOf()))) ||
@@ -77,21 +98,28 @@ struct SelectionToast {
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, ToastStyle::fontSize * scale,
                 L"zh-CN", format.GetAddressOf())) ||
             FAILED(write->CreateTextLayout(text, static_cast<UINT32>(wcslen(text)), format.Get(),
-                maxWidth - 2.0f * ToastStyle::horizontalPadding * scale, 120.0f * scale,
+                maxWidth - contentInset, textMaxHeight,
                 layout.GetAddressOf()))) return false;
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(write->CreateEllipsisTrimmingSign(format.Get(), ellipsis.GetAddressOf()))) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+            layout->SetTrimming(&trimming, ellipsis.Get());
+        }
         DWRITE_TEXT_METRICS metrics{};
         if (FAILED(layout->GetMetrics(&metrics))) return false;
-        const float width = std::clamp(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) +
-            2.0f * ToastStyle::horizontalPadding * scale, ToastStyle::minimumWidth * scale, maxWidth);
+        const float width = std::clamp(std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) +
+            contentInset), std::min(ToastStyle::minimumWidth * scale, maxWidth), maxWidth);
+        const float textHeight = std::min(metrics.height, textMaxHeight);
         const float height = std::max(ToastStyle::minimumHeight * scale,
-            metrics.height + 2.0f * ToastStyle::verticalPadding * scale);
-        layout->SetMaxWidth(std::max(1.0f, width - 2.0f * ToastStyle::horizontalPadding * scale));
-        layout->SetMaxHeight(std::max(1.0f, metrics.height));
+            textHeight + 2.0f * ToastStyle::verticalPadding * scale);
+        layout->SetMaxWidth(std::max(1.0f, width - contentInset));
+        layout->SetMaxHeight(std::max(1.0f, textHeight));
         size = {static_cast<LONG>(std::ceil(width)), static_cast<LONG>(std::ceil(height + 4.0f * scale))};
         origin = {(area.left + area.right - size.cx) / 2,
-            std::max(area.top, area.bottom - static_cast<LONG>(ToastStyle::bottomMargin * scale) - size.cy)};
+            std::max(area.top, area.bottom - bottomSpace - size.cy)};
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                 IID_PPV_ARGS(imaging.GetAddressOf()))) ||
             FAILED(imaging->CreateBitmap(static_cast<UINT>(size.cx), static_cast<UINT>(size.cy),
@@ -100,20 +128,34 @@ struct SelectionToast {
                 D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                 96.0f, 96.0f), target.GetAddressOf()))) return false;
-        ComPtr<ID2D1SolidColorBrush> background, foreground;
+        ComPtr<ID2D1SolidColorBrush> background, foreground, accent, border;
+        const auto accentColor = ToastStyle::Accent(fasticc::UiToastKind::WarningOrError);
         if (FAILED(target->CreateSolidColorBrush(D2D1::ColorF(ToastStyle::backgroundGray,
                 ToastStyle::backgroundGray, ToastStyle::backgroundGray, ToastStyle::backgroundAlpha),
                 background.GetAddressOf())) ||
-            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, ToastStyle::textAlpha),
-                foreground.GetAddressOf()))) return false;
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(ToastStyle::textColor.Rf(),
+                ToastStyle::textColor.Gf(), ToastStyle::textColor.Bf(), ToastStyle::textAlpha),
+                foreground.GetAddressOf())) ||
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(accentColor.Rf(), accentColor.Gf(), accentColor.Bf()),
+                accent.GetAddressOf())) ||
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(ToastStyle::borderColor.Rf(),
+                ToastStyle::borderColor.Gf(), ToastStyle::borderColor.Bf()), border.GetAddressOf()))) return false;
         target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target->BeginDraw();
         target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         const float top = static_cast<float>(size.cy) - height;
         target->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, top, width,
             static_cast<float>(size.cy)), ToastStyle::radius * scale, ToastStyle::radius * scale), background.Get());
-        target->DrawTextLayout(D2D1::Point2F(ToastStyle::horizontalPadding * scale,
-            top + std::max(0.0f, (height - metrics.height) * 0.5f)), layout.Get(), foreground.Get(),
+        const float stroke = ToastStyle::borderWidth * scale;
+        const float inset = stroke * 0.5f;
+        target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(inset, top + inset,
+            width - inset, static_cast<float>(size.cy) - inset), ToastStyle::radius * scale,
+            ToastStyle::radius * scale), border.Get(), stroke);
+        fasticc::DrawToastStatusGlyph(target.Get(), accent.Get(), fasticc::UiToastKind::WarningOrError,
+            D2D1::Point2F((ToastStyle::horizontalPadding + ToastStyle::glyphExtent * 0.5f) * scale,
+                top + height * 0.5f), ToastStyle::glyphExtent * scale);
+        target->DrawTextLayout(D2D1::Point2F((ToastStyle::horizontalPadding + ToastStyle::glyphExtent + ToastStyle::glyphGap) * scale,
+            top + std::max(0.0f, (height - textHeight) * 0.5f)), layout.Get(), foreground.Get(),
             D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (FAILED(target->EndDraw())) return false;
         BITMAPINFO info{};
@@ -134,7 +176,7 @@ struct SelectionToast {
     }
 
     bool Present(HWND window) const {
-        const auto frame = fasticc::ToastFrame(GetTickCount64() - started, ToastStyle::durationMs, animations != FALSE);
+        const auto frame = fasticc::ToastFrame(GetTickCount64() - started, ToastStyle::shellSelectionErrorDurationMs, animations != FALSE);
         POINT position = origin;
         position.y -= static_cast<LONG>(frame.slideDip * scale);
         POINT source{};
@@ -155,7 +197,7 @@ LRESULT CALLBACK SelectionErrorPromptWndProc(HWND window, UINT message, WPARAM w
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_TIMER:
             if (wParam == kSelectionErrorPromptTimerId && state) {
-                if (GetTickCount64() - state->started >= ToastStyle::durationMs || !state->Present(window))
+                if (GetTickCount64() - state->started >= ToastStyle::shellSelectionErrorDurationMs || !state->Present(window))
                     DestroyWindow(window);
                 return 0;
             }

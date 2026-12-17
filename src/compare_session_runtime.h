@@ -113,12 +113,16 @@ public:
         for (const auto& path : paths) AppendCandidate(path);
     }
     bool AppendCandidate(const std::wstring& path) {
-        if (path.empty() || candidatePool_.size() >= kCandidatePoolLimit) return false;
+        if (path.empty()) return false;
         const std::wstring key = CandidateKey(path);
         if (key.empty()) return false;
+        // Duplicate paths are already satisfied even when the pool is full.
+        // Check identity before the capacity gate so restoring a visible pane
+        // cannot incorrectly report the 64-item limit for an existing entry.
         for (const auto& existing : candidatePool_) {
             if (CandidateKey(existing) == key) return true;
         }
+        if (candidatePool_.size() >= kCandidatePoolLimit) return false;
         candidatePool_.push_back(path);
         return true;
     }

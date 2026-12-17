@@ -51,8 +51,9 @@ QiewerShellDropHost toast on a failed user selection, then return immediately;
 they never launch a partial Viewer/conversion task. Null COM data arguments
 return E_INVALIDARG without starting a notification process. The independent
 presentation has no COM or Session authority. It shares the Viewer's stateless
-UiToastStyle and ToastFrame in ui_theme.h: dark translucent rounded card, white
-13-DIP text, bottom-center placement, 1-second default lifetime and 80ms fades. It has
+UiToastStyle and ToastFrame in ui_theme.h: light rounded card with a single
+neutral border, neutral 13-DIP text and semantic glyph, bottom-center placement,
+1-second default lifetime and 80ms fades. It has
 no caption, buttons, activation or input capture; without a Viewer it uses the
 invoking foreground window clipped to its monitor work area. Its lifetime and
 rendering resources belong only to the bounded helper process. A failed toast

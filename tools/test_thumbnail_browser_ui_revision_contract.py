@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
 FOLDER = (ROOT / 'src' / 'folder_browse_runtime.h').read_text(encoding='utf-8')
+CACHE = (ROOT / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
 
 
 def require(token: str, reason: str, source: str = MAIN) -> None:
@@ -41,6 +42,16 @@ require('DrawThumbnailSortPanel(chrome, progress);', 'inline sort panel must be 
 # Photo metadata and the folder sidebar keep separate saved preferences.
 require('SetThumbnailSidebarExpanded(!settings_.thumbnailSidebarExpanded);', 'sidebar arrow must use its own saved preference')
 require('settings_.fileDetailsHidden = fileDetailsHidden_;', 'H must save photo metadata visibility')
+info_click = fn_slice('bool HandleCurrentImageInfoClick(', 'bool NormalViewLockPillContainsPoint(')
+require('currentImageInfoExpanded_ = !currentImageInfoExpanded_;',
+        'clicking the metadata HUD must toggle its compact/expanded state', info_click)
+require('currentImageInfoExpandedPath_ = CurrentImageInfoExpansionKey();',
+        'expanded metadata must remain bound to the current source path', info_click)
+info_draw = fn_slice('void DrawCurrentImageInfo(const D2D1_RECT_F&)', 'void Paint()')
+require('cardSpec.expansionProgress = CurrentImageInfoExpansionProgress();',
+        'metadata HUD painter must consume the compact/expanded transition progress', info_draw)
+require('AppendFileInfoDetailRow(cardSpec, L"宽高比"',
+        'expanded metadata HUD must reveal detail rows instead of changing the compact summary', info_draw)
 if 'settings_.thumbnailSidebarExpanded = !fileDetailsHidden_' in MAIN:
     raise AssertionError('photo metadata visibility must not overwrite the folder sidebar')
 require('kThumbnailSidebarTransitionDurationMs = 150', 'sidebar slide must stay short/simple')
@@ -112,6 +123,71 @@ require('compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap
 require('bool ThumbnailChromeHovered(const D2D1_RECT_F& rect) const', 'shared thumbnail hover authority is missing')
 require('ThumbnailPopupHovered(r)', 'filter/sort popup choices need popup-owned hover feedback')
 require('!state.closing && state.hoverItem && *state.hoverItem == item', 'normal/compare thumbnail cards must share hover feedback', shared_grid_draw)
+if not ('NormalThumbnailSelectionContains(path)' in shared_grid_draw and
+        'SamePath(path, CurrentSourcePath())' in shared_grid_draw and
+        'normalThumbnailFocusedItem_' in shared_grid_draw and
+        'normalThumbnailMarqueeActive_' in shared_grid_draw):
+    raise AssertionError('thumbnail cards must distinguish multiselection, current image, keyboard focus and drag-marquee states')
+if not ('kBrandAccent.Rf()' in shared_grid_draw and
+        'DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), accent, UiF(1.5f))' in shared_grid_draw and
+        'DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), currentOutline, UiF(1.5f))' in shared_grid_draw):
+    raise AssertionError('current/selected cards must share the thin 1.5-DIP brand-orange outline')
+if not ('placeholderFill' in shared_grid_draw and 'ThumbnailPrefetchFailedForCurrentEpoch(path)' in shared_grid_draw and
+        'DrawThumbnailLoadFailurePlaceholder(imageRect, progress)' in shared_grid_draw):
+    raise AssertionError('thumbnail cards must distinguish pending placeholders from terminal decode failures')
+if not ('ThumbnailPrefetchMissingForCurrentEpoch(path)' in shared_grid_draw and
+        'DrawThumbnailMissingPlaceholder(imageRect, progress)' in shared_grid_draw and
+        'DrawThumbnailMissingBadge(imageRect, progress)' in shared_grid_draw):
+    raise AssertionError('thumbnail cards must distinguish a missing source from a decode failure, including a cached preview')
+require('IsPrefetchMissingForEpoch', 'cache runtime must expose a path/epoch-scoped missing-source state', CACHE)
+require('prefetchMissingEpoch_', 'missing-source markers must remain inside existing prefetch ownership', CACHE)
+require('IsMissingThumbnailSourcePath(request.path)', 'missing files must be classified on the prefetch worker, not probed from paint', MAIN)
+require('GetFileAttributesW(request.path.c_str())',
+        'the existing thumbnail metadata worker must also detect missing sources when a cached thumbnail avoids decoding')
+if any(token in shared_grid_draw for token in ('GetFileAttributesW(', 'IsMissingThumbnailSourcePath(', 'ProbeImageHeaderDimensions(')):
+    raise AssertionError('thumbnail paint must only read published cache metadata; filesystem/WIC probes stay on workers')
+require('imageCache_.SetPrefetchMissingForEpoch(key, epoch, entry.sourceMissing)',
+        'the metadata probe must publish/clear missing state through the existing cache owner')
+require('result->prefetchEpoch = prefetchEpoch',
+        'asynchronous missing-state results must retain the prefetch epoch they were created under')
+require('thumbnailDimensionProbeEpoch_ != prefetchEpoch',
+        'probe de-duplication must reset when the cache epoch changes')
+require('result->prefetchEpoch != imageCache_.CurrentPrefetchEpoch()',
+        'an old-epoch completion must be retired before metadata publication')
+require('CancelThumbnailDimensionProbes();',
+        'folder changes and a new browser session must retire stale availability probes')
+probe_queue = fn_slice('void QueueMissingThumbnailDimensionsProbe()',
+                       'void HandleThumbnailDimensionProbeBatchReady(')
+require('std::vector<LogicalPathKey> queuedKeys;',
+        'availability probe queue must retain rollback keys before moving the batch', probe_queue)
+require('try {\n            (void)fasticc::GlobalThreadPool().Submit(',
+        'thread-pool shutdown must not let availability probe submission throw through the UI route', probe_queue)
+require('catch (...) {\n            // ThreadPool::Submit throws after shutdown begins.',
+        'rejected availability probe submission must retire its in-flight latch', probe_queue)
+require('thumbnailDimensionProbeInFlight_ = false;',
+        'rejected availability probe submission must clear the in-flight latch', probe_queue)
+require('thumbnailDimensionProbeQueued_.erase(key);',
+        'rejected availability probe submission must allow those paths to be retried', probe_queue)
+if 'SetPrefetchMissingForEpoch(key, prefetchEpoch, false)' in probe_queue:
+    raise AssertionError('a queued but unaccepted probe must not clear the last accepted missing-source state')
+probe_commit = fn_slice('void HandleThumbnailDimensionProbeBatchReady(',
+                        'void ToggleThumbnailSidebarTreeExpansion(')
+require('result->generation != thumbnailDimensionProbeGeneration_.load',
+        'availability probe completion must reject stale folder/session generations', probe_commit)
+require('imageCache_.SetPrefetchMissingForEpoch(key, epoch, entry.sourceMissing)',
+        'only accepted worker results may replace the missing-source state', probe_commit)
+require('KeepMetadataHudClearOfPersistentOverlays(occupied, spec.bounds, true)',
+        'normal image metadata must avoid the already-painted zoom-lock pill in narrow windows')
+if not ('const float scale = std::min(aw / std::max<UINT>(1u, size.width), ah / std::max<UINT>(1u, size.height));' in shared_grid_draw and
+        'DrawBitmapScaled(thumb, D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f)' in shared_grid_draw):
+    raise AssertionError('real thumbnail pixels must retain source aspect ratio without an overlay tint')
+prefetch_failure = fn_slice('bool ThumbnailPrefetchFailedForCurrentEpoch(', 'void ResetThumbnailPrefetchFailuresForNewBrowserSession()')
+if prefetch_failure.count('IsPrefetchFailedForEpoch') != 1:
+    raise AssertionError('terminal thumbnail prefetch failure must be queried once for the current epoch')
+compare_strip = fn_slice('void DrawCompareCandidateStrip()', 'void DrawCompareView()')
+if not ('isDragSource' in compare_strip and 'isDropTarget' in compare_strip and
+        'dropFill' in compare_strip and 'compareCandidateStripDropCellIndex_' in compare_strip):
+    raise AssertionError('compare candidate strip must visibly distinguish drag source and drop target')
 require('DrawThumbnailBrowserGrid(', 'normal thumbnail grid must delegate to shared grid painter', normal_grid_draw)
 require('DrawThumbnailBrowserGrid(', 'compare thumbnail grid must delegate to shared grid painter', compare_grid_draw)
 

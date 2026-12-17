@@ -844,6 +844,7 @@ public:
                 it = predicate(it->first) ? entries.erase(it) : std::next(it);
         };
         eraseMatching(prefetchFailedEpoch_);
+        eraseMatching(prefetchMissingEpoch_);
         eraseMatching(prefetchFailureAttempts_);
         eraseMatching(prefetchRetryAfterTick_);
         eraseMatching(rawViewportSaturations_);
@@ -1012,6 +1013,25 @@ public:
         const auto found = prefetchFailedEpoch_.find(path);
         return found != prefetchFailedEpoch_.end() && found->second == epoch;
     }
+    bool IsPrefetchMissingForEpoch(const LogicalPathKey& path, std::uint64_t epoch) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchMissingEpoch_.find(path);
+        return found != prefetchMissingEpoch_.end() && found->second == epoch;
+    }
+    void SetPrefetchMissingForEpoch(
+        const LogicalPathKey& path, std::uint64_t epoch, bool sourceMissing) {
+        if (path.empty()) return;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (stopPrefetch_ || epoch != prefetchEpoch_.load(std::memory_order_acquire)) return;
+        if (sourceMissing) {
+            prefetchMissingEpoch_[path] = epoch;
+            return;
+        }
+        const auto found = prefetchMissingEpoch_.find(path);
+        if (found != prefetchMissingEpoch_.end() && found->second == epoch) {
+            prefetchMissingEpoch_.erase(found);
+        }
+    }
     bool PrefetchInFlightSatisfies(
         const LogicalPathKey& path, std::uint64_t epoch,
         std::uint32_t maximumEdge, bool sequenceProxy) const {
@@ -1068,6 +1088,7 @@ public:
     void ResetVisiblePrefetchFailures() {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.clear();
+        prefetchMissingEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
         rawViewportSaturations_.clear();
@@ -1075,6 +1096,7 @@ public:
     void ClearPrefetchFailureForPath(const LogicalPathKey& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
+        prefetchMissingEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
         prefetchRetryAfterTick_.erase(path);
         rawViewportSaturations_.erase(path);
@@ -1091,6 +1113,7 @@ public:
             // Preserve in-flight ownership until the cancelled worker unwinds.
             // A new-epoch request for the same path must not decode concurrently.
             prefetchFailedEpoch_.clear();
+            prefetchMissingEpoch_.clear();
             prefetchFailureAttempts_.clear();
             prefetchRetryAfterTick_.clear();
             rawViewportSaturations_.clear();
@@ -1118,6 +1141,7 @@ public:
         prefetchQueue_.clear();
         // Preserve prefetchInFlight_ until worker cancellation unwinds.
         prefetchFailedEpoch_.clear();
+        prefetchMissingEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
         rawViewportSaturations_.clear();
@@ -1740,9 +1764,14 @@ public:
         std::uint64_t epoch,
         bool sequenceProxy,
         bool thumbnailRequest,
-        std::uint64_t nowTick) {
+        std::uint64_t nowTick,
+        bool sourceMissing = false) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (stopPrefetch_ || epoch != prefetchEpoch_.load(std::memory_order_acquire)) return false;
+        if (thumbnailRequest) {
+            if (sourceMissing) prefetchMissingEpoch_[path] = epoch;
+            else prefetchMissingEpoch_.erase(path);
+        }
         bool terminalFailure = true;
         if (thumbnailRequest) {
             auto& attempts = prefetchFailureAttempts_[path];
@@ -1767,6 +1796,7 @@ public:
     void RecordPrefetchSuccess(const LogicalPathKey& path, bool sequenceProxy) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
+        prefetchMissingEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
         prefetchRetryAfterTick_.erase(path);
         if (sequenceProxy && sequenceFailedPaths_.erase(path) > 0u) {
@@ -1822,6 +1852,7 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchInFlight_.clear();
         prefetchFailedEpoch_.clear();
+        prefetchMissingEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
         sequenceFailedPaths_.clear();
@@ -1978,6 +2009,7 @@ private:
     std::unordered_map<LogicalPathKey, PrefetchInFlightState> prefetchInFlight_;
     std::unordered_map<LogicalPathKey, std::uint64_t> pathInvalidationRevisions_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchFailedEpoch_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> prefetchMissingEpoch_;
     std::unordered_map<LogicalPathKey, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
     std::unordered_map<LogicalPathKey, RawViewportSaturation> rawViewportSaturations_;

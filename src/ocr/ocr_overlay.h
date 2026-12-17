@@ -54,6 +54,7 @@ private:
     static LRESULT CALLBACK SearchEditWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static bool RegisterPopupClass(HINSTANCE instance);
     void LayoutChildren();
+    void RefreshFonts(UINT dpi);
     void UpdateCornerArtwork();
     void ClearCornerArtwork() noexcept;
     bool PaintCardBody(HDC dc, const RECT& dirty, HBRUSH fill, int stroke);
@@ -114,6 +115,7 @@ private:
     bool splitWorkspace_ = false;
     bool documentSearchActive_ = false;
     std::wstring resultTitle_ = L"OCR 识别结果";
+    UINT fontDpi_ = 0u;
     HFONT textFont_ = nullptr;
     HFONT buttonFont_ = nullptr;
     HFONT boldFont_ = nullptr;

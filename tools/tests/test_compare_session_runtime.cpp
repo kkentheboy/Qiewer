@@ -55,6 +55,34 @@ int main(){
     assert(s.PanePath().size()==4u && s.LoadThreads().size()==4u);
     assert(s.Layout()==fasticc::CompareLayout::TwoVertical);
 
+    // The session owner must accept every user-facing layout without losing
+    // the four persistent role slots; geometry is projected by ViewerApp.
+    const std::array<fasticc::CompareLayout,5> allLayouts{
+        fasticc::CompareLayout::SingleFlip,
+        fasticc::CompareLayout::TwoVertical,
+        fasticc::CompareLayout::TwoHorizontal,
+        fasticc::CompareLayout::ThreeColumns,
+        fasticc::CompareLayout::FourGrid};
+    const std::array<fasticc::CompareRole,4> canonicalRoles{
+        fasticc::CompareRole::Original,
+        fasticc::CompareRole::Compare1,
+        fasticc::CompareRole::Compare2,
+        fasticc::CompareRole::Compare3};
+    for (const auto layout : allLayouts) {
+        s.ConfigureLayout(layout,
+            {fasticc::CompareRole::Compare1,fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare3},
+            canonicalRoles);
+        assert(s.Layout()==layout);
+        assert(s.RoleOrder()==canonicalRoles);
+        assert(s.PanePath().size()==4u);
+    }
+    s.SetActivePane(2);
+    assert(s.ActivePane()==2);
+    s.SetFollowNavigation(true);
+    assert(s.FollowNavigation());
+    s.SetFollowNavigation(false);
+    assert(!s.FollowNavigation());
+
     s.ConfigureLayout(
         fasticc::CompareLayout::FourGrid,
         {fasticc::CompareRole::Compare3,fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare1},
@@ -308,6 +336,26 @@ int main(){
     assert(swapped.size()==3u && swapped[0]==L"c.jpg" && swapped[1]==L"b.jpg" && swapped[2]==L"a.jpg");
     assert(!s.SwapCandidates(L"a.jpg",L"a.jpg"));
     assert(!s.SwapCandidates(L"a.jpg",L"missing.jpg"));
+
+    {
+        fasticc::CompareSessionRuntime candidateLimit;
+        std::vector<std::wstring> paths;
+        paths.reserve(fasticc::CompareSessionRuntime::kCandidatePoolLimit);
+        for (std::size_t index = 0u; index < fasticc::CompareSessionRuntime::kCandidatePoolLimit; ++index) {
+            paths.push_back(L"candidate-" + std::to_wstring(index) + L".jpg");
+        }
+        candidateLimit.ConfigureCandidatePool(paths);
+        assert(candidateLimit.CandidatePool().size() == 64u);
+        assert(candidateLimit.VisibleCandidates().size() == 64u);
+        assert(candidateLimit.RestoreOrAppendCandidate(paths.front()));
+        assert(candidateLimit.RestoreOrAppendCandidate(L"CANDIDATE-0.JPG"));
+        assert(candidateLimit.CandidatePool().size() == 64u);
+        assert(!candidateLimit.AppendCandidate(L"candidate-64.jpg"));
+        assert(candidateLimit.CandidatePool().size() == 64u);
+        candidateLimit.ClearCandidatePool();
+        assert(candidateLimit.CandidatePool().empty());
+        assert(candidateLimit.VisibleCandidates().empty());
+    }
 
     {
         fasticc::CompareSessionRuntime runtime;

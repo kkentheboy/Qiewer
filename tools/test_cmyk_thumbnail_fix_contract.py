@@ -105,11 +105,12 @@ assert "941ABA94-C031-4E50-8A82-438105714A7A" in integrated
 assert "D8E64B27-5C92-4B95-A4E7-31B4B7F8C6A2" in integrated
 
 # Duplicate compare sources are visual-only state: both matching panes get the
-# orange metadata HUD, without hashing or decoding again on the paint path.
+# shared brand-light metadata HUD, without hashing or decoding again on the paint path.
 assert "ComparePaneHasDuplicateSource" in main
 assert "image.get() == otherImage.get()" in main
 assert "SamePath(compareSession_.PanePath()[index], compareSession_.PanePath()[otherIndex])" in main
-assert "D2D1::ColorF(0.82f, 0.45f, 0.16f, 0.94f)" in main
+assert "PaletteColor(fasticc::UiPalette::kBrandLightFill, 0.98f)" in main
+assert "fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kTextPrimary" in main
 
 # Both package entry points must populate the private Inno input stage.
 assert 'copy /y "%BUILD_DIR%\\%%F" "!PACKAGE_STAGE!\\%%F"' in build

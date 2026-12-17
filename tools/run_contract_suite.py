@@ -46,6 +46,7 @@ SUITES: dict[str, tuple[str, ...]] = {
         "tools/test_desktop_explorer_order_contract.py",
     ),
     "viewer_ui": (
+        "tools/test_toolbar_mode_census_contract.py",
         "tools/test_ui_interaction_contract.py",
         "tools/test_ui_state_cleanup_regression_contract.py",
         "tools/test_browse_ocr_ui_regressions.py",
@@ -67,6 +68,7 @@ SUITES: dict[str, tuple[str, ...]] = {
         "tools/test_compare_version_strip_contract.py",
         "tools/test_compare_family_navigation_contract.py",
         "tools/test_compare_gesture_empty_picker_contract.py",
+        "tools/test_compare_v21_ui_contract.py",
         "tools/test_compression_compare_inspection_contract.py",
         "tools/test_split_mode_contract.py",
     ),

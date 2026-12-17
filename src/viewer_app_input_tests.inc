@@ -462,6 +462,85 @@
         settings_.confirmDelete = false;
         controlledInputCapture_ = true;
         {
+            // A hidden ancestor must not make a still-WS_VISIBLE child appear
+            // already hidden to the shared toolbar visibility helper.
+            HWND hiddenParent = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+                0, 0, 16, 16, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND child = hiddenParent ? CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                0, 0, 8, 8, hiddenParent, nullptr, GetModuleHandleW(nullptr), nullptr) : nullptr;
+            check(hiddenParent && child, L"hidden parent visibility regression setup");
+            if (child) {
+                const auto ownsVisibleStyle = [child]() {
+                    return (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
+                };
+                check(!IsWindowVisible(child) && ownsVisibleStyle(),
+                    L"hidden ancestor masks effective visibility but not the child style");
+                check(SetControlVisibleIfChanged(child, false) && !ownsVisibleStyle(),
+                    L"retiring child clears own visibility while ancestor is hidden");
+                check(!SetControlVisibleIfChanged(child, false), L"repeated hide is idempotent");
+                check(SetControlVisibleIfChanged(child, true) && ownsVisibleStyle(),
+                    L"incoming child restores own visibility while ancestor is hidden");
+                check(!SetControlVisibleIfChanged(child, true), L"repeated show is idempotent");
+            }
+            if (hiddenParent) DestroyWindow(hiddenParent);
+        }
+        {
+            // Drive the production NumericScrub subclass with a disposable
+            // child. No document, setting, clipboard or file is changed.
+            int ended = 0, committed = 0, values = 0;
+            bool hideOnBegin = false;
+            HWND field = CreateWindowExW(0, L"EDIT", L"10",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, Ui(100), Ui(28), hwnd_, nullptr, instance_, nullptr);
+            check(field != nullptr, L"numeric scrub lifecycle regression setup");
+            if (field) {
+                fasticc::numeric_scrub::NumericScrubCallbacks cb{};
+                cb.getValue = [] { return 10.0; };
+                cb.onBeginScrub = [&] { if (hideOnBegin) ShowWindow(field, SW_HIDE); };
+                cb.onScrubValue = [&](double, fasticc::numeric_scrub::ScrubModifier) { ++values; };
+                cb.onEndScrub = [&](bool commit, bool, double) { ++ended; if (commit) ++committed; };
+                check(fasticc::numeric_scrub::AttachNumericScrubEdit(field, std::move(cb)),
+                    L"attach production numeric scrub subclass");
+                const auto begin = [&] {
+                    SetFocus(hwnd_);
+                    SendMessageW(field, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(3, 3));
+                    SendMessageW(field, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(Ui(70), 3));
+                    return fasticc::numeric_scrub::IsNumericScrubDragging(field);
+                };
+                check(begin(), L"numeric scrub enters actual captured drag");
+                ShowWindow(field, SW_HIDE);
+                check(ended == 1 && committed == 0 && GetCapture() != field,
+                    L"hiding captured numeric edit cancels once and releases capture");
+                ShowWindow(field, SW_SHOWNA);
+                SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(3, 3));
+                check(ended == 1, L"stale mouse-up does not commit a cancelled numeric edit");
+                check(begin(), L"numeric scrub restarts after show");
+                EnableWindow(field, FALSE);
+                check(ended == 2 && committed == 0 && GetCapture() != field,
+                    L"disabling captured numeric edit cancels once");
+                EnableWindow(field, TRUE);
+                check(begin(), L"numeric scrub restarts after enable");
+                SendMessageW(field, WM_CANCELMODE, 0, 0);
+                check(ended == 3 && committed == 0 && GetCapture() != field,
+                    L"cancel mode releases capture and does not commit");
+                check(begin(), L"numeric scrub restarts after cancel mode");
+                SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(Ui(70), 3));
+                check(ended == 4 && committed == 1,
+                    L"ordinary numeric mouse-up commits exactly once");
+                hideOnBegin = true;
+                const int beforeReentry = values;
+                check(!begin() && ended == 5 && values == beforeReentry && committed == 1,
+                    L"reentrant hide during numeric begin cannot publish a stale drag value");
+                hideOnBegin = false;
+                ShowWindow(field, SW_SHOWNA);
+                check(begin(), L"numeric scrub restarts after reentrant cancellation");
+                DestroyWindow(field);
+                check(ended == 6 && committed == 1 && GetCapture() != field,
+                    L"destroying captured numeric edit cancels once without a commit");
+                SetFocus(hwnd_);
+            }
+        }
+        {
             InvalidateRect(hwnd_, nullptr, FALSE);
             UpdateWindow(hwnd_);
             const auto compact = currentImageInfoHitRect_;
@@ -3851,6 +3930,56 @@
             check(!CompareCandidateStripVisible(),
                 L"ClearComparePanes resets Compare candidate strip state");
 
+            // Task 09: cover the empty, single-item and 64-path strip layouts,
+            // including collapse and hide without destroying the session pool.
+            {
+                normal();
+                compare();
+                ClearCompareCandidateStripState();
+                compareSession_.ClearCandidatePool();
+                compareCandidateStripOpen_ = true;
+                compareCandidateStripCollapsed_ = false;
+                const auto emptyStrip = BuildCompareCandidateStripLayout();
+                check(emptyStrip.totalCount == 0u && emptyStrip.cells.empty() &&
+                    emptyStrip.panel.right > emptyStrip.panel.left &&
+                    emptyStrip.panel.bottom > emptyStrip.panel.top,
+                    L"Compare candidate strip keeps its empty-state dock and original guidance area at 0 candidates");
+
+                compareSession_.ConfigureCandidatePool({a});
+                const auto singleStrip = BuildCompareCandidateStripLayout();
+                check(singleStrip.totalCount == 1u && singleStrip.cells.size() == 1u &&
+                    singleStrip.firstIndex == 0u,
+                    L"Compare candidate strip lays out one candidate without changing cell geometry");
+
+                std::vector<std::wstring> sixtyFourCandidates;
+                sixtyFourCandidates.reserve(fasticc::CompareSessionRuntime::kCandidatePoolLimit);
+                for (std::size_t index = 0u; index < fasticc::CompareSessionRuntime::kCandidatePoolLimit; ++index) {
+                    sixtyFourCandidates.push_back(L"candidate-strip-" + std::to_wstring(index) + L".png");
+                }
+                compareSession_.ConfigureCandidatePool(sixtyFourCandidates);
+                compareCandidateStripScrollIndex_ = 0u;
+                const auto fullStrip = BuildCompareCandidateStripLayout();
+                check(fullStrip.totalCount == 64u && !fullStrip.cells.empty() &&
+                    fullStrip.cells.size() <= 24u &&
+                    fullStrip.firstIndex + fullStrip.cells.size() <= fullStrip.totalCount,
+                    L"Compare candidate strip displays a bounded 24-item window over the 64-path pool");
+                compareCandidateStripScrollIndex_ = 63u;
+                const auto scrolledStrip = BuildCompareCandidateStripLayout();
+                check(scrolledStrip.firstIndex + scrolledStrip.cells.size() == 64u,
+                    L"Compare candidate strip clamps the final scroll window to the last candidate");
+                compareCandidateStripCollapsed_ = true;
+                const auto collapsedStrip = BuildCompareCandidateStripLayout();
+                check(collapsedStrip.collapsed && collapsedStrip.totalCount == 64u &&
+                    collapsedStrip.expandChevron.right > collapsedStrip.expandChevron.left,
+                    L"collapsed Compare candidate pill keeps the 64-item count and vector chevron target");
+                compareCandidateStripOpen_ = false;
+                check(!CompareCandidateStripVisible() && compareSession_.VisibleCandidates().size() == 64u,
+                    L"hiding the Compare candidate strip preserves the session candidate pool");
+                ClearComparePanes();
+                check(compareSession_.VisibleCandidates().empty(),
+                    L"Compare exit cleanup clears the candidate pool after the strip is hidden");
+            }
+
             // Verify 3-column Compare always orders visible panes left-to-right A/B/C even when C was touched after B.
             {
                 normal();
@@ -4302,12 +4431,12 @@
                     return idx < sourceFiles.size() && SamePath(sourceFiles[idx], a);
                 });
                 check(includesOriginal &&
-                    IsPathDisplayedInOtherComparePane(1, a) &&
-                    !IsPathDisplayedInOtherComparePane(0, a),
+                    OtherComparePaneForDisplayedPath(1, a) == 0 &&
+                    OtherComparePaneForDisplayedPath(0, a) == -1,
                     L"Compare thumbnail browser detects images actively displayed in sibling Compare panes");
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = true;
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].closing = false;
-                check(!IsPathDisplayedInOtherComparePane(1, a),
+                check(OtherComparePaneForDisplayedPath(1, a) == -1,
                     L"Compare thumbnail browser clears sibling display flag when sibling pane is also in thumbnail mode");
             }
 

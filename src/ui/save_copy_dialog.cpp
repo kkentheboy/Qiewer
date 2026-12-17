@@ -31,7 +31,7 @@ constexpr UINT kIdSaveCopyCancel = IDCANCEL;
 constexpr COLORREF kDialogBgColor = qiewer::editorshell::kPanelColor;
 constexpr COLORREF kCardBgColor = qiewer::editorshell::kSurfaceCard;
 constexpr COLORREF kCardBorderColor = qiewer::editorshell::kDividerColor;
-constexpr COLORREF kPillBgColor = RGB(248, 250, 252);
+constexpr COLORREF kPillBgColor = qiewer::editorshell::kPanelColor;
 constexpr COLORREF kPillBorderColor = qiewer::editorshell::kControlBorder;
 constexpr COLORREF kAccentColor = qiewer::editorshell::kBrandAccent;
 constexpr COLORREF kPrimarySubmitColor = qiewer::editorshell::kPrimarySubmit;
@@ -101,6 +101,13 @@ SaveCopyDialogLayout ComputeSaveCopyDialogLayout(bool sourceIsCmyk) noexcept {
     return l;
 }
 
+enum class SaveCopyFontRole { Body, Auxiliary };
+struct SaveCopyChildPlacement {
+    HWND child;
+    int x, y, w, h;
+    SaveCopyFontRole fontRole;
+};
+
 struct SaveCopyDialogState {
     HWND hwnd = nullptr;
     HWND owner = nullptr;
@@ -122,6 +129,10 @@ struct SaveCopyDialogState {
     std::wstring currentExtension = L".jpg";
     std::wstring fileNameError;
 
+    std::vector<SaveCopyChildPlacement> placements;
+    int scrollX = 0;
+    int scrollY = 0;
+    bool layingOut = false;
     HWND sourceLabel = nullptr;
     HWND fileNameEdit = nullptr;
     HWND formatCombo = nullptr;
@@ -155,6 +166,127 @@ RECT ScaleRectDip(const SaveCopyDialogState& state, int left, int top, int width
         ScaleDip(state, left + width),
         ScaleDip(state, top + height)
     };
+}
+
+HFONT FontForRole(const SaveCopyDialogState& state, SaveCopyFontRole role) noexcept {
+    return role == SaveCopyFontRole::Auxiliary ? state.smallFont : state.font;
+}
+
+void RefreshSaveCopyFonts(SaveCopyDialogState& state) {
+    LOGFONTW lf{};
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(lf.lfFaceName, fasticc::UiTypography::family);
+    const auto create = [&](int dip) {
+        lf.lfHeight = -ScaleDip(state, dip);
+        return CreateFontIndirectW(&lf);
+    };
+    HFONT body = create(fasticc::UiTypography::body);
+    HFONT section = create(fasticc::UiTypography::section);
+    HFONT auxiliary = create(fasticc::UiTypography::auxiliary);
+    if (!body || !section || !auxiliary) {
+        for (HFONT font : {body, section, auxiliary}) if (font) DeleteObject(font);
+        return;
+    }
+    const auto oldFonts = std::array<HFONT, 3>{state.font, state.boldFont, state.smallFont};
+    state.font = body;
+    state.boldFont = section;
+    state.smallFont = auxiliary;
+    for (const auto& placement : state.placements) {
+        SendMessageW(placement.child, WM_SETFONT,
+            reinterpret_cast<WPARAM>(FontForRole(state, placement.fontRole)), FALSE);
+    }
+    for (HFONT font : oldFonts) if (font) DeleteObject(font);
+}
+
+void LayoutSaveCopyControls(SaveCopyDialogState& state) {
+    if (state.layingOut) return;
+    state.layingOut = true;
+    const auto& l = state.layout;
+    // A small high-DPI monitor must not put the confirmation buttons off screen.
+    // The native scrollbars are visible only when their content needs them.
+    const int width = ScaleDip(state, l.clientW);
+    const int height = ScaleDip(state, l.clientH);
+    auto updateScroll = [&](int axis, int extent, int page, int& offset) {
+        offset = std::clamp(offset, 0, std::max(0, extent - page));
+        SCROLLINFO info{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        info.nMin = 0;
+        info.nMax = std::max(0, extent - 1);
+        info.nPage = static_cast<UINT>(std::max(1, page));
+        info.nPos = offset;
+        SetScrollInfo(state.hwnd, axis, &info, TRUE);
+    };
+    RECT outer{}, frame{};
+    GetWindowRect(state.hwnd, &outer);
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(state.hwnd, GWL_STYLE));
+    AdjustWindowRectExForDpi(&frame, style & ~(WS_HSCROLL | WS_VSCROLL), FALSE,
+        static_cast<DWORD>(GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE)), state.dpi);
+    const int fullW = std::max(1, static_cast<int>((outer.right - outer.left) - (frame.right - frame.left)));
+    const int fullH = std::max(1, static_cast<int>((outer.bottom - outer.top) - (frame.bottom - frame.top)));
+    const int verticalBarW = GetSystemMetricsForDpi(SM_CXVSCROLL, state.dpi);
+    const int horizontalBarH = GetSystemMetricsForDpi(SM_CYHSCROLL, state.dpi);
+    bool needH = width > fullW, needV = height > fullH;
+    needH = needH || (needV && width > fullW - verticalBarW);
+    needV = needV || (needH && height > fullH - horizontalBarH);
+    // Decide both bars from the no-scroll viewport first; otherwise two
+    // unnecessary bars can keep each other visible at the normal dialog size.
+    ShowScrollBar(state.hwnd, SB_HORZ, needH);
+    ShowScrollBar(state.hwnd, SB_VERT, needV);
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    updateScroll(SB_HORZ, width, client.right, state.scrollX);
+    updateScroll(SB_VERT, height, client.bottom, state.scrollY);
+    const auto place = [&](int x, int y, int w, int h) {
+        RECT r = ScaleRectDip(state, x, y, w, h);
+        OffsetRect(&r, -state.scrollX, -state.scrollY);
+        return r;
+    };
+    state.formatCardRect = place(l.marginX, l.formatCardTop, l.cardW, l.formatCardH);
+    state.extPillRect = place(l.extPillX, l.fileNameRowY, l.extPillW, qiewer::editorshell::kInputHeight);
+    state.colorCardRect = l.hasColorCard ? place(l.marginX, l.colorCardTop, l.cardW, l.colorCardH) : RECT{};
+    state.dividerRect = place(l.marginX, l.dividerY, l.cardW, 1);
+    for (const auto& placement : state.placements) {
+        const RECT r = place(placement.x, placement.y, placement.w, placement.h);
+        SetWindowPos(placement.child, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    state.layingOut = false;
+    RedrawWindow(state.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void ScrollSaveCopyDialog(SaveCopyDialogState& state, int axis, UINT code) {
+    SCROLLINFO info{sizeof(SCROLLINFO), SIF_ALL};
+    if (!GetScrollInfo(state.hwnd, axis, &info)) return;
+    int& offset = axis == SB_HORZ ? state.scrollX : state.scrollY;
+    const int previous = offset;
+    switch (code) {
+        case SB_LINEUP: offset -= ScaleDip(state, 24); break;
+        case SB_LINEDOWN: offset += ScaleDip(state, 24); break;
+        case SB_PAGEUP: offset -= static_cast<int>(info.nPage); break;
+        case SB_PAGEDOWN: offset += static_cast<int>(info.nPage); break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: offset = info.nTrackPos; break;
+        case SB_TOP: offset = info.nMin; break;
+        case SB_BOTTOM: offset = info.nMax; break;
+        default: return;
+    }
+    offset = std::clamp(offset, info.nMin, std::max(info.nMin, info.nMax - static_cast<int>(info.nPage) + 1));
+    if (offset != previous) LayoutSaveCopyControls(state);
+}
+
+void RevealSaveCopyFocus(SaveCopyDialogState& state) {
+    HWND focused = GetFocus();
+    if (!focused || GetParent(focused) != state.hwnd) return;
+    RECT rect{}, client{};
+    if (!GetWindowRect(focused, &rect) || !GetClientRect(state.hwnd, &client)) return;
+    MapWindowPoints(nullptr, state.hwnd, reinterpret_cast<POINT*>(&rect), 2);
+    const int prevX = state.scrollX, prevY = state.scrollY;
+    if (rect.left < 0) state.scrollX += rect.left;
+    else if (rect.right > client.right) state.scrollX += rect.right - client.right;
+    if (rect.top < 0) state.scrollY += rect.top;
+    else if (rect.bottom > client.bottom) state.scrollY += rect.bottom - client.bottom;
+    if (prevX != state.scrollX || prevY != state.scrollY) LayoutSaveCopyControls(state);
 }
 
 int FormatIndexFromSaveFormat(SaveFormat format) noexcept {
@@ -200,6 +332,7 @@ void ValidateFileNameInput(SaveCopyDialogState& state) {
     state.fileNameValid = NormalizeSaveCopyBaseName(
         ReadFileNameText(state), format, normalized, &err, IsImageExtension);
     state.fileNameError = state.fileNameValid ? std::wstring{} : std::move(err);
+    if (state.fileNameEdit) InvalidateRect(state.fileNameEdit, nullptr, FALSE);
     if (state.confirmButton) {
         EnableWindow(state.confirmButton, state.fileNameValid ? TRUE : FALSE);
         InvalidateRect(state.confirmButton, nullptr, FALSE);
@@ -221,7 +354,10 @@ void SyncControlsForFormat(SaveCopyDialogState& state) {
         EnableWindow(state.qualitySlider, supportsQuality ? TRUE : FALSE);
         InvalidateRect(state.qualitySlider, nullptr, TRUE);
     }
-    if (state.qualityEdit) EnableWindow(state.qualityEdit, supportsQuality ? TRUE : FALSE);
+    if (state.qualityEdit) {
+        EnableWindow(state.qualityEdit, supportsQuality ? TRUE : FALSE);
+        RedrawWindow(state.qualityEdit, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
 
     if (state.input.sourceIsCmyk && state.cmykRadio && state.rgbRadio) {
         EnableWindow(state.cmykRadio, supportsCmyk ? TRUE : FALSE);
@@ -290,13 +426,13 @@ void DrawOwnerButton(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& dra
 
     COLORREF fillColor = primary
         ? (hovered ? kAccentHoverColor : kPrimarySubmitColor)
-        : (hovered ? RGB(248, 250, 252) : kCardBgColor);
-    if (pressed && !disabled) fillColor = primary ? kAccentPressedColor : RGB(235, 238, 242);
-    if (disabled) fillColor = primary ? kAccentDisabledColor : RGB(248, 250, 252);
+        : (hovered ? qiewer::editorshell::kBrandHoverFill : kCardBgColor);
+    if (pressed && !disabled) fillColor = primary ? kAccentPressedColor : qiewer::editorshell::kBrandPressedFill;
+    if (disabled) fillColor = primary ? kAccentDisabledColor : kPillBgColor;
     const COLORREF borderColor = primary
         ? fillColor
         : ((draw.itemState & ODS_FOCUS) ? kFocusBorderColor
-            : (hovered ? RGB(190, 198, 208) : kPillBorderColor));
+            : (hovered ? qiewer::editorshell::kToolSelectedBorder : kPillBorderColor));
 
     const float radius = static_cast<float>(ScaleDip(state, 7));
     qiewer::editorshell::PaintSmoothRoundRect(
@@ -312,6 +448,11 @@ void DrawOwnerButton(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& dra
     HGDIOBJ oldFont = SelectObject(draw.hDC, state.font);
     DrawTextW(draw.hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(draw.hDC, oldFont);
+    if ((draw.itemState & ODS_FOCUS) != 0 && !disabled) {
+        RECT focus = rc;
+        InflateRect(&focus, -ScaleDip(state, 3), -ScaleDip(state, 3));
+        DrawFocusRect(draw.hDC, &focus);
+    }
 }
 
 void DrawRoundedCard(HDC hdc, const SaveCopyDialogState& state, const RECT& rect, const wchar_t* title) {
@@ -319,7 +460,7 @@ void DrawRoundedCard(HDC hdc, const SaveCopyDialogState& state, const RECT& rect
     qiewer::editorshell::PaintSmoothRoundRect(
         hdc, rect, radius,
         kDialogBgColor, true, kCardBgColor,
-        true, kCardBorderColor, 1.0f);
+        true, kCardBorderColor, std::max(1.0f, static_cast<float>(state.dpi) / 96.0f));
 
     if (title && *title) {
         RECT titleRect = rect;
@@ -341,7 +482,7 @@ void DrawExtensionPill(HDC hdc, const SaveCopyDialogState& state) {
     qiewer::editorshell::PaintSmoothRoundRect(
         hdc, state.extPillRect, radius,
         kCardBgColor, true, kPillBgColor,
-        true, kPillBorderColor, 1.0f);
+        true, kPillBorderColor, std::max(1.0f, static_cast<float>(state.dpi) / 96.0f));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, kMutedTextColor);
     HGDIOBJ oldFont = SelectObject(hdc, state.font);
@@ -354,7 +495,15 @@ void DrawExtensionPill(HDC hdc, const SaveCopyDialogState& state) {
 LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NMCUSTOMDRAW* cd) {
     if (!cd) return CDRF_DODEFAULT;
     if (cd->dwDrawStage == CDDS_PREPAINT) {
-        return CDRF_NOTIFYITEMDRAW;
+        return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    }
+    if (cd->dwDrawStage == CDDS_POSTPAINT) {
+        if (GetFocus() == state.qualitySlider && IsWindowEnabled(state.qualitySlider)) {
+            RECT focus{}; GetClientRect(state.qualitySlider, &focus);
+            InflateRect(&focus, -1, -1);
+            DrawFocusRect(cd->hdc, &focus);
+        }
+        return CDRF_DODEFAULT;
     }
     if (cd->dwDrawStage != CDDS_ITEMPREPAINT) {
         return CDRF_DODEFAULT;
@@ -366,7 +515,7 @@ LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NM
         FillRect(cd->hdc, &client, state.cardBrush);
 
         RECT ch = cd->rc;
-        const int trackH = std::max(3, ScaleDip(state, 3));
+        const int trackH = std::max(2, ScaleDip(state, 2));
         const int cy = (ch.top + ch.bottom) / 2;
         RECT track{ch.left, cy - trackH / 2, ch.right, cy + (trackH + 1) / 2};
         const float r = static_cast<float>(trackH) / 2.0f;
@@ -381,25 +530,22 @@ LRESULT HandleQualitySliderCustomDraw(const SaveCopyDialogState& state, const NM
             RECT active{track.left, track.top, std::min(track.right, thumbCenter), track.bottom};
             qiewer::editorshell::PaintSmoothRoundRect(
                 cd->hdc, active, r,
-                kCardBgColor, true, disabled ? RGB(205, 210, 216) : kAccentColor,
+                kCardBgColor, true, disabled ? qiewer::editorshell::kTextDisabled : kAccentColor,
                 false, 0, 0.0f);
         }
         return CDRF_SKIPDEFAULT;
     }
     if (cd->dwItemSpec == TBCD_THUMB) {
         RECT t = cd->rc;
-        const int size = std::min(t.right - t.left, t.bottom - t.top);
-        const int d = std::clamp(size, ScaleDip(state, 10), ScaleDip(state, 12));
-        const int cx = (t.left + t.right) / 2;
-        const int cy = (t.top + t.bottom) / 2;
-        RECT knob{cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d};
-        const COLORREF fill = disabled ? RGB(205, 210, 216)
+        const int d = std::min(std::max(1, static_cast<int>(std::min(t.right - t.left, t.bottom - t.top))), ScaleDip(state, 10));
+        const float cx = static_cast<float>(t.left + t.right) * 0.5f;
+        const float cy = static_cast<float>(t.top + t.bottom) * 0.5f;
+        const COLORREF fill = disabled ? qiewer::editorshell::kTextDisabled
             : ((cd->uItemState & CDIS_SELECTED) ? kAccentPressedColor
                 : ((cd->uItemState & CDIS_HOT) ? kAccentHoverColor : kAccentColor));
-        qiewer::editorshell::PaintSmoothRoundRect(
-            cd->hdc, knob, static_cast<float>(d) / 2.0f,
-            kCardBgColor, true, fill,
-            true, RGB(255, 255, 255), std::max(1.0f, static_cast<float>(state.dpi) / 96.0f));
+        // Composite onto the actual channel, rather than erasing it with a square.
+        qiewer::editorshell::PaintSmoothCircle(cd->hdc, cx, cy,
+            static_cast<float>(d) * 0.5f, fill);
         return CDRF_SKIPDEFAULT;
     }
     return CDRF_DODEFAULT;
@@ -480,35 +626,25 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
         case WM_CREATE: {
             state->dpi = GetDpiForWindow(hwnd);
             if (state->dpi == 0u) state->dpi = 96u;
-            const auto s = [&](int dip) { return ScaleDip(*state, dip); };
             const auto& l = state->layout;
-
-            LOGFONTW lf{};
-            lf.lfHeight = -MulDiv(9, static_cast<int>(state->dpi), 72);
-            lf.lfWeight = FW_NORMAL;
-            lf.lfCharSet = DEFAULT_CHARSET;
-            lf.lfQuality = CLEARTYPE_QUALITY;
-            wcscpy_s(lf.lfFaceName, L"Microsoft YaHei UI");
-            state->font = CreateFontIndirectW(&lf);
-            lf.lfWeight = FW_SEMIBOLD;
-            state->boldFont = CreateFontIndirectW(&lf);
-            lf.lfWeight = FW_NORMAL;
-            lf.lfHeight = -MulDiv(8, static_cast<int>(state->dpi), 72);
-            state->smallFont = CreateFontIndirectW(&lf);
+            RefreshSaveCopyFonts(*state);
 
             state->bgBrush = CreateSolidBrush(kDialogBgColor);
             state->cardBrush = CreateSolidBrush(kCardBgColor);
 
             const auto makeChild = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
                                        DWORD exStyle, int x, int y, int w, int h, UINT id,
-                                       HFONT useFont = nullptr) -> HWND {
+                                       SaveCopyFontRole role = SaveCopyFontRole::Body) -> HWND {
+                const RECT r = ScaleRectDip(*state, x, y, w, h);
                 HWND child = CreateWindowExW(
                     exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
-                    s(x), s(y), s(w), s(h), hwnd,
+                    r.left, r.top, r.right - r.left, r.bottom - r.top, hwnd,
                     reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), state->instance, nullptr);
                 if (child) {
-                    SendMessageW(child, WM_SETFONT,
-                        reinterpret_cast<WPARAM>(useFont ? useFont : state->font), FALSE);
+                    state->placements.push_back({child, x, y, w, h, role});
+                    if (HFONT font = FontForRole(*state, role)) {
+                        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+                    }
                 }
                 return child;
             };
@@ -517,18 +653,15 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                 (state->input.sourceFileName.empty() ? std::wstring(L"当前图像") : state->input.sourceFileName);
             state->sourceLabel = makeChild(L"STATIC", sourceText.c_str(),
                 SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0,
-                l.marginX, l.sourceY, l.cardW, l.sourceH, 0, state->boldFont);
-
-            state->formatCardRect = ScaleRectDip(*state, l.marginX, l.formatCardTop, l.cardW, l.formatCardH);
-            state->extPillRect = ScaleRectDip(*state, l.extPillX, l.fileNameRowY, l.extPillW, 30);
+                l.marginX, l.sourceY, l.cardW, l.sourceH, 0);
 
             makeChild(L"STATIC", L"文件名称", SS_LEFT | SS_CENTERIMAGE, 0,
-                l.labelX, l.fileNameRowY, l.labelW, 30, 0);
+                l.labelX, l.fileNameRowY, l.labelW, qiewer::editorshell::kInputHeight, 0);
             const std::wstring initialName = state->input.previewBaseName.empty()
                 ? std::wstring(L"image_edited") : state->input.previewBaseName;
             state->fileNameEdit = makeChild(L"EDIT", initialName.c_str(),
                 WS_TABSTOP | ES_AUTOHSCROLL, 0,
-                l.fieldX, l.fileNameRowY, l.fileNameW, 30, kIdFileNameEdit);
+                l.fieldX, l.fileNameRowY, l.fileNameW, qiewer::editorshell::kInputHeight, kIdFileNameEdit);
             if (state->fileNameEdit) {
                 SendMessageW(state->fileNameEdit, 0x1501u /* EM_SETCUEBANNER */, TRUE,
                     reinterpret_cast<LPARAM>(initialName.c_str()));
@@ -557,7 +690,7 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             SendMessageW(state->qualitySlider, TBM_SETPOS, TRUE, initQuality);
 
             state->qualityEdit = makeChild(L"EDIT", std::to_wstring(initQuality).c_str(),
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                WS_TABSTOP | ES_NUMBER | ES_RIGHT, 0,
                 l.qualityEditX, l.qualityRowY, l.qualityEditW, 28, kIdQualityEdit);
             if (state->qualityEdit) {
                 EnableCenteredEditRoundedBorder(state->qualityEdit, kCardBgColor);
@@ -613,7 +746,6 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                 l.labelX, l.defaultCheckY, l.cardW - 28, 22, kIdSetDefaultFormat);
 
             if (l.hasColorCard) {
-                state->colorCardRect = ScaleRectDip(*state, l.marginX, l.colorCardTop, l.cardW, l.colorCardH);
                 state->cmykRadio = makeChild(L"BUTTON", L"CMYK（保留原图色彩空间）",
                     WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 0,
                     l.labelX, l.colorCardTop + 40, 212, 24, kIdColorSpaceCmyk);
@@ -621,17 +753,15 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                     WS_TABSTOP | BS_AUTORADIOBUTTON, 0,
                     l.labelX + 226, l.colorCardTop + 40, 174, 24, kIdColorSpaceRgb);
                 state->colorSpaceHint = makeChild(L"STATIC", L"", SS_LEFT, 0,
-                    l.labelX, l.colorCardTop + 68, l.cardW - 28, 32, 0, state->smallFont);
+                    l.labelX, l.colorCardTop + 68, l.cardW - 28, 32, 0, SaveCopyFontRole::Auxiliary);
                 state->userPreferredCmyk =
                     (state->input.initialColorSpace != SaveCopyColorSpace::Rgb);
             } else {
-                state->colorCardRect = {0, 0, 0, 0};
                 state->userPreferredCmyk = false;
             }
 
             state->formatHint = makeChild(L"STATIC", L"", SS_LEFT, 0,
-                l.marginX + 2, l.hintY, l.cardW - 4, l.hintH, 0, state->smallFont);
-            state->dividerRect = ScaleRectDip(*state, l.marginX, l.dividerY, l.cardW, 1);
+                l.marginX + 2, l.hintY, l.cardW - 4, l.hintH, 0, SaveCopyFontRole::Auxiliary);
 
             state->cancelButton = makeChild(L"BUTTON", L"取消",
                 WS_TABSTOP | BS_OWNERDRAW, 0,
@@ -641,10 +771,56 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                 l.confirmX, l.buttonY, l.confirmW, l.buttonH, kIdSaveCopyConfirm);
 
             state->result.jpegQuality = initQuality;
+            LayoutSaveCopyControls(*state);
             SyncControlsForFormat(*state);
             return 0;
         }
 
+        case WM_DPICHANGED: {
+            const UINT nextDpi = HIWORD(wParam);
+            if (!nextDpi || nextDpi == state->dpi) return 0;
+            state->scrollX = MulDiv(state->scrollX, nextDpi, state->dpi);
+            state->scrollY = MulDiv(state->scrollY, nextDpi, state->dpi);
+            state->dpi = nextDpi;
+            RefreshSaveCopyFonts(*state);
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                RECT frame{0, 0, ScaleDip(*state, state->layout.clientW), ScaleDip(*state, state->layout.clientH)};
+                AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)) & ~(WS_HSCROLL | WS_VSCROLL), FALSE,
+                    static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)), nextDpi);
+                int w = frame.right - frame.left, h = frame.bottom - frame.top;
+                int x = suggested->left, y = suggested->top;
+                MONITORINFO monitor{sizeof(MONITORINFO)};
+                if (GetMonitorInfoW(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                    const int workW = monitor.rcWork.right - monitor.rcWork.left;
+                    const int workH = monitor.rcWork.bottom - monitor.rcWork.top;
+                    if (h > workH) w += GetSystemMetricsForDpi(SM_CXVSCROLL, nextDpi);
+                    if (w > workW) h += GetSystemMetricsForDpi(SM_CYHSCROLL, nextDpi);
+                    w = std::min(w, workW);
+                    h = std::min(h, workH);
+                    x = std::clamp(x, static_cast<int>(monitor.rcWork.left), static_cast<int>(monitor.rcWork.right) - w);
+                    y = std::clamp(y, static_cast<int>(monitor.rcWork.top), static_cast<int>(monitor.rcWork.bottom) - h);
+                }
+                SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LayoutSaveCopyControls(*state);
+            RevealSaveCopyFocus(*state);
+            return 0;
+        }
+
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED && !state->placements.empty()) LayoutSaveCopyControls(*state);
+            return 0;
+        case WM_VSCROLL:
+            if (!lParam) { ScrollSaveCopyDialog(*state, SB_VERT, LOWORD(wParam)); return 0; }
+            break;
+        case WM_MOUSEWHEEL: {
+            SCROLLINFO info{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE};
+            if (GetScrollInfo(hwnd, SB_VERT, &info) && info.nMax + 1 > static_cast<int>(info.nPage)) {
+                ScrollSaveCopyDialog(*state, SB_VERT, GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? SB_LINEDOWN : SB_LINEUP);
+                return 0;
+            }
+            break;
+        }
         case WM_ERASEBKGND: {
             return 1;
         }
@@ -704,7 +880,9 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, kCardBgColor);
-            SetTextColor(hdc, kBodyTextColor);
+            const HWND child = reinterpret_cast<HWND>(lParam);
+            SetTextColor(hdc, !IsWindowEnabled(child) ? qiewer::editorshell::kTextDisabled
+                : (child == state->fileNameEdit && !state->fileNameValid ? kErrorTextColor : kBodyTextColor));
             return reinterpret_cast<INT_PTR>(state->cardBrush);
         }
 
@@ -720,8 +898,8 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             const bool mutedText = child == state->colorSpaceHint ||
                 (child == state->formatHint && state->fileNameValid);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, isError ? kErrorTextColor
-                : (mutedText ? kMutedTextColor : kBodyTextColor));
+            SetTextColor(hdc, !IsWindowEnabled(child) ? qiewer::editorshell::ToColorRef(fasticc::UiPalette::kTextDisabled)
+                : (isError ? kErrorTextColor : (mutedText ? kMutedTextColor : kBodyTextColor)));
             return reinterpret_cast<INT_PTR>(onBackground ? state->bgBrush : state->cardBrush);
         }
 
@@ -744,6 +922,7 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
         }
 
         case WM_HSCROLL: {
+            if (!lParam) { ScrollSaveCopyDialog(*state, SB_HORZ, LOWORD(wParam)); return 0; }
             if (reinterpret_cast<HWND>(lParam) == state->qualitySlider && !state->suppressQualitySync) {
                 const int pos = static_cast<int>(std::clamp<LRESULT>(
                     SendMessageW(state->qualitySlider, TBM_GETPOS, 0, 0), 60, 100));
@@ -881,8 +1060,8 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
     RECT desired{0, 0, MulDiv(state.layout.clientW, static_cast<int>(dpi), 96),
                  MulDiv(state.layout.clientH, static_cast<int>(dpi), 96)};
     AdjustWindowRectExForDpi(&desired, style, FALSE, exStyle, dpi);
-    const int windowWidth = desired.right - desired.left;
-    const int windowHeight = desired.bottom - desired.top;
+    int windowWidth = desired.right - desired.left;
+    int windowHeight = desired.bottom - desired.top;
 
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
@@ -897,6 +1076,12 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
     } else {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     }
+    const int workW = workArea.right - workArea.left;
+    const int workH = workArea.bottom - workArea.top;
+    if (windowHeight > workH) windowWidth += GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+    if (windowWidth > workW) windowHeight += GetSystemMetricsForDpi(SM_CYHSCROLL, dpi);
+    windowWidth = std::min(windowWidth, workW);
+    windowHeight = std::min(windowHeight, workH);
     if (owner && IsWindow(owner)) {
         RECT ownerRect{};
         if (GetWindowRect(owner, &ownerRect)) {
@@ -915,7 +1100,7 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
 
     HWND dialog = CreateWindowExW(
         exStyle, kSaveCopyDialogClassName, L"保存副本",
-        style, x, y, windowWidth, windowHeight,
+        style | WS_HSCROLL | WS_VSCROLL, x, y, windowWidth, windowHeight,
         owner, nullptr, state.instance, &state);
     if (!dialog) return {};
 
@@ -926,6 +1111,7 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
     if (state.fileNameEdit) {
         SetFocus(state.fileNameEdit);
         SendMessageW(state.fileNameEdit, EM_SETSEL, 0, -1);
+        RevealSaveCopyFocus(state);
     }
 
     MSG msg{};
@@ -946,7 +1132,11 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
                 continue;
             }
         }
-        if (IsDialogMessageW(dialog, &msg)) continue;
+        HWND beforeFocus = GetFocus();
+        if (IsDialogMessageW(dialog, &msg)) {
+            if (!state.done && GetFocus() != beforeFocus) RevealSaveCopyFocus(state);
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

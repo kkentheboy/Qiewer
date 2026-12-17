@@ -134,10 +134,10 @@
         collageWideButton_ = CreateOwnerButton(L"横图", kButtonCollageWide, 48);
         collageRowsEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(38), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageRows)), instance_, nullptr);
+            0, 0, Ui(38), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageRows)), instance_, nullptr);
         collageColsEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(38), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageCols)), instance_, nullptr);
+            0, 0, Ui(38), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageCols)), instance_, nullptr);
         collageMultiplyLabel_ = CreateWindowExW(0, L"STATIC", L"×", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
             0, 0, Ui(16), Ui(24), hwnd_, nullptr, instance_, nullptr);
         collageGridRatioButton_ = CreateOwnerButton(L"1:1", kButtonCollageGridRatio, 54);
@@ -145,12 +145,12 @@
         collageReorderButton_ = CreateOwnerButton(L"重排", kButtonCollageReorder, 74);
         collageOutputWidthEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(58), Ui(24), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageOutputWidth)), instance_, nullptr);
+            0, 0, Ui(58), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageOutputWidth)), instance_, nullptr);
         collageOutputMultiplyLabel_ = CreateWindowExW(0, L"STATIC", L"×", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
             0, 0, Ui(14), Ui(24), hwnd_, nullptr, instance_, nullptr);
         collageOutputHeightEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(58), Ui(24), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageOutputHeight)), instance_, nullptr);
+            0, 0, Ui(58), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCollageOutputHeight)), instance_, nullptr);
         collageSizeAutoButton_ = CreateOwnerButton(L"自动", kButtonCollageSizeAuto, 46);
         collageAddButton_ = CreateOwnerButton(L"+ 添加", kButtonCollageAdd, 64);
         collageGapButton_ = CreateOwnerButton(L"间距 12", kButtonCollageGap, 66);
@@ -840,16 +840,23 @@
         const D2D1_RECT_F canvasRect = CollageCanvasScreenRect();
 
         if (!layout.Valid() || collageSession_.ItemCount() == 0u) {
-            ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.97f, 0.97f, 0.97f, 0.96f));
-            ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.65f, 0.65f, 0.65f, 0.6f));
-            ID2D1SolidColorBrush* txt = GetCachedSolidColorBrush(D2D1::ColorF(0.28f, 0.28f, 0.28f, 0.95f));
+            ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kSurfaceCard.Rf(), fasticc::UiPalette::kSurfaceCard.Gf(), fasticc::UiPalette::kSurfaceCard.Bf(), 0.98f));
+            ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kControlBorder.Rf(), fasticc::UiPalette::kControlBorder.Gf(), fasticc::UiPalette::kControlBorder.Bf(), 1.0f));
+            ID2D1SolidColorBrush* txt = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kTextSecondary.Rf(), fasticc::UiPalette::kTextSecondary.Gf(), fasticc::UiPalette::kTextSecondary.Bf(), 1.0f));
             if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(canvasRect, UiF(10.0f), UiF(10.0f)), bg);
             if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(canvasRect, UiF(10.0f), UiF(10.0f)), border, UiF(1.5f));
             if (timelineTextFormat_ && txt) {
+                const auto oldAlignment = timelineTextFormat_->GetTextAlignment();
+                const auto oldParagraph = timelineTextFormat_->GetParagraphAlignment();
+                const auto oldWrapping = timelineTextFormat_->GetWordWrapping();
                 timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                timelineTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                 const std::wstring hint = L"拖入图片、按 Ctrl+V 粘贴，或点击下方「+ 添加」开始拼合图片";
-                renderTarget_->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_, canvasRect, txt);
+                renderTarget_->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_, canvasRect, txt, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                timelineTextFormat_->SetTextAlignment(oldAlignment);
+                timelineTextFormat_->SetParagraphAlignment(oldParagraph);
+                timelineTextFormat_->SetWordWrapping(oldWrapping);
             }
             SafeRelease(txt); SafeRelease(border); SafeRelease(bg);
             return;
@@ -870,12 +877,11 @@
             }
         }
 
-        ID2D1SolidColorBrush* placeholderFill = GetCachedSolidColorBrush(D2D1::ColorF(0.84f, 0.85f, 0.87f, 0.72f));
-        ID2D1SolidColorBrush* emptySlotBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.58f, 0.60f, 0.64f, 0.40f));
-        ID2D1SolidColorBrush* selectStroke = GetCachedSolidColorBrush(D2D1::ColorF(0.18f, 0.56f, 0.96f, 0.96f));
-        ID2D1SolidColorBrush* swapFill = GetCachedSolidColorBrush(D2D1::ColorF(0.18f, 0.56f, 0.96f, 0.24f));
-        ID2D1SolidColorBrush* hoverStroke = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.60f, 0.14f, 0.92f));
-        ID2D1SolidColorBrush* labelText = GetCachedSolidColorBrush(D2D1::ColorF(0.35f, 0.35f, 0.38f, 0.90f));
+        ID2D1SolidColorBrush* placeholderFill = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kGroupBg.Rf(), fasticc::UiPalette::kGroupBg.Gf(), fasticc::UiPalette::kGroupBg.Bf(), 1.0f));
+        ID2D1SolidColorBrush* emptySlotBorder = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kControlBorder.Rf(), fasticc::UiPalette::kControlBorder.Gf(), fasticc::UiPalette::kControlBorder.Bf(), 1.0f));
+        ID2D1SolidColorBrush* selectStroke = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kPrimarySubmit.Rf(), fasticc::UiPalette::kPrimarySubmit.Gf(), fasticc::UiPalette::kPrimarySubmit.Bf(), 0.96f));
+        ID2D1SolidColorBrush* hoverStroke = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kBrandAccent.Rf(), fasticc::UiPalette::kBrandAccent.Gf(), fasticc::UiPalette::kBrandAccent.Bf(), 1.0f));
+        ID2D1SolidColorBrush* labelText = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kTextSecondary.Rf(), fasticc::UiPalette::kTextSecondary.Gf(), fasticc::UiPalette::kTextSecondary.Bf(), 1.0f));
 
         const auto selectedItem = collageSession_.SelectedItem();
         for (std::size_t ci = 0u; ci < layout.cells.size(); ++ci) {
@@ -903,10 +909,8 @@
             } else {
                 if (placeholderFill) renderTarget_->FillRectangle(dst, placeholderFill);
                 if (timelineTextFormat_ && labelText && (dst.right - dst.left) > UiF(40.0f)) {
-                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     const std::wstring msg = item.loadFailed ? L"读取失败" : L"加载中…";
-                    renderTarget_->DrawTextW(msg.c_str(), static_cast<UINT32>(msg.size()), timelineTextFormat_, dst, labelText);
+                    DrawThumbnailText(msg, dst, labelText, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
 
@@ -915,8 +919,8 @@
                 collageDragSwapTargetCell_ && *collageDragSwapTargetCell_ == ci;
             const bool isHovered = collageHoverCell_ && *collageHoverCell_ == ci && collageDragMode_ == CollageDragMode::None;
 
-            if (isSwapTarget && swapFill && selectStroke) {
-                renderTarget_->FillRectangle(dst, swapFill);
+            if (isSwapTarget && selectStroke) {
+                // The drop target is an outline, never a tint over image pixels.
                 renderTarget_->DrawRectangle(dst, selectStroke, UiF(3.0f));
             } else if (isSelected && selectStroke) {
                 renderTarget_->DrawRectangle(dst, selectStroke, UiF(2.5f));
@@ -948,28 +952,29 @@
             layout.variantLabel + L" · " +
             std::to_wstring(layout.canvasWidth) + L"×" + std::to_wstring(layout.canvasHeight) +
             L" (" + mpBuf + L")";
-        if (timelineTextFormat_) {
+        if (timelineTextFormat_ && safe.right - safe.left >= Ui(52) && safe.bottom - safe.top >= Ui(52)) {
             const float textW = std::ceil(MeasureSingleLineTextWidth(pillText));
-            const D2D1_RECT_F pill = D2D1::RectF(
-                static_cast<float>(safe.left) + UiF(14.0f),
-                static_cast<float>(safe.top) + UiF(12.0f),
-                static_cast<float>(safe.left) + UiF(14.0f) + textW + UiF(24.0f),
-                static_cast<float>(safe.top) + UiF(12.0f) + UiF(28.0f));
-            ID2D1SolidColorBrush* pillBg = GetCachedSolidColorBrush(D2D1::ColorF(0.10f, 0.11f, 0.13f, 0.72f));
-            ID2D1SolidColorBrush* pillFg = GetCachedSolidColorBrush(D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.96f));
-            if (pillBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(pill, UiF(14.0f), UiF(14.0f)), pillBg);
-            if (pillFg) {
-                timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                renderTarget_->DrawTextW(pillText.c_str(), static_cast<UINT32>(pillText.size()), timelineTextFormat_, pill, pillFg);
-            }
+            const float width = std::min(textW + UiF(24.0f), static_cast<float>(safe.right - safe.left) - UiF(28.0f));
+            const auto bounds = D2D1::RectF(static_cast<float>(safe.left), static_cast<float>(safe.top),
+                static_cast<float>(safe.right), static_cast<float>(safe.bottom));
+            const auto pill = KeepMetadataHudClearOfPersistentOverlays(D2D1::RectF(
+                bounds.left + UiF(14.0f), bounds.top + UiF(12.0f),
+                bounds.left + UiF(14.0f) + width, bounds.top + UiF(40.0f)), bounds);
+            ID2D1SolidColorBrush* pillBg = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kSurfaceCard.Rf(), fasticc::UiPalette::kSurfaceCard.Gf(), fasticc::UiPalette::kSurfaceCard.Bf(), 0.98f));
+            ID2D1SolidColorBrush* pillFg = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kTextPrimary.Rf(), fasticc::UiPalette::kTextPrimary.Gf(), fasticc::UiPalette::kTextPrimary.Bf(), 1.0f));
+            const auto rounded = D2D1::RoundedRect(pill, UiF(7.0f), UiF(7.0f));
+            auto* pillBorder = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kControlBorder.Rf(), fasticc::UiPalette::kControlBorder.Gf(), fasticc::UiPalette::kControlBorder.Bf()));
+            if (pillBg) renderTarget_->FillRoundedRectangle(rounded, pillBg);
+            if (pillBorder) renderTarget_->DrawRoundedRectangle(rounded, pillBorder, UiF(1.0f));
+            DrawThumbnailText(pillText, D2D1::RectF(pill.left + UiF(8.0f), pill.top,
+                pill.right - UiF(8.0f), pill.bottom), pillFg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            SafeRelease(pillBorder);
             SafeRelease(pillFg);
             SafeRelease(pillBg);
         }
 
         SafeRelease(labelText);
         SafeRelease(hoverStroke);
-        SafeRelease(swapFill);
         SafeRelease(selectStroke);
         SafeRelease(emptySlotBorder);
         SafeRelease(placeholderFill);
@@ -1513,6 +1518,7 @@
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
+        ofn.lpstrTitle = L"导出拼合图片";
         ofn.lpstrFile = fileBuffer;
         ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuffer));
         ofn.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();

@@ -641,6 +641,20 @@ bool CheckAiEscKeyboardBehavior() {
         SendMessageW(workspace, WM_KEYDOWN, static_cast<WPARAM>('C'), 0);
         ok = SelectAiColorElement(tree, colorEdit) && IsWindowEnabled(colorCombo);
     }
+    if (ok) {
+        const HWND swatch = GetDlgItem(workspace, 1128);
+        const HWND status = GetDlgItem(workspace, 1116);
+        RECT valueRect{}, swatchRect{};
+        const LRESULT margins = SendMessageW(colorEdit, EM_GETMARGINS, 0, 0);
+        ok = swatch && status && GetWindowRect(colorEdit, &valueRect) &&
+            GetWindowRect(swatch, &swatchRect) &&
+            valueRect.top == swatchRect.top && valueRect.bottom == swatchRect.bottom &&
+            swatchRect.right < valueRect.left && valueRect.right > valueRect.left &&
+            LOWORD(margins) > 0 && HIWORD(margins) > 0 &&
+            (GetWindowLongPtrW(status, GWL_STYLE) & SS_CENTERIMAGE) == 0 &&
+            (GetWindowLongPtrW(tree, GWL_STYLE) & TVS_INFOTIP) != 0;
+        if (!ok) std::wcerr << L"AI property row / tree presentation layout failed\n";
+    }
     std::wstring original = ok ? AiControlText(colorEdit) : std::wstring{};
     std::wstring changed = original == L"#112233" ? L"#445566" : L"#112233";
 

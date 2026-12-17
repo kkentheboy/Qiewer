@@ -15,7 +15,7 @@
         const auto layout = fasticc::BuildContextPopupLayout(
             client.right - client.left, dpi, contextPopupSpacious_, separators);
         const auto& rect = layout.itemRects[static_cast<std::size_t>(wantedIndex)];
-        return RECT{rect.left, rect.top, rect.right, rect.bottom};
+        return RECT{rect.left, rect.top - contextPopupScroll_, rect.right, rect.bottom - contextPopupScroll_};
     }
 
 // PR01_MOVED: ContextPopupContentHeight
@@ -65,6 +65,7 @@
             DestroyWindow(popup);
         }
         contextPopupHover_ = -1;
+        contextPopupScroll_ = 0;
         contextPopupOperationMode_ = false;
         contextPopupSpacious_ = false;
         contextPopupGestureLoopMode_ = false;
@@ -101,12 +102,12 @@
             dwriteFactory_->CreateEllipsisTrimmingSign(timelineTextFormat_, &timelineEllipsisSign_);
         }
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-                L"Microsoft YaHei UI",
+                fasticc::UiTypography::family,
                 nullptr,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                12.0f * dpiScale,
+                fasticc::UiTypography::auxiliary * dpiScale,
                 L"zh-CN",
                 &imageInfoTextFormat_)) && imageInfoTextFormat_) {
             imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -129,8 +130,8 @@
                 }
             }
         };
-        createInspectorFormat(15.0f, &editorInspectorTitleFormat_);
-        createInspectorFormat(12.0f, &editorInspectorHintFormat_);
+        createInspectorFormat(fasticc::UiTypography::section, &editorInspectorTitleFormat_);
+        createInspectorFormat(fasticc::UiTypography::auxiliary, &editorInspectorHintFormat_);
     }
 
 // PR01_MOVED: UpdateTooltipText

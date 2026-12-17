@@ -134,7 +134,8 @@ check('void RestoreTransformBounds(WorkspaceState& s,' in ui and
       'RestoreTransformBounds(s, s.pendingTransformTransaction->changes);' in ui,
       'AI Escape transform cancellation must restore the captured live bounds')
 check('for (const auto& row : properties)' in ui and
-      'RedrawWindow(row.first, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE)' in ui,
+      'for (HWND control : {row.control, row.label, row.swatch})' in ui and
+      'RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE)' in ui,
       'AI moved property controls can retain pixels from the previous tool')
 check('ParsePages' in doc and 'EnumerateElements' in doc and
       'AiElementDocument::Open(path, result->error, true)' in worker,
@@ -171,6 +172,24 @@ check('kMessageAiIndexReady' in worker_h and 'AdoptIndexedDocument' in worker an
       'Asynchronous element index handoff is not visible or adoptable')
 check('kTimerLogoLoading' in ui and 'DrawLoadingLogoMark' in ui and 'LoadingLogoProgress' in ui and '#FFD373' in ui,
       'AI first-frame loading state does not use the animated Qiewer logo mark')
+
+ai_font_recreate = ui[ui.index('void RecreateUiFont(WorkspaceState& s) {'):
+                      ui.index('void SetStatus(WorkspaceState& s, const std::wstring& text) {')]
+check('HFONT replacement = CreateFontW' in ai_font_recreate and
+      'ApplyWorkspaceFonts(s);' in ai_font_recreate and
+      ai_font_recreate.index('CreateFontW') < ai_font_recreate.index('ApplyWorkspaceFonts(s);') <
+      ai_font_recreate.index('DeleteObject(previous);') and
+      'if (!replacement) return;' in ai_font_recreate,
+      'AI DPI font replacement must keep the old HFONT until every native control has accepted the new one')
+check('d2dColor(editorshell::kBrandAccent)' in ui and
+      'CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 2)), editorshell::kBrandAccent)' in ui and
+      'D2D1::ColorF(47.0f / 255.0f, 111.0f / 255.0f, 235.0f / 255.0f)' in ui and
+      'RGB(47, 111, 235)' in ui,
+      'AI object selection must use the shared brand accent while the distinct transform-tool state remains blue')
+check('SetTextColor(interopDc, editorshell::kTextSecondary)' in ui and
+      'SetTextColor(dc, editorshell::kTextSecondary)' in ui and
+      'RGB(82, 82, 82)' not in ui,
+      'AI loading/error copy must use the shared secondary text role rather than the icon color')
 
 
 check('_ZStandard_Data' in native and 'ZSTD_decompress' in native and '/Subtype /Form' in native,

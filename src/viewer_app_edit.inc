@@ -106,10 +106,10 @@
         if (!redactBrushSizeButton_) return ActiveRedactBrushSliderValue();
         RECT client{};
         GetClientRect(redactBrushSizeButton_, &client);
-        const int left = Ui(10);
-        const int right = RedactBrushTrackRight(static_cast<int>(client.right));
+        const RECT track = RedactBrushTrackRect(client);
+        if (track.right <= track.left) return ActiveRedactBrushSliderValue();
         const float t = std::clamp(
-            static_cast<float>(x - left) / static_cast<float>(right - left), 0.0f, 1.0f);
+            static_cast<float>(x - track.left) / static_cast<float>(track.right - track.left), 0.0f, 1.0f);
         return kRedactBrushSliderMinimum + static_cast<int>(std::lround(
             t * static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum)));
     }
@@ -422,8 +422,11 @@
         return editorAnnotationEraserMode_ ? editorAnnotationEraserDiameterPx_ - 1 : redactBrushDiameterPercent_;
     }
 
-    int RedactBrushTrackRight(int width) const noexcept {
-        return std::max(Ui(10) + 1, width - Ui(10));
+    RECT RedactBrushTrackRect(const RECT& bounds) const noexcept {
+        const auto span = fasticc::BuildParameterTrackSpan(
+            static_cast<int>(bounds.right - bounds.left), 0, Ui(10), Ui(10), Ui(10));
+        if (span.right <= span.left || bounds.bottom <= bounds.top) return {};
+        return RECT{bounds.left + span.left, bounds.top, bounds.left + span.right, bounds.bottom};
     }
 
     int CurrentAnnotationDiameterPixels() const {
@@ -572,19 +575,27 @@
 
 // PR01_MOVED: BeginRedactBrushSizeScrub
     void BeginRedactBrushSizeScrub(int x) {
-        if (!IsRedactMode() || editorAnnotationMoveMode_ ||
+        if (!redactBrushSizeButton_ || !IsWindowEnabled(redactBrushSizeButton_) ||
+            !IsWindowVisible(redactBrushSizeButton_) || !IsRedactMode() || editorAnnotationMoveMode_ ||
             (editorAnnotationEraserMode_ ? (!CanEditAnnotationObjects() || redactGestureActive_) : redactTool_ != fasticc::RedactToolKind::Brush)) return;
+        RECT client{};
+        GetClientRect(redactBrushSizeButton_, &client);
+        const RECT track = RedactBrushTrackRect(client);
+        if (track.right <= track.left) return;
+        SetFocus(redactBrushSizeButton_);
+        SetCapture(redactBrushSizeButton_);
+        if (GetCapture() != redactBrushSizeButton_) return;
         redactBrushSizeScrubbing_ = true;
         EnsureRedactBrushPreviewPoint();
         SetRedactBrushDiameterPercent(RedactBrushPercentFromSliderX(x));
-        SetCapture(redactBrushSizeButton_);
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         InvalidateImageViewport();
     }
 
 // PR01_MOVED: UpdateRedactBrushSizeScrub
     void UpdateRedactBrushSizeScrub(int x) {
-        if (!redactBrushSizeScrubbing_) return;
+        if (!redactBrushSizeScrubbing_ || GetCapture() != redactBrushSizeButton_ ||
+            !IsWindowEnabled(redactBrushSizeButton_) || !IsWindowVisible(redactBrushSizeButton_)) return;
         SetRedactBrushDiameterPercent(RedactBrushPercentFromSliderX(x));
     }
 
@@ -595,6 +606,7 @@
         if (editorAnnotationEraserMode_) redactBrushPreviewValid_ = false;
         if (releaseCapture && GetCapture() == redactBrushSizeButton_) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_, nullptr, FALSE);
         InvalidateImageViewport();
     }
 
@@ -616,8 +628,8 @@
         SetControlEnabledIfChanged(redactEraserButton_, false);
         redactBrushSizeButton_ = CreateOwnerButton(L"", kButtonRedactBrushSize, 118);
         redactEraserSizeEdit_ = CreateWindowExW(0,L"EDIT",L"12",
-            WS_CHILD|WS_TABSTOP|ES_NUMBER|ES_CENTER|ES_AUTOHSCROLL,
-            0,0,Ui(56),Ui(24),hwnd_,reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditAnnotationEraserSize)),instance_,nullptr);
+            WS_CHILD|WS_TABSTOP|ES_NUMBER|ES_RIGHT|ES_AUTOHSCROLL,
+            0,0,Ui(56),Ui(qiewer::editorshell::kInputHeight),hwnd_,reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditAnnotationEraserSize)),instance_,nullptr);
         if (redactEraserSizeEdit_) {
             SendMessageW(redactEraserSizeEdit_,EM_SETLIMITTEXT,5,0);
             fasticc::MakeEditControlVerticallyCentered(redactEraserSizeEdit_);
@@ -1413,7 +1425,14 @@
             fasticc::EnableCenteredEditRoundedBorder(widget.value);
             SetWindowSubclass(widget.value, EditorParameterValueSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
             AttachEditorParameterNumericScrub(widget.value, kind);
-            AddToolbarTooltip(widget.value, L"单击插入输入；左右拖动调值（Shift 粗调 / Ctrl 精调）；双击重置");
+            // Derive range hints from the existing parameter authority; do
+            // not reserve a persistent range row or duplicate parameter bounds.
+            const auto steps = EditorParameterScrubSpec(kind);
+            wchar_t rangeHint[160]{};
+            std::swprintf(rangeHint, std::size(rangeHint), L"范围：%g ～ %g；双击重置。数值框可输入或左右拖动（Shift 粗调 / Ctrl 精调）",
+                steps.minValue, steps.maxValue);
+            widget.rangeTooltip = std::wstring(EditorParameterLabel(kind)) + L" · " + rangeHint;
+            AddToolbarTooltip(widget.value, widget.rangeTooltip.c_str());
             widget.slider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_TABSTOP |
                 TBS_HORZ | TBS_NOTICKS, 0, 0, 1, 1, hwnd_,
                 reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditorParameterSliderBase + i)), instance_, nullptr);
@@ -1422,12 +1441,12 @@
                 static_cast<LPARAM>(std::lround(EditorClampParameter(kind, -10000.0f) * scale)));
             SendMessageW(widget.slider, TBM_SETRANGEMAX, FALSE,
                 static_cast<LPARAM>(std::lround(EditorClampParameter(kind, 10000.0f) * scale)));
-            const auto steps = EditorParameterScrubSpec(kind);
             SendMessageW(widget.slider, TBM_SETLINESIZE, 0,
                 static_cast<LPARAM>(std::max(1l, std::lround(steps.normalStep * scale))));
             SendMessageW(widget.slider, TBM_SETPAGESIZE, 0,
                 static_cast<LPARAM>(std::max(1l, std::lround(steps.shiftStep * scale))));
             SetWindowSubclass(widget.slider, EditorParameterSliderSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
+            AddToolbarTooltip(widget.slider, widget.rangeTooltip.c_str());
             widget.collapse = CreateOwnerButton(L"", kEditorParameterCollapseBase + static_cast<UINT>(i), 20);
             AddToolbarTooltip(widget.collapse, L"收起滑轨详情；再次点击参数名称也可收起");
             const auto boundText = [](float value) {
@@ -1519,21 +1538,16 @@
             const bool isHovered = GetPropW(control, L"QiewerSliderHover") != nullptr;
             const bool isPressed = GetCapture() == control;
             const int maxRadius = std::max(3, (height - 2) / 2);
-            const int baseRadius = std::min(maxRadius, std::max(4, app->Ui(4)));
-            const int radius = std::min(maxRadius,
-                isPressed ? baseRadius + std::max(1, app->Ui(2))
-                          : (isHovered ? baseRadius + std::max(1, app->Ui(1)) : baseRadius));
+            const int radius = std::min(maxRadius, std::max(4, app->Ui(5)));
             const int haloRadius = std::min(maxRadius, radius + std::max(2, app->Ui(2)));
             const bool enabled = IsWindowEnabled(control) != FALSE;
-            const int trackHalf = std::max(1, app->Ui(1));
-            const RECT trackRect{
-                channel.left,
-                cy - trackHalf,
-                channel.right,
-                cy + trackHalf + 1};
+            const int trackHeight = std::max(1, app->Ui(2));
+            const int trackTop = cy - trackHeight / 2;
+            const float trackRadius = static_cast<float>(trackHeight) * 0.5f;
+            const RECT trackRect{channel.left, trackTop, channel.right, trackTop + trackHeight};
             app->roundRectSurfaceCache_.Paint(
-                paintDc, trackRect, static_cast<float>(trackHalf),
-                RGB(255, 255, 255), true, RGB(218, 222, 228), false, 0);
+                paintDc, trackRect, trackRadius,
+                RGB(255, 255, 255), true, qiewer::editorshell::ToColorRef(fasticc::UiPalette::kProgressTrack), false, 0);
             const int rangeMin = static_cast<int>(SendMessageW(control, TBM_GETRANGEMIN, 0, 0));
             const int rangeMax = static_cast<int>(SendMessageW(control, TBM_GETRANGEMAX, 0, 0));
             int originX = channel.left;
@@ -1544,7 +1558,7 @@
                     static_cast<double>(rangeMax - rangeMin)));
                 const int tickHalfH = std::max(3, app->Ui(3));
                 const RECT zeroTick{originX, cy - tickHalfH, originX + 1, cy + tickHalfH + 1};
-                HBRUSH tickBrush = CreateSolidBrush(RGB(203, 213, 225));
+                HBRUSH tickBrush = CreateSolidBrush(qiewer::editorshell::kControlBorder);
                 if (tickBrush) {
                     FillRect(paintDc, &zeroTick, tickBrush);
                     DeleteObject(tickBrush);
@@ -1553,11 +1567,11 @@
             const int activeLeft = std::clamp<int>(std::min(originX, cx), channel.left, channel.right);
             const int activeRight = std::clamp<int>(std::max(originX, cx), channel.left, channel.right);
             if (activeRight > activeLeft) {
-                const RECT activeTrack{activeLeft, cy - trackHalf, activeRight, cy + trackHalf + 1};
+                const RECT activeTrack{activeLeft, trackTop, activeRight, trackTop + trackHeight};
                 app->roundRectSurfaceCache_.Paint(
-                    paintDc, activeTrack, static_cast<float>(trackHalf),
+                    paintDc, activeTrack, trackRadius,
                     RGB(255, 255, 255), true,
-                    enabled ? RGB(212, 162, 114) : RGB(202, 205, 210), false, 0);
+                    enabled ? qiewer::editorshell::kBrandAccent : qiewer::editorshell::kTextDisabled, false, 0);
             }
             if (enabled && (isHovered || isPressed)) {
                 qiewer::editorshell::PaintSmoothCircle(
@@ -1565,7 +1579,7 @@
                     static_cast<float>(cx),
                     static_cast<float>(cy),
                     static_cast<float>(haloRadius),
-                    isPressed ? RGB(246, 224, 200) : RGB(250, 236, 220),
+                    qiewer::editorshell::ToColorRef(isPressed ? fasticc::UiPalette::kBrandPressedFill : fasticc::UiPalette::kBrandHoverFill),
                     false, 0, 0.0f);
             }
             qiewer::editorshell::PaintSmoothCircle(
@@ -1573,11 +1587,16 @@
                 static_cast<float>(cx),
                 static_cast<float>(cy),
                 static_cast<float>(radius),
-                enabled ? (isPressed ? RGB(164, 98, 38) : (isHovered ? RGB(196, 126, 62) : RGB(181, 115, 53))) : RGB(190, 190, 190),
+                enabled ? (isPressed ? qiewer::editorshell::kPrimarySubmitPress : qiewer::editorshell::kBrandAccent) : qiewer::editorshell::kTextDisabled,
                 true,
-                enabled ? RGB(154, 92, 38) : RGB(172, 172, 172),
+                enabled ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kTextDisabled,
                 1.0f);
 
+            if (GetFocus() == control && enabled) {
+                RECT focus = client;
+                InflateRect(&focus, -1, -1);
+                if (focus.right > focus.left && focus.bottom > focus.top) DrawFocusRect(paintDc, &focus);
+            }
             if (paintDc == memDc) {
                 BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
             }
@@ -1591,7 +1610,7 @@
             app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id)) {
             app->EndEditorParameterScrub(false);
         }
-        if (message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) {
+        if (message == WM_CAPTURECHANGED || message == WM_KILLFOCUS || message == WM_SETFOCUS) {
             InvalidateRect(control, nullptr, FALSE);
         }
         if (message == WM_NCDESTROY) {

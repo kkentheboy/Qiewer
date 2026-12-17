@@ -1,5 +1,7 @@
 #include "../../src/toolbar_layout.h"
 #include "../../src/ui_theme.h"
+#include "../../src/ui/numeric_scrub_edit.h"
+#include <utility>
 
 #include <algorithm>
 #include <cmath>
@@ -286,6 +288,25 @@ void TestEditorInspectorGeometryAndStableIds() {
     const auto color = fasticc::BuildEditorInspectorLayout(input);
     CHECK(color.cards.size() == 5u);
     CHECK(color.parameters.size() == 17u);
+    const std::array<fasticc::EditorCardId, 5> groupOrder{
+        fasticc::EditorCardId::BasicLighting, fasticc::EditorCardId::WhiteBalance,
+        fasticc::EditorCardId::Saturation, fasticc::EditorCardId::AdvancedColor,
+        fasticc::EditorCardId::Effects};
+    const std::array<std::size_t, 5> groupCounts{4u, 2u, 2u, 3u, 6u};
+    std::size_t rowIndex = 0u;
+    for (std::size_t group = 0; group < groupOrder.size(); ++group) {
+        CHECK(color.cards[group].id == groupOrder[group]);
+        CHECK(color.cards[group].canReset);
+        for (std::size_t row = 0; row < groupCounts[group]; ++row)
+            CHECK(color.parameters[rowIndex++].cardId == groupOrder[group]);
+    }
+    for (std::size_t kind = static_cast<std::size_t>(fasticc::EditorParameterKind::Exposure);
+         kind <= static_cast<std::size_t>(fasticc::EditorParameterKind::GrainSize); ++kind) {
+        CHECK(std::count_if(color.parameters.begin(), color.parameters.end(), [kind](const auto& row) {
+            return static_cast<std::size_t>(row.kind) == kind;
+        }) == 1);
+    }
+    CHECK(FindInspectorAction(color, fasticc::EditorInspectorActionId::ColorInvert) != nullptr);
     // Inline parameter rows must never expand a second details band or shift
     // adjacent controls regardless of expandedParameters state.
     auto collapsedInput = input;
@@ -328,6 +349,11 @@ void TestEditorInspectorGeometryAndStableIds() {
             parameter.slider.bottom <= parameter.label.bottom);
         CHECK(parameter.slider.right <= color.content.right);
         CHECK(NearlyEqual(parameter.value.right, exposure->value.right));
+        CHECK(NearlyEqual(parameter.value.bottom - parameter.value.top, 28.0f));
+        CHECK(NearlyEqual(parameter.slider.left, exposure->slider.left));
+        CHECK(NearlyEqual(parameter.slider.right, exposure->slider.right));
+        CHECK(NearlyEqual(parameter.label.bottom - parameter.label.top,
+            exposure->label.bottom - exposure->label.top));
     }
     CHECK(contrast != nullptr && highlights != nullptr && shadows != nullptr);
     if (exposure && contrast && highlights && shadows) {
@@ -689,7 +715,7 @@ void TestEditorInspectorGeometryAndStableIds() {
 void TestTransformInspectorAcrossDpiAndWidths() {
     using Action = fasticc::EditorInspectorActionId;
     using Mode = fasticc::CropTransformSubMode;
-    constexpr float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
+    constexpr float scales[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
     constexpr float widths[] = {360.0f, 640.0f, 960.0f};
     for (const float scale : scales) {
         for (const float width : widths) {
@@ -723,6 +749,20 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                     CHECK(FindInspectorCard(quick, fasticc::EditorCardId::TransformImageParameters) != nullptr);
                     CHECK(quick.contentHeightDip < layout.contentHeightDip);
                     input.cropTransformSingleMode = false;
+                }
+                if (mode == Mode::Crop || mode == Mode::FixedSize) {
+                    const bool crop = mode == Mode::Crop;
+                    const auto* w = FindInspectorAction(layout, crop ? Action::CropWidth : Action::TransformResizeWidth);
+                    const auto* h = FindInspectorAction(layout, crop ? Action::CropHeight : Action::TransformResizeHeight);
+                    const auto* lock = FindInspectorAction(layout, crop ? Action::CropAspectLock : Action::TransformResizeLock);
+                    CHECK(w && h && lock);
+                    if (w && h && lock) {
+                        CHECK(NearlyEqual(w->bounds.right - w->bounds.left, h->bounds.right - h->bounds.left));
+                        CHECK(NearlyEqual(w->bounds.bottom - w->bounds.top, 28.0f * scale));
+                        CHECK(NearlyEqual(h->bounds.bottom - h->bounds.top, 28.0f * scale));
+                        CHECK(lock->bounds.right - lock->bounds.left <= 28.0f * scale + 0.001f);
+                        CHECK(w->bounds.right <= lock->bounds.left && lock->bounds.right <= h->bounds.left);
+                    }
                 }
                 const auto* transformApply = FindInspectorAction(layout, Action::TransformApply);
                 CHECK((transformApply != nullptr) == (mode != Mode::Crop));
@@ -835,7 +875,54 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
     const auto narrow = fasticc::BuildEditorInspectorLayout(narrowInput);
     const auto* narrowExposure = FindInspectorParameter(narrow, fasticc::EditorParameterKind::Exposure);
     CHECK(narrowExposure != nullptr && !narrowExposure->sliderInline);
-    if (narrowExposure) CHECK(narrowExposure->label.right <= narrowExposure->value.left);
+    if (narrowExposure) {
+        CHECK(narrowExposure->label.right <= narrowExposure->value.left);
+        CHECK(narrowExposure->sliderVisible);
+        CHECK(!narrowExposure->expanded && !narrowExposure->expandedDetailsVisible);
+        CHECK(narrowExposure->slider.top >= narrowExposure->label.bottom);
+    }
+    // All 17 sliders remain resident and scrollable at narrow widths, without
+    // the obsolete detail range row. Geometry is DPI-scaled only once.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+        for (const float widthDip : {300.0f, 640.0f}) {
+            fasticc::EditorInspectorLayoutInput colorInput;
+            fasticc::EditorShellLayoutInput colorShellInput;
+            colorShellInput.client = {0.0f, 0.0f, widthDip * scale, 700.0f * scale};
+            colorShellInput.uiScale = scale;
+            colorShellInput.inspectorVisible = true;
+            colorInput.shell = fasticc::BuildEditorShellLayout(colorShellInput);
+            colorInput.uiScale = scale;
+            colorInput.tool = fasticc::EditTool::ColorAdjustment;
+            const auto first = fasticc::BuildEditorInspectorLayout(colorInput);
+            CHECK(first.parameters.size() == 17u);
+            for (const auto& row : first.parameters) {
+                CHECK(!row.expanded && !row.expandedDetailsVisible);
+                CHECK(row.slider.right > row.slider.left);
+                CHECK(row.slider.left >= first.content.left - 0.001f);
+                CHECK(row.slider.right <= first.content.right + 0.001f);
+                CHECK(row.minimum.right == row.minimum.left && row.maximum.right == row.maximum.left);
+                CHECK(row.collapse.right == row.collapse.left);
+                CHECK(NearlyEqual(row.value.bottom - row.value.top, 26.0f * scale));
+                CHECK(row.label.right <= row.value.left);
+                if (row.sliderInline) {
+                    CHECK(row.label.right <= row.slider.left);
+                    CHECK(row.slider.right <= row.value.left);
+                } else {
+                    CHECK(row.slider.top >= row.label.bottom);
+                }
+            }
+            colorInput.expandedParameters.fill(true);
+            const auto expanded = fasticc::BuildEditorInspectorLayout(colorInput);
+            CHECK(NearlyEqual(first.contentHeightDip, expanded.contentHeightDip));
+            CHECK(NearlyEqual(first.maximumScrollOffsetPx, expanded.maximumScrollOffsetPx));
+            colorInput.scrollOffsetPx = 1000000.0f;
+            const auto bottom = fasticc::BuildEditorInspectorLayout(colorInput);
+            const auto* grainSize = FindInspectorParameter(bottom, fasticc::EditorParameterKind::GrainSize);
+            CHECK(grainSize && grainSize->visible && grainSize->sliderVisible);
+            const auto* reset = FindInspectorAction(bottom, fasticc::EditorInspectorActionId::ColorReset);
+            CHECK(reset && reset->visible);
+        }
+    }
     for (const auto& action : narrow.actions) {
         CHECK(action.bounds.left >= narrow.content.left - 0.001f);
         CHECK(action.bounds.right <= narrow.content.right + 0.001f);
@@ -915,7 +1002,7 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
 
 void TestCanvasExpandCrossGeometry() {
     using Action = fasticc::EditorInspectorActionId;
-    for (const float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
         for (const float widthDip : {220.0f, 320.0f, 640.0f}) {
             fasticc::EditorInspectorLayoutInput input;
             input.shell.inspectorViewport = {0.0f, 0.0f, widthDip * scale, 1000.0f * scale};
@@ -934,6 +1021,10 @@ void TestCanvasExpandCrossGeometry() {
             if (!(top && left && right && bottom && width && height && background)) continue;
             CHECK(top->visible && left->visible && right->visible && bottom->visible);
             CHECK(width->visible && height->visible && background->visible);
+            CHECK(NearlyEqual(width->bounds.right - width->bounds.left, top->bounds.right - top->bounds.left));
+            CHECK(NearlyEqual(height->bounds.right - height->bounds.left, top->bounds.right - top->bounds.left));
+            CHECK(NearlyEqual(width->bounds.bottom - width->bounds.top, 28.0f * scale));
+            CHECK(NearlyEqual(height->bounds.bottom - height->bounds.top, 28.0f * scale));
             const auto& a = top->bounds;
             const auto& b = left->bounds;
             const auto& c = right->bounds;
@@ -951,7 +1042,7 @@ void TestCanvasExpandCrossGeometry() {
                 const auto& bounds = fields[i]->bounds;
                 CHECK(bounds.right > bounds.left);
                 CHECK(NearlyEqual(bounds.right - bounds.left, a.right - a.left));
-                CHECK(NearlyEqual(bounds.bottom - bounds.top, input.rowHeightDip * scale));
+                CHECK(NearlyEqual(bounds.bottom - bounds.top, 28.0f * scale));
                 CHECK(bounds.left >= layout.content.left - 0.001f);
                 CHECK(bounds.right <= layout.content.right + 0.001f);
                 const auto label = std::find_if(layout.fieldLabels.begin(), layout.fieldLabels.end(),
@@ -977,44 +1068,106 @@ void TestCanvasExpandCrossGeometry() {
 }
 
 void TestMinimumWindowAcrossDpiProfiles() {
-    constexpr float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
+    constexpr float scales[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
+    constexpr float widthsDip[] = {360.0f, 480.0f, 640.0f, 1280.0f};
     constexpr fasticc::ToolbarLayoutMode modes[] = {
         fasticc::ToolbarLayoutMode::Normal,
         fasticc::ToolbarLayoutMode::Compare,
         fasticc::ToolbarLayoutMode::PdfReading,
         fasticc::ToolbarLayoutMode::PdfPageSelection,
-        fasticc::ToolbarLayoutMode::Edit,
-        fasticc::ToolbarLayoutMode::QuickOverlay,
+        fasticc::ToolbarLayoutMode::AdvancedPreview,
         fasticc::ToolbarLayoutMode::Sequence,
         fasticc::ToolbarLayoutMode::Chroma,
-        fasticc::ToolbarLayoutMode::AdvancedPreview,
+        fasticc::ToolbarLayoutMode::Edit,
+        fasticc::ToolbarLayoutMode::QuickOverlay,
+        fasticc::ToolbarLayoutMode::QuickEdit,
+        fasticc::ToolbarLayoutMode::Ocr,
+        fasticc::ToolbarLayoutMode::Compression,
         fasticc::ToolbarLayoutMode::Split,
         fasticc::ToolbarLayoutMode::Collage,
+        fasticc::ToolbarLayoutMode::Redact,
+        fasticc::ToolbarLayoutMode::Crop,
     };
     for (float scale : scales) {
-        for (auto mode : modes) {
-            fasticc::ToolbarLayoutInput input;
-            input.client = fasticc::ToolbarRectF{0.0f, 0.0f, 640.0f * scale, 480.0f * scale};
-            input.uiScale = scale;
-            input.mode = mode;
-            input.chromaParametersVisible = mode == fasticc::ToolbarLayoutMode::Chroma;
-            input.pdfUsesTwoRows = mode == fasticc::ToolbarLayoutMode::PdfPageSelection;
-            input.pbrToolbar = mode == fasticc::ToolbarLayoutMode::AdvancedPreview;
-            const auto layout = fasticc::BuildToolbarLayout(input);
-            if (mode == fasticc::ToolbarLayoutMode::QuickOverlay) {
-                CHECK(NearlyEqual(layout.basePanel.left, 0.0f));
-                CHECK(NearlyEqual(layout.basePanel.top, 0.0f));
-                CHECK(NearlyEqual(layout.basePanel.right, 0.0f));
-                CHECK(NearlyEqual(layout.basePanel.bottom, 0.0f));
-                CHECK(NearlyEqual(layout.height, 0.0f));
-                continue;
+        for (float widthDip : widthsDip) {
+            for (auto mode : modes) {
+                fasticc::ToolbarLayoutInput input;
+                input.client = fasticc::ToolbarRectF{0.0f, 0.0f, widthDip * scale, 480.0f * scale};
+                input.uiScale = scale;
+                input.mode = mode;
+                input.chromaParametersVisible = mode == fasticc::ToolbarLayoutMode::Chroma;
+                input.pdfUsesTwoRows = mode == fasticc::ToolbarLayoutMode::PdfReading && widthDip < 640.0f;
+                input.pbrToolbar = mode == fasticc::ToolbarLayoutMode::AdvancedPreview;
+                const auto layout = fasticc::BuildToolbarLayout(input);
+                if (mode == fasticc::ToolbarLayoutMode::QuickOverlay) {
+                    CHECK(NearlyEqual(layout.basePanel.left, 0.0f));
+                    CHECK(NearlyEqual(layout.basePanel.top, 0.0f));
+                    CHECK(NearlyEqual(layout.basePanel.right, 0.0f));
+                    CHECK(NearlyEqual(layout.basePanel.bottom, 0.0f));
+                    CHECK(NearlyEqual(layout.height, 0.0f));
+                    continue;
+                }
+                CHECK(layout.basePanel.left >= -0.001f);
+                CHECK(layout.basePanel.top >= -0.001f);
+                CHECK(layout.basePanel.right <= input.client.right + 0.001f);
+                CHECK(layout.basePanel.bottom <= input.client.bottom + 0.001f);
+                CHECK(layout.basePanel.right > layout.basePanel.left);
+                CHECK(layout.basePanel.bottom > layout.basePanel.top);
             }
-            CHECK(layout.basePanel.left >= -0.001f);
-            CHECK(layout.basePanel.top >= -0.001f);
-            CHECK(layout.basePanel.right <= input.client.right + 0.001f);
-            CHECK(layout.basePanel.bottom <= input.client.bottom + 0.001f);
-            CHECK(layout.basePanel.right > layout.basePanel.left);
-            CHECK(layout.basePanel.bottom > layout.basePanel.top);
+        }
+    }
+}
+
+void TestToolbarModeHeightAndWidthProfiles() {
+    struct Profile {
+        fasticc::ToolbarLayoutMode mode;
+        float expectedHeightDip;
+        float expectedWidthDip;
+        bool chromaExpanded;
+        bool pdfExpanded;
+        bool pbr;
+    };
+    constexpr Profile profiles[] = {
+        {fasticc::ToolbarLayoutMode::Normal, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Compare, 44.0f, 780.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::PdfReading, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::PdfReading, 82.0f, 700.0f, false, true, false},
+        {fasticc::ToolbarLayoutMode::PdfPageSelection, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::AdvancedPreview, 44.0f, 780.0f, false, false, true},
+        {fasticc::ToolbarLayoutMode::Sequence, 82.0f, 760.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Chroma, 82.0f, 720.0f, true, false, false},
+        {fasticc::ToolbarLayoutMode::Edit, 44.0f, 390.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::QuickOverlay, 0.0f, 0.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::QuickEdit, 44.0f, 390.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Ocr, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Compression, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Split, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Collage, 120.0f, 520.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Redact, 44.0f, 700.0f, false, false, false},
+        {fasticc::ToolbarLayoutMode::Crop, 44.0f, 700.0f, false, false, false},
+    };
+    // The public layout result is expressed in whole device pixels. At 175%
+    // an 82-DIP panel is 143px (not 143.5px), and 390 DIP is 682px.
+    // Assert the original DIP profiles at all five scales after the existing
+    // single floor conversion, plus exact integer edges and panel height.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+        for (const auto& profile : profiles) {
+            fasticc::ToolbarLayoutInput input;
+            input.client = fasticc::ToolbarRectF{0.0f, 0.0f, 1280.0f * scale, 800.0f * scale};
+            input.uiScale = scale;
+            input.mode = profile.mode;
+            input.chromaParametersVisible = profile.chromaExpanded;
+            input.pdfUsesTwoRows = profile.pdfExpanded;
+            input.pbrToolbar = profile.pbr;
+            const auto layout = fasticc::BuildToolbarLayout(input);
+            CHECK(NearlyEqual(layout.height, std::floor(profile.expectedHeightDip * scale)));
+            CHECK(NearlyEqual(layout.basePanel.right - layout.basePanel.left,
+                std::floor(profile.expectedWidthDip * scale)));
+            CHECK(NearlyEqual(layout.basePanel.bottom - layout.basePanel.top, layout.height));
+            for (const float edge : {layout.basePanel.left, layout.basePanel.top,
+                    layout.basePanel.right, layout.basePanel.bottom}) {
+                CHECK(NearlyEqual(edge, std::floor(edge)));
+            }
         }
     }
 }
@@ -1036,6 +1189,31 @@ void TestScaleAndAutoHideTranslation() {
     CHECK(NearlyEqual(layout.visiblePanel.bottom - layout.visiblePanel.top, layout.height));
 }
 
+void TestSharedParameterTrackSpan() {
+    for (const float scale : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+        const auto px = [scale](int dip) { return static_cast<int>(std::lround(dip * scale)); };
+        for (const int labelDip : {46, 70}) {
+            for (const int widthDip : {45, 60, 90, 115, 180, 260}) {
+                const int width = px(widthDip);
+                const int lead = px(6), tail = px(7), minimum = px(28);
+                const auto track = fasticc::BuildParameterTrackSpan(width, px(labelDip), lead, tail, minimum);
+                CHECK(track.left >= lead);
+                CHECK(track.right == width - tail);
+                CHECK(track.right - track.left >= minimum);
+                CHECK(track.left - lead <= px(labelDip));
+                if (width >= px(labelDip) + lead + tail + minimum)
+                    CHECK(track.left == px(labelDip) + lead);
+            }
+        }
+        const auto tooSmall = fasticc::BuildParameterTrackSpan(px(30), px(70), px(6), px(7), px(28));
+        CHECK(tooSmall.right == tooSmall.left);
+        const auto brush = fasticc::BuildParameterTrackSpan(px(120), 0, px(10), px(10), px(10));
+        CHECK(brush.left == px(10) && brush.right == px(120) - px(10));
+        const auto noBrushTrack = fasticc::BuildParameterTrackSpan(px(15), 0, px(10), px(10), px(10));
+        CHECK(noBrushTrack.right == noBrushTrack.left);
+    }
+}
+
 void TestToolbarPresentationSpec() {
     fasticc::ToolbarPresentationSpec spec;
     spec.mode = fasticc::ToolbarLayoutMode::Compare;
@@ -1053,12 +1231,140 @@ void TestToolbarPresentationSpec() {
     CHECK(spec.buttons[1].checked);
 }
 
+// Message-level lifecycle regression; intentionally seed gesture state without
+// pretending to exercise physical capture. Viewer input tests retain real capture.
+void TestNumericScrubMessageLifecycle() {
+#ifdef _WIN32
+    using namespace fasticc::numeric_scrub;
+    INITCOMMONCONTROLSEX common{sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES};
+    const bool initialized = InitCommonControlsEx(&common) != FALSE;
+    CHECK(initialized);
+    if (!initialized) return;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    HWND host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"STATIC", L"Qiewer numeric scrub regression", WS_POPUP | WS_VISIBLE,
+        0, 0, 180, 100, nullptr, nullptr, instance, nullptr);
+    CHECK(host != nullptr);
+    if (!host) return;
+    ShowWindow(host, SW_SHOWNOACTIVATE);
+    CHECK(IsWindowVisible(host));
+    if (!IsWindowVisible(host)) { DestroyWindow(host); return; }
+    enum class Action { Cancel, Hide, Disable, Destroy, Commit, DestroyInValue, DestroyInGate,
+                        RejectInGate, DisableInGate };
+    for (const auto action : {Action::Cancel, Action::Hide, Action::Disable, Action::Destroy,
+                              Action::Commit, Action::DestroyInValue, Action::DestroyInGate,
+                              Action::RejectInGate, Action::DisableInGate}) {
+        HWND field = CreateWindowExW(0, L"EDIT", L"10", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            0, 0, 120, 28, host, nullptr, instance, nullptr);
+        CHECK(field != nullptr);
+        if (!field) continue;
+        CHECK(IsWindowVisible(field) && IsWindowEnabled(field));
+        int ended = 0, committed = 0, values = 0;
+        bool armed = false;
+        NumericScrubCallbacks cb{};
+        cb.canInteract = [&] {
+            if (armed && action == Action::DestroyInGate) {
+                DestroyWindow(field);
+                return false;
+            }
+            if (armed && action == Action::RejectInGate) return false;
+            if (armed && action == Action::DisableInGate) {
+                armed = false;
+                EnableWindow(field, FALSE);
+                return true; // live window/gesture checks must still cancel
+            }
+            return true;
+        };
+        cb.onEndScrub = [&](bool commit, bool changed, double startValue) {
+            ++ended;
+            if (commit) ++committed;
+            CHECK(changed);
+            CHECK(startValue == 10.0);
+        };
+        cb.onScrubValue = [&](double, ScrubModifier) {
+            ++values;
+            if (action == Action::DestroyInValue) DestroyWindow(field);
+        };
+        const bool attached = AttachNumericScrubEdit(field, std::move(cb));
+        CHECK(attached);
+        DWORD_PTR raw = 0;
+        const bool found = attached && GetWindowSubclass(field, detail::NumericScrubEditSubclassProc,
+            kNumericScrubEditSubclassId, &raw) != FALSE && raw != 0;
+        CHECK(found);
+        if (!found) {
+            DestroyWindow(field);
+            continue;
+        }
+        auto* state = reinterpret_cast<detail::NumericScrubEditState*>(raw);
+        state->pointerDown = state->dragging = state->scrubChanged = true;
+        state->startValue = 10.0;
+        state->accumulator.Reset(10.0);
+        state->lastX = 0;
+        armed = true;
+        switch (action) {
+            case Action::Cancel: SendMessageW(field, WM_CANCELMODE, 0, 0); break;
+            case Action::Hide: ShowWindow(field, SW_HIDE); break;
+            case Action::Disable: EnableWindow(field, FALSE); break;
+            case Action::Destroy: DestroyWindow(field); break;
+            case Action::Commit:
+            case Action::RejectInGate:
+            case Action::DisableInGate:
+            case Action::DestroyInGate: SendMessageW(field, WM_LBUTTONUP, 0, 0); break;
+            case Action::DestroyInValue:
+                SendMessageW(field, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(1000, 0));
+                break;
+        }
+        CHECK(ended == 1);
+        CHECK(committed == (action == Action::Commit ? 1 : 0));
+        if (action == Action::DestroyInValue) CHECK(values == 1);
+        if (action == Action::Destroy || action == Action::DestroyInValue ||
+            action == Action::DestroyInGate) CHECK(!IsWindow(field));
+        if (IsWindow(field)) {
+            CHECK(!IsNumericScrubDragging(field));
+            SendMessageW(field, WM_CANCELMODE, 0, 0);
+            SendMessageW(field, WM_LBUTTONUP, 0, 0);
+            DestroyWindow(field);
+        }
+        CHECK(ended == 1);
+    }
+    DestroyWindow(host);
+#endif
+}
+
+void TestNumericScrubMathAcrossDpi() {
+    using namespace fasticc::numeric_scrub;
+    NumericScrubStepSpec spec{};
+    spec.minValue = -100.0;
+    spec.maxValue = 100.0;
+    spec.normalPixelsPerStepDip = 4.0;
+    spec.ctrlPixelsPerStepDip = 8.0;
+    for (const double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+        NumericScrubAccumulator value{};
+        value.Reset(0.0);
+        double next = 0.0;
+        CHECK(value.Advance(static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
+        CHECK(next == 1.0);
+        CHECK(value.Advance(-static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
+        CHECK(next == 0.0);
+        CHECK(value.Advance(static_cast<int>(8.0 * scale), scale, ScrubModifier::CtrlFine, spec, &next));
+        CHECK(next == 1.0);
+        CHECK(value.Advance(100000, scale, ScrubModifier::Normal, spec, &next));
+        CHECK(next == 100.0);
+        CHECK(value.Advance(-static_cast<int>(4.0 * scale), scale, ScrubModifier::Normal, spec, &next));
+        CHECK(next == 99.0);
+    }
+}
+
 void TestUiToastTiming() {
     CHECK(fasticc::UiToastStyle::actionSuccessDurationMs == 1200u);
     CHECK(fasticc::UiToastStyle::statusDurationMs == 1000u);
     CHECK(fasticc::UiToastStyle::undoableDurationMs == 2000u);
     CHECK(fasticc::UiToastStyle::warningDurationMs == 3000u);
-    CHECK(fasticc::UiToastStyle::durationMs == 1000u);
+    CHECK(fasticc::UiToastStyle::shellSelectionErrorDurationMs == 1000u);
+    CHECK(NearlyEqual(fasticc::ToastFrame(500u,
+        fasticc::UiToastStyle::shellSelectionErrorDurationMs, true).opacity, 1.0f));
+    CHECK(NearlyEqual(fasticc::ToastFrame(1000u,
+        fasticc::UiToastStyle::shellSelectionErrorDurationMs, true).opacity, 0.0f));
     CHECK(fasticc::UiToastStyle::fadeInDurationMs == 80u);
     CHECK(fasticc::UiToastStyle::fadeOutDurationMs == 80u);
     CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::ActionSuccess) == 1200u);
@@ -1104,7 +1410,12 @@ void TestUiToastTiming() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--numeric-scrub-hwnd") {
+        TestNumericScrubMessageLifecycle();
+        return gFailures == 0 ? 0 : 1;
+    }
+    if (argc != 1) return 2;
     TestProfiles();
     TestQuickOverlayDoesNotReserveFullChrome();
     TestEditorShellGeometry();
@@ -1118,7 +1429,10 @@ int main() {
     TestScaleAndAutoHideTranslation();
     TestCanvasExpandCrossGeometry();
     TestMinimumWindowAcrossDpiProfiles();
+    TestToolbarModeHeightAndWidthProfiles();
     TestToolbarPresentationSpec();
+    TestSharedParameterTrackSpan();
     TestUiToastTiming();
+    TestNumericScrubMathAcrossDpi();
     return gFailures == 0 ? 0 : 1;
 }

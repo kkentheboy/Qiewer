@@ -627,6 +627,7 @@ public:
     }
     const std::wstring& PbrProjectName() const noexcept { return legacy_.PbrProjectName(); }
     qiewer::preview::PreviewShape Shape() const noexcept { return legacy_.Shape(); }
+    bool Hdr360ViewEnabled() const noexcept { return legacy_.Hdr360ViewEnabled(); }
 
     void LeaveAdvanced() {
         if (externalActive_.load(std::memory_order_acquire)) {

@@ -537,10 +537,12 @@
         ID2D1SolidColorBrush* line = GetCachedSolidColorBrush(D2D1::ColorF(0.98f, 0.32f, 0.12f, 0.92f));
         ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.75f, 0.10f, 1.0f));
         ID2D1SolidColorBrush* band = GetCachedSolidColorBrush(D2D1::ColorF(0.98f, 0.32f, 0.12f, 0.17f));
-        ID2D1SolidColorBrush* candidate = GetCachedSolidColorBrush(D2D1::ColorF(0.20f, 0.72f, 1.0f, 0.58f));
-        ID2D1SolidColorBrush* numberBg = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.42f));
-        ID2D1SolidColorBrush* numberText = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f));
+        ID2D1SolidColorBrush* candidate = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kPrimarySubmit.Rf(), fasticc::UiPalette::kPrimarySubmit.Gf(), fasticc::UiPalette::kPrimarySubmit.Bf(), 0.88f));
+        ID2D1SolidColorBrush* numberBg = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kSurfaceCard.Rf(), fasticc::UiPalette::kSurfaceCard.Gf(), fasticc::UiPalette::kSurfaceCard.Bf(), 0.95f));
+        ID2D1SolidColorBrush* numberText = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kTextPrimary.Rf(), fasticc::UiPalette::kTextPrimary.Gf(), fasticc::UiPalette::kTextPrimary.Bf(), 1.0f));
         ID2D1SolidColorBrush* invalidRectBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.92f, 0.08f, 0.08f, 0.94f));
+        ID2D1SolidColorBrush* invalidNumberBg = GetCachedSolidColorBrush(D2D1::ColorF(fasticc::UiPalette::kFeedbackError.Rf(), fasticc::UiPalette::kFeedbackError.Gf(), fasticc::UiPalette::kFeedbackError.Bf(), 1.0f));
+        ID2D1SolidColorBrush* invalidNumberText = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
         ID2D1SolidColorBrush* invalidRectFill = GetCachedSolidColorBrush(D2D1::ColorF(0.92f, 0.08f, 0.08f, 0.16f));
         ID2D1SolidColorBrush* lensBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f));
         ID2D1SolidColorBrush* lensBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.12f, 0.12f, 0.12f, 0.72f));
@@ -588,8 +590,6 @@
         const auto rects = splitSession_.PreviewRects();
         const auto invalidRectIndices = UnsafeSplitExportRectIndices(1);
         if (timelineTextFormat_ && numberBg && numberText) {
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             for (std::size_t index = 0; index < rects.size(); ++index) {
                 const auto& rect = rects[index];
                 const bool invalid = std::find(invalidRectIndices.begin(), invalidRectIndices.end(), index) !=
@@ -601,13 +601,18 @@
                     renderTarget_->FillRectangle(screenRect, invalidRectFill);
                     renderTarget_->DrawRectangle(screenRect, invalidRectBrush, UiF(2.0f));
                 }
-                if (bottomRight.x - topLeft.x < UiF(28.0f) || bottomRight.y - topLeft.y < UiF(24.0f)) continue;
-                const D2D1_RECT_F badge = D2D1::RectF(topLeft.x + UiF(6.0f), topLeft.y + UiF(6.0f),
-                    topLeft.x + UiF(42.0f), topLeft.y + UiF(30.0f));
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badge, UiF(5.0f), UiF(5.0f)),
-                    invalid && invalidRectBrush ? invalidRectBrush : numberBg);
                 const std::wstring label = std::wstring(index + 1u < 10u ? L"0" : L"") + std::to_wstring(index + 1u);
-                renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_, badge, numberText);
+                const float badgeW = std::max(UiF(28.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(12.0f));
+                const float badgeH = UiF(24.0f);
+                const float inset = UiF(6.0f);
+                if (screenRect.right - screenRect.left < badgeW + inset * 2.0f ||
+                    screenRect.bottom - screenRect.top < badgeH + inset * 2.0f) continue;
+                const D2D1_RECT_F badge = D2D1::RectF(screenRect.left + inset, screenRect.top + inset,
+                    screenRect.left + inset + badgeW, screenRect.top + inset + badgeH);
+                const bool errorBadge = invalid && invalidNumberBg && invalidNumberText;
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badge, UiF(5.0f), UiF(5.0f)),
+                    errorBadge ? invalidNumberBg : numberBg);
+                DrawThumbnailText(label, badge, errorBadge ? invalidNumberText : numberText, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
 
@@ -703,6 +708,8 @@
 
         SafeRelease(lensBorder);
         SafeRelease(lensBg);
+        SafeRelease(invalidNumberText);
+        SafeRelease(invalidNumberBg);
         SafeRelease(invalidRectFill);
         SafeRelease(invalidRectBrush);
         SafeRelease(numberText);
@@ -845,10 +852,10 @@
         splitConfirmButton_ = CreateOwnerButton(L"确认切割", kButtonSplitConfirm, 78);
         splitRowsEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitRows)), instance_, nullptr);
+            0, 0, Ui(42), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitRows)), instance_, nullptr);
         splitColsEdit_ = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitCols)), instance_, nullptr);
+            0, 0, Ui(42), Ui(qiewer::editorshell::kInputHeight - 2), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitCols)), instance_, nullptr);
         splitMultiplyLabel_ = CreateWindowExW(0, L"STATIC", L"×", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
             0, 0, Ui(18), Ui(24), hwnd_, nullptr, instance_, nullptr);
         splitModeLabel_ = CreateWindowExW(0, L"STATIC", L"长图", WS_CHILD | SS_LEFT | SS_CENTERIMAGE,

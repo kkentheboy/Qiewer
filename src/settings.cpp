@@ -443,6 +443,7 @@ struct SettingsSearchEntry {
 };
 
 struct SettingsWindowState;
+bool IsSettingsSwitch(const SettingsWindowState& state, HWND control);
 
 LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     HWND hwnd,
@@ -484,6 +485,7 @@ struct SettingsWindowState {
     HFONT font = nullptr;
     HFONT emphasisFont = nullptr;
     HFONT tabFont = nullptr;
+    HFONT numericFont = nullptr;
     HBRUSH background = nullptr;
     HBRUSH cardBackground = nullptr;
     HBRUSH fieldBackground = nullptr;
@@ -934,39 +936,70 @@ int ScaleForSettings(const SettingsWindowState& state, int value) {
     return MulDiv(value, static_cast<int>(state.dpi == 0 ? 96u : state.dpi), 96);
 }
 
+void ApplySettingsTooltipStyle(SettingsWindowState& state) {
+    if (!state.tooltipWindow) return;
+    if (state.font) SendMessageW(state.tooltipWindow, WM_SETFONT,
+        reinterpret_cast<WPARAM>(state.font), TRUE);
+    SendMessageW(state.tooltipWindow, TTM_SETMAXTIPWIDTH, 0,
+        ScaleForSettings(state, fasticc::UiTooltipStyle::settingsMaximumWidth));
+    RECT margins{ScaleForSettings(state, fasticc::UiTooltipStyle::horizontalMargin),
+        ScaleForSettings(state, fasticc::UiTooltipStyle::verticalMargin),
+        ScaleForSettings(state, fasticc::UiTooltipStyle::horizontalMargin),
+        ScaleForSettings(state, fasticc::UiTooltipStyle::verticalMargin)};
+    SendMessageW(state.tooltipWindow, TTM_SETMARGIN, 0, reinterpret_cast<LPARAM>(&margins));
+}
+
+bool IsSettingsNumericFieldId(UINT id) noexcept {
+    return id == kIdJpegQuality || id == kIdQuickJpegQuality ||
+        id == kIdQuickPngQuality || id == kIdToolbarAutoHideSeconds;
+}
+
+HFONT SettingsControlFont(const SettingsWindowState& state, HWND control) noexcept {
+    return IsSettingsNumericFieldId(static_cast<UINT>(GetDlgCtrlID(control))) && state.numericFont
+        ? state.numericFont : state.font;
+}
+
 void RecreateSettingsFont(SettingsWindowState& state) {
-    if (state.font) {
-        DeleteObject(state.font);
-        state.font = nullptr;
-    }
-    if (state.emphasisFont) {
-        DeleteObject(state.emphasisFont);
-        state.emphasisFont = nullptr;
-    }
-    if (state.tabFont) {
-        DeleteObject(state.tabFont);
-        state.tabFont = nullptr;
-    }
-    state.font = CreateFontW(
-        -ScaleForSettings(state, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    // Replace the settings font family as one transaction. A partial DPI
+    // allocation must not leave tabs, headings and native controls on mixed
+    // generations or release a font still selected by an HWND.
+    HFONT nextFont = CreateFontW(
+        -ScaleForSettings(state, fasticc::UiTypography::compact), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    // Card headings are the only semibold text in the settings shell. Keep
-    // body controls and navigation regular so hierarchy comes from section
-    // titles rather than making every label heavier.
-    state.emphasisFont = CreateFontW(
-        -ScaleForSettings(state, 14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT nextEmphasis = CreateFontW(
+        -ScaleForSettings(state, fasticc::UiTypography::section), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    state.tabFont = CreateFontW(
-        -ScaleForSettings(state, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT nextTab = CreateFontW(
+        -ScaleForSettings(state, fasticc::UiTypography::compact), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT nextNumeric = CreateFontW(
+        -ScaleForSettings(state, fasticc::UiTypography::numeric), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    if (!nextFont || !nextEmphasis || !nextTab || !nextNumeric) {
+        for (HFONT replacement : {nextFont, nextEmphasis, nextTab, nextNumeric}) {
+            if (replacement) DeleteObject(replacement);
+        }
+        return;
+    }
+
+    const auto previous = std::array<HFONT, 4>{state.font, state.emphasisFont, state.tabFont, state.numericFont};
+    state.font = nextFont;
+    state.emphasisFont = nextEmphasis;
+    state.tabFont = nextTab;
+    state.numericFont = nextNumeric;
+    // Headings, navigation and body all use Regular; hierarchy comes from
+    // font role, placement and spacing rather than synthetic weight.
     for (const ControlPlacement& placement : state.controls) {
-        if (placement.hwnd && state.font) {
-            SendMessageW(placement.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
+        if (placement.hwnd) {
+            SendMessageW(placement.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(SettingsControlFont(state, placement.hwnd)), TRUE);
         }
     }
+    ApplySettingsTooltipStyle(state);
+    for (HFONT oldFont : previous) if (oldFont) DeleteObject(oldFont);
 }
 
 
@@ -1004,12 +1037,20 @@ std::wstring HelpTextBuffer(const SettingsWindowState& state) {
 
 void ApplyHelpTextFormatting(SettingsWindowState& state) {
     if (!state.helpText || !IsWindow(state.helpText)) return;
+    // The fallback EDIT does not support RichEdit selection/format messages.
+    wchar_t className[32]{};
+    GetClassNameW(state.helpText, className, static_cast<int>(std::size(className)));
+    if (_wcsicmp(className, L"EDIT") == 0) return;
+    CHARRANGE previousSelection{};
+    POINT previousScroll{};
+    SendMessageW(state.helpText, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&previousSelection));
+    SendMessageW(state.helpText, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previousScroll));
     SendMessageW(state.helpText, WM_SETREDRAW, FALSE, 0);
     SendMessageW(state.helpText, EM_SETBKGNDCOLOR, 0, SettingsColor(UiPalette::kSurfaceCard));
     SendMessageW(state.helpText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
         MAKELPARAM(ScaleForSettings(state, 18), ScaleForSettings(state, 20)));
 
-    auto applyRange = [&](LONG begin, LONG end, int pointSize, bool bold, COLORREF color,
+    auto applyRange = [&](LONG begin, LONG end, int logicalDip, COLORREF color,
                           LONG spaceBefore, LONG spaceAfter, LONG indent, LONG offset,
                           LONG lineSpacing) {
         if (begin < 0 || end <= begin) return;
@@ -1018,10 +1059,10 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
         CHARFORMAT2W format{};
         format.cbSize = sizeof(format);
         format.dwMask = CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_COLOR;
-        format.dwEffects = bold ? CFE_BOLD : 0;
-        format.yHeight = pointSize * 20;
+        format.dwEffects = 0;
+        format.yHeight = logicalDip * 15;
         format.crTextColor = color;
-        wcsncpy_s(format.szFaceName, std::size(format.szFaceName), L"Microsoft YaHei UI", _TRUNCATE);
+        wcsncpy_s(format.szFaceName, std::size(format.szFaceName), fasticc::UiTypography::family, _TRUNCATE);
         SendMessageW(state.helpText, EM_SETCHARFORMAT, SCF_SELECTION,
             reinterpret_cast<LPARAM>(&format));
 
@@ -1041,7 +1082,7 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     // Obtain RichEdit's exact internal text buffer matching cpMin/cpMax character indexing 1:1.
     std::wstring richText = HelpTextBuffer(state);
     const LONG textLength = static_cast<LONG>(richText.size());
-    applyRange(0, textLength, 10, false, SettingsColor(UiPalette::kTextSecondary), 0, 40, 0, 0, 260);
+    applyRange(0, textLength, fasticc::UiTypography::compact, SettingsColor(UiPalette::kTextSecondary), 0, 40, 0, 0, 260);
 
     std::wstring source = BuildSettingsHelpText(state.edited);
     std::size_t sourceBegin = 0u;
@@ -1057,11 +1098,11 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
                 const LONG begin = static_cast<LONG>(position);
                 const LONG end = static_cast<LONG>(position + line.size());
                 if (IsHelpSectionHeading(line)) {
-                    applyRange(begin, end, 16, true, SettingsColor(UiPalette::kBrandLightText), 320, 100, 0, 0, 360);
+                    applyRange(begin, end, fasticc::UiTypography::title, SettingsColor(UiPalette::kBrandLightText), 320, 100, 0, 0, 360);
                 } else if (line.rfind(L"• ", 0u) == 0u) {
-                    applyRange(begin, end, 10, false, SettingsColor(UiPalette::kTextPrimary), 20, 50, 0, 0, 260);
+                    applyRange(begin, end, fasticc::UiTypography::compact, SettingsColor(UiPalette::kTextPrimary), 20, 50, 0, 0, 260);
                 } else {
-                    applyRange(begin, end, 12, true, SettingsColor(UiPalette::kTextPrimary), 180, 40, 0, 0, 300);
+                    applyRange(begin, end, fasticc::UiTypography::section, SettingsColor(UiPalette::kTextPrimary), 180, 40, 0, 0, 300);
                 }
                 searchFrom = position + line.size();
             }
@@ -1070,8 +1111,8 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
         sourceBegin = newline + 1u;
     }
 
-    CHARRANGE reset{0, 0};
-    SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&reset));
+    SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&previousSelection));
+    SendMessageW(state.helpText, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previousScroll));
     SendMessageW(state.helpText, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(state.helpText, nullptr, TRUE);
 }
@@ -1128,7 +1169,7 @@ void RefreshSettingsHoverFromCursor(SettingsWindowState& state) {
     HWND hovered = nullptr;
     for (const ControlPlacement& placement : state.controls) {
         if (placement.hwnd == hit && IsSettingsOwnerDrawButton(placement.hwnd) &&
-            IsWindowVisible(placement.hwnd)) {
+            IsWindowVisible(placement.hwnd) && IsWindowEnabled(placement.hwnd)) {
             hovered = placement.hwnd;
             break;
         }
@@ -1150,7 +1191,7 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     auto* state = reinterpret_cast<SettingsWindowState*>(refData);
     switch (message) {
     case WM_MOUSEMOVE:
-        if (state && state->hoveredControl != hwnd) {
+        if (state && IsWindowEnabled(hwnd) && state->hoveredControl != hwnd) {
             const HWND previous = state->hoveredControl;
             state->hoveredControl = hwnd;
             if (IsWindow(previous)) InvalidateRect(previous, nullptr, FALSE);
@@ -1170,6 +1211,22 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         break;
+    case WM_ERASEBKGND:
+        // The owner-draw switch paints the complete item rectangle in
+        // WM_DRAWITEM; suppress the native square erase behind its rounded track.
+        if (state && IsSettingsSwitch(*state, hwnd)) return 1;
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        if (state && IsSettingsSwitch(*state, hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_ENABLE:
+    case WM_SHOWWINDOW:
+        if (state && !wParam && state->hoveredControl == hwnd) {
+            state->hoveredControl = nullptr;
+        }
+        if (state) InvalidateRect(hwnd, nullptr, FALSE);
+        break;
     case WM_NCDESTROY:
         if (state && state->hoveredControl == hwnd) state->hoveredControl = nullptr;
         RemoveWindowSubclass(hwnd, SettingsOwnerDrawSubclassProc, subclassId);
@@ -1180,10 +1237,8 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-bool IsSettingsFieldEdit(const SettingsWindowState& state, HWND control) {
-    return control && (control == state.jpegQuality ||
-        control == state.quickJpegQuality || control == state.quickPngQuality ||
-        control == state.toolbarAutoHideSeconds);
+bool IsSettingsFieldEdit(HWND control) {
+    return control && IsSettingsNumericFieldId(static_cast<UINT>(GetDlgCtrlID(control)));
 }
 
 bool IsSettingsEditorPathDisplayId(UINT id) {
@@ -2271,6 +2326,10 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
             break;
         }
     }
+    if (state.tooltipWindow) {
+        SendMessageW(state.tooltipWindow, TTM_ACTIVATE, FALSE, 0);
+        SendMessageW(state.tooltipWindow, TTM_POP, 0, 0);
+    }
     state.activeTab = nextTab;
     state.scrollX = 0;
     state.wheelRemainder = 0;
@@ -2298,6 +2357,7 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
     state.scrollY = 0;
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);
+    if (state.tooltipWindow) SendMessageW(state.tooltipWindow, TTM_ACTIVATE, TRUE, 0);
 
     RECT client{};
     GetClientRect(state.hwnd, &client);
@@ -2463,7 +2523,7 @@ HWND AddControl(
     if (control) {
         state.controls.push_back(ControlPlacement{control, x, y, width, height, state.creationTab});
         if (state.font) {
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(SettingsControlFont(state, control)), TRUE);
         }
         if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
             fasticc::MakeEditControlVerticallyCentered(control);
@@ -3368,7 +3428,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             RecreateSettingsFont(*state);
             state->background = CreateSolidBrush(SettingsColor(UiPalette::kSurfacePanel));
             state->cardBackground = CreateSolidBrush(SettingsColor(UiPalette::kSurfaceCard));
-            state->fieldBackground = CreateSolidBrush(SettingsColor(UiPalette::kTableHeaderBg));
+            state->fieldBackground = CreateSolidBrush(SettingsColor(UiPalette::kQuietControlFill));
 
             state->creationTab = -2;
             const wchar_t* tabLabels[] = {
@@ -3388,9 +3448,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                 hwnd, nullptr, state->instance, nullptr);
             if (state->tooltipWindow) {
-                SendMessageW(state->tooltipWindow, TTM_SETMAXTIPWIDTH, 0, ScaleForSettings(*state, 420));
-                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
-                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_RESHOW, 500);
+                ApplySettingsTooltipStyle(*state);
+                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_INITIAL, fasticc::UiTooltipStyle::hoverDelayMs);
+                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_RESHOW, fasticc::UiTooltipStyle::hoverDelayMs);
             }
 
             // Section 0: 常用 (General)
@@ -3444,7 +3504,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"STATIC", L"收回延时", SS_LEFT | SS_CENTERIMAGE, 0,
                 536, 152, 88, 28, 0);
             state->toolbarAutoHideSeconds = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, 0,
+                WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL, 0,
                 630, 152, 54, 28, kIdToolbarAutoHideSeconds);
             if (state->toolbarAutoHideSeconds) {
                 auto* st = state;
@@ -3518,17 +3578,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             HWND jpegLabel = AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
                 0, 200, 40, 100, 28, 0);
             state->jpegQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                WS_TABSTOP | ES_NUMBER | ES_RIGHT, 0,
                 310, 40, 60, 28, kIdJpegQuality);
             HWND quickJpegLabel = AddControl(*state, L"STATIC", L"JPG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 394, 40, 104, 28, 0);
             state->quickJpegQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                WS_TABSTOP | ES_NUMBER | ES_RIGHT, 0,
                 506, 40, 60, 28, kIdQuickJpegQuality);
             HWND quickPngLabel = AddControl(*state, L"STATIC", L"PNG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 594, 40, 104, 28, 0);
             state->quickPngQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                WS_TABSTOP | ES_NUMBER | ES_RIGHT, 0,
                 706, 40, 60, 28, kIdQuickPngQuality);
             {
                 auto* st = state;
@@ -3958,6 +4018,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             if (IsSettingsSwitch(*state, draw->hwndItem)) {
                 RECT item = draw->rcItem;
+                const int savedDc = SaveDC(draw->hDC);
+                if (savedDc) IntersectClipRect(draw->hDC, item.left, item.top, item.right, item.bottom);
                 const bool checked = SettingsSwitchChecked(draw->hwndItem, false);
                 const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
                 const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
@@ -3967,8 +4029,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
                 // Owner-draw controls must clear their complete item rectangle.
                 // Otherwise switching tabs/enabled states can leave stale pixels behind.
-                const COLORREF itemBackground = SettingsColor(!disabled && hovered
-                    ? UiPalette::kTableHeaderBg : UiPalette::kSurfaceCard);
+                // Keep the row backing identical to its card in every state.
+                // Hover/press belong to the track, not a rectangular row wash.
+                const COLORREF itemBackground = SettingsColor(UiPalette::kSurfaceCard);
                 SetDCBrushColor(draw->hDC, itemBackground);
                 FillRect(draw->hDC, &item, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
                 SetBkMode(draw->hDC, TRANSPARENT);
@@ -3984,35 +4047,53 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
                 const int switchWidth = ScaleForSettings(*state, 42);
                 const int switchHeight = ScaleForSettings(*state, 22);
-                const int knob = ScaleForSettings(*state, 18);
+                const int inset = std::max(1, ScaleForSettings(*state, 2));
+                const int knob = std::max(1, std::min(ScaleForSettings(*state, 18),
+                    switchHeight - 2 * inset));
+                const int switchRightInset = ScaleForSettings(*state, 4);
+                const int switchRight = item.right - switchRightInset;
                 RECT track{
-                    item.right - switchWidth,
+                    switchRight - switchWidth,
                     item.top + (item.bottom - item.top - switchHeight) / 2,
-                    item.right,
+                    switchRight,
                     item.top + (item.bottom - item.top - switchHeight) / 2 + switchHeight};
                 const COLORREF trackColor = SettingsColor(disabled ? UiPalette::kGroupBg :
-                    checked ? (pressed ? UiPalette::kToolSelectedText : UiPalette::kToolAccent) :
+                    checked ? (pressed ? UiPalette::kPrimarySubmitPress :
+                        hovered ? UiPalette::kPrimarySubmitHover : UiPalette::kPrimarySubmit) :
                     (pressed ? UiPalette::kTextMuted : hovered ? UiPalette::kTextDisabled : UiPalette::kControlBorder));
                 state->controlSurfaceCache.Paint(draw->hDC, track, switchHeight * 0.5f,
                     itemBackground, true, trackColor, false, trackColor);
-                const int inset = ScaleForSettings(*state, 2);
                 const int knobLeft = checked ? track.right - inset - knob : track.left + inset;
-                RECT knobRect{knobLeft, track.top + inset, knobLeft + knob, track.top + inset + knob};
+                const int knobTop = track.top + (switchHeight - knob) / 2;
+                RECT knobRect{knobLeft, knobTop, knobLeft + knob, knobTop + knob};
                 const COLORREF knobColor = SettingsColor(UiPalette::kSurfaceCard);
-                state->controlSurfaceCache.Paint(draw->hDC, knobRect, knob * 0.5f,
-                    trackColor, true, knobColor, false, knobColor);
+                // The knob's bounding rectangle overlaps the curved end of
+                // the track. Painting it with a flat trackColor backing would
+                // overwrite the already anti-aliased pixels around that end.
+                // Composite the circle over the actual painted destination.
+                const float knobCx = (knobRect.left + knobRect.right) * 0.5f;
+                const float knobCy = (knobRect.top + knobRect.bottom) * 0.5f;
+                qiewer::editorshell::PaintSmoothCircle(draw->hDC, knobCx, knobCy,
+                    knob * 0.5f, knobColor);
 
-                if (draw->itemState & ODS_FOCUS) {
-                    RECT focus = item;
-                    InflateRect(&focus, -ScaleForSettings(*state, 1), -ScaleForSettings(*state, 1));
-                    HPEN focusPen = CreatePen(PS_DOT, 1, SettingsColor(UiPalette::kToolAccent));
-                    HGDIOBJ oldFocusPen = SelectObject(draw->hDC, focusPen);
-                    HGDIOBJ oldFocusBrush = SelectObject(draw->hDC, GetStockObject(NULL_BRUSH));
-                    Rectangle(draw->hDC, focus.left, focus.top, focus.right, focus.bottom);
-                    SelectObject(draw->hDC, oldFocusBrush);
-                    SelectObject(draw->hDC, oldFocusPen);
-                    DeleteObject(focusPen);
+                if ((draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT)) {
+                    RECT focus = track;
+                    const int focusInset = ScaleForSettings(*state, 3);
+                    InflateRect(&focus, focusInset, focusInset);
+                    HPEN focusPen = CreatePen(PS_SOLID,
+                        std::max(1, ScaleForSettings(*state, 1)), SettingsColor(UiPalette::kPrimarySubmit));
+                    if (focusPen) {
+                        HGDIOBJ oldFocusPen = SelectObject(draw->hDC, focusPen);
+                        HGDIOBJ oldFocusBrush = SelectObject(draw->hDC, GetStockObject(NULL_BRUSH));
+                        const int focusDiameter = std::max(2, static_cast<int>(focus.bottom - focus.top));
+                        RoundRect(draw->hDC, focus.left, focus.top, focus.right, focus.bottom,
+                            focusDiameter, focusDiameter);
+                        SelectObject(draw->hDC, oldFocusBrush);
+                        SelectObject(draw->hDC, oldFocusPen);
+                        DeleteObject(focusPen);
+                    }
                 }
+                if (savedDc) RestoreDC(draw->hDC, savedDc);
                 return TRUE;
             }
 
@@ -4381,13 +4462,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             const HWND control = reinterpret_cast<HWND>(lParam);
-            const bool field = IsSettingsFieldEdit(*state, control);
+            const bool field = IsSettingsFieldEdit(control);
             const bool enabled = !control || IsWindowEnabled(control) != FALSE;
-            const COLORREF background = field ? SettingsColor(UiPalette::kTableHeaderBg) : SettingsColor(UiPalette::kSurfaceCard);
+            const COLORREF background = field && !enabled ? SettingsColor(UiPalette::kQuietControlFill) : SettingsColor(UiPalette::kSurfaceCard);
             SetBkMode(dc, OPAQUE);
             SetBkColor(dc, background);
             SetTextColor(dc, enabled ? SettingsColor(UiPalette::kTextPrimary) : SettingsColor(UiPalette::kTextDisabled));
-            if (field && state->fieldBackground) {
+            if (field && !enabled && state->fieldBackground) {
                 return reinterpret_cast<LRESULT>(state->fieldBackground);
             }
             return reinterpret_cast<LRESULT>(
@@ -4403,6 +4484,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (control == state->headerBackdrop || control == state->contentHeaderBackdrop ||
                 control == state->footerBackdrop) {
                 return reinterpret_cast<LRESULT>(state->background);
+            }
+            if (IsSettingsFieldEdit(control) && !IsWindowEnabled(control) && state->fieldBackground) {
+                SetBkMode(dc, OPAQUE);
+                SetBkColor(dc, SettingsColor(UiPalette::kQuietControlFill));
+                SetTextColor(dc, SettingsColor(UiPalette::kTextDisabled));
+                return reinterpret_cast<LRESULT>(state->fieldBackground);
             }
             if (control == state->shortcutStatusLabel) {
                 SetTextColor(dc, state->conflictHighlightFirst < kShortcutDefinitions.size()
@@ -4478,6 +4565,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (state->tabFont) {
                 DeleteObject(state->tabFont);
                 state->tabFont = nullptr;
+            }
+            if (state->numericFont) {
+                DeleteObject(state->numericFont);
+                state->numericFont = nullptr;
             }
             if (state->background) {
                 DeleteObject(state->background);

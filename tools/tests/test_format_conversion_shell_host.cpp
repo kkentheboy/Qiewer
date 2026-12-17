@@ -342,7 +342,7 @@ int RunToastTest(const wchar_t* executable, const wchar_t* screenshot) {
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
     passed = passed && completion == WAIT_OBJECT_0 && code == 0 &&
-        elapsed >= fasticc::UiToastStyle::durationMs && elapsed < 4000u &&
+        elapsed >= fasticc::UiToastStyle::shellSelectionErrorDurationMs && elapsed < 4000u &&
         GetForegroundWindow() == foreground;
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);

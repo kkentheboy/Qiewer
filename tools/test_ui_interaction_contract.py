@@ -16,10 +16,13 @@ toolbar_layout_h = (ROOT / 'src/toolbar_layout.h').read_text(encoding='utf-8')
 toolbar_layout_cpp = (ROOT / 'src/toolbar_layout.cpp').read_text(encoding='utf-8')
 edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
+editor_theme = (ROOT / 'src/editor_shell_theme.h').read_text(encoding='utf-8')
+numeric_scrub = (ROOT / 'src/ui/numeric_scrub_edit.h').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 operation_gate = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.cpp').exists() else ''
 operation_gate_h = (ROOT / 'src/operation_gate.h').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.h').exists() else ''
 tooltip_catalog = (ROOT / 'src/tooltip_catalog.cpp').read_text(encoding='utf-8')
+hsl_popup = (ROOT / 'src/ui/hsl_color_picker_popup.cpp').read_text(encoding='utf-8')
 
 failures = []
 def require(condition, message):
@@ -36,6 +39,59 @@ def block(text, start_token, end_token):
 # Hotkey routing / input focus.
 require('bool IsTextEntryFocused() const noexcept' in main,
         'text-entry focus guard is missing')
+
+# UI-002: numeric scrub must preserve a single value/commit owner and cancel
+# captured gestures when the control becomes unavailable or is destroyed.
+scrub_mouse_up = block(numeric_scrub, 'case WM_LBUTTONUP:', 'case WM_LBUTTONDBLCLK:')
+scrub_lifecycle = block(numeric_scrub, 'case WM_CAPTURECHANGED:', 'case WM_KEYDOWN:')
+scrub_destroy = block(numeric_scrub, 'case WM_NCDESTROY:', 'default:')
+scrub_policy = block(numeric_scrub, 'inline bool CanInteract(', 'inline void FinishDrag(')
+scrub_live_gate = block(numeric_scrub, 'const auto canInteractNow =', 'switch (message)')
+scrub_finish = block(numeric_scrub, 'inline void FinishDrag(', 'inline void PlaceInsertCaretAtPoint(')
+require('!IsWindowEnabled(hwnd)' in scrub_policy and '!IsWindowVisible(hwnd)' in scrub_policy and
+        'const bool allowed = CanInteract(hwnd, *state);' in scrub_live_gate and
+        'allowed && stillAttached() && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd)' in scrub_live_gate and
+        'const bool commit = canInteractNow();' in scrub_mouse_up and
+        'if (stillAttached() && state->pointerDown && state->dragging)' in scrub_mouse_up and
+        'FinishDrag(hwnd, *state, commit, true);' in scrub_mouse_up and
+        'onEnd(commit && stillInteractive, changed, startValue);' in scrub_finish,
+        'numeric scrub must cancel rather than commit when disabled during a captured drag')
+require('case WM_CANCELMODE:' in scrub_lifecycle and 'case WM_ENABLE:' in scrub_lifecycle and
+        'case WM_SHOWWINDOW:' in scrub_lifecycle and 'FinishDrag(hwnd, *state, false, true);' in scrub_lifecycle,
+        'numeric scrub must cancel on capture cancellation, disable, and hide')
+require('FinishDrag(hwnd, *state, false, true);' in scrub_destroy,
+        'destroying a numeric scrub edit must close the active gesture as a cancel')
+
+# Shared numeric row geometry and the special Chroma/annotation layouts.
+transform_edit_create = block(main, 'HWND CreateTransformEditControl(', 'void EnsureCustomCropControls()')
+sequence_create = block(main, 'void EnsureSequenceControls()', 'void EnsureChromaControls()')
+chroma_create = block(main, 'void EnsureChromaControls()', 'void EnsureCompareControls()')
+redact_create = block(edit_inc, 'void EnsureRedactControls()', 'bool FullEditorVisible() const noexcept')
+pdf_create = block((ROOT / 'src/viewer_app_pdf.inc').read_text(encoding='utf-8'),
+                   'void EnsurePdfControls()', 'void AddPdfToolbarTooltips()')
+require('kInputHeight = 28' in editor_theme and
+        'Ui(qiewer::editorshell::kInputHeight)' in transform_edit_create and
+        'Ui(qiewer::editorshell::kInputHeight)' in sequence_create and
+        'Ui(qiewer::editorshell::kInputHeight)' in chroma_create and
+        'Ui(qiewer::editorshell::kInputHeight)' in redact_create and
+        'Ui(qiewer::editorshell::kInputHeight)' in pdf_create,
+        'editable numeric controls must use the shared 28-DIP input height')
+parameter_track = block(main, 'void PaintLinearParameterTrack(', 'bool ChromaParameterGestureActive(')
+require('Ui(1)' in parameter_track and 'Ui(5)' in parameter_track,
+        'shared parameter tracks must retain the 2-DIP line and 10-DIP round thumb')
+require('kInspectorValueVerticalInsetDip = 3.0f' in toolbar_layout_cpp and
+        'rowHeightDip = 34.0f' in toolbar_layout_h and
+        'ParameterUsesInlineSlider' in toolbar_layout_cpp and 'sliderInline = true' in toolbar_layout_cpp,
+        'editor inspector must keep label/slider/value on one row when width permits and use 28-DIP fields')
+chroma_track = block(main, 'RECT ChromaParameterTrackRect(', 'void PaintLinearParameterTrack(')
+require('ChromaParameterTrackRect' in main and 'Ui(1)' in parameter_track and
+        'chromaToleranceEdit_' in chroma_create and 'chromaConnectivityEdit_' in chroma_create and
+        'SetChromaToleranceValue' in main and 'SetChromaConnectivityValue' in main,
+        'Chroma slider labels and numeric fields must continue to share the same parameter values')
+require('redactBrushSizeButton_' in redact_create and 'redactEraserSizeEdit_' in redact_create and
+        'SyncAnnotationEraserSizeText' in edit_inc and 'CommitAnnotationEraserSizeInput' in edit_inc and
+        'kRedactBrushSliderMinimum = 0' in main and 'kRedactBrushSliderMaximum = 199' in main,
+        'annotation brush size slider and direct input must preserve their shared diameter mapping and range')
 require('bool BlockGlobalShortcutInNestedMode' in main or 'ResolveKeyRoute' in main,
         'nested-mode global shortcut guard is missing')
 require('case WM_KEYUP:' in main and 'HandleKeyUp(wParam);' in main,
@@ -126,11 +182,14 @@ require(not any(control in inspector_layout + inspector_action_controls
                 for control in ('cropScaleLabelButton_', 'cropScaleEdit_', 'cropScaleUnitButton_')),
         'edit crop option row must not expose output multiplier controls')
 
-# Compare: one unified session. Original uses role-specific label "原图 A", comparison roles use "图片 B"/"图片 C"/"图片 D".
-require('case CompareRole::Original: return L"原图 A";' in main,
+# Compare: one unified session. Persistent role labels use user-facing names;
+# compact A/B/C/D badges remain available for dense drag/status surfaces.
+require('case CompareRole::Original: return L"原图";' in main,
         'compare original role label is missing')
-require('case CompareRole::Compare1: return L"图片 B";' in main,
-        'compare role 1 label is missing')
+require('case CompareRole::Compare1: return L"对比1";' in main and
+        'case CompareRole::Compare2: return L"对比2";' in main and
+        'case CompareRole::Compare3: return L"对比3";' in main,
+        'compare role labels are not independently identifiable')
 require('CompareSessionKind' not in main and 'compareSessionKind_' not in main and
         'role += L" · 锁定";' not in main,
         'legacy AutoMerged compare lock/session state returned')
@@ -226,9 +285,33 @@ require('bool sliderInline = false;' in toolbar_layout_h and
 inspector_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 require('row.sliderInline' in inspector_layout and 'row.expandedDetailsVisible' in inspector_layout,
         'inline slider HWND placement must remain distinct from its optional range detail row')
+# ED-02: Color Adjustment retains all sliders at narrow widths without exposing
+# a separate range band. Native edit/trackbar continue using the same value owner.
+require('const bool colorWrapped = !sliderInline && input.tool == EditTool::ColorAdjustment;' in inline_inspector_geometry and
+        'else if (colorWrapped)' in inline_inspector_geometry and
+        'row.sliderInline || row.expanded || row.sliderVisible' in inspector_layout,
+        'narrow color rows must retain their native slider without a range band')
+require('widget.rangeTooltip = std::wstring(EditorParameterLabel(kind))' in edit_inc and
+        'steps.minValue, steps.maxValue' in edit_inc and
+        'AddToolbarTooltip(widget.value, widget.rangeTooltip.c_str())' in edit_inc and
+        'AddToolbarTooltip(widget.slider, widget.rangeTooltip.c_str())' in edit_inc,
+        'parameter ranges must be exposed by a tooltip derived from existing bounds')
+require('app->Ui(2)' in edit_inc and 'trackTop + trackHeight' in edit_inc and
+        'rangeMin < 0 && rangeMax > 0' in edit_inc,
+        'resident trackbars must retain 2-DIP tracks with zero/minimum fill origin')
 dblclk_block = block(main, 'case WM_LBUTTONDBLCLK:', 'case WM_LBUTTONDOWN:')
 require('HandleEditorInspectionOverlayClick(' in dblclk_block,
         'Editor histogram inspection overlay must consume double-clicks before viewport zoom')
+editor_inspection = block(main, 'void DrawEditorInspectionOverlay()', 'void DrawEditorClippingOverlay(')
+require(all(token in editor_inspection for token in (
+            'UiPalette::kSurfacePanel', 'UiPalette::kShellBorder', 'UiPalette::kTextPrimary',
+            'UiPalette::kTextSecondary', 'UiPalette::kBrandLightFill', 'UiPalette::kBrandLightText',
+            'UiPalette::kQuietControlFill', 'UiPalette::kControlBorder')) and
+        'D2D1::ColorF(0.18f, 0.44f, 0.88f, 0.92f)' in editor_inspection and
+        'D2D1::ColorF(0.10f, 0.62f, 0.29f, 0.92f)' in editor_inspection and
+        'D2D1::ColorF(0.86f, 0.20f, 0.20f, 0.92f)' in editor_inspection and
+        'D2D1::ColorF(42.0f / 255.0f, 52.0f / 255.0f, 65.0f / 255.0f' not in editor_inspection,
+        'Editor inspection HUD must use shared chrome tokens while preserving semantic RGB histogram channels')
 parameter_value_owner = block(edit_inc, 'static LRESULT CALLBACK EditorParameterValueSubclassProc(',
                               'void EnsureEditorParameterWidgets()')
 parameter_widget_creation = block(edit_inc, 'void EnsureEditorParameterWidgets()',
@@ -607,8 +690,8 @@ require('RECT OverlaySafeViewportRect() const' in main and
         'overlay safe viewport no longer keeps overlays clear of the stable toolbar footprint')
 require('toolbarAutoHideAnimating_' not in overlay_safe and 'toolbarAutoHideProgress_' not in overlay_safe,
         'help/toast/navigation overlays still move when the toolbar auto-hides')
-hud_clear = block(main, '    D2D1_RECT_F KeepHudClearOfToolbar(', '    D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(')
-require('ToolbarPanelBaseRect()' in hud_clear and 'toolbarAutoHideAnimating_' not in hud_clear and
+hud_clear = block(main, '    D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(', '    void UpdateToolbarMinimumWidth(')
+require('fasticc::PlaceOverlay(' in hud_clear and 'ToolbarPanelBaseRect()' in hud_clear and 'toolbarAutoHideAnimating_' not in hud_clear and
         'toolbarAutoHideProgress_' not in hud_clear,
         'metadata HUD still changes position with toolbar reveal/hide state')
 browser_layout = block(main, '    CompareEmptyPickerLayout BuildNormalThumbnailBrowserLayout(',
@@ -718,7 +801,7 @@ require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiew
 # File info must stay below the toolbar panel in the D2D paint order.
 # Toolbar buttons are native child HWNDs, so painting file info after the panel makes
 # the info visually sit between the panel and the buttons in narrow windows.
-paint_block = block(main, '    void Paint() {', '    void DrawToastOverlay()')
+paint_block = block(main, '    void Paint() {', '    D2D1_RECT_F DrawToastOverlay(')
 file_info_draw = paint_block.find('DrawCurrentImageInfo(D2D1::RectF());')
 toolbar_background_draw = paint_block.find('DrawToolbarBackground();')
 require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
@@ -918,10 +1001,34 @@ require('const bool fading = modeGuidancePopupAnimating_;' in main and
 require('id == kButtonModeGuidanceHelp' in main and
         'case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark;' in main and
         '!DrawToolbarGlyph(item->hDC, id, rect, text, pressed)' in main and
-        'qiewer::lucide::Draw(dc, glyph, icon, color);' in main,
+        'qiewer::lucide::Draw(dc, glyph, icon, iconColor);' in main,
         'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
+# Task 17: use measured wrapping for actual shortcuts, including remapped
+# combinations, with the same geometry during painting and scrolling.
+require(all(token in help_draw for token in (
+        'measured.stacked = naturalKey + naturalLabel',
+        'measured.keyWidth = std::min(ms.colWidth',
+        'ms.rowHeights[row] = std::max(ms.rowHeights[row], measured.height)',
+        'for (const float rowHeight : ms.rowHeights) y += rowHeight + rowGap;',
+        'const float rowHeight = sec.rowHeights[r];',
+        'item.entry.key', 'item.entry.label', 'DWRITE_WORD_WRAPPING_CHARACTER',
+        'modeGuidanceScrollOffset_ / modeGuidanceScrollMaximum_',
+        'KeepMetadataHudClearOfPersistentOverlays(finalPopupRect, bounds, true)')),
+        'help needs measured keycap reflow, consistent scroll geometry and bounded placement')
+help_tip_sync = block(main, 'void SyncModeGuidanceTooltipActivation()', 'void ActivateModeGuidance()')
+require(all(token in help_tip_sync for token in (
+        'modeGuidancePopupOpen_ || modeGuidancePopupAnimating_',
+        'ClearThumbnailFilenameTooltip();', 'HideOperationReasonTooltip();',
+        'TTM_POP', 'TTM_ACTIVATE, !suppress')),
+        'help must retire both delayed tooltip producers and any displayed tip until fade ends')
+settings_font_refresh = block(settings, 'void RecreateSettingsFont(', 'bool IsHelpSectionHeading(')
+require('ApplySettingsTooltipStyle(*state);' in settings and
+        settings_font_refresh.find('ApplySettingsTooltipStyle(state);') >= 0 and
+        settings_font_refresh.find('ApplySettingsTooltipStyle(state);') < settings_font_refresh.find('DeleteObject(oldFont)') and
+        'UiTooltipStyle::hoverDelayMs' in settings and 'UiTooltipStyle::hoverDelayMs' in main,
+        'settings tooltip must receive replacement DPI font before the old font is deleted')
 # Split/Chroma must project the configured Fit/Actual bindings at render time;
 # the old fixed 0/1 labels become wrong as soon as the user remaps shortcuts.
 split_help = block(guidance_text, 'else if (IsSplitMode()) {', 'else if (IsChromaMode()) {')
@@ -967,8 +1074,75 @@ require(helper_result.returncode == 0,
         'navigation ribbon pixel helpers failed: ' + helper_result.stdout + helper_result.stderr)
 
 ui_theme = (ROOT / 'src/ui_theme.h').read_text(encoding='utf-8')
+editor_theme = (ROOT / 'src/editor_shell_theme.h').read_text(encoding='utf-8')
+thumbnail_badge = (ROOT / 'src/thumbnail_badge.h').read_text(encoding='utf-8')
 split_ui = (ROOT / 'src/split_ui.inc').read_text(encoding='utf-8')
 show_toast_block = block(main, '    void ShowToast(', '    void ClearEditorSaveFeedback()')
+
+# UI-001: shared color and typography roles are a single source of truth.
+require(all(token in ui_theme for token in (
+            'kNeutralText{0x33, 0x33, 0x38}',
+            'kNeutralIcon{0x52, 0x52, 0x5B}',
+            'kNeutralSecondary{0x66, 0x66, 0x6E}',
+            'kNeutralDisabled{0xA1, 0xA1, 0xAA}',
+            'kBrandAccent{0xB5, 0x73, 0x35}',
+            'kPrimarySubmit{0x96, 0x5B, 0x28}',
+            'kBrandLightFill{0xFB, 0xF4, 0xEC}',
+            'kBrandLightBorder{0xE7, 0xCE, 0xB2}',
+            'kBrandLightText{0x8F, 0x54, 0x20}',
+            'static constexpr int title = 16;',
+            'static constexpr int section = 15;',
+            'static constexpr int body = 14;',
+            'static constexpr int compact = 13;',
+            'static constexpr int auxiliary = 12;',
+            'static constexpr int numeric = body;')),
+        'UI-001 shared palette/typography roles drifted from the v2.1 specification')
+require('ResolveIconColor' in editor_theme and
+        'roleColor == kTextPrimary || roleColor == kTextSecondary || roleColor == kTextMuted' in editor_theme and
+        '? kNeutralIcon : roleColor;' in editor_theme and
+        'ResolveIconColor(color)' in editor_theme,
+        'neutral icon ink must use #52525B while preserving selected/disabled semantic colors')
+toolbar_glyph = block(main, '    bool DrawToolbarGlyph(', '    void ReleaseOwnerButtonPresentationCaches()')
+parameter_chevron = block(main, '        if (parameterChevron) {', '        } else if (id >= kEditorToolAutoOptimize')
+require('ResolveIconColor(color)' in toolbar_glyph and 'ResolveIconColor(text)' in parameter_chevron,
+        'Viewer Lucide glyphs must project neutral text roles to the default-icon token')
+batch_glyphs = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
+require('enabled ? qiewer::editorshell::kNeutralIcon : kDisabledTextColor' in batch_glyphs and
+        'hovered ? kAccentPressedColor : qiewer::editorshell::kNeutralIcon' in batch_glyphs,
+        'batch-conversion neutral glyphs must use the default-icon token, not secondary text ink')
+require('FW_SEMIBOLD' in thumbnail_badge and 'fasticc::UiTypography::family' not in thumbnail_badge,
+        'Explorer baked badge pixels must not inherit an application UI font change without a Provider revision')
+switch_subclass = block(settings, 'LRESULT CALLBACK SettingsOwnerDrawSubclassProc(', 'void PaintSettingsCards(')
+switch_paint = block(settings, 'if (IsSettingsSwitch(*state, draw->hwndItem)) {', 'if (draw->CtlType == ODT_BUTTON)')
+require('case WM_ERASEBKGND:' in switch_subclass and 'IsSettingsSwitch(*state, hwnd)' in switch_subclass and
+        'case WM_SETFOCUS:' in switch_subclass and 'case WM_KILLFOCUS:' in switch_subclass and 'case WM_ENABLE:' in switch_subclass,
+        'settings switches must suppress stale native erase and repaint on focus transitions')
+require('SaveDC(draw->hDC)' in switch_paint and 'IntersectClipRect(draw->hDC' in switch_paint and
+        'RoundRect(draw->hDC, focus.left, focus.top' in switch_paint and
+        'ODS_NOFOCUSRECT' in switch_paint and 'Rectangle(draw->hDC, focus.left' not in switch_paint,
+        'settings switch must clip its full-row paint and draw a rounded amber focus ring around the track')
+# Stage 21: settings switches retain a uniform card backing, their own
+# state colors, DPI-safe circular knob and independently rounded focus.
+require('const COLORREF itemBackground = SettingsColor(UiPalette::kSurfaceCard);' in switch_paint and
+        'hovered ? UiPalette::kPrimarySubmitHover' in switch_paint and
+        'switchHeight - 2 * inset' in switch_paint and
+        'knobTop = track.top + (switchHeight - knob) / 2' in switch_paint and
+        'focus.bottom - focus.top' in switch_paint,
+        'settings switch painting must keep a card backing and a centered, DPI-bounded knob')
+require('case WM_SHOWWINDOW:' in switch_subclass and 'IsWindowEnabled(hwnd)' in switch_subclass,
+        'settings hidden or disabled buttons must retire hover')
+settings_tab_switch = block(settings, 'void SetSettingsTab(', 'void UpdateSettingsScrollInfo(')
+require('TTM_ACTIVATE, FALSE' in settings_tab_switch and 'TTM_POP' in settings_tab_switch and
+        'TTM_ACTIVATE, TRUE' in settings_tab_switch,
+        'settings tab changes must retire old tooltip before the new page is shown')
+require(settings.count('WS_TABSTOP | ES_NUMBER | ES_RIGHT') == 3 and
+        'WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL' in settings and
+        'UiTypography::numeric' in settings and 'SettingsControlFont(state, control)' in settings,
+        'settings numeric fields must use right-aligned 14-DIP text')
+actual_glyph = block(editor_theme, 'if (glyph == ToolGlyph::Actual)', '    using qiewer::lucide::Icon;')
+require('UiTypography::numeric' in actual_glyph and 'FW_NORMAL' in actual_glyph and
+        'GetDeviceCaps(target, LOGPIXELSY)' in actual_glyph,
+        '1:1 numeric glyph must use the 14-DIP regular numeric role and follow target DPI')
 require('enum class UiToastKind' in ui_theme and
         'actionSuccessDurationMs = 1200u;' in ui_theme and
         'statusDurationMs = 1000u;' in ui_theme and
@@ -979,7 +1153,7 @@ require('enum class UiToastKind' in ui_theme and
         'UiToastStyle no longer centralizes the unified toast display and fade durations')
 require('fasticc::UiToastKind kind = fasticc::UiToastKind::Status' in show_toast_block and
         'fasticc::ToastDurationMs(kind)' in show_toast_block and
-        'ShowToast(L"✓ " + text, fasticc::UiToastKind::ActionSuccess);' in show_toast_block and
+        'ShowToast(text, fasticc::UiToastKind::ActionSuccess);' in show_toast_block and
         'KillTimer(hwnd_, kToastTimerId);' in show_toast_block and
         'SetTimer(hwnd_, kToastTimerId, toastDurationMs_, nullptr)' in show_toast_block,
         'ShowToast/ShowActionToast do not share centralized UiToastKind replacement and timer control')
@@ -1030,6 +1204,458 @@ require('if (!preservePendingContextExport)' in close_popup_fn and
 wm_close_block = block(main, '            case WM_CLOSE: {', '            case WM_DESTROY:')
 require('if (batchConversionDialogActive_) return 0;' in wm_close_block,
         'WM_CLOSE must not destroy main window while modal batch/auto-export dialog owns it')
+
+# UI v2.1 candidate source regressions; Windows frame/input tests remain separate.
+control_visibility = block(main, 'static bool SetControlVisibleIfChanged(', 'static bool MoveControlIfChanged(')
+require('GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE' in control_visibility and
+        'const bool current = IsWindowVisible(control)' not in control_visibility,
+        'layout must compare child-owned visibility even while its parent is hidden')
+rail_tick = block(main, '    void LayoutEditorToolRailForVisualTick(', '    void ')
+require('std::array<RECT, 5> targets' in rail_tick and
+        'if (!fits[i]) SetControlVisibleIfChanged' in rail_tick and
+        'for (HWND control : railControls) SetControlVisibleIfChanged(control, false)' not in rail_tick,
+        'rail animation must not unconditionally hide all tool controls')
+snapshot = block(main, '    void CaptureToolbarAnimationSnapshot(', '    void ')
+require('CreateToolbarSnapshotBitmap(base, controls)' in snapshot and
+        'snapshotControls.erase' not in snapshot,
+        'toolbar bitmap must retain the pencil in its control projection')
+exit_reveal = block(main, '    void ArmToolbarRevealAfterEditorExit(', '    void ')
+require('toolbarIdleHideCursor_ = cursor' in exit_reveal and
+        'toolbarRevealBlockedUntilZoneExit_' in exit_reveal and
+        'toolbarRevealBlockedUntilZoneExit_ = true' not in exit_reveal and
+        main.count('ArmToolbarRevealAfterEditorExit();') == 3,
+        'editor exit must use the existing motion baseline, not arm a zone-exit block')
+require('HFONT font = controlFont_;' in main and
+        'caption[0] != L\'\\0\' || id == kButtonRedactBrushSize' not in main,
+        'all owner-drawn text, including localized color labels with empty captions, must use the text font')
+require('basicLightingSample' not in edit_inc and 'radius = std::min(maxRadius, std::max(4, app->Ui(5)))' in edit_inc and
+        'rangeMin < 0 && rangeMax > 0' in edit_inc and 'DrawFocusRect(paintDc, &focus)' in edit_inc,
+        'all editor parameter tracks must share fixed thumb geometry, signed zero origin and independent focus')
+chroma_track = block(main, '    bool HandleChromaParameterTrack(', '    void SetChromaToleranceValue(')
+require('ChromaParameterTrackRect(bounds, connectivity)' in chroma_track and
+        'SetChromaToleranceValue(v, preview)' in chroma_track and 'SetChromaConnectivityValue(v, preview)' in chroma_track and
+        'WM_CAPTURECHANGED' in chroma_track and 'WM_CANCELMODE' in chroma_track and 'WM_LBUTTONUP' in chroma_track and
+        'set(static_cast<int>(start - 1), true)' in chroma_track and
+        'PaintLinearParameterTrack(item->hDC, track, connectivity ? chromaConnectivityStrictness_ : chromaTolerance_' in main,
+        'chroma track must use the existing value owners, shared paint/hit geometry and capture cancellation')
+chroma_queue = block(main, '    void QueueChromaParameterPreview(', '    bool HandleChromaParameterTrack(')
+chroma_flush = block(main, '    void FlushChromaParameterPreview(', '    void QueueChromaParameterPreview(')
+chroma_gate = block(main, '    bool CanAdjustChromaParameter(', '    void ClearChromaParameterPreviewQueue(')
+require('chromaParameterPreviewQueued_ = true' in chroma_queue and 'SetTimer' in chroma_queue and
+        'if (chromaBusy_) return;' in chroma_flush and
+        'StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true)' in chroma_flush and
+        'ChromaParameterGestureActive(control)' in chroma_gate and 'chromaCommitPending_' in chroma_gate and
+        'if (chromaParameterPreviewQueued_) FlushChromaParameterPreview();' in main,
+        'live chroma drag must retain only captured input and coalesce into the existing preview lane')
+chroma_ready = main[main.index('    void HandleChromaReady('):]
+require(chroma_ready.index('if (supersededParameterPreview)') < chroma_ready.index('if (!result->preview)') and
+        'return;' in chroma_ready[chroma_ready.index('if (supersededParameterPreview)'):chroma_ready.index('if (!result->preview)')],
+        'superseded parameter completions must return before preview/error publication')
+require('case kButtonRedactRect: icon = Icon::AnnotationRectangle;' in main and
+        'case kButtonRedactLasso: icon = Icon::LassoSelect;' in main and
+        'case kEditorAnnotationEraser: icon = Icon::AnnotationEraser;' in main,
+        'annotation glyphs must resolve to the existing command IDs')
+
+# Task 16: both tracks use bounded shared geometry; the native command names
+# and DocumentSession/preview paths remain separate from visual labels.
+require('fasticc::BuildParameterTrackSpan(' in main and
+        'fasticc::BuildParameterTrackSpan(' in edit_inc and
+        'RedactBrushTrackRect(rect)' in main and 'RedactBrushTrackRect(client)' in edit_inc,
+        'Chroma and annotation track paint/input must agree on bounded geometry')
+redact_scrub = block(edit_inc, 'void BeginRedactBrushSizeScrub(', 'void EnsureRedactControls(')
+require('GetCapture() != redactBrushSizeButton_' in redact_scrub and
+        'IsWindowEnabled(redactBrushSizeButton_)' in redact_scrub and
+        'IsWindowVisible(redactBrushSizeButton_)' in redact_scrub and
+        'InvalidateRect(redactBrushSizeButton_, nullptr, FALSE)' in redact_scrub,
+        'annotation slider must not change values after capture/visibility/enable loss')
+redact_route = block(main, 'if (hwnd == app->redactBrushSizeButton_) {', 'if (hwnd == app->pdfZoomRatioButton_) {')
+require(all(token in redact_route for token in ('WM_CANCELMODE', 'WM_NCDESTROY', 'WM_ENABLE', 'WM_SHOWWINDOW', 'WM_CAPTURECHANGED')),
+        'annotation slider must settle the gesture when the HWND is disabled, hidden, destroyed or loses capture')
+require('inspectorRedactFill = FullEditorVisible() && id == kButtonRedactFill' in main and
+        '!inspectorRedactFill && !confirmAction' in main and
+        'const int labelHeight = Ui(16)' in main and 'const int glyphHeight = std::min<int>(Ui(18)' in main,
+        'annotation choices retain a stacked visual label; effect name uses the body-text role')
+
+# Readable role sizes and DPI reflow must not reinitialize live native fields.
+ocr_layout = block(ocr, 'void OcrOverlay::LayoutChildren()', 'void OcrOverlay::')
+require('RefreshFonts(dpi)' in ocr_layout and 'SetWindowTextW(edit_' not in ocr_layout and
+        'const bool canUseTwoColumns = false;' in ocr_layout,
+        'OCR layout must preserve the text viewport, selection and reading order')
+ocr_fonts = block(ocr, 'void OcrOverlay::RefreshFonts(', 'void OcrOverlay::LayoutDocumentChildren(')
+require('UiTypography::body' in ocr_fonts and 'FW_NORMAL' in ocr_fonts and
+        'LB_SETITEMHEIGHT' in ocr_fonts and ocr_fonts.index('WM_SETFONT') < ocr_fonts.index('DeleteObject(oldFont);'),
+        'OCR native controls must receive new role fonts before old fonts are deleted')
+settings_fonts = block(settings, 'void RecreateSettingsFont(', 'bool IsHelpSectionHeading(')
+require('if (!nextFont || !nextEmphasis || !nextTab || !nextNumeric)' in settings_fonts and
+        settings_fonts.index('WM_SETFONT') < settings_fonts.index('DeleteObject(oldFont);') and
+        'state.font = nextFont;' in settings_fonts,
+        'settings DPI font replacement must be all-or-nothing and release old fonts after HWND handoff')
+toolbar_fonts = block(main, 'void RecreateToolbarFonts()', 'HWND CreateOwnerButton(')
+require('if (!nextButtonFont || !nextControlFont)' in toolbar_fonts and
+        toolbar_fonts.index('ApplyToolbarFonts();') < toolbar_fonts.index('DeleteObject(oldButtonFont);') and
+        'buttonFont_ = nextButtonFont;' in toolbar_fonts,
+        'viewer toolbar DPI font replacement must preserve the previous complete font pair on failure')
+require(ocr_fonts.index('textFont_ = nextText;') < ocr_fonts.index('WM_SETFONT') < ocr_fonts.index('DeleteObject(oldFont);'),
+        'OCR must publish the replacement font generation before synchronous control repaint and release')
+save_copy_ui = (ROOT / 'src/ui/save_copy_dialog.cpp').read_text(encoding='utf-8')
+save_copy_dpi = block(save_copy_ui, 'case WM_DPICHANGED:', 'case WM_ERASEBKGND:')
+require('RefreshSaveCopyFonts(*state)' in save_copy_dpi and 'LayoutSaveCopyControls(*state)' in save_copy_dpi and
+        'AdjustWindowRectExForDpi' in save_copy_dpi and 'SetWindowTextW' not in save_copy_dpi,
+        'save-copy DPI change must reflow chrome without modifying any input values')
+thumb_text = block(main, '    void DrawThumbnailText(', '    void DrawThumbnailAddressText(')
+require(all(token in thumb_text for token in ('GetTrimming', 'SetTrimming(&oldTrimming, oldSign)',
+        'SetTextAlignment(oldAlignment)', 'SetParagraphAlignment(oldParagraph)', 'SetWordWrapping(oldWrapping)', 'SafeRelease(oldSign)')),
+        'shared DWrite thumbnail format state must be restored after drawing')
+compression_summary = block(main, '    void DrawCompressionSummary()', '    struct CompareEmptyPickerLayout')
+require('compression_.jpegQuality > 0' in compression_summary and 'compression_.pngQuality > 0' in compression_summary and
+        'targetPath.extension()' in compression_summary and 'CurrentCompressionSavePresentation().detail' in compression_summary,
+        'compression summary must reflect encoded result and existing save disposition')
+require('const bool qualityInline = wQuality >=' in batch_ui and 'qualityInline ? fieldY : labelY' in batch_ui,
+        'batch quality label must wrap only if the column has insufficient width')
+batch_font_recreate = block(batch_ui, 'void RecreateFont(DialogState& state) {',
+    'void LayoutControls(DialogState& state, int clientWidth, int clientHeight, bool force = false) {')
+require('const UINT dpi = std::max<UINT>(96u, state.dpi);' in batch_font_recreate and
+        'if (!font || !emphasisFont || !titleFont || !smallFont)' in batch_font_recreate and
+        batch_font_recreate.index('HFONT font = create') < batch_font_recreate.index('const auto previous') <
+        batch_font_recreate.index('SetFontForControl(state, control);') <
+        batch_font_recreate.index('DeleteObject(oldFont);') and
+        'DeleteObject(state.font)' not in batch_font_recreate,
+        'batch conversion must allocate the full DPI font set, apply it, then release old fonts')
+
+# Settings help and very narrow viewports preserve their original commands.
+settings_source = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
+settings_help = block(settings_source, 'void ApplyHelpTextFormatting(SettingsWindowState& state) {', 'void CacheHelpSectionOffsets(SettingsWindowState& state) {')
+require(all(t in settings_help for t in ('EM_EXGETSEL', 'EM_GETSCROLLPOS', 'EM_SETSCROLLPOS', 'UiTypography::section', 'format.dwEffects = 0', 'logicalDip * 15')),
+        'settings help must use regular role sizes and retain selection/scroll on reflow')
+file_info = block(main, '    void DrawFileInfoCard(', '    void DrawNormalViewLockPill()')
+require('std::min(badgeBudget' in file_info and 'std::max(0.0f, availableWidth - formatBadgeWidth - activeFormatGap)' in file_info and
+        'PushAxisAlignedClip(summaryRect' in file_info and 'layout->SetTrimming(&trimming' in file_info,
+        'metadata summary and format button must share actual pane width and clip text independently')
+copy_layout = block(save_copy_ui, 'void LayoutSaveCopyControls(', 'int FormatIndexFromSaveFormat(')
+require('ShowScrollBar(state.hwnd, SB_HORZ, needH)' in copy_layout and 'ShowScrollBar(state.hwnd, SB_VERT, needV)' in copy_layout and
+        'OffsetRect(&r, -state.scrollX, -state.scrollY)' in copy_layout and 'GetWindowRect(focused, &rect)' in copy_layout and
+        'if (!state.done && GetFocus() != beforeFocus) RevealSaveCopyFocus(state)' in save_copy_ui,
+        'save-copy compact screen viewport must preserve and reveal all native fields and actions')
+
+hsl_font_refresh = block(hsl_popup, 'bool RefreshPickerFonts(PickerState& st) {', '} // namespace')
+require('if (!nextTitle || !nextBody || !nextSmall || !nextMono)' in hsl_font_refresh and
+        hsl_font_refresh.index('SendMessageW(st.hexEdit, WM_SETFONT') <
+        hsl_font_refresh.index('DeleteObject(oldFont);') and
+        'fasticc::UiTypography::family' in hsl_font_refresh and 'L"Consolas"' in hsl_font_refresh,
+        'HSL popup must allocate all DPI fonts, update the HEX edit, then release the old font set')
+hsl_dpi = block(hsl_popup, 'case WM_DPICHANGED:', 'case WM_KEYDOWN:')
+require('st->dpi = std::max<UINT>(96u, requestedDpi)' in hsl_dpi and
+        'st->Layout();' in hsl_dpi and 'RefreshPickerFonts(*st)' in hsl_dpi and
+        'SetWindowPos(hwnd' in hsl_dpi and 'SetWindowPos(st->hexEdit' in hsl_dpi and
+        'st->ReleaseBitmaps();' in hsl_dpi and 'CreateRoundRectRgn' in hsl_dpi,
+        'HSL popup DPI changes must reflow the panel, child edit, rounded region and cached gradients')
+
+# Task 10: the persistent TemporaryGroup panel stays a presentation of its
+# existing runtime, with the specified top-dock geometry, semantic controls,
+# state feedback and hover-owned tooltips.
+temporary_group_layout = block(main,
+    'TemporaryGroupLayout BuildTemporaryGroupLayout() const {',
+    'D2D1_RECT_F TemporaryGroupVisualArea() const {')
+temporary_group_draw = block(main,
+    'void DrawTemporaryGroup() {',
+    'ID2D1SolidColorBrush* GestureVisualBrush(')
+temporary_group_tooltip = block(main,
+    'void UpdateTemporaryGroupHoverTooltip(',
+    'void RefreshTemporaryGroupHoverAtPoint(')
+temporary_group_mouse = block(main,
+    'bool UpdateTemporaryGroupMouseMove(',
+    'std::size_t ThumbnailCacheTarget() const noexcept {')
+temporary_group_release = block(main,
+    'bool HandleTemporaryGroupLeftButtonUp(',
+    'bool HandleTemporaryGroupRightButtonDown(')
+temporary_group_right_down = block(main,
+    'bool HandleTemporaryGroupRightButtonDown(',
+    'bool HandleTemporaryGroupRightButtonUp(')
+tracked_tooltip = block(main,
+    'void ActivatePendingTrackedTooltip()',
+    'void SetThumbnailFilenameTooltip(')
+require(all(token in temporary_group_layout for token in (
+        'UiF(104.0f)', 'UiF(82.0f)', 'UiF(58.0f)', 'UiF(44.0f)', 'UiF(22.0f)',
+        'OverlaySafeViewportRect()', 'temporaryGroupWindowStart_')),
+        'TemporaryGroup must retain the centered 104-DIP panel, 82/58-DIP cells and 44x22-DIP collapse handle')
+require(all(token in temporary_group_draw for token in (
+        'DrawWarmThumbnailPanelChrome(layout.panel)',
+        'qiewer::lucide::Icon::X', 'qiewer::lucide::Icon::Download',
+        'qiewer::lucide::Icon::ChevronUp', 'qiewer::lucide::Icon::ChevronDown',
+        'kBrandHoverFill', 'kBrandPressedFill', 'kFeedbackError',
+        'temporaryGroupPressedIndex_', 'temporaryGroupPressedControl_')),
+        'TemporaryGroup must use shared theme roles, Lucide control glyphs and stable hover/pressed states')
+require(all(token in temporary_group_tooltip for token in (
+        'ArmTrackedTooltip(L"关闭并清空选片篮',
+        'ArmTrackedTooltip(L"将选片篮中的图片复制',
+        'ArmTrackedTooltip(L"折叠选片篮")',
+        'ArmTrackedTooltip(L"展开选片篮")',
+        'SetThumbnailFilenameTooltip(')),
+        'TemporaryGroup icon controls and thumbnail cards must expose stable hover tooltips')
+require('TemporaryGroupWorkspaceVisible() && temporaryGroupRuntime_.State().open' in tracked_tooltip and
+        'temporaryGroupHoverIndex_.has_value()' in tracked_tooltip and
+        'temporaryGroupHoverControl_ != TemporaryGroupControl::None' in tracked_tooltip,
+        'tracked TemporaryGroup tips must be cancelled when their owning panel is no longer hovered')
+require('UpdateTemporaryGroupHoverTooltip(hoverIndex, hoverControl)' in temporary_group_mouse and
+        'ClearThumbnailFilenameTooltip();' in temporary_group_mouse and
+        'RefreshTemporaryGroupHoverAtPoint(x, y);' in temporary_group_release and
+        'ClearThumbnailFilenameTooltip();' in temporary_group_right_down,
+        'TemporaryGroup hover tips must follow pointer ownership and clear before context menus/captured actions')
+require('清空选片篮不会删除任何原文件' in main and
+        'CopyTemporaryGroupFileCancelable(source, target, shuttingDown_)' in main and
+        'UniqueTemporaryGroupExportPath(destination, source)' in main,
+        'TemporaryGroup close/export must preserve confirmation, no-source-delete and collision-safe copy semantics')
+
+# Task 11: the running-image panel remains a presentation of the existing ViewerApp/IPC
+# snapshots, retains unavailable peers only while HWND+PID identity still matches, and
+# shares the source-info / zoom-lock presentation across Normal and Compare.
+running_snapshot = block(main, 'struct RunningImageWindowSnapshot {', 'enum class RunningImagePanelRequestKind')
+running_layout = block(main, 'RunningImagePanelLayout BuildRunningImagePanelLayout() const {', 'bool RunningImagePanelContainsPoint(')
+running_result = block(main, 'struct RunningImagePanelAsyncResult {', 'using fasticc::CompressionTransaction;')
+running_eligibility = block(main, 'bool RunningImagePanelCompareSnapshotEligible(', 'bool RunningImagePanelSelfSnapshotMatchesCurrent(')
+running_collage_eligibility = block(main, 'bool RunningImagePanelCollageSnapshotEligible(', 'bool RunningImagePanelSelfSnapshotMatchesCurrent(')
+running_status = block(main, 'std::wstring RunningImagePanelStatusText(', 'bool UpdateRunningImagePanelHover(')
+running_refresh_worker = block(main, 'void StartRunningImagePanelRequest(', 'void DrainRunningImagePanelResults(')
+running_refresh_apply = block(main, 'if (result->kind == RunningImagePanelRequestKind::Refresh) {', 'if (result->kind == RunningImagePanelRequestKind::CloseReconcile) {')
+running_reconcile = block(main, 'if (result->kind == RunningImagePanelRequestKind::CloseReconcile) {', 'if (!result->workerAvailable || result->unresponsive != 0u ||')
+running_panel_draw = block(main, 'void DrawRunningImagePanel() {', 'bool HandleRunningImagePanelWheel(')
+running_collage_button = block(main, 'void DrawDockCollageButton(', 'void DrawRunningImagePanelButton(')
+running_action_button = block(main, 'void DrawRunningImagePanelButton(', 'void DrawRunningImagePanel()')
+close_others_safety = block(main, 'const bool othersSafe = std::all_of(', 'if (!othersSafe)')
+zoom_pill_draw = block(main, 'void DrawZoomScalePill(', 'void DrawCompareZoomScalePill(')
+compare_zoom_pill = block(main, 'void DrawCompareZoomScalePill(', 'void DrawImageFormatBadge(')
+normal_lock_pill = block(main, 'void DrawNormalViewLockPill()', 'void DrawCurrentImageInfo(')
+file_info_draw = block(main, 'void DrawFileInfoCard(', 'void DrawNormalViewLockPill()')
+compare_info_draw = block(main, 'void DrawComparePaneInfo(', 'bool CompressionSaveRequestsRecycle(')
+require('bool unavailable = false;' in running_snapshot and
+        'std::vector<std::pair<HWND, DWORD>> unresponsiveWindows;' in running_result,
+        'RunningImagePanel must retain only a lightweight unavailable marker and exact HWND/PID identities')
+require('item.unavailable' in running_eligibility and 'item.unavailable' in running_collage_eligibility,
+        'unavailable peer snapshots must be excluded from Compare and Collage action snapshots')
+require(all(token in running_status for token in ('窗口暂不可用', '正在处理', '有未保存修改')),
+        'running-image cards must expose unavailable, busy and dirty reasons in their existing tooltip')
+require('GetWindowThreadProcessId(candidate, &candidatePid)' in running_refresh_worker and
+        'result->unresponsiveWindows.emplace_back(candidate, candidatePid)' in running_refresh_worker,
+        'running-image IPC failures must carry the exact live HWND/PID back to the UI owner')
+require(all(token in running_refresh_apply for token in (
+        '!result->workerAvailable', 'result->unresponsiveWindows', 'IsWindow(previous.hwnd)',
+        'GetWindowThreadProcessId(previous.hwnd, &currentPid)', 'currentPid != previous.pid',
+        'GetPropW(previous.hwnd, kCompareActiveTickPropertyName)', 'currentActiveTick != previous.activeTick',
+        'unavailable.unavailable = true', 'unavailable.eligible = false')),
+        'refresh must retain a last-known peer only while the same HWND/PID is still alive and mark it unavailable')
+require('result->unresponsive != 0u' in running_reconcile and
+        '!item.dirty && !item.busy && !item.unavailable' in close_others_safety,
+        'close reconciliation and close-others must preserve dirty/busy/unavailable protection')
+require(all(token in running_panel_draw for token in (
+        'kSurfaceCard', 'kControlBorder', 'kBrandAccent', 'UiF(1.0f)',
+        'unavailableOverlay', 'statusUnavailable', 'statusBusy', 'statusDirty',
+        'qiewer::lucide::Icon::Image')),
+        'running-image cards must use shared neutral surfaces, a thin orange current outline and distinct unavailable/busy/dirty feedback')
+require('qiewer::lucide::Icon::Grid2x2' in running_collage_button and 'L"拼合"' in running_collage_button and
+        'qiewer::lucide::Icon::CopyX' in running_action_button and 'qiewer::lucide::Icon::Columns2' in running_action_button and
+        'L"关闭其他窗口"' in running_action_button and 'L"对比"' in running_action_button and
+        'available < UiF(480.0f)' in running_layout and 'UiF(128.0f)' in running_layout and
+        'UiF(116.0f)' in running_layout and 'UiF(70.0f)' in running_layout and
+        'rect.right - rect.left < UiF(80.0f)' in running_action_button,
+        'running-image panel actions must use compact icon+label controls within the existing horizontal card dock')
+require('DrawZoomScalePill(' in normal_lock_pill and 'DrawZoomScalePill(' in compare_zoom_pill and
+        'LockKeyhole' in zoom_pill_draw and 'LockKeyholeOpen' in zoom_pill_draw and
+        'compareSession_.SyncOperations()' in compare_zoom_pill and
+        'compareSession_.ZoomFactor()[index]' in compare_zoom_pill and
+        'ComparePaneFitScale(pane)' in compare_zoom_pill and 'ComparePaneActualProxyScale(pane)' in compare_zoom_pill,
+        'Normal lock and Compare per-pane zoom must share one accurate scale/lock pill painter')
+require('fasticc::PlaceOverlay(desired, side, obstacles' in compare_zoom_pill and
+        'ToolbarPanelBaseRect()' in compare_zoom_pill and 'CompareCandidateStripVisible()' in compare_zoom_pill and
+        'TemporaryGroupVisualArea()' in compare_zoom_pill and 'compareInfoHitRects_[index]' in compare_zoom_pill and
+        'compareHudFilenameRects_[index]' in compare_zoom_pill,
+        'Compare zoom pills must avoid the toolbar, candidate strip, TemporaryGroup, source HUD and role/name surfaces')
+require('DrawCompareZoomScalePill(pane, side, roleBox);' in compare_info_draw and
+        'if (fileDetailsHidden_)' in compare_info_draw,
+        'Compare zoom/lock feedback must remain visible independently of the file-details preference')
+require('kControlBorder' in file_info_draw and 'kTextSecondary' in file_info_draw and
+        'kDivider' in file_info_draw,
+        'Normal and Compare source-information cards must use shared border, secondary-text and divider roles')
+
+# ED-01: full editor chrome and Auto Optimize are a projection of the
+# existing tool selection and effect state, not a second edit owner.
+editor_chrome = block(main, '    void DrawEditorWorkspaceChromeImpl(', '    void DrawToolbarSnapshotBitmap(')
+editor_action_paint = block(main, '        } else if (isInspectorAction) {', '        } else if (toleranceLabel) {')
+editor_rail_glyph = block(main, '        } else if (id >= kEditorToolAutoOptimize && id <= kEditorToolAnnotation) {', '        } else if (FullEditorVisible() && (id == kEditorUndo')
+editor_shell_layout = block(edit_inc, '    fasticc::EditorShellLayout CurrentEditorShellLayout()', '    fasticc::RecipeDimensions EditorTransformOriginalLogicalDimensions')
+require(all(role in editor_chrome for role in ('kSurfacePanel', 'kShellBorder', 'kDivider', 'kBrandLightFill', 'kBrandLightText', 'kBrandHoverFill', 'kTextSecondary')) and
+        'Session().History()' in editor_chrome and 'Session().CurrentHistoryIndex()' in editor_chrome,
+        'full editor and history chrome must project shared visual roles from the existing Session history')
+require('id == kEditorAutoToggle' in editor_action_paint and 'kToolSelectedFill' in editor_action_paint and 'kSurfaceCard' in editor_action_paint and
+        'L"点击开启自动优化"' in main and 'L"自动优化：已开启 ✓"' in main and
+        'enabled && !active' in editor_rail_glyph and 'CurrentEditSessionState().autoOptimize.enabled' in editor_rail_glyph and
+        'PaintSmoothCircle' in editor_rail_glyph and 'kToolGlyphExtent' in editor_rail_glyph,
+        'auto optimize keeps its action button and distinguishes enabled effect from active rail page')
+require('kRailWidth' in editor_shell_layout and 'kInspectorWidth' in editor_shell_layout and
+        'kBottomPanelHeight' in editor_shell_layout and 'QuickResizeInspectorVisible() ? 0.0f' in editor_shell_layout and
+        'input.historyVisible = !QuickResizeInspectorVisible()' in editor_shell_layout and
+        'kBottomPanelHeight = 0' in editor_theme,
+        'full editor must keep the fixed rail/inspector and no footer while quick resize exposes only the inspector')
+require('interactive && autoOptimizeEligible && autoOptEnabled' in main and
+        all(('ParameterRow(EditorParameterKind::' + k + ')') in toolbar_layout_cpp for k in ('AutoStrength', 'AutoLuminance', 'AutoColor')) and
+        'ActionRow(Shape::Full, {Action::AutoReset})' in toolbar_layout_cpp,
+        'auto optimize keeps all three parameter rows and reset, disabled without changing layout when off')
+
+# Task 18: PDF and Sequence retain existing native input and time/page owners.
+require(all('EnableCenteredEditRoundedBorder(' + field in sequence_create
+            for field in ('frameEdit_', 'fpsEdit_')) and
+        'EnableCenteredEditRoundedBorder(pdfPageEdit_' in pdf_create and
+        'EnableCenteredEditRoundedBorder(pdfSearchEdit_' in pdf_create and
+        'AttachSequenceNumericScrub(frameEdit_' in sequence_create and
+        'AttachSequenceNumericScrub(fpsEdit_' in sequence_create and
+        'AttachNumericScrubEdit(pdfPageEdit_' in pdf_create,
+        'PDF and sequence numeric edits must share the rounded frame without replacing their scrub owners')
+pdf_rail = block(main, 'void DrawPdfScrollIndicator()', 'bool PdfScrollIndicatorHitTest(')
+pdf_rail_dirty = block(main, 'void InvalidatePdfScrollIndicator()', 'void StartPdfScrollIndicator(')
+require('MeasureSingleLineTextWidth(label)' in pdf_rail and
+        'page + 1u < pdfRuntime_.Document().PageCount()' in pdf_rail and
+        'search.right + UiF(8.0f) + badgeWidth <= client.right' in pdf_rail and
+        'search.bottom + UiF(6.0f)' in pdf_rail and 'Ui(100)' in pdf_rail_dirty,
+        'PDF page badge must fit its label, avoid search, and repaint its fallback position')
+pdf_gallery = block(main, 'void DrawPdfPageSelection()', 'bool PdfSelectionTopPanelContainsPoint(')
+require('PdfGalleryLayout(true)' in pdf_gallery and 'PdfThumbnailBitmap(item.pageIndex)' in pdf_gallery and
+        'pdfRuntime_.PageSelection()[item.pageIndex]' in pdf_gallery and
+        'kBrandLightFill' in pdf_gallery and 'kBrandLightText' in pdf_gallery and
+        'DrawRectangle(preview, selectedBrush, UiF(1.5f))' in pdf_gallery and
+        'L"暂无预览"' in pdf_gallery and 'DrawThumbnailText(label, labelRect' in pdf_gallery and
+        'timelineTextFormat_->SetTextAlignment' not in pdf_gallery,
+        'PDF selection styling must project existing selection and cached previews without leaking text format')
+sequence_ruler = block(main, 'void DrawSequenceTimeline()', 'void DrawCropOverlay(')
+require('kBrandLightText' in sequence_ruler and 'sequenceSession_.SecondMarkerIndices()' in sequence_ruler and
+        'if (currentX > rect.left)' in sequence_ruler and
+        'PushAxisAlignedClip(rect,' in sequence_ruler and 'PopAxisAlignedClip()' in sequence_ruler and
+        'if (centerX < lastLabelRight + labelGap) continue;' in sequence_ruler and
+        'rect.left, rect.right - labelWidth' in sequence_ruler and
+        'lastLabelRight = labelRect.right' in sequence_ruler,
+        'Sequence ruler must retain time markers while clipping geometry and avoiding overlapping labels')
+
+# Task 19: chrome only. Keep existing geometry and session routes separate from drawing.
+split_overlay = block(split_ui, 'void DrawSplitOverlay(', 'bool SplitRedetectNeeded(')
+require('splitSession_.PreviewRects()' in split_overlay and
+        'UnsafeSplitExportRectIndices(1)' in split_overlay and
+        'badgeW + inset * 2.0f' in split_overlay and 'badgeH + inset * 2.0f' in split_overlay and
+        'DrawThumbnailText(label, badge, errorBadge ? invalidNumberText : numberText' in split_overlay,
+        'Split badges must fit their own slice and retain readable error feedback')
+collage_ui = (ROOT / 'src/collage_ui.inc').read_text(encoding='utf-8')
+collage_draw = block(collage_ui, 'void DrawCollageWorkspace()', 'std::optional<std::size_t> HitTestCollageDivider(')
+require('collageSession_.CurrentLayout()' in collage_draw and
+        'KeepMetadataHudClearOfPersistentOverlays' in collage_draw and
+        'safe.right - safe.left) - UiF(28.0f)' in collage_draw and
+        'DrawThumbnailText(pillText,' in collage_draw,
+        'Collage summary must remain inside the safe viewport and use shared text drawing')
+require('if (isSwapTarget && selectStroke)' in collage_draw and 'swapFill' not in collage_draw,
+        'Collage swap feedback must not tint the image')
+quick_crop_hint = block(main, 'D2D1_RECT_F DrawQuickCropModeHint()', 'std::vector<D2D1_POINT_2F> ExtractClosedGestureLoop(')
+require('CropSelectionLogicalDimensions()' in quick_crop_hint and
+        'cropHasSelection_ ? L" · 选区 " : L" · 当前图 "' in quick_crop_hint,
+        'Quick crop hint must distinguish existing selection from current image dimensions')
+
+# Task 20: preview controls project the current geometry and HDR display state.
+preview_selected = block(main, 'bool AdvancedPreviewToolbarSelected(', 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec(')
+preview_profile = block(main, 'case fasticc::ToolbarLayoutMode::AdvancedPreview: {', 'case fasticc::ToolbarLayoutMode::Compare:')
+preview_host = (ROOT / 'src/advanced_preview_host.h').read_text(encoding='utf-8')
+preview_adapter = (ROOT / 'src/ipc/model_worker_preview_bridge.h').read_text(encoding='utf-8')
+preview_bridge = (ROOT / 'external/QiewerAdvancedPreview/integration/qiewer/qiewer_preview_bridge.h').read_text(encoding='utf-8')
+require('CurrentPbrShape()' in preview_selected and 'Hdr360ViewEnabled()' in preview_selected and
+        'CurrentPbrShape() const noexcept { return bridge_.Shape(); }' in preview_host and
+        'Hdr360ViewEnabled() const noexcept { return bridge_.Hdr360ViewEnabled(); }' in preview_host and
+        'Hdr360ViewEnabled() const noexcept { return legacy_.Hdr360ViewEnabled(); }' in preview_adapter and
+        'Hdr360ViewEnabled() const noexcept { return session_.Renderer().Hdr360(); }' in preview_bridge and
+        all('AdvancedPreviewToolbarSelected(kButtonPreview' + button + ')' in preview_profile
+            for button in ('Sphere', 'Plane', 'Cube', 'Cylinder', 'Toggle360')) and
+        'AdvancedPreviewToolbarSelected(id) ||' in main,
+        'advanced preview selection must read committed geometry and actual HDR renderer state, not duplicate it')
+preview_execute = block(main, 'void ExecuteAdvancedPreviewCommand(', 'void FailAdvancedPreviewActivation(')
+require('command == Command::ToggleHdr360) UpdateToolbarState();' in preview_execute and
+        'const auto effect = advancedPreviewHost_.Execute(command);' in preview_execute,
+        'existing advanced preview commands must refresh their checked projection after successful redraw')
+pbr_menu = block(main, 'void ShowPbrMenu(', 'void ShowPbrRootMenu(')
+pbr_root = block(main, 'void ShowPbrRootMenu(', 'void ShowPbrCategoryMenu(')
+require('if (item.id != 0u || item.separator) continue;' in pbr_menu and
+        'item.valueText = item.text.substr(colon + 1);' in pbr_menu and
+        'DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS' in main and
+        'advancedPreviewHost_.PbrExportBusy() ? L"导出（处理中…）"' in pbr_root and
+        'advancedPreviewHost_.HasResolvedPbrMapSet() && !advancedPreviewHost_.PbrExportBusy()' in pbr_root,
+        'PBR value rows and busy label must project the existing export admission gate')
+require('UiF(spec.modelActive ? 460.0f : 360.0f)' in main and
+        'Ui(CurrentBrowseContentIsModel() ? 650 : 500)' in main and
+        'appendOcclusion(currentImageInfoHitRect_, Ui(6));' in main,
+        'model HUD width, redraw area and child surface cutout must match')
+
+# Task 26: presentation geometry, not a separate task or pointer owner.
+feedback = block(main, 'void InvalidateUiFeedbackVisuals()', 'void AdvanceUiFeedback')
+require('InvalidateOverlayRect(centeredStatusPaintRect_);' in feedback and
+        'InvalidateOverlayRect(toastPaintRect_);' in feedback and
+        'const auto statusRect = DrawCenteredStatusOverlay(transientRects);' in paint_block and
+        'DrawToastOverlay(statusRect, transientRects)' in paint_block and
+        'RecordFeedbackPaintRect(toastPaintRect_, toastRect,' in paint_block,
+        'status and toast must invalidate their placed rectangles and avoid each other')
+gesture_card = block(main, 'D2D1_RECT_F DrawGestureStatusCard(', 'D2D1_RECT_F RightMouseGestureHintRect()')
+require('CreateTextLayout' in gesture_card and 'layout->SetTrimming' in gesture_card and
+        'PushAxisAlignedClip(bounds' in gesture_card and 'timelineTextFormat_->SetTextAlignment' not in gesture_card,
+        'transient hint must use its own clipped text layout without mutating the shared format')
+require(main.count('fasticc::BoundedOverlayStroke(preview, UiF(2.0f))') == 2 and
+        main.count('fasticc::FitCenteredOverlay(') >= 2,
+        'both compare reveal paths and both thumbnail drag ghosts must use bounded presentation geometry')
+sampler_layout = block(main, 'D2D1_RECT_F ColorSamplerOverlayRectForPointInBounds(', 'D2D1_RECT_F ColorSamplerOverlayRectForPoint(')
+require('KeepMetadataHudClearOfPersistentOverlays' in sampler_layout and
+        'safe.right - safe.left' in sampler_layout and 'safe.bottom - safe.top' in sampler_layout and
+        'localObstacles' in sampler_layout,
+        'sampler chrome must stay in its actual pane and avoid persistent overlays')
+
+# Task 27: keep native dialogs owned by the invoking HWND and title their actual action.
+modal = (ROOT / 'src/win32_dialogs.cpp').read_text(encoding='utf-8')
+cbt = block(modal, 'LRESULT CALLBACK CenterMessageBoxCbtProc', '}  // namespace')
+require('HCBT_ACTIVATE && state && state->hook' in cbt and
+        'lstrcmpW(className, L"#32770")' in cbt and
+        'GetWindow(dialog, GW_OWNER) != owner' in cbt and
+        'lstrcmpW(caption, state->caption)' in cbt and
+        cbt.index('UnhookWindowsHookEx(state->hook)') < cbt.index('SetWindowPos(dialog') and
+        'SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE' in cbt and
+        'RECT anchor = monitorInfo.rcWork;' in cbt,
+        'native prompt centering must ignore unrelated activation and preserve window ownership/focus')
+for start, end, title in (
+    ('void ExportCurrentAnimationFrame()', 'GetSaveFileNameW(&dialog)', 'L"导出当前动画帧"'),
+    ('void OpenDialog(int compareTargetPane', 'GetOpenFileNameW(&dialog)', 'L"选择对比图片" : L"打开文件"'),
+    ('bool ChoosePbrSavePath(', 'GetSaveFileNameW(&dialog)', 'L"保存 PBR 导出文件"'),
+):
+    native = block(main, start, end)
+    require('dialog.hwndOwner = hwnd_;' in native and 'dialog.lpstrTitle = ' in native and title in native,
+            'native file dialog must retain invoking owner and identify its action: ' + start)
+collage_native = (ROOT / 'src/collage_ui.inc').read_text(encoding='utf-8')
+require('ofn.hwndOwner = hwnd_;' in collage_native and
+        'ofn.lpstrTitle = L"导出拼合图片";' in collage_native,
+        'native collage export must identify its action and retain the viewer owner')
+
+# UI v2.1 popup glyphs: command identity, layout and existing cache stay separate.
+popup_glyph = block(main, '    std::optional<qiewer::lucide::Icon> ContextPopupGlyph(', '    static LRESULT CALLBACK ContextPopupStaticWndProc(')
+popup_paint = block(main, '    LRESULT ContextPopupWndProc(', '    void AdvanceContextPopupFade(')
+popup_measure = block(main, '    void ShowRoundedContextPopup(', '    static void TrackEditImeComposition(')
+popup_glyph_required = (
+    'kContextCopyImage', 'kContextReveal', 'kContextExportImage', 'kContextOcr',
+    'kCompareCandidateStripFillActive', 'kCompareCandidateStripReveal', 'kCompareCandidateStripRemove',
+    'kCompareContextCopyOriginalFile', 'kCompareDeletePane', 'kThumbnailContextMatchSimilar',
+    'kThumbnailContextPinFolder', 'kThumbnailContextCollageSelection', 'kOperationCompare',
+    'kOperationBatchConvert', 'kOperationSplit', 'kOperationCollage', 'kPdfOcrEntireDocument',
+    'kPbrMenuExport', 'kPbrExportZip', 'kPbrEnvironmentIntensityUp', 'kPbrNormalStrengthDown',
+    'kContextModelShadingAngle', 'kPreviewEnvironmentChoose',
+)
+require(all('case ' + cmd + ':' in popup_glyph for cmd in popup_glyph_required),
+        'context menus must map existing commands to semantic glyphs')
+require('kModelMaterialMenuFirst' in popup_glyph and 'kModelMaterialMenuLast' in popup_glyph and
+        'kPbrPresetDefault' in popup_glyph and 'kPbrPresetSmooth' in popup_glyph and
+        'default: return std::nullopt;' in popup_glyph,
+        'material/preset ranges and informational/unknown menu rows must be handled explicitly')
+require('ContextPopupGlyph(item.id)' in popup_paint and
+        'lucideGlyphCache_.Draw(dc, glyphRect, *glyph, ink)' in popup_paint and
+        'qiewer::lucide::Draw(dc, glyphRect, *glyph, ink)' in popup_paint and
+        'textRect.left += glyphColumn;' in popup_paint and
+        'kContextPopupGlyphDip + kContextPopupGlyphGapDip' in popup_measure,
+        'context menu glyphs must use the shared bounded cache and reserve measured label space')
 
 if failures:
     print('UI INTERACTION CONTRACT FAILED')

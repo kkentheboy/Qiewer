@@ -1265,6 +1265,19 @@ else()
 endif()
 add_test(NAME QiewerImageCacheRuntimeTests COMMAND QiewerImageCacheRuntimeTests)
 
+add_executable(QiewerImageCacheMissingMarkerTests
+    tools/tests/test_image_cache_missing_marker.cpp
+)
+target_compile_features(QiewerImageCacheMissingMarkerTests PRIVATE cxx_std_17)
+target_include_directories(QiewerImageCacheMissingMarkerTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerImageCacheMissingMarkerTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerImageCacheMissingMarkerTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerImageCacheMissingMarkerTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerImageCacheMissingMarkerTests COMMAND QiewerImageCacheMissingMarkerTests)
+
 add_executable(QiewerDeferredPreview2DTests
     tools/tests/test_deferred_preview_2d.cpp
     src/advanced_preview_host.cpp
@@ -1589,13 +1602,35 @@ else()
 endif()
 add_test(NAME QiewerContextPopupLayoutTests COMMAND QiewerContextPopupLayoutTests)
 
+add_executable(QiewerOverlayPlacementTests
+    tools/tests/test_overlay_placement.cpp
+)
+target_compile_features(QiewerOverlayPlacementTests PRIVATE cxx_std_17)
+target_include_directories(QiewerOverlayPlacementTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerOverlayPlacementTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerOverlayPlacementTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerOverlayPlacementTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerOverlayPlacementTests COMMAND QiewerOverlayPlacementTests)
+
 add_executable(QiewerToolbarLayoutTests
     tools/tests/test_toolbar_layout.cpp
     src/toolbar_layout.cpp
 )
 target_compile_features(QiewerToolbarLayoutTests PRIVATE cxx_std_17)
 target_include_directories(QiewerToolbarLayoutTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+    target_compile_definitions(QiewerToolbarLayoutTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerToolbarLayoutTests PRIVATE user32 comctl32)
+endif()
 if(MSVC)
+    # The HWND lifecycle cases require the same Common Controls v6 activation
+    # context as the application, not the legacy console executable default.
+    target_link_options(QiewerToolbarLayoutTests PRIVATE /MANIFEST:EMBED
+        "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest")
     set_property(TARGET QiewerToolbarLayoutTests PROPERTY
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerToolbarLayoutTests PRIVATE /W4 /WX /permissive- /utf-8)
@@ -1603,6 +1638,10 @@ else()
     target_compile_options(QiewerToolbarLayoutTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerToolbarLayoutTests COMMAND QiewerToolbarLayoutTests)
+if(WIN32)
+    add_test(NAME QiewerNumericScrubHwndLifecycleTests COMMAND QiewerToolbarLayoutTests --numeric-scrub-hwnd)
+    set_tests_properties(QiewerNumericScrubHwndLifecycleTests PROPERTIES LABELS "gui-interactive")
+endif()
 
 add_executable(QiewerCollageTests
     tools/tests/test_collage_layout.cpp
@@ -1937,6 +1976,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerViewerPipelineRuntimeTests
     QiewerImageLoadRuntimeTests
     QiewerImageCacheRuntimeTests
+    QiewerImageCacheMissingMarkerTests
     QiewerDeferredPreview2DTests
     QiewerTiledPresentationLayoutTests
     QiewerFolderBrowseRuntimeTests
@@ -1955,6 +1995,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerAsyncLifecycleTests
     QiewerBrowseNavigationStateTests
     QiewerContextPopupLayoutTests
+    QiewerOverlayPlacementTests
     QiewerToolbarLayoutTests
     QiewerViewportGeometryTests
     QiewerViewportInteractionRouteTests
@@ -2058,4 +2099,19 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
 
     add_test(NAME QiewerArchitectureContracts
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_contract_suite.py --suite architecture)
+endif()
+
+# UI v2.1 validation overlay: keep assert-based regression tests active.
+if(BUILD_TESTING)
+    if(MSVC)
+        target_compile_options(QiewerImageCacheRuntimeTests PRIVATE /UNDEBUG)
+        target_compile_options(QiewerCompareSessionRuntimeTests PRIVATE /UNDEBUG)
+        target_compile_options(QiewerImageCacheMissingMarkerTests PRIVATE /UNDEBUG)
+        target_compile_options(QiewerOverlayPlacementTests PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(QiewerImageCacheRuntimeTests PRIVATE -UNDEBUG)
+        target_compile_options(QiewerCompareSessionRuntimeTests PRIVATE -UNDEBUG)
+        target_compile_options(QiewerImageCacheMissingMarkerTests PRIVATE -UNDEBUG)
+        target_compile_options(QiewerOverlayPlacementTests PRIVATE -UNDEBUG)
+    endif()
 endif()

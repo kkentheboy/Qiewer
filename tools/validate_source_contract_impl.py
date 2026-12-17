@@ -715,7 +715,7 @@ def main() -> int:
     chroma_pipeline = chroma_start + chroma_worker
     if "kMaximumInteractivePreviewEdge" not in chroma_pipeline or "fastPreview" not in chroma_pipeline:
         failures.append("chroma proxy-preview regression")
-    if "void DrawCenteredStatusOverlay()" not in main_cpp or "正在生成抠像预览" not in main_cpp:
+    if "D2D1_RECT_F DrawCenteredStatusOverlay(" not in main_cpp or "正在生成抠像预览" not in main_cpp:
         failures.append("centered processing overlay regression")
     win32_dialogs_cpp = (SRC / "win32_dialogs.cpp").read_text(encoding="utf-8")
     if ("int ShowCenteredMessageBox(" not in main_cpp or
@@ -1021,8 +1021,12 @@ def main() -> int:
                   "layout.visibleRows", "layout.visibleCapacity"):
         if token not in main_cpp:
             failures.append(f"adaptive viewport thumbnail browser regression: missing {token}")
-    if "RGB(164, 164, 164)" not in main_cpp:
-        failures.append("disabled toolbar glyph/text gray regressed")
+    ui_palette_459 = (SRC / "ui_theme.h").read_text(encoding="utf-8")
+    owner_draw_459 = extract_function(main_cpp, "bool DrawOwnerButton(")
+    if ("kNeutralDisabled{0xA1, 0xA1, 0xAA}" not in ui_palette_459 or
+            "kTextDisabled = kNeutralDisabled" not in ui_palette_459 or
+            "text = qiewer::editorshell::kTextDisabled" not in owner_draw_459):
+        failures.append("disabled toolbar glyph/text no longer uses the shared v2.1 neutral gray")
     settings_header_459 = (SRC / "settings.h").read_text(encoding="utf-8")
     if "autoOptimizeStrength" in settings_header_459:
         failures.append("retired normal-browser auto optimize strength setting remains")
@@ -1383,7 +1387,8 @@ def main() -> int:
                                  "rawBackgroundTimeoutMs", "rawForegroundTimeoutMs", "undoSteps"):
         if user_setting_residue in settings_h:
             failures.append(f"runtime-only field still leaks into AppSettings: {user_setting_residue}")
-    if "-ScaleForSettings(state, 13)" not in settings_cpp:
+    if ("-ScaleForSettings(state, fasticc::UiTypography::compact)" not in settings_cpp or
+            "static constexpr int compact = 13;" not in (SRC / "ui_theme.h").read_text(encoding="utf-8")):
         failures.append("settings dialog font regression: expected 13 logical pixels")
 
     animation = (SRC / "animation_runtime.cpp").read_text(encoding="utf-8")
@@ -2152,7 +2157,8 @@ def main() -> int:
     # avoiding the measured process-wide GDI+ decoder/toolbar contention.
     lucide_renderer = (SRC / "ui/lucide_icons.h").read_text(encoding="utf-8")
     if "case kButtonOpen: icon = Icon::FolderOpen;" not in glyph_4528 or \
-            "qiewer::lucide::Draw(dc, glyph, icon, color);" not in glyph_4528 or \
+            "ResolveIconColor(color)" not in glyph_4528 or \
+            "qiewer::lucide::Draw(dc, glyph, icon, iconColor);" not in glyph_4528 or \
             any(token not in lucide_renderer for token in (
                 "w * 4, h * 4", "HALFTONE", "ExtCreatePen", "PS_ENDCAP_ROUND",
                 "Stroke(dc, highResolution, icon, color)",

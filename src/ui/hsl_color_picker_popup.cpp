@@ -99,16 +99,16 @@ namespace {
 
 constexpr wchar_t kPickerClass[] = L"QiewerHslColorPickerPopup";
 constexpr UINT kHexEditId = 101u;
-constexpr COLORREF kSurfaceBg = RGB(255, 255, 255);
-constexpr COLORREF kOuterBorder = RGB(205, 210, 218);
-constexpr COLORREF kCardBorder = RGB(220, 224, 228);
-constexpr COLORREF kDivider = RGB(241, 245, 249);
-constexpr COLORREF kTitleText = RGB(51, 65, 85);
-constexpr COLORREF kMutedText = RGB(100, 116, 139);
-constexpr COLORREF kAccent = RGB(181, 115, 53);
-constexpr COLORREF kAccentHover = RGB(196, 130, 68);
-constexpr COLORREF kAccentPressed = RGB(160, 95, 40);
-constexpr COLORREF kAccentBorder = RGB(150, 90, 35);
+constexpr COLORREF kSurfaceBg = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kSurfaceCard);
+constexpr COLORREF kOuterBorder = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kControlBorder);
+constexpr COLORREF kCardBorder = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kDivider);
+constexpr COLORREF kDivider = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kDivider);
+constexpr COLORREF kTitleText = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kTextPrimary);
+constexpr COLORREF kMutedText = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kTextMuted);
+constexpr COLORREF kAccent = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmit);
+constexpr COLORREF kAccentHover = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitHover);
+constexpr COLORREF kAccentPressed = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitPress);
+constexpr COLORREF kAccentBorder = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kBrandLightText);
 
 constexpr std::array<std::uint32_t, 6> kPresetColors = {
     0xFFFFFFu, // 纯白
@@ -288,7 +288,7 @@ struct PickerState {
     void Layout() {
         const int margin = S(14);
         const int topMargin = S(12);
-        const int width = S(276);
+        const int width = S(300);
         const int innerW = width - margin * 2;
         int y = topMargin;
 
@@ -299,7 +299,7 @@ struct PickerState {
         y = padRect.bottom + S(12);
 
         const int labelW = S(18);
-        const int valueW = S(38);
+        const int valueW = S(46);
         const int sliderGap = S(8);
         const int rowH = S(22);
         const int barH = S(12);
@@ -321,9 +321,9 @@ struct PickerState {
         const int swatchSize = S(28);
         swatchRect = {margin, y, margin + swatchSize, y + swatchSize};
         const int hexLeft = swatchRect.right + S(8);
-        const int hexW = S(96);
+        const int hexW = S(102);
         hexFrameRect = {hexLeft, y, hexLeft + hexW, y + swatchSize};
-        const int editH = S(18);
+        const int editH = S(20);
         hexEditRect = {
             hexFrameRect.left + S(8),
             hexFrameRect.top + (swatchSize - editH) / 2,
@@ -513,7 +513,7 @@ struct PickerState {
 
 void DrawThumb(HDC dc, float cx, float cy, float outerRadius, COLORREF fillColor, float scale) {
     qiewer::editorshell::PaintSmoothCircle(
-        dc, cx, cy, outerRadius, RGB(255, 255, 255), true, RGB(51, 65, 85), std::max(1.0f, scale));
+        dc, cx, cy, outerRadius, RGB(255, 255, 255), true, qiewer::editorshell::kNeutralIcon, std::max(1.0f, scale));
     qiewer::editorshell::PaintSmoothCircle(
         dc, cx, cy, std::max(2.0f, outerRadius - 2.4f * scale), fillColor, false, 0, 0.0f);
 }
@@ -528,21 +528,21 @@ void DrawPickerButton(
     float radiusPx,
     float borderPx,
     HFONT font) {
-    COLORREF fill = RGB(248, 250, 252);
+    COLORREF fill = qiewer::editorshell::kSurfaceCard;
     COLORREF border = kCardBorder;
-    COLORREF textColor = RGB(71, 85, 105);
+    COLORREF textColor = qiewer::editorshell::kTextPrimary;
     if (accent) {
         fill = pressed ? kAccentPressed : (hovered ? kAccentHover : kAccent);
         border = kAccentBorder;
         textColor = RGB(255, 255, 255);
     } else if (pressed) {
-        fill = RGB(235, 238, 242);
-        border = RGB(190, 195, 202);
-        textColor = RGB(30, 41, 59);
+        fill = qiewer::editorshell::kBrandPressedFill;
+        border = qiewer::editorshell::kToolSelectedBorder;
+        textColor = qiewer::editorshell::kTextPrimary;
     } else if (hovered) {
-        fill = RGB(242, 245, 249);
-        border = RGB(190, 195, 202);
-        textColor = RGB(30, 41, 59);
+        fill = qiewer::editorshell::kBrandHoverFill;
+        border = qiewer::editorshell::kToolSelectedBorder;
+        textColor = qiewer::editorshell::kTextPrimary;
     }
     qiewer::editorshell::PaintSmoothRoundRect(
         dc, rc, radiusPx, kSurfaceBg, true, fill, true, border, borderPx);
@@ -614,12 +614,12 @@ void PaintPicker(PickerState& st, HDC screenDc) {
                                     const RECT& barRc, const RECT& valRc,
                                     double ratio, const std::wstring& valueText,
                                     COLORREF thumbColor) {
-        SelectObject(target, st.titleFont);
+        SelectObject(target, st.bodyFont);
         SetTextColor(target, kTitleText);
         RECT lr = labelRc;
         DrawTextW(target, label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(target, st.smallFont);
-        SetTextColor(target, kMutedText);
+        SelectObject(target, st.bodyFont);
+        SetTextColor(target, kTitleText);
         RECT vr = valRc;
         DrawTextW(target, valueText.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         const float tx = static_cast<float>(barRc.left) +
@@ -640,10 +640,10 @@ void PaintPicker(PickerState& st, HDC screenDc) {
 
     // Preview swatch + HEX input frame + RGB readout
     qiewer::editorshell::PaintSmoothRoundRect(
-        target, st.swatchRect, st.SF(6.0f), kSurfaceBg, true, currentRef, true, RGB(180, 186, 194), borderPx);
+        target, st.swatchRect, st.SF(6.0f), kSurfaceBg, true, currentRef, true, qiewer::editorshell::kControlBorder, borderPx);
     qiewer::editorshell::PaintSmoothRoundRect(
         target, st.hexFrameRect, st.SF(5.0f), kSurfaceBg, true, kSurfaceBg, true,
-        st.hexFocused ? kAccent : kCardBorder, borderPx);
+        st.hexFocused ? kAccent : qiewer::editorshell::kControlBorder, borderPx);
 
     wchar_t rgbBuf[32]{};
     swprintf_s(rgbBuf, L"RGB %u, %u, %u",
@@ -664,11 +664,11 @@ void PaintPicker(PickerState& st, HDC screenDc) {
         if (isMatch || isHover) {
             qiewer::editorshell::PaintSmoothCircle(
                 target, cx, cy, r + st.SF(2.0f), kSurfaceBg, true,
-                isMatch ? kAccent : RGB(186, 192, 200), std::max(1.2f, st.SF(1.4f)));
+                isMatch ? kAccent : qiewer::editorshell::kNeutralIcon, std::max(1.2f, st.SF(1.4f)));
         }
         qiewer::editorshell::PaintSmoothCircle(
             target, cx, cy, r - st.SF(1.0f), ToColorRef(kPresetColors[static_cast<std::size_t>(i)]),
-            true, RGB(194, 198, 204), borderPx);
+            true, qiewer::editorshell::kControlBorder, borderPx);
     }
 
     // Divider
@@ -726,6 +726,9 @@ LRESULT CALLBACK HexEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPA
         : DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+HFONT CreateUiFont(int heightPx, int weight, const wchar_t* face);
+bool RefreshPickerFonts(PickerState& st);
+
 LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<PickerState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (message) {
@@ -746,7 +749,7 @@ LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         case WM_CTLCOLOREDIT: {
             if (st && reinterpret_cast<HWND>(lParam) == st->hexEdit) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(hdc, RGB(30, 41, 59));
+                SetTextColor(hdc, qiewer::editorshell::kTextPrimary);
                 SetBkColor(hdc, kSurfaceBg);
                 return reinterpret_cast<LRESULT>(st->editBgBrush);
             }
@@ -856,6 +859,51 @@ LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_DPICHANGED: {
+            if (!st) return 0;
+            const UINT requestedDpi = HIWORD(wParam) ? HIWORD(wParam) : LOWORD(wParam);
+            st->dpi = std::max<UINT>(96u, requestedDpi);
+            st->Layout();
+            (void)RefreshPickerFonts(*st); // Keep the previous font set if allocation is incomplete.
+
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            RECT current{};
+            GetWindowRect(hwnd, &current);
+            int x = suggested ? suggested->left : current.left;
+            int y = suggested ? suggested->top : current.top;
+            RECT proposed{x, y, x + st->totalWidth, y + st->totalHeight};
+            const HMONITOR monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(monitor, &info)) {
+                x = std::clamp<int>(x, info.rcWork.left + st->S(6),
+                    std::max<int>(info.rcWork.left + st->S(6),
+                        info.rcWork.right - st->totalWidth - st->S(6)));
+                y = std::clamp<int>(y, info.rcWork.top + st->S(6),
+                    std::max<int>(info.rcWork.top + st->S(6),
+                        info.rcWork.bottom - st->totalHeight - st->S(6)));
+            }
+            SetWindowPos(hwnd, nullptr, x, y, st->totalWidth, st->totalHeight,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            if (st->hexEdit && IsWindow(st->hexEdit)) {
+                SetWindowPos(st->hexEdit, nullptr,
+                    st->hexEditRect.left, st->hexEditRect.top,
+                    st->hexEditRect.right - st->hexEditRect.left,
+                    st->hexEditRect.bottom - st->hexEditRect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(st->hexEdit, nullptr, FALSE);
+            }
+            if (!st->dwmRounded) {
+                const int radius = st->S(10);
+                if (HRGN region = CreateRoundRectRgn(
+                        0, 0, st->totalWidth + 1, st->totalHeight + 1, radius, radius)) {
+                    if (SetWindowRgn(hwnd, region, TRUE) == 0) DeleteObject(region);
+                }
+            }
+            st->ReleaseBitmaps();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_KEYDOWN:
             if (st && wParam == VK_ESCAPE) { st->done = true; return 0; }
             if (st && wParam == VK_RETURN) { st->applied = true; st->done = true; return 0; }
@@ -872,6 +920,34 @@ HFONT CreateUiFont(int heightPx, int weight, const wchar_t* face) {
     return CreateFontW(-heightPx, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                        DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+bool RefreshPickerFonts(PickerState& st) {
+    HFONT nextTitle = CreateUiFont(st.S(fasticc::UiTypography::title), FW_NORMAL,
+        fasticc::UiTypography::family);
+    HFONT nextBody = CreateUiFont(st.S(fasticc::UiTypography::body), FW_NORMAL,
+        fasticc::UiTypography::family);
+    HFONT nextSmall = CreateUiFont(st.S(fasticc::UiTypography::auxiliary), FW_NORMAL,
+        fasticc::UiTypography::family);
+    HFONT nextMono = CreateUiFont(st.S(fasticc::UiTypography::numeric), FW_NORMAL, L"Consolas");
+    if (!nextTitle || !nextBody || !nextSmall || !nextMono) {
+        for (HFONT replacement : {nextTitle, nextBody, nextSmall, nextMono}) {
+            if (replacement) DeleteObject(replacement);
+        }
+        return false;
+    }
+
+    const std::array<HFONT, 4> previous{
+        st.titleFont, st.bodyFont, st.smallFont, st.monoFont};
+    st.titleFont = nextTitle;
+    st.bodyFont = nextBody;
+    st.smallFont = nextSmall;
+    st.monoFont = nextMono;
+    if (st.hexEdit && IsWindow(st.hexEdit)) {
+        SendMessageW(st.hexEdit, WM_SETFONT, reinterpret_cast<WPARAM>(st.monoFont), FALSE);
+    }
+    for (HFONT oldFont : previous) if (oldFont) DeleteObject(oldFont);
+    return true;
 }
 
 } // namespace
@@ -900,10 +976,10 @@ bool ShowHslColorPicker(
     st.onPreview = onPreview;
     st.dpi = std::max<UINT>(96u, owner ? GetDpiForWindow(owner) : 96u);
     st.Layout();
-    st.titleFont = CreateUiFont(st.S(13), FW_SEMIBOLD, L"Microsoft YaHei UI");
-    st.bodyFont = CreateUiFont(st.S(13), FW_NORMAL, L"Microsoft YaHei UI");
-    st.smallFont = CreateUiFont(st.S(12), FW_NORMAL, L"Microsoft YaHei UI");
-    st.monoFont = CreateUiFont(st.S(13), FW_NORMAL, L"Consolas");
+    st.titleFont = CreateUiFont(st.S(fasticc::UiTypography::title), FW_NORMAL, fasticc::UiTypography::family);
+    st.bodyFont = CreateUiFont(st.S(fasticc::UiTypography::body), FW_NORMAL, fasticc::UiTypography::family);
+    st.smallFont = CreateUiFont(st.S(fasticc::UiTypography::auxiliary), FW_NORMAL, fasticc::UiTypography::family);
+    st.monoFont = CreateUiFont(st.S(fasticc::UiTypography::numeric), FW_NORMAL, L"Consolas");
     st.editBgBrush = CreateSolidBrush(kSurfaceBg);
 
     int x = anchorBelow.x;
