@@ -20,11 +20,11 @@ for path in FRAGMENTS:
 assert "HEADER_FILE_ONLY TRUE" in CMAKE, "ViewerApp fragments must remain private implementation fragments"
 
 slices = {}
+include_lines = MAIN.splitlines()
 for path in configured_viewer_app_slices(ROOT):
     include_line = f'#include "{path.name}"'
-    if (ROOT / path).exists() or include_line in MAIN:
-        assert MAIN.splitlines().count(include_line) == 1, f"Expected one ViewerApp include: {path}"
-        slices[path] = read_source_fragment(path, ROOT)
+    assert include_lines.count(include_line) == 1, f"Expected one ViewerApp include: {path}"
+    slices[path] = read_source_fragment(path, ROOT)
 
 moved = []
 signatures = {}
@@ -89,4 +89,4 @@ for temporary in (
 ):
     assert not temporary.exists(), f"temporary PR01 tooling leaked into product tree: {temporary.relative_to(ROOT)}"
 
-print(f"PASS: ViewerApp physical split contract ({len(moved)} methods / {len(texts)} responsibility fragments)")
+print(f"PASS: ViewerApp physical split contract ({len(moved)} marked methods, {len(slices)} contiguous slices)")

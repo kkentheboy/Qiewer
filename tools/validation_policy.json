@@ -77,7 +77,22 @@
   },
   "tooling_tests": [
     {
-      "paths": ["tools/test_architecture_bypass_audit_contract.py", "tools/test_architecture_ownership_contract.py", "tools/test_async_commit_authority_contract.py", "tools/test_common_async_authority_contract.py", "tools/test_compare_pdf_session_ownership_contract.py", "tools/test_edit_commit_authority_contract.py", "tools/test_image_cache_ownership_contract.py", "tools/test_image_load_ownership_contract.py", "tools/test_sequence_edit_session_ownership_contract.py", "tools/test_timer_id_uniqueness_contract.py", "tools/viewer_app_source.py"],
+      "paths": ["tools/viewer_app_source.py"],
+      "tests": [
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "architecture"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "thumbnail"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "viewer_ui"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "compare_split"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "edit_restore"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "raw_exr"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "pdf_ai"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "psd"]},
+        {"path": "tools/run_contract_suite.py", "args": ["--suite", "model3d"]},
+        "tools/test_final_architecture_acceptance_contract.py"
+      ]
+    },
+    {
+      "paths": ["tools/test_architecture_bypass_audit_contract.py", "tools/test_architecture_ownership_contract.py", "tools/test_async_commit_authority_contract.py", "tools/test_common_async_authority_contract.py", "tools/test_compare_pdf_session_ownership_contract.py", "tools/test_edit_commit_authority_contract.py", "tools/test_image_cache_ownership_contract.py", "tools/test_image_load_ownership_contract.py", "tools/test_sequence_edit_session_ownership_contract.py", "tools/test_timer_id_uniqueness_contract.py"],
       "tests": [{"path": "tools/run_contract_suite.py", "args": ["--suite", "architecture"]}]
     },
     {

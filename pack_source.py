@@ -100,6 +100,7 @@ EXCLUDE_FILENAMES_ANYWHERE = {
     "inno-install.log", ".ninja_deps", ".ninja_log",
 }
 
+# Class-body .inc files are source inputs and follow normal package inclusion.
 UNTRACKED_GENERATED_EXTENSIONS = {
     ".log", ".tmp", ".pyc", ".pyo", ".obj", ".pdb", ".ilk", ".exp",
     ".user", ".suo", ".ncb", ".sdf", ".ipch", ".tlog", ".lastbuildstate",

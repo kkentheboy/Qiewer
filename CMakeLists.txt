@@ -335,14 +335,10 @@ if(WIN32)
         src/viewer_app_edit_save.inc
         src/viewer_app_pipeline_workers.inc
     )
-    set(qiewer_present_viewer_app_slices)
-    foreach(slice IN LISTS QIEWER_VIEWER_APP_SLICES)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${slice}")
-            list(APPEND qiewer_present_viewer_app_slices "${CMAKE_CURRENT_SOURCE_DIR}/${slice}")
-        endif()
-    endforeach()
+    list(TRANSFORM QIEWER_VIEWER_APP_SLICES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/"
+        OUTPUT_VARIABLE qiewer_viewer_app_slice_paths)
     set_source_files_properties(
-        ${qiewer_present_viewer_app_slices}
+        ${QIEWER_VIEWER_APP_SLICES}
         src/viewer_app_chrome.inc
         src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc
@@ -359,15 +355,17 @@ if(WIN32)
         set(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/main.production.cpp")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
             "${INPUT}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake"
-            ${qiewer_present_viewer_app_slices})
+            ${qiewer_viewer_app_slice_paths})
         include("${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_production_main.cmake")
         set(QIEWER_GUI_SOURCE "${OUTPUT}")
         unset(INPUT)
         unset(OUTPUT)
     endif()
+    set_property(SOURCE "${QIEWER_GUI_SOURCE}" APPEND PROPERTY OBJECT_DEPENDS
+        ${qiewer_viewer_app_slice_paths})
     add_executable(Qiewer WIN32
         ${QIEWER_GUI_SOURCE}
-        ${qiewer_present_viewer_app_slices}
+        ${QIEWER_VIEWER_APP_SLICES}
         src/viewer_app_chrome.inc
         src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc

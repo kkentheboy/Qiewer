@@ -97,6 +97,8 @@ Forbidden architecture shapes include:
 
 `ViewerApp` remains one class and one composition root. Its private implementation is physically split into fragments such as `viewer_app_chrome.inc`, `viewer_app_edit.inc`, `viewer_app_pdf.inc`, `viewer_app_sequence.inc`, `split_ui.inc`, and `collage_ui.inc`. Those files are not independent controllers and must not acquire duplicated state.
 
+The five larger ViewerApp slices preserve the original class-body order at their include positions. The shipping source generator expands those slices before applying the production test-hook guards.
+
 Collage Mode (`WorkspaceMode::Collage`) keeps `CollageSession` as its sole writable authority (items, style, Smart slice-tree variants, divider weight overrides, per-item crop pan, selection, and Undo). Compare-to-Collage handoff snapshots visible Compare panes plus non-excluded `CompareSessionRuntime::CandidatePool()` entries before `ExitCompareWorkspace()` clears Compare state. Collage UI renders bounded 1024px preview proxies retained locally inside `ViewerApp` (`collagePreviewImages_` / `collagePreviewBitmaps_`) rather than writing into `ImageCacheRuntime`, and final export decodes full sources on a `collageGeneration_`-gated worker through `SaveImageToChosenPath` / `FileCommitTransaction`.
 
 Raster Full Editor and QuickOverlay retain their source through the active
