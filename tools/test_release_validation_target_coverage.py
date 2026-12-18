@@ -132,18 +132,19 @@ def check_pr_base_history() -> None:
 
 def check_release_core_tests_route() -> None:
     script = RELEASE_CORE.read_text(encoding="utf-8-sig")
-    preflight = re.search(
-        r"(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+"
-        r"-File\s+tools[\\/]run_validation\.ps1\s+-Mode\s+Preflight\s*$",
-        script,
+    runner = (
+        r"(?im)^[ \t]*powershell\.exe[ \t]+-NoProfile[ \t]+-ExecutionPolicy[ \t]+Bypass[ \t]+"
+        r"-File[ \t]+tools[\\/]run_validation\.ps1[ \t]+-Mode[ \t]+"
     )
-    full = re.search(
-        r"(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+"
-        r"-File\s+tools[\\/]run_validation\.ps1\s+-Mode\s+Full\s+"
-        r"-BuildDir\s+build\s+-Configuration\s+Release\s+-PreflightComplete\s*$",
-        script,
-    )
-    if not preflight or not full or preflight.start() > full.start():
+    # Compact changes the console presentation, so either form is the same
+    # release validation route.
+    output_suffix = r"(?:[ \t]+-Compact)?[ \t]*$"
+    preflight = list(re.finditer(runner + r"Preflight" + output_suffix, script))
+    full = list(re.finditer(
+        runner + r"Full[ \t]+-BuildDir[ \t]+build[ \t]+-Configuration[ \t]+Release[ \t]+"
+        r"-PreflightComplete" + output_suffix, script,
+    ))
+    if len(preflight) != 1 or len(full) != 1 or preflight[0].start() > full[0].start():
         raise AssertionError(
             "Release core must run Preflight once and delegate CTest to unified Full validation"
         )

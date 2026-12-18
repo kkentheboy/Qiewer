@@ -465,6 +465,12 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         }
         return cards;
     }();
+    static const auto singleModeCompactCropCards = [] {
+        auto cards = compactCropCards;
+        auto& rows = cards.front().rows;
+        rows.erase(rows.begin()); // hide tabs while retaining the compact action order
+        return cards;
+    }();
     static const std::vector<InspectorCardDefinition> annotation = {
         {EditorCardId::AnnotationTool, L"批注打码", false, {
             HeadingRow(L"绘制工具"),
@@ -488,7 +494,11 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         case EditTool::AutoOptimize: return definitions[1];
         case EditTool::CropTransform:
             switch (cropTransformMode) {
-                case CropTransformSubMode::Crop: return compactCrop ? compactCropCards : definitions[2];
+                case CropTransformSubMode::Crop:
+                    if (compactCrop) {
+                        return cropTransformSingleMode ? singleModeCompactCropCards : compactCropCards;
+                    }
+                    return cropTransformSingleMode ? singleModeTransformCards[2] : definitions[2];
                 case CropTransformSubMode::FixedSize:
                     if (cropTransformSingleMode) {
                         if (!cropTransformResizeNeedsFitChoice) return singleModeTransformCards[3];

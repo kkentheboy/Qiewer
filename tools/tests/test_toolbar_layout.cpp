@@ -494,6 +494,25 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabFixedSize) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabExpand) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformCurrentInfo) == nullptr);
+
+    using CropAction = fasticc::EditorInspectorActionId;
+    for (const bool compact : {false, true}) {
+        auto singleModeInput = compact ? compactInput : input;
+        singleModeInput.cropTransformSingleMode = true;
+        const auto singleCrop = fasticc::BuildEditorInspectorLayout(singleModeInput);
+        CHECK(FindInspectorAction(singleCrop, CropAction::TransformTabCrop) == nullptr);
+        CHECK(FindInspectorAction(singleCrop, CropAction::TransformTabFixedSize) == nullptr);
+        CHECK(FindInspectorAction(singleCrop, CropAction::TransformTabExpand) == nullptr);
+        const auto* confirm = FindInspectorAction(singleCrop, CropAction::CropConfirm);
+        const auto* cancel = FindInspectorAction(singleCrop, CropAction::CropCancel);
+        const auto* flip = FindInspectorAction(singleCrop, CropAction::CropFlipHorizontal);
+        CHECK(confirm && cancel && flip);
+        if (confirm && cancel && flip) {
+            CHECK(NearlyEqual(confirm->bounds.top, cancel->bounds.top));
+            CHECK((confirm->bounds.top < flip->bounds.top) == compact);
+        }
+    }
+
     const auto checkImageParameters = [](const fasticc::EditorInspectorLayout& layout,
         unsigned int expectedOutputDpi) {
         using A = fasticc::EditorInspectorActionId;
