@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from viewer_app_source import read_viewer_app_main_body
+
 
 def _build_jpeg_bytes(width: int, height: int) -> bytes:
     from PIL import Image
@@ -413,7 +415,7 @@ def _maybe_run_behavior_cli() -> None:
 _maybe_run_behavior_cli()
 
 root = Path(__file__).resolve().parents[1]
-main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
+main = read_viewer_app_main_body(root)
 browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
 browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')

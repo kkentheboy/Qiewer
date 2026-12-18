@@ -2,8 +2,10 @@
 from pathlib import Path
 import sys
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
+MAIN = read_viewer_app_main_body(ROOT)
 RUNTIME = (ROOT / "src/compare_session_runtime.h").read_text(encoding="utf-8")
 SETTINGS = (ROOT / "src/settings.cpp").read_text(encoding="utf-8")
 THUMBNAIL = (ROOT / "thumbnail/QiewerThumbnail.cpp").read_text(encoding="utf-8")

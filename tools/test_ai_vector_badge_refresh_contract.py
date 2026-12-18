@@ -2,8 +2,10 @@
 from pathlib import Path
 from contract_effective_sources import read_effective_installer
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8", errors="replace")
+MAIN = read_viewer_app_main_body(ROOT)
 THUMB_H = (ROOT / "src" / "thumbnail_registration.h").read_text(encoding="utf-8", errors="replace")
 THUMB_CPP = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8", errors="replace")
 BADGE = (ROOT / "src" / "thumbnail_badge.h").read_text(encoding="utf-8", errors="replace")

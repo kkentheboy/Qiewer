@@ -2,8 +2,10 @@
 from pathlib import Path
 import re
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig').replace('\r\n', '\n')
+MAIN = read_viewer_app_main_body(ROOT)
 GATE_H = (ROOT / 'src/operation_gate.h').read_text(encoding='utf-8-sig')
 GATE_CPP = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')

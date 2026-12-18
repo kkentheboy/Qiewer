@@ -5,13 +5,15 @@ from pathlib import Path
 import sys
 from contract_effective_sources import read_effective_installer
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 RASTER = (ROOT / 'tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp').read_text(encoding='utf-8')
 VERSIONS = (ROOT / 'src/thumbnail_provider_versions.h').read_text(encoding='utf-8')
 CMAKELIST = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
 ISS = read_effective_installer(ROOT)
 PS1 = (ROOT / 'installer/qiewer-cmyk-thumbnail.ps1').read_text(encoding='utf-8-sig')
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_main_body(ROOT)
 
 # 1. GIF, EXR and HDR must all route through the shared requested-label badge helper.
 exr_block = RASTER[RASTER.index('case RasterKind::Exr:'):RASTER.index('case RasterKind::RadianceHdr:')]

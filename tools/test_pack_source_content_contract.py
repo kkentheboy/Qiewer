@@ -31,6 +31,8 @@ def load_packer():
 def create_minimal_source_tree(root: Path) -> None:
     write_text(root / "CMakeLists.txt", 'set(QIEWER_VERSION "4.5.200")\n')
     write_text(root / "source.cpp", "int source_package_contract() { return 0; }\n")
+    write_text(root / "src" / "main.cpp", '#include "viewer_app_workspace_ui.inc"\n')
+    write_text(root / "src" / "viewer_app_workspace_ui.inc", "void WorkspaceAction() {}\n")
     write_text(root / "SOURCE_REVISION.txt", "stale template replaced by pack_source.py\n")
     write_text(root / "resources" / "app.manifest", '<assemblyIdentity version="4.5.200.0"/>\n')
     write_text(
@@ -63,6 +65,7 @@ def test_successful_repack_replaces_existing_output(packer, root: Path, archive:
 
     with zipfile.ZipFile(archive, "r") as zf:
         assert zf.testzip() is None, "published package CRC check failed"
+        assert zf.read("Qiewer/src/viewer_app_workspace_ui.inc") == b"void WorkspaceAction() {}\n"
         manifest = json.loads(zf.read("Qiewer/_PACKAGE_METADATA/SOURCE_MANIFEST.json"))
         assert manifest["version"] == "4.5.200", "published manifest version mismatch"
 

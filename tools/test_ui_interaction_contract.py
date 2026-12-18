@@ -4,8 +4,10 @@ import re
 import sys
 import subprocess
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+main = read_viewer_app_main_body(ROOT)
 ocr_h = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
 ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
 batch_ui = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
@@ -1160,7 +1162,7 @@ require('fasticc::UiToastKind kind = fasticc::UiToastKind::Status' in show_toast
         'ShowToast/ShowActionToast do not share centralized UiToastKind replacement and timer control')
 require('kActionToastDurationMs' not in main,
         'duplicate action toast duration constant returned to main.cpp')
-require(re.search(r'Show(?:Action)?Toast\s*\([^;\n]*,\s*\d+', main + '\n' + split_ui) is None,
+require(re.search(r'Show(?:Action)?Toast\s*\([^;\n]*,\s*\d+', read_viewer_app_main_body(ROOT, extra=('src/split_ui.inc',))) is None,
         'scattered hardcoded numeric toast durations returned to Viewer callsites')
 
 start_auto_export = block(main, '    bool StartAutoImageExport(', '    void EditCurrentImage(bool)')

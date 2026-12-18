@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -117,7 +119,7 @@ def check_advanced_preview_host() -> None:
 
 
 def check_main_wiring() -> None:
-    main_cpp = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
+    main_cpp = read_viewer_app_main_body(ROOT)
     must_contain(main_cpp, "advancedPreviewHost_.SetIdentityResolver", "main.cpp")
     must_contain(main_cpp, "advancedPreviewHost_.SetKeyResolver", "main.cpp")
 

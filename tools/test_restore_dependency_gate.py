@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import sys
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -15,7 +17,7 @@ def read(rel: str) -> str:
 failures = []
 edit_session = read("src/edit_session.cpp")
 edit_session_h = read("src/edit_session.h")
-main = read("src/main.cpp")
+main = read_viewer_app_main_body(ROOT)
 restore_engine = read("src/restore_engine.cpp")
 restore_header = read("src/restore_engine.h")
 adapter = read("src/auto_optimize_restore_adapter.cpp")

@@ -5,6 +5,8 @@ import struct
 import sys
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
@@ -443,7 +445,7 @@ def main() -> int:
     if re.search(r"file\s*\(\s*GLOB_RECURSE\s+QIEWER_LIBRAW_DLL_CANDIDATES\s+CONFIGURE_DEPENDS", cmake):
         failures.append("CMake LibRaw scan must not use CONFIGURE_DEPENDS because the dependency directory is populated during configure")
     require_tokens("Explorer multi-select unified Open verb",
-                   thumbnail_provider + installer + read_text_if_present(SRC / "main.cpp"), (
+                   thumbnail_provider + installer + read_viewer_app_main_body(ROOT), (
         "QiewerOpenDropTarget",
         "LaunchQiewerForShellSelection",
         "QiewerOpen\\DropTarget",
@@ -460,7 +462,7 @@ def main() -> int:
         "pending_ ? L\"取消\" : L\"关闭\"",
         "242",
     ), failures)
-    require_tokens("OCR split workspace integration", read_text_if_present(SRC / "main.cpp"), (
+    require_tokens("OCR split workspace integration", read_viewer_app_main_body(ROOT), (
         "RECT OcrWorkspaceImageRect() const",
         "RECT OcrWorkspacePanelRect() const",
         "StartOcrWorkspace(",
@@ -523,7 +525,7 @@ def main() -> int:
             'version="6.0.0.0"',
             'publicKeyToken="6595b64144ccf1df"',
         ), failures)
-        main_cpp_for_manifest = (SRC / "main.cpp").read_text(encoding="utf-8")
+        main_cpp_for_manifest = read_viewer_app_main_body(ROOT)
         if "TaskDialogIndirect" in main_cpp_for_manifest and "Microsoft.Windows.Common-Controls" not in manifest:
             failures.append("TaskDialogIndirect requires the Common Controls v6 manifest dependency")
         build_release = read_text_if_present(ROOT / "build_release.bat")
@@ -590,7 +592,7 @@ def main() -> int:
         "associationExtensionMask", "kIdAssociationGroupBase", "kAssociationGroupMasks", "文件关联格式",
         "RegisterOpenWithCurrentExecutable", "OpenWindowsDefaultAppsSettings"), failures)
 
-    main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
+    main_cpp = read_viewer_app_main_body(ROOT)
     edit_session_cpp = (SRC / "edit_session.cpp").read_text(encoding="utf-8")
     image_cache_runtime = read_text_if_present(SRC / "image_cache_runtime.h")
     compare_session_runtime = read_text_if_present(SRC / "compare_session_runtime.h")
@@ -1184,7 +1186,7 @@ def main() -> int:
                             "strengthToggleButton_", "EndStrengthSliderDrag"):
         if retired_auto_ui in main_cpp:
             failures.append(f"retired normal-browser Auto Optimize popup remains: {retired_auto_ui}")
-    legacy_thumbnail_state = main_cpp + read_text_if_present(SRC / "split_ui.inc")
+    legacy_thumbnail_state = read_viewer_app_main_body(ROOT, extra=("src/split_ui.inc",))
     if "thumbnailStripVisible_" in legacy_thumbnail_state or "splitPreviousThumbnailVisible_" in legacy_thumbnail_state:
         failures.append("retired bottom thumbnail-strip state still survives in main/split/selection UI")
     compare_toggle = extract_function(main_cpp, "void ToggleCompareMode()")
@@ -3008,7 +3010,7 @@ def main() -> int:
 def _validate_shell_installer_upgrade_contract():
     root = Path(__file__).resolve().parents[1]
     installer = (root / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")
-    main = (root / "src" / "main.cpp").read_text(encoding="utf-8-sig")
+    main = read_viewer_app_main_body(root)
     thumb = (root / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
     integrated = (root / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8-sig")
     user_cleanup = (root / "installer" / "qiewer-shell-user-cleanup.ps1").read_text(encoding="utf-8-sig")

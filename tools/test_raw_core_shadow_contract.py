@@ -1,9 +1,11 @@
 from pathlib import Path
 import runpy
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 worker = (ROOT / "src/raw_worker.cpp").read_text(encoding="utf-8-sig")
-main = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
+main = read_viewer_app_main_body(ROOT)
 adapter = (ROOT / "src/raw_core/raw_core_libraw_adapter.cpp").read_text(encoding="utf-8-sig")
 header = (ROOT / "src/raw_core/raw_core_libraw_adapter.h").read_text(encoding="utf-8-sig")
 core_header = (ROOT / "src/raw_core/raw_core.h").read_text(encoding="utf-8-sig")

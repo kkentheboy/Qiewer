@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import re, sys
+
+from viewer_app_source import read_viewer_app_main_body
 ROOT=Path(__file__).resolve().parents[1]
-MAIN=(ROOT/'src/main.cpp').read_text(encoding='utf-8')
+MAIN=read_viewer_app_main_body(ROOT)
 SEQ=(ROOT/'src/sequence_session_runtime.h').read_text(encoding='utf-8')
 EDIT=(ROOT/'src/edit_workspace_runtime.h').read_text(encoding='utf-8')
 RECIPE=(ROOT/'src/recipe_save_runtime.h').read_text(encoding='utf-8')

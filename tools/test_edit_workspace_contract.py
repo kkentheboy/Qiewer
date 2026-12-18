@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body, read_viewer_app_source
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig')
-VIEWER_APP_IMPL = MAIN + '\n' + '\n'.join(
-    path.read_text(encoding='utf-8-sig')
-    for path in sorted((ROOT / 'src').glob('viewer_app_*.inc'))
-)
+MAIN = read_viewer_app_main_body(ROOT)
+VIEWER_APP_IMPL = read_viewer_app_source(ROOT, include=lambda path: path.name.startswith('viewer_app_'))
 EDIT_SESSION_TESTS = (ROOT / 'src/viewer_app_edit_session_tests.inc').read_text(encoding='utf-8-sig')
 SESSION_H = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 SESSION_CPP = (ROOT / 'src/edit_session.cpp').read_text(encoding='utf-8-sig')

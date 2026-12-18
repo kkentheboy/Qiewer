@@ -3,8 +3,10 @@ from pathlib import Path
 import re
 import sys
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_main_body(ROOT)
 COMPARE = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 PDF = (ROOT / 'src/pdf_session_runtime.h').read_text(encoding='utf-8')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')

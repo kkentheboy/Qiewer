@@ -1,9 +1,11 @@
 from pathlib import Path
 from contract_effective_sources import read_effective_installer
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 REG = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8")
-MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+MAIN = read_viewer_app_main_body(ROOT)
 ISS = read_effective_installer(ROOT)
 
 required = (

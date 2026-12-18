@@ -1,16 +1,30 @@
 from pathlib import Path
 import re
 
+from viewer_app_source import (
+    configured_viewer_app_slices,
+    read_main_cpp,
+    read_source_fragment,
+    read_viewer_app_main_body,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+MAIN = read_main_cpp(ROOT)
 CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 FRAGMENTS = ['src/viewer_app_chrome.inc', 'src/viewer_app_clipboard.inc', 'src/viewer_app_edit.inc', 'src/viewer_app_pdf.inc', 'src/viewer_app_sequence.inc']
 
-texts = {path: (ROOT / path).read_text(encoding="utf-8") for path in FRAGMENTS}
+texts = {path: read_source_fragment(path, ROOT) for path in FRAGMENTS}
 for path in FRAGMENTS:
     assert path in CMAKE, f"ViewerApp fragment missing from CMake source list: {path}"
     assert f'#include "{Path(path).name}"' in MAIN, f"ViewerApp fragment not included by main.cpp: {path}"
 assert "HEADER_FILE_ONLY TRUE" in CMAKE, "ViewerApp fragments must remain private implementation fragments"
+
+slices = {}
+for path in configured_viewer_app_slices(ROOT):
+    include_line = f'#include "{path.name}"'
+    if (ROOT / path).exists() or include_line in MAIN:
+        assert MAIN.splitlines().count(include_line) == 1, f"Expected one ViewerApp include: {path}"
+        slices[path] = read_source_fragment(path, ROOT)
 
 moved = []
 signatures = {}
@@ -41,18 +55,19 @@ for name, path in moved:
     assert signature not in main_lines, f"moved ViewerApp definition still lives in main.cpp: {name}"
     count = sum(
         1
-        for text in texts.values()
+        for text in (*texts.values(), *slices.values())
         for line in text.splitlines()
         if line.strip() == signature
     )
     assert count == 1, f"moved ViewerApp definition signature count is {count}: {name}"
 
-joined = "\n".join(texts.values())
+joined = "\n".join((*texts.values(), *slices.values()))
 paint_unit = "src/ui/editor_inspector_paint.cpp"
 paint_source = (ROOT / paint_unit).read_text(encoding="utf-8")
 assert paint_unit in CMAKE, "Inspector paint unit is missing from the Qiewer build"
 assert '#include "ui/editor_inspector_paint.h"' in MAIN
-assert "fasticc::DrawEditorInspectorCards(" in MAIN and "void DrawEditorInspectorCards(" in paint_source
+assert "fasticc::DrawEditorInspectorCards(" in read_viewer_app_main_body(ROOT)
+assert "void DrawEditorInspectorCards(" in paint_source
 for owner in (
     "fasticc::ViewerPipelineRuntime viewerPipeline_;",
     "fasticc::CompareSessionRuntime compareSession_;",

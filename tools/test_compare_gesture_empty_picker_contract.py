@@ -1,7 +1,9 @@
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_main_body(ROOT)
 SETTINGS = (ROOT / 'src' / 'settings.cpp').read_text(encoding='utf-8')
 CACHE_RUNTIME = (ROOT / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
 

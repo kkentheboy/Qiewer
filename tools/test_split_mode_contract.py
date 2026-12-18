@@ -2,8 +2,10 @@ from pathlib import Path
 import re
 import sys
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-main = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
+main = read_viewer_app_main_body(ROOT)
 ui = (ROOT / "src/split_ui.inc").read_text(encoding="utf-8")
 operation_gate = (ROOT / "src/operation_gate.h").read_text(encoding="utf-8")
 split_session = (ROOT / "src/split_session.cpp").read_text(encoding="utf-8")

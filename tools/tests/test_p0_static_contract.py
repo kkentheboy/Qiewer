@@ -2,6 +2,9 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[2]
 errors = []
 
@@ -12,7 +15,7 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-main = read('src/main.cpp')
+main = read_viewer_app_main_body(ROOT)
 settings = read('src/settings.cpp')
 edit = read('src/edit_session.cpp')
 split_ui = read('src/split_ui.inc')

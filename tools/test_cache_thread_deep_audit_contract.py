@@ -1,6 +1,8 @@
 from pathlib import Path
+
+from viewer_app_source import read_viewer_app_main_body
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_main_body(ROOT)
 FILE_IDENTITY = (ROOT / 'src/file_identity.h').read_text(encoding='utf-8')
 TEMP = (ROOT / 'src/temporary_group.cpp').read_text(encoding='utf-8')
 OCR_OVERLAY = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')

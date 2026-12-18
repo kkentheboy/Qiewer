@@ -1,8 +1,10 @@
 from pathlib import Path
 import re
 
+from viewer_app_source import read_viewer_app_source
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_source(ROOT)
 
 matches = re.findall(
     r'constexpr\s+UINT_PTR\s+(\w*TimerId)\s*=\s*(0x[0-9A-Fa-f]+|\d+)u?\s*;',

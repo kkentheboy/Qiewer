@@ -29,6 +29,7 @@ if sys.platform != "win32":
 TOOLS_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
+from viewer_app_source import read_viewer_app_main_body
 
 # Reuse the repository's bounded startup/close harness and its viewer context.
 import test_gui_stress as gui  # noqa: E402
@@ -555,7 +556,7 @@ def resolve_const(source: str, name: str, source_path: Path) -> tuple[int, int]:
 def verified_source_ids() -> dict[str, int]:
     main_path = PROJECT_DIR / "src" / "main.cpp"
     settings_path = PROJECT_DIR / "src" / "settings.cpp"
-    main_source = main_path.read_text(encoding="utf-8")
+    main_source = read_viewer_app_main_body(PROJECT_DIR)
     settings_source = settings_path.read_text(encoding="utf-8")
 
     command_id, command_line = resolve_const(main_source, "kButtonSettings", main_path)
@@ -2075,7 +2076,7 @@ def observe_natural_first_frame(settings: int, ids: dict[str, int], open_started
 
 
 def report_ocr_direct_entry_pending() -> None:
-    main_source = (PROJECT_DIR / "src" / "main.cpp").read_text(encoding="utf-8")
+    main_source = read_viewer_app_main_body(PROJECT_DIR)
     if "OpenSettingsToOcrConfiguration" in main_source and "EnsureOcrConfigured" in main_source:
         print(
             "[PENDING] OCR direct-entry GUI route: source reaches OpenSettingsToOcrConfiguration "

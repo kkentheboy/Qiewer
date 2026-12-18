@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 from pathlib import Path
+
+from viewer_app_source import read_viewer_app_main_body
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT/'src/main.cpp').read_text(encoding='utf-8-sig')
+MAIN = read_viewer_app_main_body(ROOT)
 
 needle = 'if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {'
 assert needle in MAIN

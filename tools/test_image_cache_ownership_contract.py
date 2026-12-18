@@ -1,7 +1,9 @@
 from pathlib import Path
 import re, sys
+
+from viewer_app_source import read_viewer_app_main_body
 root=Path(__file__).resolve().parents[1]
-main=(root/'src/main.cpp').read_text(encoding='utf-8')
+main=read_viewer_app_main_body(root)
 runtime=(root/'src/image_cache_runtime.h').read_text(encoding='utf-8')
 fail=[]
 def need(ok,msg):

@@ -1,8 +1,10 @@
 from pathlib import Path
 import re
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+MAIN = read_viewer_app_main_body(ROOT)
 LAYOUT_H = (ROOT / 'src' / 'toolbar_layout.h').read_text(encoding='utf-8')
 LAYOUT_TEST = (ROOT / 'tools' / 'tests' / 'test_toolbar_layout.cpp').read_text(encoding='utf-8')
 OCR = (ROOT / 'src' / 'ocr' / 'ocr_overlay.cpp').read_text(encoding='utf-8')

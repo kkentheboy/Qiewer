@@ -2,8 +2,10 @@
 from pathlib import Path
 import re
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig')
+MAIN = read_viewer_app_main_body(ROOT)
 COORD_H = (ROOT / 'src/edit_commit_coordinator.h').read_text(encoding='utf-8-sig')
 RUNTIME_H = (ROOT / 'src/edit_workspace_runtime.h').read_text(encoding='utf-8-sig')
 RECIPE_H = (ROOT / 'src/recipe_save_runtime.h').read_text(encoding='utf-8-sig')

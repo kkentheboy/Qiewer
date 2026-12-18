@@ -1,6 +1,8 @@
 from pathlib import Path
 from contract_effective_sources import read_effective_installer, read_effective_release
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 build = (ROOT / "tools" / "vscode_build.bat").read_text(encoding="utf-8")
@@ -12,7 +14,7 @@ manual_uninstall = (ROOT / "tools" / "cmyk_thumbnail_fix" / "uninstall.ps1").rea
 installer = read_effective_installer(ROOT)
 integrated = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8")
 shell_cleanup = (ROOT / "installer" / "qiewer-shell-user-cleanup.ps1").read_text(encoding="utf-8")
-main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+main = read_viewer_app_main_body(ROOT)
 
 assert 'set(QIEWER_TINYEXR_VERSION "1.0.13")' in cmake
 assert 'tinyexr/archive/refs/tags/v1.0.13.zip' in bootstrap

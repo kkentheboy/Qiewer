@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,8 +54,7 @@ def check_pdf_session_runtime() -> None:
 
 
 def check_main_integration() -> None:
-    main_path = ROOT / "src/main.cpp"
-    content = main_path.read_text(encoding="utf-8-sig")
+    content = read_viewer_app_main_body(ROOT)
 
     must_contain(content, "bool reusedFromInactive = false;", "main.cpp (PdfAsyncResult)")
     must_contain(content, "void ExitPdfDocument(bool preserveInactive = true)", "main.cpp")

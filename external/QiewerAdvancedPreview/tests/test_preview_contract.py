@@ -137,9 +137,16 @@ bridge=text('integration/qiewer/qiewer_preview_bridge.cpp')
 check('currentGeneration != generation_' in bridge,'Bridge stale generation rejection missing')
 check('BuildPreviewButtonState' in bridge,'Bridge button state not capability-driven')
 # When the module lives inside Qiewer, verify the current host integration.
-mainline=ROOT.parent.parent/'src'/'main.cpp'
+host_project = ROOT.parent.parent
+mainline=host_project/'src'/'main.cpp'
 integration_text=''
-if mainline.is_file(): integration_text=mainline.read_text(encoding='utf-8',errors='replace')
+if mainline.is_file():
+    sys.path.insert(0, str(host_project / 'tools'))
+    try:
+        from viewer_app_source import read_viewer_app_main_body
+        integration_text = read_viewer_app_main_body(host_project)
+    finally:
+        sys.path.pop(0)
 if integration_text:
     check('advancedPreviewButton_' in integration_text,'Qiewer integration missing advanced preview button')
 # PBR export is owned by AdvancedPreviewHost, so keep its publication boundary

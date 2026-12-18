@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
-main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8-sig")
+main = read_viewer_app_main_body(ROOT)
 worker_h = (ROOT / "src" / "raw_worker.h").read_text(encoding="utf-8-sig")
 worker_cpp = (ROOT / "src" / "raw_worker.cpp").read_text(encoding="utf-8-sig")
 analyzer = (ROOT / "tools" / "analyze_raw_preview_diagnostics.py").read_text(encoding="utf-8-sig")

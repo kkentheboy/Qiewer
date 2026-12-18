@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 
+from viewer_app_source import read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 read = lambda path: (ROOT / path).read_text(encoding="utf-8-sig")
 
@@ -13,7 +15,7 @@ sdk = read("third_party/restore_sdk/include/restore_sdk.h")
 stage = read("tools/stage_restore_sdk_runtime.ps1")
 settings = read("src/settings_persistence.cpp")
 settings_h = read("src/settings.h")
-main = read("src/main.cpp")
+main = read_viewer_app_main_body(ROOT)
 release = read("build_release.bat")
 release_core = read("build_release_core.bat")
 installer = read("installer/Qiewer.iss")

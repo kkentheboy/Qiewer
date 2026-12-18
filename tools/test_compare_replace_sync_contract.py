@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import sys
+
+from viewer_app_source import read_viewer_app_main_body
 ROOT = Path(__file__).resolve().parents[1]
-main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+main = read_viewer_app_main_body(ROOT)
 runtime = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 
 def block(text,start,end):

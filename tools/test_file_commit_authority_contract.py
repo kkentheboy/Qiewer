@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from viewer_app_source import read_viewer_app_main_body
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig').replace('\r\n', '\n')
+MAIN = read_viewer_app_main_body(ROOT)
 TX_H = (ROOT / 'src/file_commit_transaction.h').read_text(encoding='utf-8-sig')
 TX_CPP = (ROOT / 'src/file_commit_transaction.cpp').read_text(encoding='utf-8-sig')
 COMP_H = (ROOT / 'src/compression_runtime.h').read_text(encoding='utf-8-sig')

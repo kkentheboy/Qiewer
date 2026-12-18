@@ -4,6 +4,8 @@ import re
 import subprocess
 import sys
 
+from viewer_app_source import read_main_cpp, read_viewer_app_main_body
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_SUFFIXES = {'.h', '.hpp', '.cpp', '.cc', '.cxx', '.c', '.inc'}
 failures = {i: [] for i in range(1, 20)}
@@ -46,7 +48,7 @@ def require_contract(item: int, rel: str) -> None:
     need(item, ok, f'{rel} failed: {output[-2000:]}')
 
 
-MAIN = read('src/main.cpp')
+MAIN = read_viewer_app_main_body(ROOT)
 CMAKE = read('CMakeLists.txt')
 SURFACE = read('src/image_surface.h')
 RENDITION = read('src/image_rendition.h')
@@ -69,7 +71,7 @@ MODEL_WORKER = read('external/QiewerAdvancedPreview/tools/model_worker.cpp')
 ALL_PRODUCTION = production_text()
 
 # 1. ViewerApp is the single application composition root.
-need(1, len(re.findall(r'\bclass\s+ViewerApp\b', MAIN)) == 1,
+need(1, len(re.findall(r'\bclass\s+ViewerApp\b', read_main_cpp(ROOT))) == 1,
      'src/main.cpp must contain exactly one ViewerApp class definition')
 for token in (r'\bclass\s+ViewerController\b', r'\bclass\s+ApplicationController\b'):
     need(1, re.search(token, ALL_PRODUCTION) is None,
