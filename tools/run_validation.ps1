@@ -8,7 +8,8 @@ param(
     # non-ignored untracked files collected from Git.
     [string[]]$ChangedFiles = @(),
     [switch]$ForceSoak,
-    [switch]$PreflightComplete
+    [switch]$PreflightComplete,
+    [switch]$Compact
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +26,194 @@ function Initialize-ValidationPowerShellModulePath {
 }
 Initialize-ValidationPowerShellModulePath
 
+function Write-CompactFailure {
+    param([string]$LogPath)
+
+    $lines = [IO.File]::ReadAllLines($LogPath)
+    $stage = $null
+    $start = 0
+    # G0 self-tests can print expected failures. When a native step actually
+    # fails, report diagnostics from that step onward.
+    for ($i = $lines.Length - 1; $i -ge 0; $i--) {
+        if ($lines[$i] -match '^(?:.+? : )?(?<stage>.+?) failed with exit code \d+\s*$') {
+            $stage = $Matches.stage.Trim()
+            break
+        }
+    }
+    if ($stage) {
+        for ($i = $i - 1; $i -ge 0; $i--) {
+            if ($lines[$i] -eq "[GATE] $stage") {
+                $start = $i
+                break
+            }
+        }
+        Write-Host "[FAIL] $stage"
+    }
+
+    $names = [Collections.Generic.HashSet[string]]::new()
+    $diagnostics = [Collections.Generic.HashSet[int]]::new()
+    $context = [Collections.Generic.SortedSet[int]]::new()
+    $ctestSummary = $false
+    $ctestFailures = [Collections.Generic.List[int]]::new()
+    $traceback = $false
+    $ctestFailure = '^\s*\d+/\d+\s+Test #\d+:\s*(?<name>.+?)\s*\.{2,}\s*(?:\*{3}(?!Skipped)|Not Run)'
+    for ($i = $start; $i -lt $lines.Length; $i++) {
+        $line = $lines[$i]
+        if ($line -match $ctestFailure) { $ctestFailures.Add($i) }
+        if ($line -match 'The following tests FAILED:') { $ctestSummary = $true }
+        if (($ctestSummary -and $line -match '^\s*\d+\s+-\s+(?<name>.+?)\s+\([^)]+\)\s*$') -or
+            $line -match $ctestFailure -or
+            $line -cmatch '^\s*(?:FAIL(?:ED)?|ERROR):\s+(?<name>.+)' -or
+            $line -match '^\s*FAILED\s+(?<name>\S+::\S+)' -or
+            $line -match '\berror\s+[A-Z]+\d+\b.*\[(?<name>[^\]]+\.vcxproj)\]\s*$') {
+            $name = $Matches.name.Trim()
+            if ($names.Add($name)) { Write-Host "[FAIL] $name" }
+        }
+
+        $wasTraceback = $traceback
+        if ($line -match 'Traceback \(most recent call last\):') {
+            $traceback = $true
+        } elseif ($traceback -and $line -match '^\S') {
+            $traceback = $false
+        }
+        if ($wasTraceback -or $traceback -or $line -match
+            '\b(?:fatal )?error\s*(?::|[A-Z]+\d+\b)|\bLNK\d+\b|\bCMake Error\b|\b\w*(?:Error|Exception):|\bassert(?:ion)?\b|\bexpected\b|\[FAIL\]|^\s*(?:FAIL(?:ED)?|ERROR|NOT_RUN)\b|failed with exit code|trailing whitespace|new blank line at EOF|^At .+ char:\d+') {
+            [void]$diagnostics.Add($i)
+            for ($j = [Math]::Max($start, $i - 1); $j -le [Math]::Min($lines.Length - 1, $i + 2); $j++) {
+                [void]$context.Add($j)
+            }
+            if ($line -match '\bCMake Error\b') {
+                # CMake puts the message and call stack on separate lines.
+                for ($j = $i + 1; $j -lt $lines.Length -and
+                    $lines[$j] -match '^(?:\s|$|Call Stack)'; $j++) {
+                    [void]$context.Add($j)
+                }
+            }
+        }
+    }
+    foreach ($index in $ctestFailures) {
+        [void]$context.Add($index)
+        $end = $index + 1
+        while ($end -lt $lines.Length -and $lines[$end] -notmatch
+            '^\s*(?:Start\s+\d+:|\d+/\d+\s+Test #\d+:|\d+% tests passed)') {
+            $end++
+        }
+        # A test can fail with an arbitrary message or no conventional marker.
+        $hasDiagnostic = $false
+        for ($i = $index + 1; $i -lt $end; $i++) {
+            if ($diagnostics.Contains($i)) { $hasDiagnostic = $true; break }
+        }
+        if (-not $hasDiagnostic) {
+            for ($i = $index + 1; $i -lt $end; $i++) { [void]$context.Add($i) }
+        }
+    }
+    foreach ($index in $context) { Write-Host $lines[$index] }
+}
+
+function Invoke-CompactValidation {
+    param([string]$ScriptPath, [System.Collections.IDictionary]$Parameters)
+
+    $logDir = Join-Path (Split-Path -Parent (Split-Path -Parent $ScriptPath)) 'out/validation'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+    $runId = [Guid]::NewGuid().ToString('N')
+    $logPath = Join-Path $logDir "validation-compact-$stamp-$PID-$runId.log"
+    $progressPrefix = "[$runId]"
+
+    # Run the ordinary entry point with the same PowerShell edition. Capture
+    # outside that process so redirecting stderr cannot change how it handles
+    # native commands, errors, or exit codes (notably in Windows PowerShell).
+    $arguments = @{}
+    foreach ($key in $Parameters.Keys) {
+        if ($key -eq 'Compact') { continue }
+        $value = $Parameters[$key]
+        if ($value -is [switch]) { $value = [bool]$value }
+        $arguments[$key] = $value
+    }
+    $payload = [Management.Automation.PSSerializer]::Serialize(@{
+        Path = $ScriptPath
+        Arguments = $arguments
+        ProgressPrefix = $progressPrefix
+    })
+    $command = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$request = [Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())))
+$bound = $request.Arguments
+$validationCompactProgress = $request.ProgressPrefix
+& $request.Path @bound
+if (-not $?) { exit $LASTEXITCODE }
+exit 0
+'@
+    $processInfo = [Diagnostics.ProcessStartInfo]::new()
+    $processInfo.FileName = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+    $processInfo.Arguments = '-NoProfile -Command "' + ($command -replace '\r?\n', '; ') + '"'
+    $processInfo.UseShellExecute = $false
+    $processInfo.RedirectStandardInput = $true
+    $processInfo.RedirectStandardOutput = $true
+    $processInfo.RedirectStandardError = $true
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $processInfo.StandardOutputEncoding = $utf8
+    $processInfo.StandardErrorEncoding = $utf8
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $processInfo
+    $writer = [IO.StreamWriter]::new($logPath, $false, $utf8)
+    $writer.AutoFlush = $true
+    Write-Host "[COMPACT] Validation $Mode"
+    try {
+        [void]$process.Start()
+        $process.StandardInput.WriteLine([Convert]::ToBase64String($utf8.GetBytes($payload)))
+        $process.StandardInput.Close()
+        $streams = @($process.StandardOutput, $process.StandardError)
+        $reads = @($streams[0].ReadLineAsync(), $streams[1].ReadLineAsync())
+        $showedTooling = $false
+        $channel = 1
+        while ($reads[0] -or $reads[1]) {
+            # Drain both pipes without blocking a child that writes to either.
+            $otherChannel = 1 - $channel
+            if ($reads[$otherChannel] -and ($reads[$otherChannel].IsCompleted -or -not $reads[$channel])) {
+                $channel = $otherChannel
+            } elseif ($reads[$otherChannel] -and -not $reads[$channel].IsCompleted) {
+                $channel = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$reads)
+            }
+            $line = $reads[$channel].GetAwaiter().GetResult()
+            if ($null -eq $line) {
+                $reads[$channel] = $null
+                continue
+            }
+            $reads[$channel] = $streams[$channel].ReadLineAsync()
+            $isProgress = $line.StartsWith($progressPrefix, [StringComparison]::Ordinal)
+            if ($isProgress) { $line = $line.Substring($progressPrefix.Length) }
+            $writer.WriteLine($line)
+            if (-not $isProgress) { continue }
+            if ($line.StartsWith('[GATE] Tool behavior:')) {
+                if (-not $showedTooling) { Write-Host '[GATE] Tool behavior checks' }
+                $showedTooling = $true
+            } elseif (-not $line.StartsWith('[GATE] Python syntax: ')) {
+                Write-Host $line
+            }
+        }
+        $process.WaitForExit()
+        $code = $process.ExitCode
+    } finally {
+        $writer.Dispose()
+        $process.Dispose()
+    }
+
+    if ($code -eq 0) {
+        Write-Host "[SUMMARY] Validation $Mode passed"
+    } else {
+        Write-CompactFailure -LogPath $logPath
+        Write-Host "[SUMMARY] Validation $Mode failed (exit code $code)"
+    }
+    Write-Host "Full log: $logPath"
+    return $code
+}
+
+if ($Compact) {
+    exit (Invoke-CompactValidation -ScriptPath $PSCommandPath -Parameters $PSBoundParameters)
+}
+
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PolicyPath = Join-Path $PSScriptRoot "validation_policy.json"
 if (-not (Test-Path -LiteralPath $PolicyPath)) {
@@ -36,7 +225,8 @@ $Git = (Get-Command git.exe -ErrorAction Stop).Source
 
 function Invoke-Native {
     param([string]$Name, [scriptblock]$Command)
-    Write-Host "[GATE] $Name"
+    $prefix = Get-Variable -Name validationCompactProgress -ValueOnly -ErrorAction Ignore
+    Write-Host "${prefix}[GATE] $Name"
     & $Command
     $code = $LASTEXITCODE
     if ($code -ne 0) {
@@ -98,7 +288,11 @@ function Get-CTestParallelJobs {
 }
 
 function Invoke-Preflight {
-    Write-Host "[MODE] G0 Preflight"
+    $prefix = Get-Variable -Name validationCompactProgress -ValueOnly -ErrorAction Ignore
+    Write-Host "${prefix}[MODE] G0 Preflight"
+    # The whole preflight is one console phase. Its individual checks still
+    # emit the ordinary output to the full log.
+    $validationCompactProgress = ''
     Invoke-Native "Source validator" {
         & $Python (Join-Path $Root "tools/validate_source.py")
     }

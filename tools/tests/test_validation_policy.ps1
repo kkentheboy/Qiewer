@@ -21,6 +21,88 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
+function Test-CompactValidation([string]$FixtureRoot) {
+    $fixtureTools = Join-Path $FixtureRoot 'tools'
+    New-Item -ItemType Directory -Path $fixtureTools -Force | Out-Null
+    $entry = Join-Path $fixtureTools 'run_validation.ps1'
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/run_validation.ps1') -Destination $entry
+    Set-Content -LiteralPath (Join-Path $fixtureTools 'validation_policy.json') -Value '{}'
+    Set-Content -LiteralPath (Join-Path $fixtureTools 'broken.cmake') -Value @'
+message(FATAL_ERROR "CMake fixture root cause on a separate line")
+'@
+    Set-Content -LiteralPath (Join-Path $fixtureTools 'validate_source.py') -Value @'
+from pathlib import Path
+import subprocess
+import sys
+
+here = Path(__file__).parent
+if len(sys.argv) == 1:
+    raise SystemExit(subprocess.run([
+        "ctest.exe", "--test-dir", str(here), "--output-on-failure", "--parallel", "3"
+    ]).returncode)
+if sys.argv[1] == "plain":
+    print("fixture input was empty")
+    raise SystemExit(7)
+for i in range(150):
+    print(f"passing item {i}", flush=True)
+if sys.argv[1] == "compiler":
+    print(r"example.cpp(99): error C2220: compiler fixture root cause [example.vcxproj]")
+    print(r"sample.obj : error LNK2019: linker fixture root cause [sample.vcxproj]")
+    raise SystemExit(9)
+raise AssertionError("Python fixture root cause at the end")
+'@
+    $pythonExe = ((Get-Command python.exe -ErrorAction Stop).Source).Replace('\', '/')
+    $cmakeExe = ((Get-Command cmake.exe -ErrorAction Stop).Source).Replace('\', '/')
+    Set-Content -LiteralPath (Join-Path $fixtureTools 'CTestTestfile.cmake') -Value @"
+add_test(CompilerFailure [[$pythonExe]] validate_source.py compiler)
+add_test(CMakeFailure [[$cmakeExe]] -P broken.cmake)
+add_test(PythonFailure [[$pythonExe]] validate_source.py python)
+add_test(PlainFailure [[$pythonExe]] validate_source.py plain)
+"@
+    $shell = (Get-Command powershell.exe -CommandType Application -ErrorAction Stop).Source
+    $exitCodes = @()
+    $logs = @()
+    $firstLog = $null
+    foreach ($case in @('default', 'compact-1', 'compact-2')) {
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $entry, '-Mode', 'Preflight')
+        if ($case -ne 'default') { $arguments += '-Compact' }
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $lines = @(& $shell @arguments 2>&1)
+            $exitCodes += $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousPreference }
+
+        $console = ($lines | ForEach-Object { [string]$_ }) -join "`n"
+        $console | Set-Content -LiteralPath (Join-Path $FixtureRoot "$case.console.log") -Encoding UTF8
+        if ($case -eq 'default') {
+            Assert-True ($console.Contains('passing item 149')) 'Default mode lost verbose output'
+            Assert-True (-not $console.Contains('Full log:')) 'Default mode enabled Compact'
+            continue
+        }
+        foreach ($name in @('CompilerFailure', 'CMakeFailure', 'PythonFailure', 'PlainFailure')) {
+            Assert-True ($console.Contains("[FAIL] $name")) "Compact omitted failed test $name"
+        }
+        foreach ($cause in @('error C2220', 'error LNK2019', 'CMake Error',
+            'CMake fixture root cause on a separate line', 'Traceback (most recent call last):',
+            'AssertionError: Python fixture root cause at the end', 'fixture input was empty')) {
+            Assert-True ($console.Contains($cause)) "Compact omitted root cause $cause"
+        }
+        Assert-True (-not $console.Contains('passing item 50')) 'Compact leaked verbose output'
+        Assert-True ($console -match '(?m)^Full log: (.+)$') 'Compact omitted its log path'
+        $log = $Matches[1].Trim()
+        $logs += $log
+        $full = Get-Content -LiteralPath $log -Raw
+        if ($case -eq 'compact-1') { $firstLog = $full }
+        Assert-True ($full.Contains('passing item 50') -and $full.Contains('passing item 149') -and
+            $full.Contains('AssertionError: Python fixture root cause at the end')) 'Compact full log was incomplete'
+    }
+    Assert-True ($exitCodes[0] -ne 0 -and $exitCodes[0] -eq $exitCodes[1] -and
+        $exitCodes[0] -eq $exitCodes[2]) "Compact changed failure exit codes: $exitCodes"
+    Assert-True ($logs[0] -ne $logs[1] -and (Test-Path -LiteralPath $logs[0])) 'Compact overwrote its first log'
+    Assert-True ((Get-Content -LiteralPath $logs[0] -Raw) -ceq $firstLog) 'Compact changed its first log'
+}
+
 # G0 must recover its inbox Utility module path when launched through a
 # caller with an incompatible inherited PSModulePath. Preserve other entries.
 if ($PSVersionTable.PSEdition -eq "Desktop") {
@@ -133,6 +215,7 @@ $Root = Join-Path $repo ("test_artifacts/validation-policy-" + [Guid]::NewGuid()
 New-Item -ItemType Directory -Path $Root -Force | Out-Null
 $scratchRoot = $Root
 try {
+    Test-CompactValidation (Join-Path $scratchRoot 'compact fixture')
     $script:trackedFiles = @(
         "CMakeLists.txt",
         "external/QiewerAdvancedPreview/tools/model_worker.cpp",
