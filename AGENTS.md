@@ -25,6 +25,32 @@
 - 禁止建立第二 writable authority、Global Decode Scheduler 或 Global CacheManager；Worker 不自动成为 Session Owner；Generation 只能由原 Runtime/Session authority 递增/失效。
 - 架构代码变化必须在同一代码变更中同步更新受影响的 Current Authority；有 PR 时随同一 PR 交付，无 PR 时同样随本轮候选一起修改并说明。完成的计划/审计移入 `docs/history/` 或明确标记 Historical/Superseded；不再约束当前代码的内容不得继续作为当前实现 Authority。
 
+### `ViewerApp` 源码物理分布导航
+
+下表仅用于源码导航。实际职责与依赖以当前源码及架构规范为准，架构 Authority 及其读取条件见上文。
+
+| 文件 | 核心职责 | 典型入口 / 关键词 |
+| --- | --- | --- |
+| `src/main.cpp` | 顶部解码辅助、主窗口生命周期、消息分发、成员变量声明、`wWinMain` | `WndProc`、工具栏控件与 UI 反馈、成员变量区、类体内切片 `#include`、`ControlledGuiValidationMode` |
+| `src/viewer_app_workspace_ui.inc` | 临时分组、工具栏布局与命令分发、按钮自绘 | `TemporaryGroup`、`LayoutToolbarButtons`、Edit/Compare/Normal/OCR 命令分发、对比拖放预览 |
+| `src/viewer_app_thumbnail_render.inc` | 缩略图浏览与筛选、主画布绘制、HUD 与叠加层 | 缩略图网格交互、`Paint`、文件信息卡、对比视图、序列时间轴、嵌入式 GUI 测试 `#include` 块 |
+| `src/viewer_app_navigation_preview.inc` | 快捷键、异步导航加载、高级预览与序列播放 | 快捷键、`LoadCurrent`、`Navigate`、PDF / 3D / PBR / HDR 360（AdvancedPreview）、平滑缩放 |
+| `src/viewer_app_edit_save.inc` | 指针交互、编辑工作区、编码、Undo/Redo 与 Recipe | 平移、过滚、打码、修复预览、裁剪、变换、旋转、`EncodeImageToFile`、删除与撤销、Recipe 保存 |
+| `src/viewer_app_pipeline_workers.inc` | 保存策略、多窗口对比家族、压缩、外编与后台解码 | `SaveCurrentEdits`、多窗口对比、压缩管线、WebP/PS 外编、`DecodePath`、后台加载与预取 Worker |
+
+### `ViewerApp` 开发与验证规则
+
+- **源码组织**。`ViewerApp` 的类体内 `.inc` 由 `src/main.cpp` 所在编译单元引入。纯物理迁移必须保持源码内容、顺序、作用域和生产/测试隔离语义。保持 `src/main.cpp` 中的 `#include` 顺序及 `tools/prepare_production_main.cmake` 的生产隔离规则。上表的用途是定位源码，实际职责与依赖以当前代码及架构规范为准。
+- **契约读取**。按断言目的选择物理源码、完整逻辑源码、指定模块源码或生产有效源码。需要完整逻辑源码时使用 `tools/viewer_app_source.py` 的 `read_viewer_app_source()`。仅按断言需要调整读取范围。
+- **代码归属**。新增代码遵循现有架构职责，优先复用既有 Runtime、Session、Service 与 Policy。扩大 `ViewerApp` 或新建模块、接口、状态所有者须有实际职责依据，文件行数本身不足以作为依据。
+- **精准定位**。优先使用 `rg` 定位目标符号与相关调用链，按需读取完整函数和必要上下文。涉及跨模块、状态所有权或生命周期时，必须扩大审查范围。
+- **验证顺序**。先执行低成本检查，再执行定向测试与必要编译，最终按现有验证策略完成适用验收。所有适用的生产安全检查均须执行。
+- **构建复用**。默认复用配置兼容且有效的构建目录，核对 Generator、工具链、Debug/Release、生产/测试钩子、SDK/依赖与 Cache。配置不兼容时按规范重新配置或重建。
+- **长任务执行**。优先使用阻塞等待、完成通知或后台执行，超时回退查询时采用低频间隔。保留完整日志、任务状态和退出码，以实际执行证据报告结果。
+- **任务交接**。大型任务可分阶段拆分会话。交接摘要记录分支、HEAD SHA、工作区状态、已改文件及目的、已完成和未完成事项、验证结果与证据路径、已知问题、关键决策、禁改范围及下一步任务。
+- **验证强度**。按实际改动范围、依赖影响和现有验证策略选择测试。纯物理迁移可按风险裁剪重复的双版本性能和内存基准，仍须执行源码守恒检查、有效预处理比对、生产与测试构建、基本 GUI 功能冒烟、生产版本实际启动及既有 Soak 要求。
+- **停止原则**。仅在有实际维护痛点、明确架构问题或测量证据时扩大重构或工具链优化范围。
+
 ## Repository Structure / Framework Discipline
 - 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。
 - 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。
