@@ -1,9 +1,0 @@
-# 预览将要绑定的 59 个格式与排除的 4 个格式（只读，不写注册表）
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/bind_dev_default_apps.ps1 -Mode Plan
-
-# 执行绑定：除 PSD / PSB / AI / EXR 外全部绑定到 QiewerDev 为默认应用
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/bind_dev_default_apps.ps1
-
-# 查看绑定状态 / 还原为正式安装目录
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/bind_dev_default_apps.ps1 -Mode Status
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/bind_dev_default_apps.ps1 -Mode Disable

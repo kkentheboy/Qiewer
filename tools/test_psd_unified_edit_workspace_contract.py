@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[1]
 main = read_viewer_app_main_body(ROOT)
-ui = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8')
+ui = read_psd_quick_edit_source(ROOT)
 api = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit.h').read_text(encoding='utf-8')
 core_h = (ROOT / 'external/PsdQuickEdit/src/psd_text_core.h').read_text(encoding='utf-8')
 core = (ROOT / 'external/PsdQuickEdit/src/psd_text_core.cpp').read_text(encoding='utf-8')
@@ -27,7 +27,8 @@ checks = {
     'five PSD tools': all(x in ui for x in ('选择/移动','文字','图片替换','变换','批量修改')),
     'right layer search/tree': 'g_layerSearchEdit' in ui and 'g_layerList' in ui and 'g_collapsedGroupStackIndices' in ui,
     'quick/complete view is session-owned and reset on open':
-        'LayerViewFilter g_layerView = LayerViewFilter::Quick' in ui and 'ResetLayerViewState();' in ui and
+        'LayerViewFilter g_layerView = LayerViewFilter::All' in ui and 'ResetLayerViewState();' in ui and
+        'g_layerView = LayerViewFilter::All;' in ui and 'CB_SETCURSEL, 1, 0' in ui and
         all(x in ui for x in ('LayerViewFilter::All', 'LayerViewFilter::Text', 'LayerViewFilter::Image', 'LayerViewFilter::Smart', 'LayerViewFilter::Restricted', 'LayerViewFilter::Protected')),
     'search traverses collapsed groups and matches actual text and alias':
         'g_layerView == LayerViewFilter::All && query.empty()' in ui and 'li.editedText' in ui[ui.index('bool UnifiedLayerMatchesSearch'):ui.index('std::optional<UnifiedLayerRef> CurrentUnifiedSelectionRef()')] and

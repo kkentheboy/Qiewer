@@ -1,13 +1,13 @@
 from pathlib import Path
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = (ROOT / "external/AiElementEdit/src/ai_element_edit_window.cpp").read_text(encoding="utf-8")
 DOCUMENT = (ROOT / "external/AiElementEdit/src/ai_element_document.cpp").read_text(encoding="utf-8")
 WORKER = (ROOT / "external/AiElementEdit/src/ai_element_worker.cpp").read_text(encoding="utf-8")
-PSD = (ROOT / "external/PsdQuickEdit/src/psd_quick_edit_window.cpp").read_text(encoding="utf-8")
+PSD = read_psd_quick_edit_source(ROOT)
 MAIN = read_viewer_app_main_body(ROOT)
 
 

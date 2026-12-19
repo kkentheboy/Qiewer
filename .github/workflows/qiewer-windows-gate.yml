@@ -362,23 +362,7 @@ jobs:
         continue-on-error: true
         shell: powershell
         run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and '${{ github.head_ref }}' -eq 'validation/qiewer-ui-v2.1-20261216') {
-            # Use only an explicit real Illustrator fixture or the known tracked sample paths.
-            if (-not $env:QIEWER_AI_EXPORT_FIXTURE) {
-              if ($env:QIEWER_AI_EXPORT_SAMPLE) {
-                $env:QIEWER_AI_EXPORT_FIXTURE = $env:QIEWER_AI_EXPORT_SAMPLE
-              } else {
-                foreach ($fixture in @('tools/test_assets/ai_export_real.ai','tools/test_assets/ai_export_sample.ai')) {
-                  if (Test-Path -LiteralPath $fixture -PathType Leaf) {
-                    $env:QIEWER_AI_EXPORT_FIXTURE = (Resolve-Path -LiteralPath $fixture).Path
-                    break
-                  }
-                }
-              }
-            }
-            if (-not $env:QIEWER_AI_EXPORT_FIXTURE) { Write-Host 'AI_EXPORT_REAL_FIXTURE=NOT_RUN (no explicit real Illustrator sample)' }
-            powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Full -BuildDir build -Configuration Release -PreflightComplete
-          } elseif ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
             git fetch --no-tags --unshallow origin main:refs/remotes/origin/main
             if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch PR base branch for scoped validation' }
             powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Auto -BaseRef origin/main -BuildDir build -Configuration Release -PreflightComplete
@@ -405,39 +389,6 @@ jobs:
         with:
           name: qiewer-annotation-editor-gui-${{ github.sha }}
           path: artifacts/annotation-editor/**
-          if-no-files-found: ignore
-
-      - name: UI v2.1 real-desktop annotation and input regression
-        id: ui_v21_raster_gui
-        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
-        continue-on-error: true
-        timeout-minutes: 20
-        shell: powershell
-        run: |
-          $exe = Join-Path $PWD 'build\Qiewer.exe'
-          $artifacts = Join-Path $PWD 'artifacts\ui-v21-raster'
-          python validation/run_ui_v21_interactive.py $exe $artifacts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: UI v2.1 AI controlled GUI regression
-        id: ui_v21_ai_gui
-        if: steps.build.outcome == 'success' && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
-        continue-on-error: true
-        timeout-minutes: 8
-        shell: powershell
-        run: |
-          New-Item -ItemType Directory -Path artifacts/ui-v21-ai -Force | Out-Null
-          ctest --test-dir build -C Release -R '^QiewerAiElementEditGuiTests$' --output-on-failure --no-tests=error --output-log artifacts/ui-v21-ai/ctest.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload UI v2.1 controlled GUI evidence
-        if: always() && github.event_name == 'pull_request' && github.head_ref == 'validation/qiewer-ui-v2.1-20261216'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-v21-controlled-gui
-          path: |
-            artifacts/ui-v21-raster/**
-            artifacts/ui-v21-ai/**
           if-no-files-found: ignore
 
       - name: Build hook-free production binaries and compile installer (no GUI)
@@ -470,21 +421,6 @@ jobs:
             FinalArchitecture = '${{ steps.final_architecture.outcome }}'
             CTest = '${{ steps.ctest.outcome }}'
             ProductionPackage = '${{ steps.production_package.outcome }}'
-          }
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and '${{ github.head_ref }}' -eq 'validation/qiewer-ui-v2.1-20261216') {
-            $results['RasterGui'] = '${{ steps.ui_v21_raster_gui.outcome }}'
-            $results['AiGui'] = '${{ steps.ui_v21_ai_gui.outcome }}'
-            $manifest = 'artifacts/ui-v21-raster/acceptance.json'
-            if (Test-Path -LiteralPath $manifest) {
-              $guiReport = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
-              Write-Host "UI_V21_RASTER_GUI_FINAL=$($guiReport.status)"
-              if ($guiReport.status -ne 'PASS') {
-                Write-Host '::error::Real raster GUI acceptance is blocked or failed. The gate remains failed; do not infer product-renderer failure or GUI PASS.'
-              }
-            } else {
-              Write-Host '::error::Real raster GUI evidence was not produced.'
-              $results['RasterGuiEvidence'] = 'missing'
-            }
           }
           $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
           if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -gt 0 -or

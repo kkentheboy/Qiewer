@@ -79,6 +79,12 @@ struct LayerRecordInfo {
     bool smart_object = false;
     bool image_replace_supported = false;
     uint32_t protection_flags = 0;
+    uint8_t clipping = 0;
+    // Read-only layer-tree projections. Full mask/effect rendering remains the
+    // existing renderer's responsibility; these flags only drive presentation.
+    bool has_pixel_mask = false;
+    bool has_vector_mask = false;
+    bool has_layer_effects = false;
 };
 
 struct ImageLayerInfo {
@@ -300,11 +306,19 @@ public:
     std::optional<RgbRaster> editedTextCompositePreview(
         uint32_t maxEdge, std::string& note) const;
 
+    // Save-time text-domain verification. Recompute the complete text-edited
+    // composite from the document state and require the caller's raster to
+    // match it exactly. Image geometry/replacement is composed separately by
+    // the existing UI compositor, so this check is intentionally called before
+    // those image edits are applied to the serialization copy.
+    void validateTextCompositeForSave(const RgbRaster& refreshedComposite, std::string& note) const;
+
     SaveReport saveAs(
         const std::filesystem::path& path,
         const JpegEncoder& jpegEncoder = {},
         bool createNew = false,
-        const RgbRaster* refreshedComposite = nullptr);
+        const RgbRaster* refreshedComposite = nullptr,
+        const RgbRaster* prevalidatedTextComposite = nullptr);
 
     // QuickEdit only writes composites whose RGB planes can be replaced
     // without changing the meaning of merged transparency or auxiliary channels.
@@ -378,6 +392,10 @@ private:
         ImageLayerInfo info;
         std::optional<std::string> new_name_utf8;
         bool raster_replaced = false;
+        // Geometry edits are a distinct visual edit from raster replacement.
+        // Multi-edit composite proofs must not mistake the unchanged pixels of
+        // the old layer frame for an unedited document.
+        bool bounds_replaced = false;
     };
 
     uint16_t version_ = 0;

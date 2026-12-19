@@ -119,6 +119,9 @@ struct NumericScrubCallbacks {
     std::function<void()> onBeginScrub;
     std::function<void(double value, ScrubModifier modifier)> onScrubValue;
     std::function<void(bool commit, bool changed, double startValue)> onEndScrub;
+    // Single-line owners may commit their current text on Enter. The owner
+    // remains responsible for bounds validation and its own history authority.
+    std::function<void()> onCommitRequested;
     std::function<void()> onReset;
     std::function<void(HWND)> onEnterInsertEdit;
     HWND unfocusTarget = nullptr;
@@ -377,11 +380,27 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
         case WM_SHOWWINDOW: {
             if (!wParam && (state->pointerDown || state->dragging)) {
                 FinishDrag(hwnd, *state, false, true);
-                return 0;
+                // The drag is cancelled above, but Win32 must still deliver the
+                // native enable/show-window notification to the EDIT and any
+                // remaining subclass chain. Swallowing it left the control's
+                // default lifecycle handling incomplete.
+                break;
             }
             break;
         }
         case WM_KEYDOWN: {
+            if (wParam == VK_RETURN) {
+                if (state->pointerDown || state->dragging) {
+                    FinishDrag(hwnd, *state, true, true);
+                    return 0;
+                }
+                const auto commitRequested = state->callbacks.onCommitRequested;
+                if (commitRequested) {
+                    commitRequested();
+                    return 0;
+                }
+                break;
+            }
             if (wParam == VK_ESCAPE && (state->pointerDown || state->dragging)) {
                 FinishDrag(hwnd, *state, false, true);
                 return 0;

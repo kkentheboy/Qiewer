@@ -3,6 +3,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT.parents[1]
+sys.path.insert(0, str(PROJECT / 'tools'))
+from viewer_app_source import read_psd_quick_edit_source
+
 errors = []
 
 def read(path: Path):
@@ -12,7 +15,7 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-ui = read(ROOT / 'src' / 'psd_quick_edit_window.cpp')
+ui = read_psd_quick_edit_source(PROJECT)
 theme = read(PROJECT / 'src' / 'editor_shell_theme.h')
 
 check('qiewer::editorshell::BuildInspectorSplit' in ui and 'DrawHistoryPane' in ui,
@@ -304,11 +307,13 @@ check('bool BeginPsdImageInteractionTransaction()' in ui and
 image_input_start = ui.index('LRESULT CALLBACK ImagePreviewSubclassProc')
 image_input_end = ui.index('bool ConfirmPsdOutputTarget', image_input_start)
 image_input = ui[image_input_start:image_input_end]
+capture_loss = image_input[image_input.index('case WM_CAPTURECHANGED:'):image_input.index('case WM_MOUSEMOVE:')]
 check('case WM_CAPTURECHANGED:' in image_input and
-      'FinishPsdImageInteraction();' in image_input and
+      'CancelPsdImageInteraction();' in capture_loss and
+      'FinishPsdImageInteraction();' not in capture_loss and
       'case WM_CANCELMODE:' in image_input and
       'CancelPsdImageInteraction();' in image_input,
-      'PSD image interaction does not commit capture loss and roll back cancel mode')
+      'PSD image interaction must cancel capture loss and roll back cancel mode')
 check('if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction)' in ui and
       'CancelPsdImageInteraction();' in ui,
       'Esc does not cancel an active PSD image transaction before closing the workspace')
@@ -324,10 +329,13 @@ check('IDT_IMAGE_PREVIEW_SETTLE_BASE' in ui and
       'g_imagePreviewSettleTimerId && wParam == g_imagePreviewSettleTimerId' in ui and
       'if (!SetTimer(g_hwnd, timerId' in ui,
       'PSD settle timer can let a queued old WM_TIMER commit a newer gesture or leave it open on timer creation failure')
+scale_input = ui[ui.index('LRESULT CALLBACK ImageScaleTrackSubclassProc'):ui.index('bool ConfirmPsdOutputTarget')]
+scale_capture = scale_input[scale_input.index('case WM_CAPTURECHANGED:'):scale_input.index('case WM_CANCELMODE:')]
 check('ImageScaleTrackSubclassProc' in ui and
       'SetWindowSubclass(g_imageScaleTrack, ImageScaleTrackSubclassProc, 1, 0)' in ui and
-      'case WM_CAPTURECHANGED:' in ui[ui.index('LRESULT CALLBACK ImageScaleTrackSubclassProc'):ui.index('bool ConfirmPsdOutputTarget')] and
-      'case WM_CANCELMODE:' in ui[ui.index('LRESULT CALLBACK ImageScaleTrackSubclassProc'):ui.index('bool ConfirmPsdOutputTarget')] and
+      'CancelPsdImageInteraction();' in scale_capture and
+      'FinishPsdImageInteraction();' not in scale_capture and
+      'case WM_CANCELMODE:' in scale_input and
       'scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION' in ui,
       'PSD scale slider does not keep thumb tracking in one capture-aware transaction')
 for operation_name in ('UndoPsdOperation', 'RedoPsdOperation', 'SaveDocument', 'SaveOriginalDocument', 'ExportImageModulePreview'):
@@ -339,13 +347,16 @@ core_selftest = read(ROOT / 'tests' / 'core_selftest.cpp')
 check('runPsdQuickEditImageTransactionRegression' in core_selftest and
       'no-op image click created a dirty history node' in core_selftest and
       'Esc did not cancel the active image transaction' in core_selftest and
-      'capture loss did not commit the active image transaction' in core_selftest and
+      'capture loss did not cancel the active image transaction' in core_selftest and
       'Select/Move arrow key did not create an edit transaction' in core_selftest and
       'scale thumb tracking committed before the gesture ended' in core_selftest and
-      'scale capture loss did not commit one image transaction' in core_selftest and
+      'scale capture loss committed an interrupted draft' in core_selftest and
+      'scale release did not commit the completed gesture' in core_selftest and
       'scale WM_CANCELMODE did not restore its baseline' in core_selftest and
       'grouped Select/Move arrow-key edit' in core_selftest and
-      'grouped Transform wheel edit' in core_selftest,
+      'canvas wheel did not zoom the canvas' not in core_selftest and
+      'canvas wheel created a layer edit or history entry' in core_selftest and
+      'never edits layer geometry, history, dirty or revision' in ui,
       'PSD GUI regression does not cover no-op/cancel/capture/keyboard/wheel/slider transaction paths')
 
 # Exact-preview failure recovery must be independent of the edited layer kind.
@@ -437,8 +448,9 @@ check('kMaxOverlappingSourcePrefetch = 8' in ui and
       'cachedOverlappingSources >= 8' in ui,
       'PSD interactive source proxy cache is not bounded to the selected overlap region')
 check('RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui and
-      'g_previewFastSuppressedLayers' in ui and 'if (selected.clipping == 0)' in ui,
-      'PSD fast overlay must prefetch overlap sources and suppress attached clipped layers')
+      'g_previewFastSuppressedLayers' in ui and
+      'selected.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked' in ui,
+      'PSD linked-move fast overlay must prefetch overlap sources and suppress attached clipped layers')
 check('InvalidateFastInteractionBackdrop();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
       'PSD rebuild can reuse a stale fast backdrop after a document transform changes')
 check('if (!composed)' in ui and 'g_imageFastBackdropPreview = baseCanvas;' in ui and
@@ -522,7 +534,7 @@ check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
 check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLayer()' in ui and
       'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
       'const bool canDrawFast = g_previewDragging || !FastImageOverlayOccludedByUpperLayer();' in ui and
-      ui.count('UpdateFastImageOverlayOcclusionState();') >= 5 and
+      ui.count('UpdateFastImageOverlayOcclusionState();') >= 4 and
       'fastOverlayStillExact' in ui and
       'selected.right <= selected.left || selected.bottom <= selected.top' in ui and
       ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
@@ -536,7 +548,38 @@ workspace_wheel = ui[workspace_wheel_start:workspace_wheel_end]
 check('if (ScrollPropertyWheel(wParam, lParam)) return 0;' in workspace_wheel and
       'g_imagePreview && IsWindow(g_imagePreview)' in workspace_wheel and
       'SendMessageW(g_imagePreview, WM_MOUSEWHEEL, wParam, lParam)' in workspace_wheel,
-      'PSD workspace wheel input does not reach the preview-owned transform transaction')
+      'PSD workspace wheel input does not reach the preview-owned canvas zoom handler')
+preview_wheel_start = image_input.index('case WM_MOUSEWHEEL:', image_input.index('case WM_LBUTTONUP:'))
+preview_wheel_end = image_input.index('case WM_LBUTTONDBLCLK:', preview_wheel_start)
+preview_wheel = image_input[preview_wheel_start:preview_wheel_end]
+zoom_start = ui.index('bool ZoomPsdCanvasByWheel(')
+zoom_helper = ui[zoom_start:ui.index('\n}\n', zoom_start) + 3]
+check('ZoomPsdCanvasByWheel(hwnd, wParam, lParam);' in preview_wheel and
+      'BeginFastImageInteraction' not in preview_wheel and
+      'userScale' not in preview_wheel and 'removedScale' not in preview_wheel and
+      'g_canvasZoom' in zoom_helper and 'g_doc' not in zoom_helper and
+      'ScrollPropertyWheel(wParam, lParam)' in preview_wheel,
+      'PSD canvas wheel must change presentation zoom only and never edit layer geometry')
+check('bool TextGeometryScaleEnabled' in ui or 'PsdTextGeometryScaleEnabled' in ui and
+      'return false;' in ui[ui.index('PsdTextGeometryScaleEnabled'):ui.index('LayerCapability TextVisualEditCapability')] and
+      'textGeometryScale 未开放' in ui and 'EM_SETREADONLY, TRUE' in ui,
+      'PSD text vector geometry scale and W/H fields must remain disabled with a truthful reason')
+check('PsdClippingMoveMode::Independent' in ui and 'PsdClippingMoveMode::Linked' in ui and
+      'IDC_CLIPPING_MOVE_INDEPENDENT' in ui and 'IDC_CLIPPING_MOVE_LINKED' in ui and
+      'IDC_CLIPPING_MOVE_CANCEL' in ui and 'AttachedChildrenCanTransform' in ui and
+      'TranslateAttachedChildrenFromBaseline' in ui and
+      'g_imageBasePreview' in ui[ui.index('bool BuildFastInteractionBackdrop()'):ui.index('bool FastImageOverlayOccludedByUpperLayer()')],
+      'PSD clipping move policy, shared transaction and atomic fast backdrop contract is missing')
+check('working.validateTextCompositeForSave(*refreshedComposite, textNote);' in ui and
+      'prevalidatedTextComposite = *refreshedComposite;' in ui and
+      'prevalidatedTextComposite ? &*prevalidatedTextComposite : nullptr' in ui and
+      'struct PsdOperationCapabilities' in ui and 'bool canPreview = false;' in ui and
+      'bool canCommitEdit = false;' in ui and 'bool canSavePSD = false;' in ui and
+      'bool canExportFlattened = false;' in ui,
+      'PSD mixed-save text proof or operation capability handoff structure is missing')
+check('NumericScrubCallbacks' in ui and 'AttachNumericScrubEdit' in ui and
+      'BeginPsdNumericFieldScrub' in ui and 'FinishPsdNumericFieldScrub' in ui,
+      'PSD numeric properties do not reuse the shared numeric scrub transaction lifecycle')
 
 text_capability = ui[ui.index('LayerCapability TextVisualEditCapability'):
                      ui.index('class TextDocument final')]

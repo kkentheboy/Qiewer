@@ -123,6 +123,39 @@ std::vector<uint8_t> makeTxt2(){
     str(o," ] >>");
     return o;
 }
+std::vector<uint8_t> makeNamedTxt2(const std::u16string& text){
+    const auto full=text+u"\r";
+    std::vector<uint8_t> o;
+    str(o," /TextObjects [ << /Model << /Text (");
+    auto value=engineLiteral(full); o.insert(o.end(),value.begin(),value.end());
+    str(o,") /ParagraphRun << /RunArray [ << /Length ");
+    str(o,std::to_string(full.size()).c_str());
+    str(o," >> ] >> /StyleRun << /RunArray [ << /Length ");
+    str(o,std::to_string(full.size()).c_str());
+    str(o," >> ] >> >> >> ]");
+    return o;
+}
+std::vector<uint8_t> makeRasterLayerRecord(const char* name, const std::vector<uint8_t>& tysh, int w, int h);
+std::vector<uint8_t> makeNamedTxt2Psd(){
+    constexpr int w=8,h=4;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
+    a32(b,0); a32(b,0);
+    auto rec=makeRasterLayerRecord("NamedText",makeTySh(u"Hello",u"ArialMT",0),w,h);
+    std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
+    for(int c=0;c<4;++c){
+        a16(li,0);
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) li.push_back(c==0 && x>=1 && x<=6 && y>=1 && y<=2 ? 255 : 0);
+    }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    auto txt2=makeNamedTxt2(u"Hello"); block(lm,"Txt2",txt2,4);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    a16(b,0);
+    for(int c=0;c<4;++c) for(int y=0;y<100;++y) for(int x=0;x<100;++x)
+        b.push_back(c==3 ? 255 : static_cast<uint8_t>(40+c*40));
+    return b;
+}
 std::vector<uint8_t> makePsd(){
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,3); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
@@ -164,10 +197,14 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
     a32(b,0); a32(b,0);
-    auto rec=makeRasterLayerRecord("RasterText",makeTySh(u"Hello",u"ArialMT",0,twoTextLayers),w,h);
+    auto firstTySh=makeTySh(u"Hello",u"ArialMT",0,twoTextLayers);
+    firstTySh[1]=1;
+    auto rec=makeRasterLayerRecord("RasterText",firstTySh,w,h);
     std::vector<uint8_t> li; a16(li,twoTextLayers ? 2 : 1); li.insert(li.end(),rec.begin(),rec.end());
     if(twoTextLayers){
-        const auto second=makeRasterLayerRecord("OtherText",makeTySh(u"Other",u"TimesNewRomanPSMT",1,true),w,h);
+        auto secondTySh=makeTySh(u"Other",u"TimesNewRomanPSMT",1,true);
+        secondTySh[1]=1;
+        const auto second=makeRasterLayerRecord("OtherText",secondTySh,w,h);
         li.insert(li.end(),second.begin(),second.end());
     }
     for(int layer=0;layer<(twoTextLayers ? 2 : 1);++layer) for(int c=0;c<4;++c){
@@ -246,7 +283,7 @@ std::vector<uint8_t> makeRasterPsd16(){
     return b;
 }
 
-std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false, uint32_t lockFlags=0){
+std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false, uint32_t lockFlags=0, bool shape=false, uint8_t clipping=0){
     std::vector<uint8_t> rec;
     a32(rec,5); a32(rec,6); a32(rec,static_cast<uint32_t>(5+h)); a32(rec,static_cast<uint32_t>(6+w));
     a16(rec,4);
@@ -254,13 +291,17 @@ std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, 
     for(int16_t id : {int16_t(-1),int16_t(0),int16_t(1),int16_t(2)}){
         a16(rec,static_cast<uint16_t>(id)); a32(rec,rawLen);
     }
-    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(clipping); rec.push_back(0); rec.push_back(0);
     std::vector<uint8_t> extra; a32(extra,0); a32(extra,0);
     const std::size_t nameLen=std::char_traits<char>::length(name);
     extra.push_back(static_cast<uint8_t>(nameLen));
     for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
     while(extra.size()%4) extra.push_back(0);
     if(smart) block(extra,"SoLd",std::vector<uint8_t>{1,2,3,4},2);
+    if(shape){
+        block(extra,"SoCo",std::vector<uint8_t>{1},2);
+        block(extra,"vmsk",std::vector<uint8_t>{1,2,3,4},2);
+    }
     if(lockFlags!=0){
         std::vector<uint8_t> lspfData;
         a32(lspfData, lockFlags);
@@ -269,12 +310,36 @@ std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, 
     a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
     return rec;
 }
-std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, uint32_t lockFlags=0){
+std::vector<uint8_t> makeClippedImagesPsd(){
+    constexpr int docW=20,docH=20;
+    constexpr int bw=4,bh=3,cw=2,ch=1;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,docH); a32(b,docW); a16(b,8); a16(b,3);
+    a32(b,0); a32(b,0);
+    auto base=makePlainRasterLayerRecord("Base",bw,bh);
+    auto child=makePlainRasterLayerRecord("Clipped",cw,ch,false,0,false,1);
+    std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),base.begin(),base.end()); li.insert(li.end(),child.begin(),child.end());
+    // Channel image data follows the layer record order (base, clipped child).
+    const int dims[2][2]={{bw,bh},{cw,ch}};
+    for(int layer=0;layer<2;++layer) for(int c=0;c<4;++c){
+        a16(li,0);
+        for(int y=0;y<dims[layer][1];++y) for(int x=0;x<dims[layer][0];++x)
+            li.push_back(c==0?255:static_cast<uint8_t>(30+c*40+layer*10));
+    }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    a16(b,0);
+    for(int c=0;c<4;++c) for(int y=0;y<docH;++y) for(int x=0;x<docW;++x)
+        b.push_back(c==3?255:static_cast<uint8_t>(70+c*30));
+    return b;
+}
+std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, uint32_t lockFlags=0, bool shape=false){
     constexpr int w=4,h=3;
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,20); a32(b,20); a16(b,8); a16(b,3);
     a32(b,0); a32(b,0);
-    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart,lockFlags);
+    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart,lockFlags,shape);
     std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
     for(int c=0;c<4;++c){
         a16(li,0);
@@ -397,6 +462,163 @@ void testRefreshedMergedComposite(const std::filesystem::path& in,
     expectRejected(*full, [](const auto&, uint32_t, uint32_t) { return std::vector<uint8_t>{}; });
     expectRejected(*full, {});
     std::filesystem::remove(out);
+}
+
+// S0 core regressions: named Txt2 run offsets, translation+raster bounds,
+// multi-edit composite proof, and shape-layer capability classification.
+void testCoreS0Part1Regressions() {
+    const auto dir=std::filesystem::temp_directory_path();
+    const auto namedIn=dir/"qiewer_s0_named_txt2_in.psd";
+    const auto namedOut=dir/"qiewer_s0_named_txt2_out.psd";
+    write(namedIn, makeNamedTxt2Psd());
+    {
+        auto doc=psdtext::Document::load(namedIn);
+        assert(doc.textLayerCount()==1 && doc.textLayer(0).text_utf8=="Hello");
+        doc.setText(0,"Longer text"); // 6 -> 12 UTF-16 units with terminal CR.
+        doc.saveAs(namedOut);
+        const auto saved=read(namedOut);
+        const std::string paragraph="/ParagraphRun << /RunArray [ << /Length 12 >> ] >>";
+        const std::string style="/StyleRun << /RunArray [ << /Length 12 >> ] >>";
+        assert(contains(saved,paragraph));
+        assert(contains(saved,style));
+        auto reopened=psdtext::Document::load(namedOut);
+        assert(reopened.textLayerCount()==1 && reopened.textLayer(0).text_utf8=="Longer text");
+    }
+
+    const auto translatedRasterIn=dir/"qiewer_s0_translation_raster_in.psd";
+    const auto translatedRasterOut=dir/"qiewer_s0_translation_raster_out.psd";
+    write(translatedRasterIn, makeRasterPsd());
+    {
+        auto doc=psdtext::Document::load(translatedRasterIn);
+        assert(doc.supportsTextTranslation(0));
+        doc.setTextTranslation(0,3,2);
+        psdtext::RasterizedText rr;
+        rr.left=30; rr.top=40; rr.right=36; rr.bottom=43;
+        rr.local_ink_left=1; rr.local_ink_top=0; rr.local_ink_right=5; rr.local_ink_bottom=3;
+        rr.red=12; rr.green=34; rr.blue=56; rr.line_count=2;
+        rr.alpha={0,0,255,255,0,0, 0,255,255,255,255,0, 0,0,255,255,0,0};
+        doc.setRasterizedText(0,std::move(rr));
+        std::string note;
+        auto composite=doc.editedTextCompositePreview(0,note);
+        assert(composite);
+        auto unsavedDoc=doc;
+        const auto report=doc.saveAs(translatedRasterOut,
+            [](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};},
+            false,&*composite);
+        assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+        auto reopened=psdtext::Document::load(translatedRasterOut);
+        const auto bounds=reopened.textLayerBounds(0);
+        assert(bounds && (*bounds)[0]==42 && (*bounds)[1]==33 &&
+            (*bounds)[2]==45 && (*bounds)[3]==39);
+        const auto reopenedGlyph=reopened.textLayerRaster(0);
+        assert(reopenedGlyph && reopenedGlyph->left==33 && reopenedGlyph->top==42 &&
+            reopenedGlyph->right==39 && reopenedGlyph->bottom==45 &&
+            reopenedGlyph->raster.rgba.size()==6u*3u*4u);
+        const auto reopenedMerged=reopened.mergedCompositePreview(0,note);
+        assert(reopenedMerged && reopenedMerged->rgb==composite->rgb);
+
+        // Full text-domain verification must reject a corrupted multi-edit
+        // composite without creating the destination.
+        auto corrupted=*composite;
+        corrupted.rgb[corrupted.rgb.size()/2]^=0x5A;
+        const auto rejectedPath=translatedRasterOut.parent_path()/
+            "qiewer_s0_translation_raster_rejected.psd";
+        std::error_code ignored;
+        std::filesystem::remove(rejectedPath,ignored);
+        bool rejected=false;
+        try {
+            unsavedDoc.saveAs(rejectedPath,
+                [](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};},
+                false,&corrupted);
+        } catch(const std::exception&) { rejected=true; }
+        assert(rejected && !std::filesystem::exists(rejectedPath));
+    }
+
+    const auto mixedIn=dir/"qiewer_s0_text_image_mixed_in.psd";
+    const auto mixedOut=dir/"qiewer_s0_text_image_mixed_out.psd";
+    write(mixedIn, makeTextTranslationPsd());
+    {
+        auto doc=psdtext::Document::load(mixedIn);
+        assert(doc.supportsTextTranslation(0) && doc.imageLayerCount()==1 &&
+            doc.imageLayer(0).replace_supported);
+        doc.setTextTranslation(0,-4,3);
+        std::string note;
+        auto translated=doc.editedTextCompositePreview(0,note);
+        assert(translated);
+        // Mixed image+text save requires the text-domain proof computed before
+        // image composition. Omitting it fails closed before creating a file.
+        doc.setImageLayerBounds(0,1,0,25,32);
+        std::error_code ignored;
+        std::filesystem::remove(mixedOut,ignored);
+        bool rejected=false;
+        try {
+            doc.saveAs(mixedOut,
+                [](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};},
+                false,&*translated);
+        } catch(const std::exception&) { rejected=true; }
+        assert(rejected && !std::filesystem::exists(mixedOut));
+    }
+    {
+        // Two translated text layers are a multi-edit text-domain composition.
+        // Verify the complete recomputation (not a single-layer translated
+        // raster), and require tampered composites to fail without publication.
+        const auto two=makeRasterPsd(true);
+        const auto twoIn=dir/"qiewer_s0_two_text_in.psd";
+        const auto twoOut=dir/"qiewer_s0_two_text_out.psd";
+        const auto twoBad=dir/"qiewer_s0_two_text_bad.psd";
+        write(twoIn,two);
+        auto twoDoc=psdtext::Document::load(twoIn);
+        assert(twoDoc.textLayerCount()==2 && twoDoc.supportsTextTranslation(0) &&
+            twoDoc.supportsTextTranslation(1));
+        twoDoc.setTextTranslation(0,2,1);
+        twoDoc.setTextTranslation(1,-1,-2);
+        std::string note;
+        auto expected=twoDoc.editedTextCompositePreview(0,note);
+        assert(expected);
+        auto unsavedTwo=twoDoc;
+        const auto report=twoDoc.saveAs(twoOut,
+            [](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};},
+            false,&*expected);
+        assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+        auto reopened=psdtext::Document::load(twoOut);
+        auto saved=reopened.mergedCompositePreview(0,note);
+        assert(saved && saved->rgb==expected->rgb);
+        auto bad=*expected;
+        bad.rgb[bad.rgb.size()/3]^=0x33;
+        bool rejected=false;
+        try {
+            unsavedTwo.saveAs(twoBad,
+                [](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};},
+                false,&bad);
+        } catch(const std::exception&) { rejected=true; }
+        assert(rejected && !std::filesystem::exists(twoBad));
+        std::filesystem::remove(twoIn); std::filesystem::remove(twoOut);
+        std::filesystem::remove(twoBad);
+    }
+
+    const auto shapeIn=dir/"qiewer_s0_shape_in.psd";
+    write(shapeIn, makePlainRasterPsd(false,false,0,true));
+    {
+        auto doc=psdtext::Document::load(shapeIn);
+        assert(doc.imageLayerCount()==1 && doc.imageLayer(0).shape_layer);
+        assert(!doc.imageLayer(0).adjustment_or_fill);
+        assert(doc.layerRecordInfo(0).shape_layer && !doc.layerRecordInfo(0).adjustment_or_fill);
+        assert(!doc.imageLayer(0).replace_supported);
+        assert(doc.imageLayer(0).unsupported_reason.find("shape layer")!=std::string::npos);
+        assert(!doc.layerRecordInfo(0).image_replace_supported);
+        bool boundsRejected=false;
+        try { doc.setImageLayerBounds(0,1,1,4,5); } catch(const std::exception&) { boundsRejected=true; }
+        assert(boundsRejected && doc.imageLayer(0).top==5 && doc.imageLayer(0).left==6);
+        psdtext::ImageRaster raster;
+        raster.width=4; raster.height=3; raster.rgba.assign(48,255);
+        bool rasterRejected=false;
+        try { doc.setImageRaster(0,raster); } catch(const std::exception&) { rasterRejected=true; }
+        assert(rasterRejected);
+    }
+    std::filesystem::remove(namedIn); std::filesystem::remove(namedOut);
+    std::filesystem::remove(translatedRasterIn); std::filesystem::remove(translatedRasterOut);
+    std::filesystem::remove(mixedIn); std::filesystem::remove(mixedOut);
+    std::filesystem::remove(shapeIn);
 }
 
 void testLayerViewPreferences() {
@@ -544,6 +766,10 @@ constexpr int kTextConfirmControlId = 1311;
 constexpr int kUndoControlId = 1312;
 constexpr int kRedoControlId = 1313;
 constexpr int kPropertyScrollControlId = 1490;
+constexpr int kContainerXControlId = 1320;
+constexpr int kContainerYControlId = 1321;
+constexpr int kClippingIndependentControlId = 1360;
+constexpr int kClippingLinkedControlId = 1361;
 
 std::wstring windowText(HWND hwnd) {
     if (!hwnd) return {};
@@ -581,9 +807,9 @@ void sendCommand(HWND workspace, int controlId, int code, HWND control) {
 void selectCompleteLayerView(HWND workspace) {
     const HWND filter = GetDlgItem(workspace, kLayerViewFilterControlId);
     if (!filter || !IsWindowEnabled(filter)) throw std::runtime_error("PSD layer view filter is unavailable");
-    if (SendMessageW(filter, CB_GETCURSEL, 0, 0) != 0)
-        throw std::runtime_error("PSD did not default to Quick layer view");
-    SendMessageW(filter, CB_SETCURSEL, 1, 0);
+    if (SendMessageW(filter, CB_GETCURSEL, 0, 0) != 1)
+        throw std::runtime_error("PSD did not default to the complete layer view");
+    // Keep Complete selected. Quick edit remains available explicitly.
     sendCommand(workspace, kLayerViewFilterControlId, CBN_SELCHANGE, filter);
 }
 
@@ -1310,22 +1536,13 @@ bool runPsdQuickEditImageTransactionRegression() {
         if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("Esc did not cancel the active image transaction");
 
-        // Losing capture commits the actual delta once; Undo/Redo must traverse that node.
+        // Losing capture interrupts the draft: restore baseline without a node.
         SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, centerPoint);
         SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON,
             MAKELPARAM(center.x + 10, center.y + 4));
         SendMessageW(preview, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
-        if (!qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("capture loss did not commit the active image transaction");
-        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
-        if (qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Undo did not restore the capture-loss baseline");
-        sendCommand(session.workspace, kRedoControlId, BN_CLICKED, redo);
-        if (!qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Redo did not restore the capture-loss edit");
-        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
-        if (qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("final Undo did not restore the clean revision");
+        if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("capture loss did not cancel the active image transaction");
 
         // Select/Move auto-repeat remains one operation until the settle timer fires.
         SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
@@ -1337,7 +1554,8 @@ bool runPsdQuickEditImageTransactionRegression() {
         if (qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("Undo did not revert the grouped Select/Move arrow-key edit");
 
-        // Wheel zoom in Transform mode also groups consecutive input into one operation.
+        // v2.1: every canvas-area wheel is presentation-only canvas zoom. It
+        // must never edit layer geometry, history, dirty or revision.
         HWND transformTool = GetDlgItem(session.workspace, kToolTransformControlId);
         if (!transformTool) throw std::runtime_error("Transform tool button was not created");
         sendCommand(session.workspace, kToolTransformControlId, BN_CLICKED, transformTool);
@@ -1346,32 +1564,25 @@ bool runPsdQuickEditImageTransactionRegression() {
             throw std::runtime_error("could not resolve the PSD preview wheel position");
         const LPARAM wheelPosition = MAKELPARAM(wheelPoint.x, wheelPoint.y);
 
-        // The focused Transform control may receive WM_MOUSEWHEEL first. Its
-        // default procedure bubbles to the workspace, which must route the
-        // message to the preview's single transform/transaction owner.
+        const double zoomBefore = qiewer::psdedit::CanvasZoomScale(session.workspace);
         SendMessageW(transformTool, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
-        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); },
-                std::chrono::seconds(2)))
-            throw std::runtime_error("Transform control wheel input did not reach an edit transaction");
-        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
-        if (qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Undo did not revert the Transform control wheel edit");
-
-        // Consecutive messages delivered to the workspace must also coalesce
-        // through the same preview handler into one image transaction.
+        const double zoomAfterToolWheel = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        if (!(zoomAfterToolWheel > zoomBefore))
+            throw std::runtime_error("canvas wheel over the active Transform tool did not zoom the canvas");
         SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
         SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
-        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); },
-                std::chrono::seconds(2)))
-            throw std::runtime_error("Transform wheel input did not create an edit transaction");
-        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        const double zoomAfterWorkspaceWheel = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        if (!(zoomAfterWorkspaceWheel > zoomAfterToolWheel))
+            throw std::runtime_error("workspace-forwarded canvas wheel did not continue canvas zoom");
+        (void)pumpUntil([]() { return false; }, std::chrono::milliseconds(200));
         if (qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Undo did not revert the grouped Transform wheel edit");
+            throw std::runtime_error("canvas wheel created a layer edit or history entry");
         HWND selectMoveTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
         if (selectMoveTool)
             sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, selectMoveTool);
 
-        // Multiple thumb notifications remain one transaction until capture ends.
+        // Multiple thumb updates remain one draft until release. Capture loss
+        // is interruption and must cancel instead of committing.
         HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId);
         if (!scaleTrack) throw std::runtime_error("image scale trackbar was not created");
         if (!pumpUntil([&]() { return IsWindowEnabled(scaleTrack) != FALSE; }, std::chrono::seconds(5)))
@@ -1384,11 +1595,18 @@ bool runPsdQuickEditImageTransactionRegression() {
         if (qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("scale thumb tracking committed before the gesture ended");
         SendMessageW(scaleTrack, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("scale capture loss committed an interrupted draft");
+        SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 125);
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_ENDTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
         if (!qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("scale capture loss did not commit one image transaction");
+            throw std::runtime_error("scale release did not commit the completed gesture");
         sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
         if (qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Undo did not restore the scale gesture baseline");
+            throw std::runtime_error("Undo did not restore the scale release baseline");
 
         // WM_CANCELMODE rolls back a pending slider gesture rather than committing it.
         SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 145);
@@ -1404,6 +1622,197 @@ bool runPsdQuickEditImageTransactionRegression() {
         return true;
     } catch (const std::exception& error) {
         std::cerr << "PSD quick-edit image transaction regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
+bool runPsdQuickEditPart1UiRegression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" /
+        "psd_quick_edit_part1_clipping_numeric_regression.psd";
+    TestFixtureCleanup fixtureCleanup{fixture};
+    PsdQuickEditUiSession session;
+    const auto parseNumber = [](const std::wstring& text) {
+        wchar_t* end=nullptr;
+        return wcstod(text.c_str(),&end);
+    };
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        if (ec) throw std::runtime_error("cannot create Part 1 GUI fixture directory");
+        write(fixture, makeClippedImagesPsd());
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD Part 1 GUI self-test parent",
+            WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
+        const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
+        if (!SetWindowPos(session.parent, nullptr, 0, 0, MulDiv(1024, hostDpi, 96),
+                MulDiv(900, hostDpi, 96),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+            !IsWindowVisible(session.parent))
+            throw std::runtime_error("Part 1 test host could not be shown");
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("Part 1 workspace Open failed");
+        HWND layerList=nullptr, preview=nullptr, moreCommands=nullptr, undo=nullptr;
+        if (!pumpUntil([&]() {
+                layerList=GetDlgItem(session.workspace,kLayerListControlId);
+                preview=GetDlgItem(session.workspace,kImagePreviewControlId);
+                moreCommands=GetDlgItem(session.workspace,1491);
+                undo=GetDlgItem(session.workspace,kUndoControlId);
+                return layerList && preview && moreCommands && undo &&
+                    SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
+            }, std::chrono::seconds(5)))
+            throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
+        if (!SetWindowPos(session.workspace, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+            !IsWindowVisible(session.workspace))
+            throw std::runtime_error("Part 1 test workspace could not be shown");
+        const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
+        if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
+            throw std::runtime_error("PSD layer panel did not default to complete layers");
+        int baseRow=-1, childRow=-1;
+        for(int row=0;row<static_cast<int>(SendMessageW(layerList,LB_GETCOUNT,0,0));++row){
+            const auto label=listBoxText(layerList,row);
+            if(label.find(L"Base")!=std::wstring::npos && label.find(L"剪贴到")==std::wstring::npos) baseRow=row;
+            if(label.find(L"Clipped")!=std::wstring::npos) childRow=row;
+        }
+        if(baseRow<0 || childRow<0) throw std::runtime_error("clipping fixture rows missing");
+        if(listBoxText(layerList,childRow).find(L"剪贴到：Base")==std::wstring::npos)
+            throw std::runtime_error("clipped layer row does not name its base");
+        auto selectRow=[&](int row){
+            SendMessageW(layerList,LB_SETCURSEL,static_cast<WPARAM>(row),0);
+            sendCommand(session.workspace,kLayerListControlId,LBN_SELCHANGE,layerList);
+        };
+        selectRow(baseRow);
+        const HWND independentButton=GetDlgItem(session.workspace,kClippingIndependentControlId);
+        const HWND linkedButton=GetDlgItem(session.workspace,kClippingLinkedControlId);
+        if(!independentButton || !linkedButton || !hasVisibleStyle(independentButton) ||
+           !hasVisibleStyle(linkedButton))
+            throw std::runtime_error("clipping base selection did not expose explicit move-mode controls");
+        RECT previewClient{}; GetClientRect(preview,&previewClient);
+        const int dpi=static_cast<int>(GetDpiForWindow(session.workspace));
+        const int lw=MulDiv(previewClient.right,96,dpi), lh=MulDiv(previewClient.bottom,96,dpi);
+        const int rail=qiewer::editorshell::kRailWidth;
+        const int inspector=std::min(qiewer::editorshell::kInspectorWidth,std::max(220,lw-rail-1));
+        const int left=MulDiv(rail,dpi,96), right=MulDiv(std::max(rail+1,lw-inspector),dpi,96);
+        const int cw=right-left, ch=MulDiv(std::max(0,lh-qiewer::editorshell::kBottomPanelHeight),dpi,96);
+        const double scale=std::min(std::max(1,cw-16)/20.0,std::max(1,ch-16)/20.0);
+        const int dw=std::max(1,static_cast<int>(std::lround(20*scale))), dh=std::max(1,static_cast<int>(std::lround(20*scale)));
+        const int drawLeft=left+(cw-dw)/2, drawTop=(ch-dh)/2;
+        // Base-only interior point: outside the smaller clipped child.
+        const int gx=drawLeft+static_cast<int>(std::lround(8.5*dw/20.0));
+        const int gy=drawTop+static_cast<int>(std::lround(6.5*dh/20.0));
+        const LPARAM start=MAKELPARAM(gx,gy);
+        const LPARAM finish=MAKELPARAM(gx+std::max(6,dw/6),gy);
+        auto dragBase=[&]() {
+            SendMessageW(preview,WM_LBUTTONDOWN,MK_LBUTTON,start);
+            SendMessageW(preview,WM_MOUSEMOVE,MK_LBUTTON,finish);
+            SendMessageW(preview,WM_LBUTTONUP,0,finish);
+        };
+        const HWND containerX=GetDlgItem(session.workspace,kContainerXControlId);
+        if(!containerX) throw std::runtime_error("container X property field missing");
+        // Exercise native numeric capture on the fresh selection before the
+        // clipping test changes revisions and retires its source preview jobs.
+        const HWND transformTool=GetDlgItem(session.workspace,kToolTransformControlId);
+        sendCommand(session.workspace,kToolTransformControlId,BN_CLICKED,transformTool);
+        const std::wstring numericBaseline = windowText(containerX);
+        const UINT fieldDpi = GetDpiForWindow(containerX);
+        const int dragPixels = MulDiv(48, static_cast<int>(fieldDpi ? fieldDpi : 96u), 96);
+        const LPARAM scrubStart = MAKELPARAM(5,10);
+        const LPARAM scrubFinish = MAKELPARAM(5 + dragPixels,10);
+        const auto startNumericScrub = [&](const char* step) {
+            if (!pumpUntil([&] {
+                    return IsWindowEnabled(moreCommands) && IsWindowEnabled(containerX);
+                }, std::chrono::seconds(5))) {
+                throw std::runtime_error(std::string("numeric container field did not enable before ") + step);
+            }
+            if (!IsWindowVisible(session.workspace))
+                throw std::runtime_error("Part 1 workspace was hidden during the numeric test");
+            if (!IsWindowVisible(containerX)) {
+                const HWND scroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
+                if (scroll && IsWindowVisible(scroll)) {
+                    // Reveal the field through the same scrollbar commands
+                    // used by the actual inspector at compact window sizes.
+                    const auto scrollInspector = [&](WPARAM command) {
+                        SendMessageW(session.workspace, WM_VSCROLL, command,
+                            reinterpret_cast<LPARAM>(scroll));
+                    };
+                    scrollInspector(SB_TOP);
+                    while (!IsWindowVisible(containerX)) {
+                        const int previous = GetScrollPos(scroll, SB_CTL);
+                        scrollInspector(SB_LINEDOWN);
+                        if (GetScrollPos(scroll, SB_CTL) <= previous) break;
+                    }
+                }
+                if (!IsWindowVisible(containerX))
+                    throw std::runtime_error(std::string("inspector could not reveal the numeric field before ") + step);
+            }
+            SetFocus(preview);
+            if (GetFocus() == containerX)
+                throw std::runtime_error("numeric scrub field retained text-edit focus");
+            SendMessageW(containerX, WM_LBUTTONDOWN, MK_LBUTTON, scrubStart);
+            if (GetCapture() != containerX)
+                throw std::runtime_error("numeric scrub did not acquire native mouse capture");
+            SendMessageW(containerX, WM_MOUSEMOVE, MK_LBUTTON, scrubFinish);
+            if (GetCapture() != containerX ||
+                std::fabs(parseNumber(windowText(containerX)) - parseNumber(numericBaseline)) < 1e-3)
+                throw std::runtime_error("numeric scrub did not retain capture and change the live value");
+        };
+        startNumericScrub("Esc cancellation");
+        SendMessageW(containerX,WM_KEYDOWN,VK_ESCAPE,0);
+        if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericBaseline)
+            throw std::runtime_error("numeric scrub Esc did not cancel and restore the field");
+        // Cancellation restores a snapshot without presentation-only source
+        // previews. Reselect through the layer list to request the fresh source.
+        selectRow(baseRow);
+        startNumericScrub("commit");
+        SendMessageW(containerX, WM_LBUTTONUP, 0, scrubFinish);
+        if(!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("numeric scrub drag did not commit through the PSD transaction");
+        if(std::fabs(parseNumber(windowText(containerX))-parseNumber(numericBaseline))<1e-3)
+            throw std::runtime_error("numeric scrub drag did not retain the committed value");
+        sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
+        if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericBaseline)
+            throw std::runtime_error("Undo did not restore numeric scrub baseline");
+        const HWND selectMoveTool=GetDlgItem(session.workspace,kToolSelectMoveControlId);
+        sendCommand(session.workspace,kToolSelectMoveControlId,BN_CLICKED,selectMoveTool);
+        selectRow(childRow);
+        const double childBefore=parseNumber(windowText(containerX));
+        selectRow(baseRow);
+        dragBase();
+        if(!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("base drag did not commit a transaction");
+        selectRow(childRow);
+        const double childAfterIndependent=parseNumber(windowText(containerX));
+        if(std::fabs(childAfterIndependent-childBefore)>1e-6)
+            throw std::runtime_error("default independent clipping move changed the clipped child");
+        sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
+        if(qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("Undo did not restore the independent drag baseline");
+        selectRow(baseRow);
+        sendCommand(session.workspace,kClippingLinkedControlId,BN_CLICKED,linkedButton);
+        dragBase();
+        if(!qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("linked base drag did not commit a transaction");
+        selectRow(childRow);
+        const double childAfterLinked=parseNumber(windowText(containerX));
+        if(!(childAfterLinked>childAfterIndependent+1e-3))
+            throw std::runtime_error("linked clipping move did not move the capable clipped child");
+        sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
+        if(qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("one Undo did not restore base and linked child together");
+        if(!qiewer::psdedit::RequestClose(session.workspace,false) || IsWindow(session.workspace))
+            throw std::runtime_error("Part 1 workspace did not close cleanly");
+        session.workspace=nullptr;
+        return true;
+    } catch(const std::exception& error) {
+        std::cerr << "PSD Part 1 clipping/numeric GUI regression failed: " << error.what() << '\n';
         return false;
     }
 }
@@ -1898,6 +2307,7 @@ int RunCoreSelfTest(bool includeGui){
     std::filesystem::remove(transparentIn);
     testLayerViewPreferences();
     testPreviewOcclusionGeometry();
+    testCoreS0Part1Regressions();
     testTextTranslation();
     testRefreshedMergedComposite(imageIn, imageOut.parent_path() / "psd_composite_raw_out.psd");
     testRefreshedMergedComposite(imageRleIn, imageOut.parent_path() / "psd_composite_rle_out.psd");
@@ -1935,6 +2345,7 @@ int RunCoreSelfTest(bool includeGui){
 int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditUiHistoryRegression()) return 1;
     if (!runPsdQuickEditImageTransactionRegression()) return 1;
+    if (!runPsdQuickEditPart1UiRegression()) return 1;
     if (!runPsdQuickEditTextTranslationRegression()) return 1;
     if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
     std::cout << "psd_text_core UI lifecycle self-test OK\n";

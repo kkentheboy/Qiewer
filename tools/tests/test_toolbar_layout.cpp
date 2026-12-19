@@ -1425,6 +1425,64 @@ void TestNumericScrubMessageLifecycle() {
         }
         CHECK(ended == 1);
     }
+    // Native enable/show-window notification must pass through the scrub
+    // subclass after it cancels the captured drag. Use explicit messages while
+    // the synthetic gesture state is seeded so this checks the dispatch path,
+    // not just the window manager's cached style bits.
+    for (const UINT lifecycleMessage : {static_cast<UINT>(WM_ENABLE),
+                                        static_cast<UINT>(WM_SHOWWINDOW)}) {
+        HWND field = CreateWindowExW(0, L"EDIT", L"10", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            0, 0, 120, 28, host, nullptr, instance, nullptr);
+        CHECK(field != nullptr);
+        if (!field) continue;
+        int forwarded = 0;
+        // Keep the probe independent of the outer loop variable by checking
+        // the same negative notification flags directly.
+        const auto probeFn = [](HWND probeHwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                UINT_PTR, DWORD_PTR data) -> LRESULT {
+            if (!wParam && (msg == WM_ENABLE || msg == WM_SHOWWINDOW))
+                ++*reinterpret_cast<int*>(data);
+            return DefSubclassProc(probeHwnd, msg, wParam, lParam);
+        };
+        CHECK(SetWindowSubclass(field, probeFn, 777,
+            reinterpret_cast<DWORD_PTR>(&forwarded)) != FALSE);
+        int ended = 0;
+        NumericScrubCallbacks cb{};
+        cb.onEndScrub = [&](bool commit, bool, double) {
+            ++ended;
+            CHECK(!commit);
+        };
+        CHECK(AttachNumericScrubEdit(field, std::move(cb)));
+        DWORD_PTR raw = 0;
+        if (!GetWindowSubclass(field, detail::NumericScrubEditSubclassProc,
+                kNumericScrubEditSubclassId, &raw) || !raw) {
+            CHECK(false);
+            DestroyWindow(field);
+            continue;
+        }
+        auto* state = reinterpret_cast<detail::NumericScrubEditState*>(raw);
+        state->pointerDown = state->dragging = state->scrubChanged = true;
+        state->startValue = 10.0;
+        state->accumulator.Reset(10.0);
+        SendMessageW(field, lifecycleMessage, FALSE, 0);
+        CHECK(ended == 1);
+        CHECK(forwarded == 1);
+        DestroyWindow(field);
+    }
+    {
+        HWND field = CreateWindowExW(0, L"EDIT", L"12.5", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            0, 0, 120, 28, host, nullptr, instance, nullptr);
+        CHECK(field != nullptr);
+        if (field) {
+            int commitRequests = 0;
+            NumericScrubCallbacks cb{};
+            cb.onCommitRequested = [&] { ++commitRequests; };
+            CHECK(AttachNumericScrubEdit(field, std::move(cb)));
+            SendMessageW(field, WM_KEYDOWN, VK_RETURN, 0);
+            CHECK(commitRequests == 1);
+            DestroyWindow(field);
+        }
+    }
     DestroyWindow(host);
 #endif
 }
