@@ -1737,25 +1737,41 @@ bool runPsdQuickEditPart1UiRegression() {
         selectRow(baseRow);
         const HWND transformTool=GetDlgItem(session.workspace,kToolTransformControlId);
         sendCommand(session.workspace,kToolTransformControlId,BN_CLICKED,transformTool);
-        if(!pumpUntil([&](){return IsWindowEnabled(containerX) && hasVisibleStyle(containerX);},std::chrono::seconds(5)))
-            throw std::runtime_error("numeric container field did not become available");
-        const double numericBefore=parseNumber(windowText(containerX));
-        SetFocus(preview);
-        SendMessageW(containerX,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(5,10));
-        SendMessageW(containerX,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(35,10));
-        SendMessageW(containerX,WM_LBUTTONUP,0,MAKELPARAM(35,10));
+        const std::wstring numericBaseline = windowText(containerX);
+        const UINT fieldDpi = GetDpiForWindow(containerX);
+        const int dragPixels = MulDiv(48, static_cast<int>(fieldDpi ? fieldDpi : 96u), 96);
+        const LPARAM scrubStart = MAKELPARAM(5,10);
+        const LPARAM scrubFinish = MAKELPARAM(5 + dragPixels,10);
+        const auto startNumericScrub = [&]() {
+            // Undo can restore a snapshot before the selected layer's
+            // interaction preview has been rebuilt and re-enabled the field.
+            if (!pumpUntil([&] {
+                    return IsWindowEnabled(containerX) && IsWindowVisible(containerX);
+                }, std::chrono::seconds(5)))
+                throw std::runtime_error("numeric container field did not become available");
+            SetFocus(preview);
+            if (GetFocus() == containerX)
+                throw std::runtime_error("numeric scrub field retained text-edit focus");
+            SendMessageW(containerX, WM_LBUTTONDOWN, MK_LBUTTON, scrubStart);
+            if (GetCapture() != containerX)
+                throw std::runtime_error("numeric scrub did not acquire native mouse capture");
+            SendMessageW(containerX, WM_MOUSEMOVE, MK_LBUTTON, scrubFinish);
+            if (GetCapture() != containerX ||
+                std::fabs(parseNumber(windowText(containerX)) - parseNumber(numericBaseline)) < 1e-3)
+                throw std::runtime_error("numeric scrub did not retain capture and change the live value");
+        };
+        startNumericScrub();
+        SendMessageW(containerX, WM_LBUTTONUP, 0, scrubFinish);
         if(!qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("numeric scrub drag did not commit through the PSD transaction");
-        if(std::fabs(parseNumber(windowText(containerX))-numericBefore)<1e-3)
-            throw std::runtime_error("numeric scrub drag did not update the live value");
+        if(std::fabs(parseNumber(windowText(containerX))-parseNumber(numericBaseline))<1e-3)
+            throw std::runtime_error("numeric scrub drag did not retain the committed value");
         sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
-        if(qiewer::psdedit::IsDirty(session.workspace))
+        if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericBaseline)
             throw std::runtime_error("Undo did not restore numeric scrub baseline");
-        const std::wstring numericRestored=windowText(containerX);
-        SendMessageW(containerX,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(5,10));
-        SendMessageW(containerX,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(35,10));
+        startNumericScrub();
         SendMessageW(containerX,WM_KEYDOWN,VK_ESCAPE,0);
-        if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericRestored)
+        if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericBaseline)
             throw std::runtime_error("numeric scrub Esc did not cancel and restore the field");
         if(!qiewer::psdedit::RequestClose(session.workspace,false) || IsWindow(session.workspace))
             throw std::runtime_error("Part 1 workspace did not close cleanly");

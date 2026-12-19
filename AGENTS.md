@@ -70,7 +70,12 @@
 
 ## 缩略图与 Shell 集成边界（仅修改 Shell / Thumbnail 模块时生效）
 
+### 缩略图视觉契约
+
 - 缩略图与 Baked Badge 规则以 `docs/QIEWER_THUMBNAIL_AND_BADGE_CONTRACT.md` 为唯一 Current Authority，不得在其他文件复制第二套 whitelist。
+
+### Shell 集成规则
+
 - 本节不授权在真实机器写注册表或系统集成；HKCU 操作及 `dev_run.ps1 -Mode Enable/Disable` 均须遵循授权与再次确认要求。
 - Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证。核对 CLSID、DLL 路径/版本、ProgID 和 `TypeOverlay`，未查清前不得先归因缓存。程序小标仅服从 Windows 真实默认启动程序（`UserChoice\ProgId` 优先，`OpenWithProgids` 不作默认程序）。
 - 仅在无真实默认程序时才可临时写空 `TypeOverlay`，须备份原值并在出现真实默认程序、关闭接管或卸载时恢复；非空第三方值永远优先。`DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立，不得挪用。
