@@ -30,9 +30,7 @@ The following documents are planned work and design discussion material, not cur
 
 Retained plans, migration ledgers, execution logs, responsibility snapshots and superseded baselines belong under `docs/history/` and must not override Current Authority. Retired files remain available through Git history for traceability; their removal does not establish acceptance of the current candidate.
 
-- [2026-10-28 audit verification and execution plan](history/QIEWER_AUDIT_EXECUTION_PLAN_20261028.md) — historical format/cache/admission execution record; local implementation and validation completed on 2026-10-29, including C2 and the H2 retain-mechanism decision; missing AI samples/references skipped by user direction; installed-Explorer acceptance remains separate; non-Authority.
-
-The following historical files are also currently absent from the working tree; their existing deletions are preserved:
+The following historical files are currently absent from the working tree; their existing deletions are preserved:
 
 - PR 1 local candidate execution — `history/PR01_LOCAL_CANDIDATE_EXECUTION_20261016.md`.
 - PR 2 delete and behavior execution plan — `history/PR02_DELETE_AND_BEHAVIOR_EXECUTION_PLAN_20261016.md`.
