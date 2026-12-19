@@ -3,6 +3,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT.parents[1]
+sys.path.insert(0, str(PROJECT / 'tools'))
+from viewer_app_source import read_psd_quick_edit_source
+
 errors = []
 
 def read(path: Path):
@@ -12,7 +15,7 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-ui = read(ROOT / 'src' / 'psd_quick_edit_window.cpp')
+ui = read_psd_quick_edit_source(PROJECT)
 theme = read(PROJECT / 'src' / 'editor_shell_theme.h')
 
 check('qiewer::editorshell::BuildInspectorSplit' in ui and 'DrawHistoryPane' in ui,

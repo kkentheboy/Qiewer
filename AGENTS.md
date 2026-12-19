@@ -51,6 +51,21 @@
 - **验证强度**。按实际改动范围、依赖影响和现有验证策略选择测试。纯物理迁移可按风险裁剪重复的双版本性能和内存基准，仍须执行源码守恒检查、有效预处理比对、生产与测试构建、基本 GUI 功能冒烟、生产版本实际启动及既有 Soak 要求。
 - **停止原则**。仅在有实际维护痛点、明确架构问题或测量证据时扩大重构或工具链优化范围。
 
+### `PsdQuickEdit` 源码物理分布导航
+
+以下文件均位于 `external/PsdQuickEdit/src/`。
+
+| 文件 | 核心职责 | 典型入口 / 关键词 |
+| --- | --- | --- |
+| `psd_quick_edit_window.cpp` | 编译单元入口、类型与模块状态、公开 API 和受控测试钩子 | `#include`、`qiewer::psdedit`、`QIEWER_ENABLE_TEST_HOOKS` |
+| `psd_quick_edit_window.layers.inc` | 图层列表、选区、Undo/Redo 与批量编辑 | `ClearDocumentUi`、`BuildUnifiedLayerRefs`、`UndoPsdOperation`、`ConfirmBatchEdits` |
+| `psd_quick_edit_window.preview.inc` | 画布几何、预览合成、后台预览与绘制缓存 | `ImagePreviewDrawRect`、`CompositeImageEditsIntoDocument`、`PreviewWorkerMain` |
+| `psd_quick_edit_window.canvas.inc` | 画布绘制、鼠标消息与交互事务 | `BeginPsdImageInteractionTransaction`、`PaintImagePreviewCanvas`、`ImagePreviewSubclassProc` |
+| `psd_quick_edit_window.io.inc` | 打开文档、合成导出与 PSD 保存 | `ProcessPsdOpenJob`、`OpenPsd`、`SaveDocument`、`SaveOriginalDocument` |
+| `psd_quick_edit_window.controls.inc` | 属性区控件、窗口布局、消息分发与收尾 | `OnFontSelectionChanged`、`Layout`、`WndProc`、`PsdBackgroundWorkerFinalizer` |
+
+- 完整逻辑源码由 `psd_quick_edit_window.cpp` 按原顺序 `#include` 同目录的 `.inc` 组成。静态契约使用 `tools/viewer_app_source.py` 的 `read_psd_quick_edit_source()` 原位展开。
+
 ## Repository Structure / Framework Discipline
 - 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。
 - 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。
