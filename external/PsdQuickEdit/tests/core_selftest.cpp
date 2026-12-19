@@ -1626,6 +1626,34 @@ bool runPsdQuickEditImageTransactionRegression() {
     }
 }
 
+void showPart1TestWindow(HWND window, const char* role, int width, int height, UINT sizingFlags) {
+    const BOOL positioned = SetWindowPos(window, nullptr, 0, 0, width, height,
+        sizingFlags | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const DWORD positionError = positioned ? ERROR_SUCCESS : GetLastError();
+    const bool visible = IsWindowVisible(window) != FALSE;
+    if (positioned && visible) return;
+
+    DWORD sessionId = 0;
+    const BOOL hasSession = ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+    USEROBJECTFLAGS stationFlags{};
+    DWORD bytesNeeded = 0;
+    const BOOL hasStationFlags = GetUserObjectInformationW(GetProcessWindowStation(),
+        UOI_FLAGS, &stationFlags, sizeof(stationFlags), &bytesNeeded);
+
+    std::string details = " (windowValid=" + std::to_string(IsWindow(window) != FALSE) +
+        ", windowVisibleStyle=" + std::to_string(hasVisibleStyle(window)) +
+        ", sessionId=" + (hasSession ? std::to_string(sessionId) : "unknown") +
+        ", stationVisible=" +
+        (hasStationFlags ? std::to_string((stationFlags.dwFlags & WSF_VISIBLE) != 0) : "unknown") + ")";
+    std::string failure = std::string("Part 1 test ") + role;
+    if (!positioned) {
+        failure += " SetWindowPos failed, Win32 error=" + std::to_string(positionError);
+    } else {
+        failure += " IsWindowVisible returned false after successful SetWindowPos";
+    }
+    throw std::runtime_error(failure + details);
+}
+
 bool runPsdQuickEditPart1UiRegression() {
     const std::filesystem::path fixture =
         std::filesystem::current_path() / "test_artifacts" /
@@ -1646,11 +1674,8 @@ bool runPsdQuickEditPart1UiRegression() {
             WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
         if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
         const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
-        if (!SetWindowPos(session.parent, nullptr, 0, 0, MulDiv(1024, hostDpi, 96),
-                MulDiv(900, hostDpi, 96),
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-            !IsWindowVisible(session.parent))
-            throw std::runtime_error("Part 1 test host could not be shown");
+        showPart1TestWindow(session.parent, "host",
+            MulDiv(1024, hostDpi, 96), MulDiv(900, hostDpi, 96), 0);
         qiewer::psdedit::OpenOptions options;
         options.parent = session.parent;
         options.instance = instance;
@@ -1669,10 +1694,7 @@ bool runPsdQuickEditPart1UiRegression() {
                     SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
             }, std::chrono::seconds(5)))
             throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
-        if (!SetWindowPos(session.workspace, nullptr, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-            !IsWindowVisible(session.workspace))
-            throw std::runtime_error("Part 1 test workspace could not be shown");
+        showPart1TestWindow(session.workspace, "workspace", 0, 0, SWP_NOSIZE);
         const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
         if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
             throw std::runtime_error("PSD layer panel did not default to complete layers");
