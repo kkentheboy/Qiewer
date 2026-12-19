@@ -1646,9 +1646,11 @@ bool runPsdQuickEditPart1UiRegression() {
             WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
         if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
         const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
-        SetWindowPos(session.parent, nullptr, 0, 0, MulDiv(1024, hostDpi, 96),
-            MulDiv(900, hostDpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(session.parent, SW_SHOWNOACTIVATE);
+        if (!SetWindowPos(session.parent, nullptr, 0, 0, MulDiv(1024, hostDpi, 96),
+                MulDiv(900, hostDpi, 96),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+            !IsWindowVisible(session.parent))
+            throw std::runtime_error("Part 1 test host could not be shown");
         qiewer::psdedit::OpenOptions options;
         options.parent = session.parent;
         options.instance = instance;
@@ -1667,7 +1669,10 @@ bool runPsdQuickEditPart1UiRegression() {
                     SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
             }, std::chrono::seconds(5)))
             throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
-        ShowWindow(session.workspace, SW_SHOWNOACTIVATE);
+        if (!SetWindowPos(session.workspace, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+            !IsWindowVisible(session.workspace))
+            throw std::runtime_error("Part 1 test workspace could not be shown");
         const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
         if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
             throw std::runtime_error("PSD layer panel did not default to complete layers");
@@ -1723,12 +1728,30 @@ bool runPsdQuickEditPart1UiRegression() {
         const LPARAM scrubFinish = MAKELPARAM(5 + dragPixels,10);
         const auto startNumericScrub = [&](const char* step) {
             if (!pumpUntil([&] {
-                    return IsWindowEnabled(moreCommands) && IsWindowEnabled(containerX) &&
-                           IsWindowVisible(containerX);
+                    return IsWindowEnabled(moreCommands) && IsWindowEnabled(containerX);
                 }, std::chrono::seconds(5))) {
-                throw std::runtime_error(std::string("numeric container field unavailable before ") +
-                    step + " (visible=" + std::to_string(IsWindowVisible(containerX)) +
-                    ", enabled=" + std::to_string(IsWindowEnabled(containerX)) + ")");
+                throw std::runtime_error(std::string("numeric container field did not enable before ") + step);
+            }
+            if (!IsWindowVisible(session.workspace))
+                throw std::runtime_error("Part 1 workspace was hidden during the numeric test");
+            if (!IsWindowVisible(containerX)) {
+                const HWND scroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
+                if (scroll && IsWindowVisible(scroll)) {
+                    // Reveal the field through the same scrollbar commands
+                    // used by the actual inspector at compact window sizes.
+                    const auto scrollInspector = [&](WPARAM command) {
+                        SendMessageW(session.workspace, WM_VSCROLL, command,
+                            reinterpret_cast<LPARAM>(scroll));
+                    };
+                    scrollInspector(SB_TOP);
+                    while (!IsWindowVisible(containerX)) {
+                        const int previous = GetScrollPos(scroll, SB_CTL);
+                        scrollInspector(SB_LINEDOWN);
+                        if (GetScrollPos(scroll, SB_CTL) <= previous) break;
+                    }
+                }
+                if (!IsWindowVisible(containerX))
+                    throw std::runtime_error(std::string("inspector could not reveal the numeric field before ") + step);
             }
             SetFocus(preview);
             if (GetFocus() == containerX)
