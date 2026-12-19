@@ -9,6 +9,7 @@
 #include "psd_preview_occlusion.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/ui/numeric_scrub_edit.h"
 #include <commctrl.h>
 
 #include <algorithm>
@@ -1637,23 +1638,13 @@ std::optional<bool> isTestWindowStationVisible() {
     return (flags.dwFlags & WSF_VISIBLE) != 0;
 }
 
-bool isPart1WindowVisible(HWND window, HWND host) {
-    if (IsWindowVisible(window)) return true;
-    if (isTestWindowStationVisible() != false) return false;
+using fasticc::numeric_scrub::detail::IsNumericScrubWindowVisible;
 
-    // Session 0 can report a shown host as invisible. Check the control and
-    // every parent through the test host, excluding the station's desktop.
-    for (HWND current = window; hasVisibleStyle(current); current = GetAncestor(current, GA_PARENT)) {
-        if (current == host) return true;
-    }
-    return false;
-}
-
-void showPart1TestWindow(HWND window, HWND host, const char* role, int width, int height, UINT sizingFlags) {
+void showPart1TestWindow(HWND window, const char* role, int width, int height, UINT sizingFlags) {
     const BOOL positioned = SetWindowPos(window, nullptr, 0, 0, width, height,
         sizingFlags | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     const DWORD positionError = positioned ? ERROR_SUCCESS : GetLastError();
-    if (positioned && isPart1WindowVisible(window, host)) return;
+    if (positioned && IsNumericScrubWindowVisible(window)) return;
 
     DWORD sessionId = 0;
     const BOOL hasSession = ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
@@ -1692,8 +1683,12 @@ bool runPsdQuickEditPart1UiRegression() {
         session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD Part 1 GUI self-test parent",
             WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
         if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        const fasticc::numeric_scrub::detail::ScopedNumericScrubTestHost testHost(
+            isTestWindowStationVisible() == false ? session.parent : nullptr);
+#endif
         const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
-        showPart1TestWindow(session.parent, session.parent, "host",
+        showPart1TestWindow(session.parent, "host",
             MulDiv(1024, hostDpi, 96), MulDiv(900, hostDpi, 96), 0);
         qiewer::psdedit::OpenOptions options;
         options.parent = session.parent;
@@ -1713,7 +1708,7 @@ bool runPsdQuickEditPart1UiRegression() {
                     SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
             }, std::chrono::seconds(5)))
             throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
-        showPart1TestWindow(session.workspace, session.parent, "workspace", 0, 0, SWP_NOSIZE);
+        showPart1TestWindow(session.workspace, "workspace", 0, 0, SWP_NOSIZE);
         const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
         if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
             throw std::runtime_error("PSD layer panel did not default to complete layers");
@@ -1773,11 +1768,11 @@ bool runPsdQuickEditPart1UiRegression() {
                 }, std::chrono::seconds(5))) {
                 throw std::runtime_error(std::string("numeric container field did not enable before ") + step);
             }
-            if (!isPart1WindowVisible(session.workspace, session.parent))
+            if (!IsNumericScrubWindowVisible(session.workspace))
                 throw std::runtime_error("Part 1 workspace was hidden during the numeric test");
-            if (!isPart1WindowVisible(containerX, session.parent)) {
+            if (!IsNumericScrubWindowVisible(containerX)) {
                 const HWND scroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
-                if (isPart1WindowVisible(scroll, session.parent)) {
+                if (IsNumericScrubWindowVisible(scroll)) {
                     // Reveal the field through the same scrollbar commands
                     // used by the actual inspector at compact window sizes.
                     const auto scrollInspector = [&](WPARAM command) {
@@ -1785,13 +1780,13 @@ bool runPsdQuickEditPart1UiRegression() {
                             reinterpret_cast<LPARAM>(scroll));
                     };
                     scrollInspector(SB_TOP);
-                    while (!isPart1WindowVisible(containerX, session.parent)) {
+                    while (!IsNumericScrubWindowVisible(containerX)) {
                         const int previous = GetScrollPos(scroll, SB_CTL);
                         scrollInspector(SB_LINEDOWN);
                         if (GetScrollPos(scroll, SB_CTL) <= previous) break;
                     }
                 }
-                if (!isPart1WindowVisible(containerX, session.parent))
+                if (!IsNumericScrubWindowVisible(containerX))
                     throw std::runtime_error(std::string("inspector could not reveal the numeric field before ") + step);
             }
             SetFocus(preview);
