@@ -50,9 +50,12 @@ scrub_destroy = block(numeric_scrub, 'case WM_NCDESTROY:', 'default:')
 scrub_policy = block(numeric_scrub, 'inline bool CanInteract(', 'inline void FinishDrag(')
 scrub_live_gate = block(numeric_scrub, 'const auto canInteractNow =', 'switch (message)')
 scrub_finish = block(numeric_scrub, 'inline void FinishDrag(', 'inline void PlaceInsertCaretAtPoint(')
-require('!IsWindowEnabled(hwnd)' in scrub_policy and '!IsWindowVisible(hwnd)' in scrub_policy and
+scrub_visibility = block(numeric_scrub, 'inline bool IsNumericScrubWindowVisible(', 'struct NumericScrubEditState')
+require('if (IsWindowVisible(hwnd)) return true;' in scrub_visibility and
+        '#if defined(QIEWER_ENABLE_TEST_HOOKS)' in scrub_visibility and
+        '!IsWindowEnabled(hwnd)' in scrub_policy and '!IsNumericScrubWindowVisible(hwnd)' in scrub_policy and
         'const bool allowed = CanInteract(hwnd, *state);' in scrub_live_gate and
-        'allowed && stillAttached() && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd)' in scrub_live_gate and
+        'allowed && stillAttached() && IsWindowEnabled(hwnd) && IsNumericScrubWindowVisible(hwnd)' in scrub_live_gate and
         'const bool commit = canInteractNow();' in scrub_mouse_up and
         'if (stillAttached() && state->pointerDown && state->dragging)' in scrub_mouse_up and
         'FinishDrag(hwnd, *state, commit, true);' in scrub_mouse_up and
