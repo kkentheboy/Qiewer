@@ -4600,20 +4600,23 @@
             show(compressionSaveButton_, true);
             show(compressionCopyButton_, true);
             show(compressionCancelButton_, true);
-            SetControlTextIfChanged(compressionSaveButton_, CurrentCompressionSavePresentation().button);
-            SetControlTextIfChanged(compressionCopyButton_, L"创建副本");
+            const auto* saveLabel = CurrentCompressionSavePresentation().button;
+            constexpr auto copyLabel = L"创建副本";
+            SetControlTextIfChanged(compressionSaveButton_, saveLabel);
+            SetControlTextIfChanged(compressionCopyButton_, copyLabel);
             SetControlTextIfChanged(compressionCancelButton_, L"取消");
-            const int saveWidth = Ui(128);
-            const int copyWidth = Ui(88);
+            const int actionWidth = std::max(Ui(88),
+                std::max(MeasureControlButtonTextWidth(saveLabel),
+                    MeasureControlButtonTextWidth(copyLabel)) + Ui(20));
             const int cancelWidth = Ui(62);
-            const int baseWidth = saveWidth + copyWidth + cancelWidth + gap * 2;
+            const int baseWidth = actionWidth * 2 + cancelWidth + gap * 2;
             const int groupGap = adaptiveGroupGap(baseWidth, 1);
             const int rowWidth = baseWidth + groupGap - gap;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             // Keep the primary Save action first, Create Copy secondary, and
             // Cancel visually separated at the end of the action group.
-            place(compressionSaveButton_, x, rowY, saveWidth, buttonSize); x += saveWidth + gap;
-            place(compressionCopyButton_, x, rowY, copyWidth, buttonSize); x += copyWidth + groupGap;
+            place(compressionSaveButton_, x, rowY, actionWidth, buttonSize); x += actionWidth + gap;
+            place(compressionCopyButton_, x, rowY, actionWidth, buttonSize); x += actionWidth + groupGap;
             place(compressionCancelButton_, x, rowY, cancelWidth, buttonSize);
             finishLayout();
             return;
@@ -4769,28 +4772,26 @@
             if (cropToolbar) show(openButton_, true);
             const int optimizeWidth = buttonSize;
             const int operationWidth = buttonSize;
-            // Expand the three group gaps only when the current panel has room.
+            const int groupCount = cropToolbar ? 3 : 4;
             const int compactWidth = buttonSize * (cropToolbar ? 12 : 11) +
                 gap * (cropToolbar ? 11 : 10);
             const int spareWidth = static_cast<int>(panel.right - panel.left) -
                 compactWidth - buttonSize - gap - Ui(12);
-            const int normalGroupGap = std::clamp(gap + spareWidth / 3, gap, std::max(gap, Ui(12)));
-            const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
-                gap * (cropToolbar ? 7 : 6) + normalGroupGap * 3 + operationWidth +
-                gap + optimizeWidth;
+            const int groupGap = std::clamp(gap + spareWidth / groupCount, gap, std::max(gap, Ui(12)));
+            const int rowWidth = compactWidth + (groupGap - gap) * groupCount;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
-            place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+            place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + (cropToolbar ? gap : groupGap);
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
-            place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + normalGroupGap;
+            place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + (cropToolbar ? groupGap : gap);
             if (cropToolbar) {
                 place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             }
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
-            place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + normalGroupGap;
+            place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
             for (std::size_t index = 0; index < 4; ++index) {
-                place(buttons_[index], x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+                place(buttons_[index], x, rowY, buttonSize, buttonSize);
+                x += buttonSize + (index == 3 || (index == 1 && !cropToolbar) ? groupGap : gap);
             }
-            x += normalGroupGap - gap;
             place(operationsButton_, x, rowY, operationWidth, buttonSize);
             x += operationWidth + gap;
             place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize);
@@ -10868,13 +10869,13 @@
         } else if (id == kButtonCollageReorder) {
             drawSurface = hovered || pressed;
             drawBorder = hovered || pressed;
-            background = pressed ? RGB(232, 236, 240) : RGB(255, 255, 255);
+            background = pressed ? qiewer::editorshell::kToolbarPressFill : RGB(255, 255, 255);
             border = qiewer::editorshell::kControlBorder;
             text = qiewer::editorshell::kTextPrimary;
         } else if (id == kButtonCollageBackground) {
             drawSurface = hovered || pressed;
             drawBorder = hovered || pressed;
-            background = pressed ? RGB(232, 236, 240) : RGB(255, 255, 255);
+            background = pressed ? qiewer::editorshell::kToolbarPressFill : RGB(255, 255, 255);
             border = qiewer::editorshell::kControlBorder;
             text = qiewer::editorshell::kTextPrimary;
         } else if (isInspectorScrub) {
@@ -10982,7 +10983,7 @@
             drawSurface = true;
             drawBorder = false;
         } else if (exitAction && (hovered || pressed)) {
-            background = pressed ? RGB(212, 216, 220) : RGB(224, 227, 230);
+            background = pressed ? qiewer::editorshell::kBrandPressedFill : qiewer::editorshell::kBrandHoverFill;
             text = qiewer::editorshell::kTextPrimary;
             drawSurface = true;
             drawBorder = false;
@@ -11469,7 +11470,7 @@
                 // original HWND names, tooltips, hit rectangles and IDs.
                 const wchar_t* toolLabel = id == kButtonRedactBrush ? L"画笔" :
                     id == kButtonRedactRect ? L"矩形" :
-                    id == kButtonRedactLasso ? L"套索" : L"擦除";
+                    id == kButtonRedactLasso ? L"套索" : L"橡皮擦";
                 const int labelHeight = Ui(16);
                 const int glyphHeight = std::min<int>(Ui(18), rect.bottom - rect.top - labelHeight);
                 if (glyphHeight >= Ui(12) && rect.right - rect.left >= Ui(32)) {

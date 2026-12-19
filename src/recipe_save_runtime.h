@@ -48,6 +48,8 @@ struct RecipeSaveAsyncResult {
     SaveCopyOptions copyOptions{};
     bool diskSaveAttempted = false;
     bool diskSaved = false;
+    // Replacement was refused during metadata validation, before moving the source.
+    bool replacementMetadataRejected = false;
     bool completionUndelivered = false;
     std::wstring outputPath;
     FileIdentityRecord sourceFileIdentity{};

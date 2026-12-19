@@ -574,6 +574,7 @@ def verified_source_ids() -> dict[str, int]:
         "help_tab": "kIdSettingsTabHelp",
         "save": "kIdSave",
         "cancel": "kIdCancel",
+        "save_format_combo": "kIdEditDefaultSaveFormat",
         "wheel_combo": "kIdWheelBehavior",
         "ocr_combo": "kIdOcrEngine",
         "ocr_secret_id": "kIdOcrSecretId",
@@ -585,6 +586,8 @@ def verified_source_ids() -> dict[str, int]:
         "show_mode_help": "kIdShowModeHelpButton",
         "raw_jpeg_group": "kIdRawJpegGroupBrowse",
         "jpeg_quality": "kIdJpegQuality",
+        "quick_jpeg_quality": "kIdQuickJpegQuality",
+        "quick_png_quality": "kIdQuickPngQuality",
         "toolbar_delay": "kIdToolbarAutoHideSeconds",
         "shortcut_base": "kIdShortcutBase",
         "help_nav_base": "kIdHelpNavBase",
@@ -885,8 +888,12 @@ def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, 
     # Current v2.1 neutral field border, focused accent, disabled divider and
     # conflict/error border roles. The v2.0 blue-gray field colors are retired.
     colors = ((208, 208, 212), (150, 91, 40), (224, 224, 226), (184, 54, 44))
+    # Rounded combo surfaces blend the one-pixel border with the white card.
+    combo_colors = ((232, 232, 234), (203, 173, 148), (240, 240, 241), (243, 230, 216))
+    combos = ("save_format_combo", "wheel_combo", "ocr_combo")
     groups = (
-        ("viewing_tab", ("toolbar_delay",)),
+        ("general_tab", ("save_format_combo",)),
+        ("viewing_tab", ("toolbar_delay", "wheel_combo")),
         ("editing_tab", ("ocr_combo", "ocr_secret_id", "ocr_secret_key",
                          "static_editor_path", "raw_editor_path", "psd_editor_path", "ai_editor_path")),
         ("shortcuts_tab", ("shortcut_base",)),
@@ -924,12 +931,30 @@ def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, 
             }
             for side, box in sides.items():
                 pixels = field.crop(box).getdata()
+                expected_colors = combo_colors if name in combos else colors
                 if not any(any(max(abs(pixel[i] - color[i]) for i in range(3)) <= 3
-                               for color in colors) for pixel in pixels):
+                               for color in expected_colors) for pixel in pixels):
                     raise AssertionError(f"missing painted field border: {name}/{side}")
+            if name in combos:
+                for corner in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                    if min(field.getpixel(corner)) < 250:
+                        raise AssertionError(f"square background showing at {name}/{corner}")
         if page == "editing_tab":
             select_ocr_engine(settings, ids, 0, process, deadline)
     print("[PASS] Settings fields retain all four border edges after production page switches and scrolling")
+
+
+def check_settings_numeric_margins(settings: int, ids: dict[str, int]) -> None:
+    """Read native EDIT margins without changing any draft values."""
+    dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
+    expected = max(1, (6 * dpi + 48) // 96)
+    for name in ("jpeg_quality", "quick_jpeg_quality", "quick_png_quality", "toolbar_delay"):
+        control = direct_child_for_id(settings, ids[name])
+        margins = send_message_timeout(control, 0x00D4)  # EM_GETMARGINS
+        left, right = margins & 0xFFFF, (margins >> 16) & 0xFFFF
+        if (left, right) != (expected, expected):
+            raise AssertionError(f"{name} native margins {left}/{right}, expected {expected}")
+    print("[PASS] all four Settings numeric edits use consistent DPI-scaled margins")
 
 
 def check_settings_hover(settings: int, ids: dict[str, int], case: Path, process) -> None:
@@ -2296,6 +2321,7 @@ def run(exe: Path, artifact_root: Path,
             resize_settings(settings, wide_width, wide_height, process, deadline)
             check_toolbar_delay_layout(settings, ids, process, deadline, "wide")
             check_settings_field_frames(settings, ids, case, process, deadline)
+            check_settings_numeric_margins(settings, ids)
             check_settings_search(settings, ids, controlled_root, process, deadline)
             check_files_system_layout(settings, ids, process, deadline, "wide initial",
                                       capture_path=case / "settings-files-wide.png")

@@ -89,6 +89,38 @@
         return SaveWriteChoice::Copy;
     }
 
+    bool ConfirmQuickCropCopyAfterReplacementRefusal(
+        const std::wstring& source, const std::wstring& reason) {
+        const TASKDIALOG_BUTTON buttons[] = {
+            {kSavePromptCopy, L"在完整编辑中保存副本"},
+            {kSavePromptCancel, L"保留当前编辑"}
+        };
+        const std::wstring content = source + L"\n\n" + reason +
+            L"\n\n原文件未被替换。可以在完整编辑中另选位置保存副本，或保留当前裁剪。";
+        TASKDIALOGCONFIG config{};
+        config.cbSize = sizeof(config);
+        config.hwndParent = hwnd_;
+        config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+        config.pszWindowTitle = L"Qiewer";
+        config.pszMainInstruction = L"无法安全覆盖原文件";
+        config.pszContent = content.c_str();
+        config.cButtons = static_cast<UINT>(std::size(buttons));
+        config.pButtons = buttons;
+        config.nDefaultButton = kSavePromptCancel;
+        int pressed = kSavePromptCancel;
+        BOOL unused = FALSE;
+        const HRESULT hr = ControlledGuiValidationMode()
+            ? (controlledSaveWritePrompt_ ? controlledSaveWritePrompt_(pressed, unused) : E_FAIL)
+            : TaskDialogIndirect(&config, &pressed, nullptr, &unused);
+        if (FAILED(hr)) {
+            if (ControlledGuiValidationMode()) return false;
+            const std::wstring fallback = content + L"\n\n是否打开完整编辑并保存副本？";
+            return ShowCenteredMessageBox(hwnd_, fallback.c_str(), L"Qiewer",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        }
+        return pressed == kSavePromptCopy;
+    }
+
     bool DisplayedSourceStillMatchesDisk(
         const std::wstring& source,
         const FileIdentityRecord& currentIdentity) const {
@@ -483,13 +515,17 @@
         const std::wstring source = editWorkspaceRuntime_.SourcePath();
         if (source.empty()) return false;
         const auto viewGeneration = imageLoad_.CurrentGeneration();
+        const auto contextEpoch = editWorkspaceRuntime_.ContextEpoch();
+        const auto sourceIdentity = editWorkspaceRuntime_.SourceIdentity();
         const auto revision = editWorkspaceRuntime_.Session().Revision();
         fasticc::SaveCopyOptions copyOptions{};
         if (!PromptSaveCopyOptions(source, CurrentEditSessionState().crop.enabled, copyOptions)) {
             return false;
         }
         if (!editWorkspaceRuntime_.Active() || viewGeneration != imageLoad_.CurrentGeneration() ||
+            contextEpoch != editWorkspaceRuntime_.ContextEpoch() ||
             revision != editWorkspaceRuntime_.Session().Revision() ||
+            !fasticc::MatchesStableFileIdentity(sourceIdentity, editWorkspaceRuntime_.SourceIdentity()) ||
             !SamePath(editWorkspaceRuntime_.SourcePath(), source)) {
             return false;
         }

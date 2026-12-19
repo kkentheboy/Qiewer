@@ -283,6 +283,13 @@ and is rejected while a commit owns the workspace. File-backed promotion require
 matching captured source identities. Missing or changed identity refuses the
 transition while retaining edits/history; a pathname cannot authenticate old pixels.
 
+When Quick Crop's replacement is refused during metadata validation before the
+source is moved, the existing Session and its history remain intact. The user can
+choose to keep editing or save a new copy. Choosing the copy opens the existing
+Full Editor presentation and uses the normal copy options and non-replacing
+publication path. Cancelling either choice leaves the crop in the same Session.
+The source identity and Session revision are checked again after the prompt.
+
 Full raster Inspector parameter titles retain the existing relative drag path.
 Interacting with a standard color/effects or Auto Optimize parameter expands its
 horizontal trackbar beneath that row. Each expansion is ViewerApp presentation

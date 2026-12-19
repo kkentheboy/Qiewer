@@ -1327,6 +1327,12 @@
             LayoutToolbarButtons();
             wchar_t caption[64]{};
             GetWindowTextW(compressionSaveButton_, caption, static_cast<int>(std::size(caption)));
+            RECT saveRect{}, copyRect{};
+            check(GetWindowRect(compressionSaveButton_, &saveRect) &&
+                GetWindowRect(compressionCopyButton_, &copyRect) &&
+                saveRect.right - saveRect.left == copyRect.right - copyRect.left &&
+                saveRect.right - saveRect.left >= MeasureControlButtonTextWidth(label) + Ui(20),
+                L"compression toolbar actions have equal widths with room for the save label");
             return std::wstring_view(caption) == label;
         };
         check(compressionButtonShows(L"photo.png", true, L"替换原图"),

@@ -7205,7 +7205,12 @@
         if (!editWorkspaceRuntime_.Active() || editWorkspaceRuntime_.SaveBusy() || editWorkspaceExitVisualActive_) return;
         ClearEditorSaveFeedback();
         editorCardResetFeedback_ = fasticc::EditorCardId::None;
-        if (!FullEditorVisible()) { LeaveEditWorkspaceNow(); return; }
+        if (!FullEditorVisible()) {
+            if (settings_.toolbarAutoHideEnabled) SetToolbarAutoHideStateImmediate(true, false);
+            LeaveEditWorkspaceNow();
+            ArmToolbarRevealAfterEditorExit();
+            return;
+        }
         CancelEditWorkspacePreparation();
         const auto editorImageRect = CurrentNormalRectVisual(DestinationRect());
         const ULONGLONG editTransitionStart = UiMotionNowMs();
@@ -9395,7 +9400,9 @@
         std::wstring* errorMessage = nullptr,
         const FileIdentityRecord* expectedIdentity = nullptr,
         FileIdentityRecord* committedIdentity = nullptr,
-        const FileIdentityRecord* expectedStaged = nullptr) {
+        const FileIdentityRecord* expectedStaged = nullptr,
+        bool* replacementMetadataRejected = nullptr) {
+        if (replacementMetadataRejected) *replacementMetadataRejected = false;
         if (!expectedStaged || !expectedStaged->valid || !expectedStaged->hasStableFileId) {
             if (errorMessage) *errorMessage = L"缺少编码创建者的暂存身份，未覆盖源文件。";
             return false;
@@ -9410,6 +9417,10 @@
             fasticc::FileCommitTransaction::ReplaceSource(
                 original, temporary, expectedIdentity, preserveTimes, expectedStaged);
         if (!result.committed) {
+            if (replacementMetadataRejected) {
+                *replacementMetadataRejected = result.stage == L"stage-metadata" &&
+                    !result.publicationUnknown && result.recoveryPath.empty();
+            }
             fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
                 L"replace-source stage=" + (result.stage.empty() ? std::wstring(L"unknown") : result.stage) +
                 L" Windows=" + std::to_wstring(result.errorCode));
@@ -9449,7 +9460,9 @@
         FileIdentityRecord* committedIdentity = nullptr,
         unsigned int densityDpi = 0u,
         bool forceTargetCmyk = false,
-        bool forceTargetRgb = false) {
+        bool forceTargetRgb = false,
+        bool* replacementMetadataRejected = nullptr) {
+        if (replacementMetadataRejected) *replacementMetadataRejected = false;
         if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (original.empty()) return false;
@@ -9507,7 +9520,8 @@
         }
         return ReplaceOriginalFile(
             original, temporary, fasticc::policy::kPreserveFileTimesOnRotate,
-            errorMessage, expectedIdentity, committedIdentity, &stagedIdentity);
+            errorMessage, expectedIdentity, committedIdentity, &stagedIdentity,
+            replacementMetadataRejected);
     }
 
     bool SaveImageOverOriginal(
@@ -14659,7 +14673,7 @@
                             *result.rendered, source, ignoredBrokenIcc,
                             &result.error, activeFactory, &saveSettings, shouldCancel,
                             &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi,
-                            forceTargetCmyk, forceTargetRgb);
+                            forceTargetCmyk, forceTargetRgb, &result.replacementMetadataRejected);
                         if (saved) {
                             result.warning = L"JPEG 无损旋转不可用，已使用完整质量重编码保存";
                         }
@@ -14670,7 +14684,7 @@
                     *result.rendered, source, ignoredBrokenIcc,
                     &result.error, activeFactory, &saveSettings, shouldCancel,
                     &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi,
-                    forceTargetCmyk, forceTargetRgb);
+                    forceTargetCmyk, forceTargetRgb, &result.replacementMetadataRejected);
             }
             if (saved) {
                 outputPath = source;
@@ -14998,6 +15012,11 @@
             }
             if (commitMatches) editCommitCoordinator_.Reset();
             if (sameSession) {
+                const bool offerQuickCropCopy = delivered && !shuttingDown_.load() &&
+                    !commitUndoRequested && result->replacementMetadataRejected &&
+                    result->overwriteRequested && result->cropOutput &&
+                    result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot &&
+                    quickEditAction_ == QuickEditAction::Crop;
                 if (!result->warning.empty()) saveStatusWarning_ = result->warning;
                 editWorkspaceRuntime_.MarkSaveFailed();
                 if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot &&
@@ -15008,9 +15027,32 @@
                 const std::wstring detail = result->error.empty()
                     ? L"完整质量保存失败；当前 EditSession、Undo/Redo 和原文件均保持不变。"
                     : result->error + L"\n\n当前 EditSession、Undo/Redo 和原文件均保持不变。";
-                ShowCenteredMessageBox(hwnd_,
-                    (result->sourcePath + L"\n\n" + detail).c_str(),
-                    L"Qiewer", MB_OK | MB_ICONERROR);
+                if (offerQuickCropCopy) {
+                    const auto viewGeneration = imageLoad_.CurrentGeneration();
+                    const auto contextEpoch = editWorkspaceRuntime_.ContextEpoch();
+                    const bool copyChosen = ConfirmQuickCropCopyAfterReplacementRefusal(
+                        result->sourcePath, result->error);
+                    // The dialog can dispatch messages. Never submit a different
+                    // Session or a newer crop on behalf of this failed request.
+                    if (copyChosen && editWorkspaceRuntime_.Active() &&
+                        viewGeneration == imageLoad_.CurrentGeneration() &&
+                        contextEpoch == editWorkspaceRuntime_.ContextEpoch() &&
+                        editWorkspaceRuntime_.Session().Revision() == result->recipeRevision &&
+                        SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath) &&
+                        fasticc::MatchesStableFileIdentity(result->sourceFileIdentity,
+                            editWorkspaceRuntime_.SourceIdentity()) && PromoteQuickEditor()) {
+                        // Copy uses the existing non-replacing publication path.
+                        // Keep the full editor open so its Session/history survives.
+                        if (PromptAndQueueEditSaveCopy()) {
+                            saveStatusWarning_.clear();
+                            UpdateTitle();
+                        }
+                    }
+                } else {
+                    ShowCenteredMessageBox(hwnd_,
+                        (result->sourcePath + L"\n\n" + detail).c_str(),
+                        L"Qiewer", MB_OK | MB_ICONERROR);
+                }
                 if (commitUndoRequested && editWorkspaceRuntime_.Active()) {
                     // No disk boundary exists because publication failed.  The same
                     // Ctrl+Z intent falls back to the live EditSession exactly once.

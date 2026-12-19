@@ -10598,7 +10598,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (child == g_textContentLabel && g_doc && g_selectedLayer >= 0 &&
                 static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
                 CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) {
-                SetTextColor(dc, RGB(220, 42, 38));
+                SetTextColor(dc, qiewer::editorshell::kFeedbackError);
             }
             SetBkMode(dc, TRANSPARENT);
             if (child == g_leftPanelBg || child == g_topPanelBg || child == g_rightPanelBg ||
@@ -10612,8 +10612,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, RGB(42, 42, 42));
-            SetBkColor(dc, RGB(255, 255, 255));
+            SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+            SetBkColor(dc, qiewer::editorshell::kSurfaceCard);
             return reinterpret_cast<LRESULT>(g_editBrush);
         }
         case WM_DRAWITEM: {
@@ -10623,7 +10623,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 dis->itemID != static_cast<UINT>(-1) && dis->itemID < g_unifiedLayers.size()) {
                 const auto& ref = g_unifiedLayers[dis->itemID];
                 const bool selected = (dis->itemState & ODS_SELECTED) != 0;
-                HBRUSH bg = CreateSolidBrush(selected ? RGB(232, 226, 218) : RGB(246, 246, 246));
+                HBRUSH bg = CreateSolidBrush(selected ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kPanelColor);
                 FillRect(dis->hDC, &dis->rcItem, bg); DeleteObject(bg);
                 const int indent = static_cast<int>(ref.depth) * 12;
                 RECT thumbRc{dis->rcItem.left + 10 + indent, dis->rcItem.top + 6,
@@ -10650,7 +10650,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::wstring row = BuildUnifiedLayerRow(ref);
                 const bool listDisabled = (dis->itemState & ODS_DISABLED) != 0;
                 SetBkMode(dis->hDC, TRANSPARENT);
-                SetTextColor(dis->hDC, listDisabled ? RGB(145, 145, 145) : RGB(42, 42, 42));
+                SetTextColor(dis->hDC, listDisabled ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kTextPrimary);
                 HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
                 DrawTextW(dis->hDC, row.c_str(), -1, &textRc, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
                 if (oldFont) SelectObject(dis->hDC, oldFont);
@@ -10716,8 +10716,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             InitCommonControlsEx(&icc);
 
             RecreatePsdUiFont(hwnd);
-            g_panelBrush = CreateSolidBrush(RGB(246, 246, 246));
-            g_editBrush = CreateSolidBrush(RGB(255, 255, 255));
+            g_panelBrush = CreateSolidBrush(qiewer::editorshell::kPanelColor);
+            g_editBrush = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
 
             g_pathLabel = CreateWindowExW(0, L"STATIC", L"把 PSD / PSB 拖进窗口",
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -10983,9 +10983,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_VSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_LIST)), nullptr, nullptr);
             ListView_SetExtendedListViewStyle(g_batchList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            ListView_SetBkColor(g_batchList, RGB(255, 255, 255));
-            ListView_SetTextBkColor(g_batchList, RGB(255, 255, 255));
-            ListView_SetTextColor(g_batchList, RGB(42, 42, 42));
+            ListView_SetBkColor(g_batchList, qiewer::editorshell::kSurfaceCard);
+            ListView_SetTextBkColor(g_batchList, qiewer::editorshell::kSurfaceCard);
+            ListView_SetTextColor(g_batchList, qiewer::editorshell::kTextPrimary);
             g_batchRowImageList = ImageList_Create(48, 48, ILC_COLOR32 | ILC_MASK, 1, 1);
             if (g_batchRowImageList) {
                 HBITMAP blank = CreateBitmap(48, 48, 1, 1, nullptr);
@@ -11971,7 +11971,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             auto thumb = CachedLayerThumb(ref);
                             if (!thumb) RequestLayerThumbAsync(ref);
                             RECT cell{}; ListView_GetSubItemRect(g_batchList, row, 1, LVIR_BOUNDS, &cell);
-                            HBRUSH bg = CreateSolidBrush((cd->nmcd.uItemState & CDIS_SELECTED) ? RGB(240,226,210) : RGB(255,255,255));
+                            HBRUSH bg = CreateSolidBrush((cd->nmcd.uItemState & CDIS_SELECTED) ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard);
                             FillRect(cd->nmcd.hdc, &cell, bg); DeleteObject(bg);
                             if (thumb && thumb->width && thumb->height && !thumb->bgra.empty()) {
                                 const int cellHeight = static_cast<int>(cell.bottom - cell.top);

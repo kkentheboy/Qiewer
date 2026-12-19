@@ -2474,7 +2474,7 @@ bool EnsureD2DTarget(WorkspaceState& s) noexcept {
         };
         if (FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(canvasRef), s.d2dCanvasBrush.ReleaseAndGetAddressOf())) ||
             FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(editorshell::kBrandAccent), s.d2dSelectionBrush.ReleaseAndGetAddressOf())) ||
-            FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(47.0f / 255.0f, 111.0f / 255.0f, 235.0f / 255.0f), s.d2dTransformBrush.ReleaseAndGetAddressOf())) ||
+            FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(editorshell::kBrandAccent), s.d2dTransformBrush.ReleaseAndGetAddressOf())) ||
             FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f), s.d2dHandleFillBrush.ReleaseAndGetAddressOf()))) {
             ReleaseD2DResources(s);
             return false;
@@ -2787,7 +2787,7 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
                 const AiRectF unionBounds = SelectionUnionBounds(s);
                 if (unionBounds.Valid()) {
                     const RECT box = PageBoundsToClientRect(s, unionBounds);
-                    HPEN transformPen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 1)), RGB(47, 111, 235));
+                    HPEN transformPen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 1)), editorshell::kBrandAccent);
                     const HGDIOBJ previousPen = SelectObject(dc, transformPen);
                     Rectangle(dc, box.left, box.top, box.right, box.bottom);
                     const int radius = std::max(3, UiPx(s.hwnd, 4));

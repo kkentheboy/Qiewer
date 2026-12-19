@@ -10177,9 +10177,12 @@
             D2D1_RECT_F drawClip = side;
             if (workspaceMode_ == WorkspaceMode::Compare && visualRole == CompareRole::Original &&
                 compareEnterVisualActive_) {
-                const RECT viewport = ImageViewportRect();
-                drawClip = D2D1::RectF(static_cast<float>(viewport.left), static_cast<float>(viewport.top),
-                    static_cast<float>(viewport.right), static_cast<float>(viewport.bottom));
+                // The moving original can occupy the complete client canvas.
+                // The toolbar-safe viewport would cut off its bottom until the
+                // entry animation ends, even though the toolbar is an overlay.
+                const RECT canvas = ImageCanvasRect();
+                drawClip = D2D1::RectF(static_cast<float>(canvas.left), static_cast<float>(canvas.top),
+                    static_cast<float>(canvas.right), static_cast<float>(canvas.bottom));
             }
             renderTarget_->PushAxisAlignedClip(drawClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if (workspaceMode_ == WorkspaceMode::Compare && ComparePaneShowsThumbnailBrowser(pane)) {
@@ -12967,8 +12970,14 @@
         }
     }
 
-    bool ToolbarChildClientRect(HWND control, RECT* out) const noexcept {
-        if (!control || !out || !hwnd_ || !IsWindow(control) || !IsWindowVisible(control)) return false;
+    bool ToolbarChildClientRect(HWND control, RECT* out,
+        const std::vector<HWND>* snapshotControls = nullptr) const noexcept {
+        if (!control || !out || !hwnd_ || !IsWindow(control)) return false;
+        if (snapshotControls) {
+            if (std::find(snapshotControls->begin(), snapshotControls->end(), control) == snapshotControls->end()) return false;
+        } else if (!IsWindowVisible(control)) {
+            return false;
+        }
         if (!GetWindowRect(control, out)) return false;
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(out), 2);
         return out->right > out->left && out->bottom > out->top;
@@ -12978,7 +12987,8 @@
     void VisitToolbarDecorations(
         const fasticc::ToolbarPresentationSpec& spec,
         PaintBoxFn&& paintBox,
-        PaintDividerFn&& paintDivider) const {
+        PaintDividerFn&& paintDivider,
+        const std::vector<HWND>* snapshotControls = nullptr) const {
         const auto computeGroup = [&](std::initializer_list<HWND> controls, int padX, int padY, RECT* out) {
             bool any = false;
             RECT bounds{};
@@ -13015,8 +13025,8 @@
         const auto paintDividerBetweenControls = [&](HWND leftControl, HWND rightControl,
                 int divH = -1, int minGapPx = -1) {
             RECT leftRc{}, rightRc{};
-            if (ToolbarChildClientRect(leftControl, &leftRc) &&
-                ToolbarChildClientRect(rightControl, &rightRc)) {
+            if (ToolbarChildClientRect(leftControl, &leftRc, snapshotControls) &&
+                ToolbarChildClientRect(rightControl, &rightRc, snapshotControls)) {
                 paintGroupDivider(leftRc, rightRc,
                     divH > 0 ? divH : Ui(18),
                     minGapPx >= 0 ? minGapPx : Ui(4));
@@ -13061,6 +13071,11 @@
                  ToolbarChildClientRect(splitUndoButton_, &actionRc))) {
                 paintGroupDivider(dimBox, actionRc, Ui(18), Ui(4));
             }
+        } else if (spec.mode == fasticc::ToolbarLayoutMode::Normal) {
+            paintDividerBetweenControls(settingsButton_, sequenceButton_, Ui(18), Ui(1));
+            paintDividerBetweenControls(saveButton_, buttons_[0], Ui(18), Ui(1));
+            paintDividerBetweenControls(buttons_[1], buttons_[2], Ui(18), Ui(1));
+            paintDividerBetweenControls(buttons_[3], operationsButton_, Ui(18), Ui(1));
         } else if (spec.mode == fasticc::ToolbarLayoutMode::Compare) {
             RECT layoutBox{};
             if (computeGroup({compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
@@ -13102,7 +13117,8 @@
         }
     }
 
-    void DrawToolbarDecorationsToGdi(HDC dc, int panelLeft, int panelTop) {
+    void DrawToolbarDecorationsToGdi(HDC dc, int panelLeft, int panelTop,
+        const std::vector<HWND>& controls) {
         if (!dc) return;
         const auto spec = BuildToolbarPresentationSpec();
         VisitToolbarDecorations(
@@ -13122,7 +13138,7 @@
                 HBRUSH brush = CreateSolidBrush(qiewer::editorshell::kDividerColor);
                 FillRect(dc, &rc, brush);
                 DeleteObject(brush);
-            });
+            }, spec.mode == fasticc::ToolbarLayoutMode::Normal ? &controls : nullptr);
     }
 
     void DrawToolbarDecorationsD2D(const fasticc::ToolbarPresentationSpec& spec) {
