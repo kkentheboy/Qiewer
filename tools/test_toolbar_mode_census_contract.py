@@ -379,15 +379,24 @@ gdi_decorations_fn = block(MAIN, 'void DrawToolbarDecorationsToGdi(', 'void Draw
 d2d_decorations_fn = block(MAIN, 'void DrawToolbarDecorationsD2D(', 'void DrawToolbarBackground(')
 require('VisitToolbarDecorations(', 'GDI toolbar decorations must share VisitToolbarDecorations', gdi_decorations_fn)
 require('VisitToolbarDecorations(', 'Direct2D toolbar decorations must share VisitToolbarDecorations', d2d_decorations_fn)
+require('DrawToolbarDecorationsToGdi(memDc, panelLeft, panelTop, controls);',
+        'the snapshot must pass its projected controls to GDI decorations', MAIN)
+require('ToolbarChildClientRect(leftControl, &leftRc, snapshotControls)',
+        'snapshot divider geometry must accept projected HWNDs', decorations_fn)
+require('spec.mode == fasticc::ToolbarLayoutMode::Normal ? &controls : nullptr',
+        'Normal GDI snapshot must supply its HWND projection while controls are hidden', gdi_decorations_fn)
 require('ToolbarChildClientRect(', 'toolbar decorations must derive from visible child HWND bounds', decorations_fn)
 require('rightRc.left <= leftRc.right + minGapPx', 'toolbar dividers must guard minimum gap', decorations_fn)
 require('std::abs((leftRc.top + leftRc.bottom) - (rightRc.top + rightRc.bottom)) > Ui(6)',
         'toolbar dividers must not span across wrapped rows', decorations_fn)
-for decorated_mode in ('Collage', 'Split', 'Compare', 'PdfReading', 'PdfPageSelection',
+for decorated_mode in ('Normal', 'Collage', 'Split', 'Compare', 'PdfReading', 'PdfPageSelection',
                        'Sequence', 'Chroma', 'Compression', 'Redact', 'Crop'):
     require(f'fasticc::ToolbarLayoutMode::{decorated_mode}',
             f'VisitToolbarDecorations must explicitly handle {decorated_mode}', decorations_fn)
-if 'fasticc::ToolbarLayoutMode::Normal' in decorations_fn:
-    raise AssertionError('Normal toolbar must remain borderless and divider-free per Spec v2.1')
+normal_decorations = block(decorations_fn, 'spec.mode == fasticc::ToolbarLayoutMode::Normal', '} else if')
+for left, right in (('settingsButton_', 'sequenceButton_'), ('saveButton_', 'buttons_[0]'),
+                    ('buttons_[1]', 'buttons_[2]'), ('buttons_[3]', 'operationsButton_')):
+    require(f'paintDividerBetweenControls({left}, {right},',
+            f'Normal toolbar must divide {left} and {right}', normal_decorations)
 
 print('PASS: v2.1 toolbar census — 16 modes, 135 command routes, SVG glyphs, state visuals, row order, DPI/width geometry, GDI/D2D decorations')

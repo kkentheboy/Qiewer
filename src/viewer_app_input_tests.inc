@@ -2063,6 +2063,29 @@
                     [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
             };
             splitToolbarControlsCaptured = captured(splitRowsEdit_) && captured(splitColsEdit_);
+            // Exercise an interrupted hide and the native handoff on reveal.
+            // The animated snapshot owns the controls until the final layout.
+            SetToolbarAutoHideStateImmediate(false, false);
+            SetToolbarAutoHideTarget(true, true);
+            const bool snapshotOwnsHiddenControls = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ &&
+                !toolbarNativeRevealed_ &&
+                (GetWindowLongPtrW(splitRowsEdit_, GWL_STYLE) & WS_VISIBLE) == 0 &&
+                (GetWindowLongPtrW(splitColsEdit_, GWL_STYLE) & WS_VISIBLE) == 0;
+            bool reversedToNativeControls = false;
+            if (toolbarAutoHideAnimating_) {
+                toolbarAutoHideStartedAt_ = UiMotionNowMs() - toolbarAutoHideDurationMs_ / 2u;
+                AdvanceToolbarAutoHideAnimation();
+                SetToolbarAutoHideTarget(false, true);
+                if (toolbarAutoHideAnimating_) {
+                    toolbarAutoHideStartedAt_ = UiMotionNowMs() - toolbarAutoHideDurationMs_;
+                    AdvanceToolbarAutoHideAnimation();
+                    reversedToNativeControls = !toolbarAutoHideAnimating_ && !toolbarAnimationBitmap_ &&
+                        (GetWindowLongPtrW(splitRowsEdit_, GWL_STYLE) & WS_VISIBLE) != 0 &&
+                        (GetWindowLongPtrW(splitColsEdit_, GWL_STYLE) & WS_VISIBLE) != 0;
+                }
+            }
+            check(snapshotOwnsHiddenControls && reversedToNativeControls,
+                L"toolbar hide/reveal reversal hands controls from the snapshot back to native HWNDs");
             SetToolbarAutoHideStateImmediate(false, false);
             settings_.uiAnimations = priorInputAnimations;
         }

@@ -1161,6 +1161,154 @@
         return failures;
     }
 
+    int RunControlledQuickCropCopyAfterRefusalTest() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            workspaceMode_ != WorkspaceMode::Normal) return -1;
+        const std::wstring sourcePath = CurrentSourcePath();
+        const auto sourceImage = currentImage_;
+        int failures = 0;
+        const auto check = [&](bool value, const wchar_t* name) {
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + name);
+        };
+        const auto takeHeldEditSave = [&](std::unique_ptr<RecipeSaveAsyncResult>& completion) {
+            const ULONGLONG deadline = GetTickCount64() + 15000u;
+            while (!completion && GetTickCount64() < deadline) {
+                if (controlledRestoreSaveResult_) completion = std::move(controlledRestoreSaveResult_);
+                else completion = recipeSaveMailbox_.TakeOldest();
+                if (!completion) Sleep(5u);
+            }
+            controlledRestoreCaptureSave_ = false;
+            return static_cast<bool>(completion);
+        };
+        // Exercise the actual Quick Crop -> refused replacement -> explicit
+        // Save Copy path against a project-owned JPEG. The existing transaction
+        // test hook simulates an owner that cannot be assigned to the stage.
+        {
+            wchar_t rootText[32768]{};
+            const DWORD rootLength = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+                static_cast<DWORD>(std::size(rootText)));
+            const bool isolated = rootLength && rootLength < std::size(rootText) &&
+                std::filesystem::path(sourcePath).parent_path().lexically_normal() ==
+                    std::filesystem::path(rootText).lexically_normal();
+            check(isolated, L"Quick Crop owner-refusal test uses the controlled root");
+            if (isolated) {
+                const auto fixture = (std::filesystem::path(rootText) / L"quick-crop-owner.jpg").wstring();
+                std::wstring fixtureError;
+                const bool created = SaveImageToChosenPath(*sourceImage, fixture, GUID_ContainerFormatJpeg,
+                    {}, &fixtureError, wicFactory_);
+                std::shared_ptr<DecodedImage> fixtureImage;
+                const bool decoded = created && SUCCEEDED(DecodePath(wicFactory_, fixture, L"", fixtureImage,
+                    0u, false, false)) && fixtureImage;
+                check(decoded, L"Quick Crop owner-refusal JPEG fixture is encoded and decoded");
+                if (decoded) {
+                    OpenResolvedPath(fixture, {}, fixtureImage, {fixture});
+                    const auto originalIdentity = QueryFileIdentity(fixture);
+                    std::vector<BYTE> originalBytes;
+                    const bool originalRead = ReadImageFileBytes(fixture, originalBytes);
+                    const auto previousWritePrompt = controlledSaveWritePrompt_;
+                    const auto previousCopyPrompt = controlledSaveCopyOptionsPrompt_;
+                    const bool previousOverwrite = settings_.overwriteOriginal;
+                    const bool previousCapture = gControlledFileSafetyDialogCapture;
+                    wchar_t previousOwnerFlag[8]{};
+                    const DWORD previousOwnerLength = GetEnvironmentVariableW(
+                        L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", previousOwnerFlag,
+                        static_cast<DWORD>(std::size(previousOwnerFlag)));
+                    settings_.overwriteOriginal = false;
+                    gControlledFileSafetyDialogCapture = true;
+                    int writePrompts = 0;
+                    int copyPrompts = 0;
+                    bool copySawHistory = false;
+                    std::uint64_t croppedRevision = 0;
+                    std::size_t croppedHistory = 0;
+                    fasticc::EditSessionState croppedState{};
+                    controlledSaveWritePrompt_ = [&](int& pressed, BOOL& remember) {
+                        pressed = ++writePrompts == 1 ? kSavePromptOverwrite : kSavePromptCopy;
+                        remember = FALSE;
+                        return S_OK;
+                    };
+                    controlledSaveCopyOptionsPrompt_ = [&](const fasticc::SaveCopyDialogInput& input,
+                        fasticc::SaveCopyDialogResult& output) {
+                        ++copyPrompts;
+                        copySawHistory = input.previewBaseName == L"quick-crop-owner_crop" &&
+                            editWorkspaceRuntime_.Session().Revision() == croppedRevision &&
+                            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == croppedHistory &&
+                            PersistentEquivalent(editWorkspaceRuntime_.Session().State(), croppedState);
+                        output.accepted = true;
+                        output.format = fasticc::SaveFormat::Jpeg;
+                        output.colorSpace = fasticc::SaveCopyColorSpace::Rgb;
+                        output.customBaseName = L"quick-crop-owner-copy";
+                        return true;
+                    };
+                    EnterQuickCrop();
+                    const bool entered = editWorkspaceRuntime_.Active() && QuickCropModeHintVisible() && currentImage_;
+                    check(entered, L"owner-refusal test enters actual Quick Crop");
+                    if (entered) {
+                        const float width = static_cast<float>(currentImage_->width);
+                        const float height = static_cast<float>(currentImage_->height);
+                        cropRectImage_ = D2D1::RectF(width * 0.1f, height * 0.1f, width * 0.9f, height * 0.9f);
+                        cropHasSelection_ = width >= 4.0f && height >= 4.0f;
+                        cropRotationDegrees_ = 0.0f;
+                        controlledRestoreSaveResult_.reset();
+                        controlledRestoreCaptureSave_ = true;
+                        const bool inject = SetEnvironmentVariableW(
+                            L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", L"1") != FALSE;
+                        check(inject, L"owner-refusal test enables existing transaction fault hook");
+                        const bool confirmed = inject && cropHasSelection_ && ConfirmEditorCrop();
+                        croppedRevision = editWorkspaceRuntime_.Session().Revision();
+                        croppedHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                        croppedState = editWorkspaceRuntime_.Session().State();
+                        std::unique_ptr<RecipeSaveAsyncResult> refused;
+                        const bool gotRefusal = confirmed && takeHeldEditSave(refused);
+                        SetEnvironmentVariableW(L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER",
+                            previousOwnerLength && previousOwnerLength < std::size(previousOwnerFlag)
+                                ? previousOwnerFlag : nullptr);
+                        check(gotRefusal && refused && !refused->diskSaved && refused->replacementMetadataRejected &&
+                            refused->error.find(L"stage-metadata") != std::wstring::npos,
+                            L"actual Quick Crop replacement rejects mismatched owner before source move");
+                        if (refused) {
+                            HandleRecipeSaveReady(refused.release());
+                            check(writePrompts == 2 && copyPrompts == 1 && copySawHistory &&
+                                FullEditorVisible(), L"refusal offers explicit copy and preserves the live crop history");
+                            // A message pumped by the UI handler may already
+                            // have settled the follow-up copy.
+                            if (editWorkspaceRuntime_.SaveBusy()) {
+                                std::unique_ptr<RecipeSaveAsyncResult> copied;
+                                controlledRestoreCaptureSave_ = true;
+                                if (takeHeldEditSave(copied)) HandleRecipeSaveReady(copied.release());
+                            }
+                            const auto expectedCopy =
+                                (std::filesystem::path(rootText) / L"quick-crop-owner-copy.jpg").wstring();
+                            std::shared_ptr<DecodedImage> copyImage;
+                            std::vector<BYTE> afterBytes;
+                            check(!editWorkspaceRuntime_.SaveBusy() &&
+                                SUCCEEDED(DecodePath(wicFactory_, expectedCopy, L"", copyImage, 0u, false, false)) &&
+                                copyImage && copyImage->width < fixtureImage->width && copyImage->height < fixtureImage->height &&
+                                SameFileIdentity(originalIdentity, QueryFileIdentity(fixture)) && originalRead &&
+                                ReadImageFileBytes(fixture, afterBytes) && afterBytes == originalBytes,
+                                L"copy publishes a new file and leaves original identity and bytes unchanged");
+                            check(editWorkspaceRuntime_.Active() && FullEditorVisible() &&
+                                editWorkspaceRuntime_.Session().Revision() == croppedRevision &&
+                                editWorkspaceRuntime_.Session().CurrentHistoryIndex() == croppedHistory &&
+                                editWorkspaceRuntime_.Session().CanUndo() &&
+                                PersistentEquivalent(editWorkspaceRuntime_.Session().State(), croppedState),
+                                L"copy completion keeps the crop and Undo history in the editor");
+                        }
+                    }
+                    controlledRestoreCaptureSave_ = false;
+                    controlledSaveWritePrompt_ = previousWritePrompt;
+                    controlledSaveCopyOptionsPrompt_ = previousCopyPrompt;
+                    settings_.overwriteOriginal = previousOverwrite;
+                    gControlledFileSafetyDialogCapture = previousCapture;
+                    if (editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, {}, sourceImage);
+                }
+            }
+        }
+
+        return failures;
+    }
+
     int RunControlledFileSafetyTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
             workspaceMode_ != WorkspaceMode::Normal) return -1;
@@ -1179,6 +1327,8 @@
             if (!value) ++failures;
             fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + name);
         };
+        const std::wstring quickCropBrowsePath = CurrentSourcePath();
+        const auto quickCropBrowseImage = currentImage_;
         EnsureCompressionControls();
         wchar_t compressionSaveText[32]{};
         wchar_t compressionCopyText[32]{};
@@ -2238,6 +2388,13 @@
         RetireRecipeSaveOnClose(std::move(uncertainRecipe));
         check(QueryFileIdentity(uncertainRecipeCheckpoint).valid && intact(uncertainRecipeSource),
             L"actual failed recipe close retains checkpoint when source responsibility is unsettled");
+        // Restore the original controlled browse frame after the other file
+        // transactions have exercised their own source/preview lifecycles.
+        OpenResolvedPath(quickCropBrowsePath, {}, quickCropBrowseImage, {quickCropBrowsePath});
+        const bool quickCropBrowseReady = !editWorkspaceRuntime_.Active() && !dirty_ &&
+            SamePath(CurrentSourcePath(), quickCropBrowsePath) && currentImage_ == quickCropBrowseImage;
+        check(quickCropBrowseReady && RunControlledQuickCropCopyAfterRefusalTest() == 0,
+            L"Quick Crop owner-refusal copy preserves source and history");
         // Exercise the actual result mailboxes and close domain, not a stand-in.
         DeletedAssetUndoRecord retainedRecord;
         check(PrepareDeletedAssetUndoRecord({original}, original, false, retainedRecord), L"close recovery fixture");

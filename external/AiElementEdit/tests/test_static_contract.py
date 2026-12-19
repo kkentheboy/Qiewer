@@ -183,9 +183,9 @@ check('HFONT replacement = CreateFontW' in ai_font_recreate and
       'AI DPI font replacement must keep the old HFONT until every native control has accepted the new one')
 check('d2dColor(editorshell::kBrandAccent)' in ui and
       'CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 2)), editorshell::kBrandAccent)' in ui and
-      'D2D1::ColorF(47.0f / 255.0f, 111.0f / 255.0f, 235.0f / 255.0f)' in ui and
-      'RGB(47, 111, 235)' in ui,
-      'AI object selection must use the shared brand accent while the distinct transform-tool state remains blue')
+      'CreateSolidColorBrush(d2dColor(editorshell::kBrandAccent), s.d2dTransformBrush' in ui and
+      'HPEN transformPen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 1)), editorshell::kBrandAccent)' in ui,
+      'AI object selection and transform outlines must use the shared brand accent in D2D and GDI')
 check('SetTextColor(interopDc, editorshell::kTextSecondary)' in ui and
       'SetTextColor(dc, editorshell::kTextSecondary)' in ui and
       'RGB(82, 82, 82)' not in ui,

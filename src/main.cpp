@@ -14966,6 +14966,7 @@ private:
             return;
         }
         toolbarRevealWaitsForMovement_ = havePoint && ToolbarRevealZoneContainsPoint(point.x, point.y);
+        toolbarRevealMovementTolerancePx_ = 1;
         if (toolbarRevealWaitsForMovement_) toolbarIdleHideCursor_ = point;
         SetToolbarAutoHideTarget(true);
     }
@@ -14980,6 +14981,7 @@ private:
         POINT cursor{};
         toolbarRevealWaitsForMovement_ = GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor) &&
             ToolbarRevealZoneContainsPoint(cursor.x, cursor.y);
+        toolbarRevealMovementTolerancePx_ = 0;
         if (toolbarRevealWaitsForMovement_) toolbarIdleHideCursor_ = cursor;
         toolbarCursorWasInRevealZone_ = false;
     }
@@ -14995,6 +14997,7 @@ private:
         POINT point{};
         toolbarRevealWaitsForMovement_ = GetCursorPos(&point) && ScreenToClient(hwnd_, &point) &&
             ToolbarRevealZoneContainsPoint(point.x, point.y);
+        toolbarRevealMovementTolerancePx_ = 1;
         if (toolbarRevealWaitsForMovement_) toolbarIdleHideCursor_ = point;
         toolbarCursorWasInRevealZone_ = false;
         SetToolbarAutoHideTarget(true, true);
@@ -15052,7 +15055,7 @@ private:
 
         const int panelLeft = static_cast<int>(std::round(panel.left));
         const int panelTop = static_cast<int>(std::round(panel.top));
-        DrawToolbarDecorationsToGdi(memDc, panelLeft, panelTop);
+        DrawToolbarDecorationsToGdi(memDc, panelLeft, panelTop, controls);
 
         const auto spec = BuildToolbarPresentationSpec();
         for (HWND child : controls) {
@@ -15189,7 +15192,8 @@ private:
         return frame;
     }
 
-    void CaptureToolbarAnimationSnapshot() {
+    void CaptureToolbarAnimationSnapshot(HWND* nativeHandoff = nullptr) {
+        if (nativeHandoff) *nativeHandoff = nullptr;
         ReleaseToolbarAnimationSnapshot();
         if (!renderTarget_ || !hwnd_) return;
 
@@ -15226,12 +15230,21 @@ private:
             toolbarAutoHideProgress_ = savedProgress;
             return;
         }
+        // Cover the native toolbar before retiring its child HWNDs. The D2D
+        // snapshot is presented on the next parent paint, so without this
+        // handoff DWM can expose one frame of empty button cutouts.
+        if (nativeHandoff && savedProgress <= 0.001f && toolbarNativeRevealed_ &&
+            IsWindowVisible(hwnd_) && !windowMinimized_) {
+            *nativeHandoff = ShowToolbarHandoffFrame(base, controls);
+        }
         // Layout projects final positions without exposing HWNDs to the screen.
         CaptureToolbarControlsForAnimation(controls);
         toolbarAutoHideProgress_ = savedProgress;
         for (const auto& control : toolbarAnimationControls_) {
             SetControlVisibleIfChanged(control.hwnd, false);
         }
+        toolbarNativeRevealed_ = false;
+        lastFloatingToolbarValid_ = false;
     }
 
     void SetToolbarAutoHideStateImmediate(bool hidden, bool honorEligibility = true) {
@@ -15288,12 +15301,14 @@ private:
         if (toolbarAutoHideAnimating_ && std::fabs(toolbarAutoHideTarget_ - target) < 0.0001f) return;
         toolbarAutoHideStartProgress_ = toolbarAutoHideProgress_;
         toolbarAutoHideTarget_ = target;
-        toolbarAutoHideStartedAt_ = UiMotionNowMs();
         const UINT fullDuration = hidden ? kToolbarAutoHideDurationMs : kToolbarAutoShowDurationMs;
         toolbarAutoHideDurationMs_ = std::max<UINT>(1u, static_cast<UINT>(std::lround(
             fullDuration * std::fabs(toolbarAutoHideTarget_ - toolbarAutoHideStartProgress_))));
+        HWND nativeHandoff = nullptr;
+        const bool nativeToSnapshot = !toolbarAnimationBitmap_ && toolbarNativeRevealed_ &&
+            toolbarAutoHideProgress_ <= 0.001f && IsWindowVisible(hwnd_) && !windowMinimized_;
         if (!toolbarAnimationBitmap_) {
-            CaptureToolbarAnimationSnapshot();
+            CaptureToolbarAnimationSnapshot(nativeToSnapshot ? &nativeHandoff : nullptr);
             if (!toolbarAnimationBitmap_) {
                 // Native child HWNDs and the rounded D2D panel are presented by
                 // different compositors. Moving the HWNDs as a fallback can expose
@@ -15311,7 +15326,17 @@ private:
             }
         }
         toolbarAutoHideAnimating_ = true;
+        // Snapshot capture and the native handoff can take a compositor frame.
+        // Start motion after that preparation so the first visible step is smooth.
+        toolbarAutoHideStartedAt_ = UiMotionNowMs();
         InvalidateToolbarPanel();
+        if (nativeToSnapshot) {
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_NOCHILDREN);
+            if (nativeHandoff) {
+                DwmFlush();
+                DestroyWindow(nativeHandoff);
+            }
+        }
         RefreshUiFeedbackTicker();
     }
 
@@ -15449,8 +15474,8 @@ private:
         }
         const bool inRevealZone = ToolbarRevealZoneContainsPoint(point.x, point.y);
         if (toolbarRevealWaitsForMovement_) {
-            const bool genuinelyMoved = std::abs(point.x - toolbarIdleHideCursor_.x) > 1 ||
-                std::abs(point.y - toolbarIdleHideCursor_.y) > 1;
+            const bool genuinelyMoved = std::abs(point.x - toolbarIdleHideCursor_.x) > toolbarRevealMovementTolerancePx_ ||
+                std::abs(point.y - toolbarIdleHideCursor_.y) > toolbarRevealMovementTolerancePx_;
             if (inRevealZone && !genuinelyMoved) {
                 CancelToolbarAutoHideIdleTimer();
                 return;
@@ -18892,6 +18917,7 @@ private:
     bool toolbarExternalDeactivated_ = false;
     bool toolbarAutoHideIdleTimerArmed_ = false;
     bool toolbarRevealWaitsForMovement_ = false;
+    int toolbarRevealMovementTolerancePx_ = 1;
     bool toolbarCursorWasInRevealZone_ = false;
     POINT toolbarIdleHideCursor_{};
     ID2D1Bitmap* toolbarAnimationBitmap_ = nullptr;

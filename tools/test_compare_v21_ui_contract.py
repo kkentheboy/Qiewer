@@ -45,7 +45,7 @@ exit_reveal = block(MAIN, "void ArmToolbarRevealAfterEditorExit()", "void HideTo
 require("toolbarIdleHideCursor_ = cursor" in exit_reveal and
         "toolbarRevealBlockedUntilZoneExit_" in exit_reveal and
         "toolbarRevealBlockedUntilZoneExit_ = true" not in exit_reveal and
-        MAIN.count("ArmToolbarRevealAfterEditorExit();") == 3,
+        "toolbarRevealMovementTolerancePx_ = 0" in exit_reveal,
         "editor exit must reuse the existing motion baseline without arming a new zone-exit block")
 
 

@@ -12,6 +12,7 @@
 #include "thread_pool.h"
 #include "edit_control_centering.h"
 #include "ui/numeric_scrub_edit.h"
+#include "ui/lucide_icons.h"
 #include "operation_gate.h"
 #include "save_policy.h"
 #include "ipc/isolated_process_launch.h"
@@ -954,6 +955,12 @@ bool IsSettingsNumericFieldId(UINT id) noexcept {
         id == kIdQuickPngQuality || id == kIdToolbarAutoHideSeconds;
 }
 
+void ApplySettingsNumericMargins(const SettingsWindowState& state, HWND control) {
+    if (!control || !IsSettingsNumericFieldId(static_cast<UINT>(GetDlgCtrlID(control)))) return;
+    const int margin = std::max(1, ScaleForSettings(state, 6));
+    SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
+}
+
 HFONT SettingsControlFont(const SettingsWindowState& state, HWND control) noexcept {
     return IsSettingsNumericFieldId(static_cast<UINT>(GetDlgCtrlID(control))) && state.numericFont
         ? state.numericFont : state.font;
@@ -996,6 +1003,7 @@ void RecreateSettingsFont(SettingsWindowState& state) {
     for (const ControlPlacement& placement : state.controls) {
         if (placement.hwnd) {
             SendMessageW(placement.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(SettingsControlFont(state, placement.hwnd)), TRUE);
+            ApplySettingsNumericMargins(state, placement.hwnd);
         }
     }
     ApplySettingsTooltipStyle(state);
@@ -1154,6 +1162,10 @@ RECT SettingsContentViewport(const SettingsWindowState& state, const RECT& clien
     return viewport;
 }
 
+bool IsSettingsComboFieldId(UINT id) noexcept {
+    return id == kIdEditDefaultSaveFormat || id == kIdWheelBehavior || id == kIdOcrEngine;
+}
+
 bool IsSettingsOwnerDrawButton(HWND control) {
     if (!control) return false;
     wchar_t className[32]{};
@@ -1168,7 +1180,9 @@ void RefreshSettingsHoverFromCursor(SettingsWindowState& state) {
     HWND hit = WindowFromPoint(cursor);
     HWND hovered = nullptr;
     for (const ControlPlacement& placement : state.controls) {
-        if (placement.hwnd == hit && IsSettingsOwnerDrawButton(placement.hwnd) &&
+        if (placement.hwnd == hit &&
+            (IsSettingsOwnerDrawButton(placement.hwnd) ||
+             IsSettingsComboFieldId(static_cast<UINT>(GetDlgCtrlID(placement.hwnd)))) &&
             IsWindowVisible(placement.hwnd) && IsWindowEnabled(placement.hwnd)) {
             hovered = placement.hwnd;
             break;
@@ -1267,8 +1281,7 @@ bool IsSettingsFieldBorderId(UINT id) {
 }
 
 bool IsSettingsFramedControlId(UINT id) {
-    return IsSettingsFieldBorderId(id) || id == kIdSettingsSearch ||
-        id == kIdEditDefaultSaveFormat || id == kIdWheelBehavior;
+    return IsSettingsFieldBorderId(id) || id == kIdSettingsSearch || IsSettingsComboFieldId(id);
 }
 
 void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
@@ -1310,6 +1323,48 @@ void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     ReleaseDC(hwnd, dc);
 }
 
+void PaintSettingsComboField(SettingsWindowState& state, HWND hwnd, HDC dc) {
+    if (!dc) return;
+    RECT client{};
+    if (!GetClientRect(hwnd, &client) || client.right <= client.left || client.bottom <= client.top) return;
+
+    const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    const bool focused = enabled && (GetFocus() == hwnd || SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0);
+    const bool hovered = enabled && state.hoveredControl == hwnd;
+    const COLORREF card = SettingsColor(UiPalette::kSurfaceCard);
+    const COLORREF fill = enabled ? card : SettingsColor(UiPalette::kQuietControlFill);
+    const COLORREF border = !enabled ? SettingsColor(UiPalette::kDivider)
+        : focused ? SettingsColor(UiPalette::kToolAccent)
+        : hovered ? SettingsColor(UiPalette::kToolSelectedBorder) : SettingsColor(UiPalette::kControlBorder);
+    state.controlSurfaceCache.Paint(dc, client, static_cast<float>(ScaleForSettings(state, 5)),
+        card, true, fill, true, border, static_cast<float>(std::max(1, ScaleForSettings(state, 1))));
+
+    const int iconSize = std::max(1, ScaleForSettings(state, 14));
+    const int iconX = client.right - ScaleForSettings(state, 7) - iconSize;
+    const int iconY = (client.bottom - iconSize) / 2;
+    const RECT iconRect{iconX, iconY, iconX + iconSize, iconY + iconSize};
+    qiewer::lucide::Draw(dc, iconRect, qiewer::lucide::Icon::ChevronDown,
+        enabled ? SettingsColor(UiPalette::kNeutralIcon) : SettingsColor(UiPalette::kTextDisabled));
+
+    const LRESULT selected = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+    if (selected == CB_ERR) return;
+    const LRESULT length = SendMessageW(hwnd, CB_GETLBTEXTLEN, static_cast<WPARAM>(selected), 0);
+    if (length <= 0) return;
+    std::wstring text(static_cast<std::size_t>(length) + 1u, L'\0');
+    if (SendMessageW(hwnd, CB_GETLBTEXT, static_cast<WPARAM>(selected),
+            reinterpret_cast<LPARAM>(text.data())) == CB_ERR) return;
+    text.resize(static_cast<std::size_t>(length));
+    RECT textRect = client;
+    textRect.left += ScaleForSettings(state, 10);
+    textRect.right = std::max<LONG>(textRect.left, iconX - ScaleForSettings(state, 6));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, enabled ? SettingsColor(UiPalette::kTextPrimary) : SettingsColor(UiPalette::kTextDisabled));
+    HGDIOBJ oldFont = state.font ? SelectObject(dc, state.font) : nullptr;
+    DrawTextW(dc, text.c_str(), -1, &textRect,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (oldFont) SelectObject(dc, oldFont);
+}
+
 LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     HWND hwnd,
     UINT message,
@@ -1318,8 +1373,12 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     UINT_PTR subclassId,
     DWORD_PTR refData) {
     auto* state = reinterpret_cast<SettingsWindowState*>(refData);
+    const bool comboField = state && IsSettingsComboFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)));
     switch (message) {
     case WM_NCCALCSIZE: {
+        // The combo is painted as a complete rounded surface. Keep native
+        // nonclient bevels from showing through its corners.
+        if (comboField) return 0;
         if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             // The common hotkey control reserves a native 2px nonclient bevel.
             // The rounded field is painted over the whole window, so that
@@ -1330,6 +1389,7 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         break;
     }
     case WM_ERASEBKGND: {
+        if (comboField) return 1;
         // Keep the native HOTKEY class state/input behavior, but avoid its
         // square client bevel. The client is fully painted in WM_PAINT below.
         if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
@@ -1337,7 +1397,21 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         }
         break;
     }
+    case WM_PRINTCLIENT: {
+        if (comboField) {
+            PaintSettingsComboField(*state, hwnd, reinterpret_cast<HDC>(wParam));
+            return 0;
+        }
+        break;
+    }
     case WM_PAINT: {
+        if (comboField) {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            if (dc) PaintSettingsComboField(*state, hwnd, dc);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
         if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd, &paint);
@@ -1405,6 +1479,7 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         return result;
     }
     case WM_NCPAINT: {
+        if (comboField) return 0;
         if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
             // Do not let the common-control class repaint its square native
             // frame over the shared rounded field border.
@@ -1416,6 +1491,36 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
             PaintSettingsFieldFrame(*state, hwnd);
         }
         return result;
+    }
+    case WM_MOUSEMOVE: {
+        if (comboField && IsWindowEnabled(hwnd)) {
+            if (state->hoveredControl != hwnd) {
+                const HWND previous = state->hoveredControl;
+                state->hoveredControl = hwnd;
+                if (IsWindow(previous)) InvalidateRect(previous, nullptr, FALSE);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            // Layout can discover the hovered control before its first move.
+            TRACKMOUSEEVENT tracking{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tracking);
+        }
+        break;
+    }
+    case WM_MOUSELEAVE: {
+        if (comboField && state->hoveredControl == hwnd) {
+            state->hoveredControl = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    }
+    case CB_SETCURSEL:
+    case CB_SHOWDROPDOWN: {
+        if (comboField) {
+            const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return result;
+        }
+        break;
     }
     case WM_SETFOCUS:
     case WM_KILLFOCUS: {
@@ -1501,6 +1606,7 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         break;
     }
     case WM_NCDESTROY:
+        if (comboField && state->hoveredControl == hwnd) state->hoveredControl = nullptr;
         RemoveWindowSubclass(hwnd, SettingsFieldBorderSubclassProc, subclassId);
         break;
     default:
@@ -2540,6 +2646,7 @@ HWND AddControl(
         }
         if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
             fasticc::MakeEditControlVerticallyCentered(control);
+            ApplySettingsNumericMargins(state, control);
         }
         if (fieldBorder) {
             SetWindowSubclass(control, SettingsFieldBorderSubclassProc,
@@ -4160,6 +4267,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         case WM_COMMAND: {
             const UINT id = LOWORD(wParam);
             HWND sourceControl = reinterpret_cast<HWND>(lParam);
+            if (sourceControl && IsSettingsComboFieldId(id) &&
+                (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP ||
+                 HIWORD(wParam) == CBN_SELCHANGE)) {
+                InvalidateRect(sourceControl, nullptr, FALSE);
+            }
             if (HIWORD(wParam) == EN_CHANGE &&
                 id == kIdOcrSecretKey &&
                 !state->suppressOcrSecretEditTracking) {

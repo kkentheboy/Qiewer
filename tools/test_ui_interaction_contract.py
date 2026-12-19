@@ -1222,12 +1222,32 @@ snapshot = block(main, '    void CaptureToolbarAnimationSnapshot(', '    void ')
 require('CreateToolbarSnapshotBitmap(base, controls)' in snapshot and
         'snapshotControls.erase' not in snapshot,
         'toolbar bitmap must retain the pencil in its control projection')
+require('ShowToolbarHandoffFrame(base, controls)' in snapshot and
+        snapshot.index('ShowToolbarHandoffFrame(base, controls)') <
+        snapshot.index('SetControlVisibleIfChanged(control.hwnd, false)',
+                       snapshot.index('ShowToolbarHandoffFrame(base, controls)')) and
+        'toolbarNativeRevealed_ = false' in snapshot,
+        'native toolbar must be covered before the animation snapshot takes ownership')
+toolbar_target = block(main, '    void SetToolbarAutoHideTarget(', '    bool BeginToolbarContentTransition(')
+require('RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_NOCHILDREN)' in toolbar_target and
+        toolbar_target.index('RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_NOCHILDREN)') <
+        toolbar_target.index('DwmFlush()') < toolbar_target.index('DestroyWindow(nativeHandoff)'),
+        'toolbar handoff must retain the cover until the snapshot frame is presented')
+compare_entry_clip = block(main, '            D2D1_RECT_F drawClip = side;',
+                           '            renderTarget_->PushAxisAlignedClip(drawClip')
+require('ImageCanvasRect()' in compare_entry_clip and 'ImageViewportRect()' not in compare_entry_clip,
+        'Compare entry must clip the moving original to the full client canvas')
 exit_reveal = block(main, '    void ArmToolbarRevealAfterEditorExit(', '    void ')
 require('toolbarIdleHideCursor_ = cursor' in exit_reveal and
         'toolbarRevealBlockedUntilZoneExit_' in exit_reveal and
         'toolbarRevealBlockedUntilZoneExit_ = true' not in exit_reveal and
-        main.count('ArmToolbarRevealAfterEditorExit();') == 3,
+        'toolbarRevealMovementTolerancePx_ = 0' in exit_reveal,
         'editor exit must use the existing motion baseline, not arm a zone-exit block')
+editor_exit = block(main, '    void BeginEditWorkspaceExitAnimation(', '    void RequestExitEditWorkspace(')
+quick_exit = block(editor_exit, 'if (!FullEditorVisible()) {', 'CancelEditWorkspacePreparation();')
+require('SetToolbarAutoHideStateImmediate(true, false)' in quick_exit and
+        quick_exit.index('LeaveEditWorkspaceNow();') < quick_exit.index('ArmToolbarRevealAfterEditorExit();'),
+        'QuickOverlay exit must settle the toolbar and arm motion-based reveal after leaving edit')
 require('HFONT font = controlFont_;' in main and
         'caption[0] != L\'\\0\' || id == kButtonRedactBrushSize' not in main,
         'all owner-drawn text, including localized color labels with empty captions, must use the text font')
