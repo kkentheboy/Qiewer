@@ -43,6 +43,21 @@
 
 - `ViewerApp` 的 `.inc` 由 `src/main.cpp` 引入；纯物理迁移保持 `#include` 顺序及 `tools/prepare_production_main.cmake` 的生产隔离规则；完整逻辑源码读取使用 `tools/viewer_app_source.py` 的 `read_viewer_app_source()`。
 
+### `PsdQuickEdit` 源码物理分布导航
+
+以下文件均位于 `external/PsdQuickEdit/src/`。
+
+| 文件 | 核心职责 | 典型入口 / 关键词 |
+| --- | --- | --- |
+| `psd_quick_edit_window.cpp` | 编译单元入口、类型与模块状态、公开 API 和受控测试钩子 | `#include`、`qiewer::psdedit`、`QIEWER_ENABLE_TEST_HOOKS` |
+| `psd_quick_edit_window.layers.inc` | 图层列表、选区、Undo/Redo 与批量编辑 | `ClearDocumentUi`、`BuildUnifiedLayerRefs`、`UndoPsdOperation`、`ConfirmBatchEdits` |
+| `psd_quick_edit_window.preview.inc` | 画布几何、预览合成、后台预览与绘制缓存 | `ImagePreviewDrawRect`、`CompositeImageEditsIntoDocument`、`PreviewWorkerMain` |
+| `psd_quick_edit_window.canvas.inc` | 画布绘制、鼠标消息与交互事务 | `BeginPsdImageInteractionTransaction`、`PaintImagePreviewCanvas`、`ImagePreviewSubclassProc` |
+| `psd_quick_edit_window.io.inc` | 打开文档、合成导出与 PSD 保存 | `ProcessPsdOpenJob`、`OpenPsd`、`SaveDocument`、`SaveOriginalDocument` |
+| `psd_quick_edit_window.controls.inc` | 属性区控件、窗口布局、消息分发与收尾 | `OnFontSelectionChanged`、`Layout`、`WndProc`、`PsdBackgroundWorkerFinalizer` |
+
+- 完整逻辑源码由 `psd_quick_edit_window.cpp` 按原顺序 `#include` 同目录的 `.inc` 组成。静态契约使用 `tools/viewer_app_source.py` 的 `read_psd_quick_edit_source()` 原位展开。
+
 ## 后续分支、PR 与长任务续跑
 
 - 当前工作以工作分支 HEAD 为依据，不直接修改 `main`；串行 TASK 按序完成并合并后再进下一项。
@@ -57,8 +72,8 @@
 
 - 缩略图与 Baked Badge 规则以 `docs/QIEWER_THUMBNAIL_AND_BADGE_CONTRACT.md` 为唯一 Current Authority，不得在其他文件复制第二套 whitelist。
 - 本节不授权在真实机器写注册表或系统集成；HKCU 操作及 `dev_run.ps1 -Mode Enable/Disable` 均须遵循授权与再次确认要求。
-- 分层取证（CLSID、DLL 路径/版本、ProgID、`TypeOverlay`、缓存），未查清前不得先归因缓存。程序小标仅服从 Windows 真实默认启动程序（`UserChoice\ProgId` 优先，`OpenWithProgids` 不作默认程序）。
-- 仅在无真实默认程序时才可临时写空 `TypeOverlay`，须备份原值并在出现真实默认程序、关闭接管或卸载时恢复；非空第三方值永远优先。各层职责独立，不得挪用。
+- Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证。核对 CLSID、DLL 路径/版本、ProgID 和 `TypeOverlay`，未查清前不得先归因缓存。程序小标仅服从 Windows 真实默认启动程序（`UserChoice\ProgId` 优先，`OpenWithProgids` 不作默认程序）。
+- 仅在无真实默认程序时才可临时写空 `TypeOverlay`，须备份原值并在出现真实默认程序、关闭接管或卸载时恢复；非空第三方值永远优先。`DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立，不得挪用。
 - 缩略图诊断顺序：先在独立宿主用原始问题文件复现并记录 HRESULT/尺寸/Alpha/小标 → 再查注册表与缓存 → 独立验证通过且获授权后再做真实 Explorer 验收。
 
 ## 验证分级与交付

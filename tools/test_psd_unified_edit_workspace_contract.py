@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[1]
 main = read_viewer_app_main_body(ROOT)
-ui = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8')
+ui = read_psd_quick_edit_source(ROOT)
 api = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit.h').read_text(encoding='utf-8')
 core_h = (ROOT / 'external/PsdQuickEdit/src/psd_text_core.h').read_text(encoding='utf-8')
 core = (ROOT / 'external/PsdQuickEdit/src/psd_text_core.cpp').read_text(encoding='utf-8')

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,7 +116,7 @@ assert 'rawCounts.at(stem) == 1u' in scan_cpp
 import re
 assert len(re.findall(r'^\s*std::unordered_map<LogicalPathKey, std::size_t> rawCounts;', scan_cpp, re.MULTILINE)) == 2
 
-psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
+psd = read_psd_quick_edit_source(ROOT)
 psd_save = psd[psd.index('void SaveOriginalDocument()'):psd.index('void OnFontSelectionChanged()')]
 assert 'PsdSourceStillAtVersion(g_openPath, g_openVersion)' in psd_save
 assert 'REPLACEFILE_WRITE_THROUGH' not in psd_save

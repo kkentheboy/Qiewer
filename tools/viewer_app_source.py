@@ -1,4 +1,4 @@
-"""Source views for ViewerApp contracts and source-based test drivers."""
+"""Source views for ViewerApp and PsdQuickEdit contracts and test drivers."""
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -89,6 +89,11 @@ def read_viewer_app_main_body(root: Path = ROOT, *, extra: tuple[str, ...] = ())
     slices = {(root / path).resolve() for path in configured_viewer_app_slices(root)}
     slices.update((root / path).resolve() for path in extra)
     return read_viewer_app_source(root, include=lambda path: path.resolve() in slices)
+
+
+def read_psd_quick_edit_source(root: Path = ROOT) -> str:
+    """Read the PSD editor window with its .inc files expanded in place."""
+    return "".join(_expand(root / "external/PsdQuickEdit/src/psd_quick_edit_window.cpp", (), None))
 
 
 def read_production_source(path: Path | str) -> str:
