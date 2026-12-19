@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1626,30 +1627,48 @@ bool runPsdQuickEditImageTransactionRegression() {
     }
 }
 
-void showPart1TestWindow(HWND window, const char* role, int width, int height, UINT sizingFlags) {
+std::optional<bool> isTestWindowStationVisible() {
+    USEROBJECTFLAGS flags{};
+    DWORD bytesNeeded = 0;
+    if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags,
+                                   sizeof(flags), &bytesNeeded)) {
+        return std::nullopt;
+    }
+    return (flags.dwFlags & WSF_VISIBLE) != 0;
+}
+
+bool isPart1WindowVisible(HWND window, HWND host) {
+    if (IsWindowVisible(window)) return true;
+    if (isTestWindowStationVisible() != false) return false;
+
+    // Session 0 can report a shown host as invisible. Check the control and
+    // every parent through the test host, excluding the station's desktop.
+    for (HWND current = window; hasVisibleStyle(current); current = GetAncestor(current, GA_PARENT)) {
+        if (current == host) return true;
+    }
+    return false;
+}
+
+void showPart1TestWindow(HWND window, HWND host, const char* role, int width, int height, UINT sizingFlags) {
     const BOOL positioned = SetWindowPos(window, nullptr, 0, 0, width, height,
         sizingFlags | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     const DWORD positionError = positioned ? ERROR_SUCCESS : GetLastError();
-    const bool visible = IsWindowVisible(window) != FALSE;
-    if (positioned && visible) return;
+    if (positioned && isPart1WindowVisible(window, host)) return;
 
     DWORD sessionId = 0;
     const BOOL hasSession = ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
-    USEROBJECTFLAGS stationFlags{};
-    DWORD bytesNeeded = 0;
-    const BOOL hasStationFlags = GetUserObjectInformationW(GetProcessWindowStation(),
-        UOI_FLAGS, &stationFlags, sizeof(stationFlags), &bytesNeeded);
+    const auto stationVisible = isTestWindowStationVisible();
 
     std::string details = " (windowValid=" + std::to_string(IsWindow(window) != FALSE) +
         ", windowVisibleStyle=" + std::to_string(hasVisibleStyle(window)) +
         ", sessionId=" + (hasSession ? std::to_string(sessionId) : "unknown") +
         ", stationVisible=" +
-        (hasStationFlags ? std::to_string((stationFlags.dwFlags & WSF_VISIBLE) != 0) : "unknown") + ")";
+        (stationVisible ? std::to_string(*stationVisible) : "unknown") + ")";
     std::string failure = std::string("Part 1 test ") + role;
     if (!positioned) {
         failure += " SetWindowPos failed, Win32 error=" + std::to_string(positionError);
     } else {
-        failure += " IsWindowVisible returned false after successful SetWindowPos";
+        failure += " failed the visibility check after successful SetWindowPos";
     }
     throw std::runtime_error(failure + details);
 }
@@ -1674,7 +1693,7 @@ bool runPsdQuickEditPart1UiRegression() {
             WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
         if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
         const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
-        showPart1TestWindow(session.parent, "host",
+        showPart1TestWindow(session.parent, session.parent, "host",
             MulDiv(1024, hostDpi, 96), MulDiv(900, hostDpi, 96), 0);
         qiewer::psdedit::OpenOptions options;
         options.parent = session.parent;
@@ -1694,7 +1713,7 @@ bool runPsdQuickEditPart1UiRegression() {
                     SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
             }, std::chrono::seconds(5)))
             throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
-        showPart1TestWindow(session.workspace, "workspace", 0, 0, SWP_NOSIZE);
+        showPart1TestWindow(session.workspace, session.parent, "workspace", 0, 0, SWP_NOSIZE);
         const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
         if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
             throw std::runtime_error("PSD layer panel did not default to complete layers");
@@ -1754,11 +1773,11 @@ bool runPsdQuickEditPart1UiRegression() {
                 }, std::chrono::seconds(5))) {
                 throw std::runtime_error(std::string("numeric container field did not enable before ") + step);
             }
-            if (!IsWindowVisible(session.workspace))
+            if (!isPart1WindowVisible(session.workspace, session.parent))
                 throw std::runtime_error("Part 1 workspace was hidden during the numeric test");
-            if (!IsWindowVisible(containerX)) {
+            if (!isPart1WindowVisible(containerX, session.parent)) {
                 const HWND scroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
-                if (scroll && IsWindowVisible(scroll)) {
+                if (isPart1WindowVisible(scroll, session.parent)) {
                     // Reveal the field through the same scrollbar commands
                     // used by the actual inspector at compact window sizes.
                     const auto scrollInspector = [&](WPARAM command) {
@@ -1766,13 +1785,13 @@ bool runPsdQuickEditPart1UiRegression() {
                             reinterpret_cast<LPARAM>(scroll));
                     };
                     scrollInspector(SB_TOP);
-                    while (!IsWindowVisible(containerX)) {
+                    while (!isPart1WindowVisible(containerX, session.parent)) {
                         const int previous = GetScrollPos(scroll, SB_CTL);
                         scrollInspector(SB_LINEDOWN);
                         if (GetScrollPos(scroll, SB_CTL) <= previous) break;
                     }
                 }
-                if (!IsWindowVisible(containerX))
+                if (!isPart1WindowVisible(containerX, session.parent))
                     throw std::runtime_error(std::string("inspector could not reveal the numeric field before ") + step);
             }
             SetFocus(preview);
