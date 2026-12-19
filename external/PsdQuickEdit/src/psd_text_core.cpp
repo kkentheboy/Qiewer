@@ -2586,6 +2586,11 @@ bool mutateTxt2Text(
         textValue = immediateDictValue(payload, *model, "/0");
     } else {
         (void)patchNamedTxt2RunLengths(payload, *model, "/ParagraphRun", oldPlain.size(), newPlain.size(), oldTotal);
+        // The first patch can change the decimal width of a run length, which
+        // shifts every following byte. Re-parse the named model before patching
+        // StyleRun so its offsets refer to the updated payload.
+        model = namedTxt2TextModel(payload, textIndex);
+        if (!model) return false;
         (void)patchNamedTxt2RunLengths(payload, *model, "/StyleRun", oldPlain.size(), newPlain.size(), oldTotal);
         model = namedTxt2TextModel(payload, textIndex);
         if (!model) return false;
@@ -3709,7 +3714,8 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         const bool rgbDoc =
             (doc.depth_ == 8 || doc.depth_ == 16) && doc.color_mode_ == 3;
         const bool ordinaryPixel =
-            !st.info.smart_object && !st.info.adjustment_or_fill;
+            !st.info.smart_object && !st.info.adjustment_or_fill &&
+            !st.info.shape_layer;
         const bool embeddedSmartObject =
             st.info.smart_object && st.info.smart_object_embedded &&
             !st.info.smart_object_id.empty() &&
@@ -3717,10 +3723,13 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
             st.info.smart_object_source_height > 0;
 
         st.info.replace_supported = validBounds && !groupDivider && rgbDoc &&
+            !st.info.shape_layer &&
             (ordinaryPixel || embeddedSmartObject);
 
         if (!validBounds) st.info.unsupported_reason = "invalid/empty raster bounds";
         else if (groupDivider) st.info.unsupported_reason = "group divider";
+        else if (st.info.shape_layer)
+            st.info.unsupported_reason = "shape layer requires a vector-preserving capability; pixel replacement is unavailable";
         else if (st.info.adjustment_or_fill) st.info.unsupported_reason = "adjustment/fill/shape layer is not a direct pixel layer";
         else if (!rgbDoc)
             st.info.unsupported_reason = "image replacement currently supports 8/16-bit RGB PSD/PSB";
@@ -3761,8 +3770,14 @@ LayerRecordInfo Document::layerRecordInfo(std::size_t index) const {
     out.text_index = layer.public_text_index;
     out.image_index = layer.public_image_index;
     out.protection_flags = layer.protection_flags;
+    out.clipping = layer.clipping;
+    for (int16_t channelId : layer.channel_ids) {
+        if (channelId == -2 || channelId == -3) out.has_pixel_mask = true;
+    }
 
     for (const auto& block : layer.blocks) {
+        if (block.key == "vmsk" || block.key == "vsms") out.has_vector_mask = true;
+        if (block.key == "lrFX" || block.key == "lfx2") out.has_layer_effects = true;
         if ((block.key == "lsct" || block.key == "lsdk") && block.data.size() >= 4) {
             const uint32_t section = be32(block.data, 0);
             if (section == 1) out.section_type = LayerSectionType::GroupOpen;
@@ -4373,6 +4388,10 @@ void Document::setImageLayerBounds(
         fail("Selected image layer cannot be safely resized: " + edit.info.unsupported_reason);
     }
     if (right <= left || bottom <= top) fail("Image layer bounds must have positive dimensions.");
+    if (edit.info.top != top || edit.info.left != left ||
+        edit.info.bottom != bottom || edit.info.right != right) {
+        edit.bounds_replaced = true;
+    }
     const uint64_t width = static_cast<uint64_t>(static_cast<int64_t>(right) - left);
     const uint64_t height = static_cast<uint64_t>(static_cast<int64_t>(bottom) - top);
     if (width > 32768u || height > 32768u || width * height > 134217728ull) {
@@ -5499,6 +5518,28 @@ std::vector<uint8_t> Document::buildFile() {
 
         if (edit.rasterized) {
             const auto& raster = *edit.rasterized;
+            // RasterizedText carries the pre-translation baseline frame. TySh
+            // and the layer record already include the integer text
+            // translation; apply it exactly once here so the later raster
+            // bounds cannot overwrite it with untranslated coordinates.
+            const int64_t translatedTop64 =
+                static_cast<int64_t>(raster.top) + edit.translation[1];
+            const int64_t translatedLeft64 =
+                static_cast<int64_t>(raster.left) + edit.translation[0];
+            const int64_t translatedBottom64 =
+                static_cast<int64_t>(raster.bottom) + edit.translation[1];
+            const int64_t translatedRight64 =
+                static_cast<int64_t>(raster.right) + edit.translation[0];
+            if (translatedTop64 < INT32_MIN || translatedTop64 > INT32_MAX ||
+                translatedLeft64 < INT32_MIN || translatedLeft64 > INT32_MAX ||
+                translatedBottom64 < INT32_MIN || translatedBottom64 > INT32_MAX ||
+                translatedRight64 < INT32_MIN || translatedRight64 > INT32_MAX) {
+                fail("Translated text raster bounds exceed 32-bit layer coordinates.");
+            }
+            const int32_t translatedTop = static_cast<int32_t>(translatedTop64);
+            const int32_t translatedLeft = static_cast<int32_t>(translatedLeft64);
+            const int32_t translatedBottom = static_cast<int32_t>(translatedBottom64);
+            const int32_t translatedRight = static_cast<int32_t>(translatedRight64);
             // Most Photoshop TySh blocks expose a descriptor boundingBox. Keep
             // it synchronized when present, but do not reject older/minimal
             // text descriptors that omit this optional cached rectangle.
@@ -5525,10 +5566,10 @@ std::vector<uint8_t> Document::buildFile() {
             if (layer.fixed_prefix.size() < 18) {
                 fail("Text layer fixed record is too small for raster update.");
             }
-            patch32(layer.fixed_prefix, 0, static_cast<uint32_t>(raster.top));
-            patch32(layer.fixed_prefix, 4, static_cast<uint32_t>(raster.left));
-            patch32(layer.fixed_prefix, 8, static_cast<uint32_t>(raster.bottom));
-            patch32(layer.fixed_prefix, 12, static_cast<uint32_t>(raster.right));
+            patch32(layer.fixed_prefix, 0, static_cast<uint32_t>(translatedTop));
+            patch32(layer.fixed_prefix, 4, static_cast<uint32_t>(translatedLeft));
+            patch32(layer.fixed_prefix, 8, static_cast<uint32_t>(translatedBottom));
+            patch32(layer.fixed_prefix, 12, static_cast<uint32_t>(translatedRight));
 
             const std::size_t width = static_cast<std::size_t>(raster.right - raster.left);
             const std::size_t height = static_cast<std::size_t>(raster.bottom - raster.top);
@@ -5762,21 +5803,71 @@ std::vector<uint8_t> Document::encodeRefreshedComposite(const RgbRaster& raster)
     return result;
 }
 
+void Document::validateTextCompositeForSave(
+    const RgbRaster& refreshedComposite, std::string& note) const {
+    std::string expectedNote;
+    const auto expected = editedTextCompositePreview(0, expectedNote);
+    if (!expected) {
+        fail("Cannot recompute the text-edited composite for save verification: " + expectedNote);
+    }
+    if (expected->width != refreshedComposite.width ||
+        expected->height != refreshedComposite.height ||
+        expected->rgb != refreshedComposite.rgb) {
+        fail("Refreshed composite does not match the full text-edited composite: " + expectedNote);
+    }
+    note = expectedNote;
+}
+
 SaveReport Document::saveAs(
     const std::filesystem::path& path,
     const JpegEncoder& jpegEncoder,
     bool createNew,
-    const RgbRaster* refreshedComposite) {
+    const RgbRaster* refreshedComposite,
+    const RgbRaster* prevalidatedTextComposite) {
     // Prepare the native merged bytes before any file creation. A failed
     // refresh must not leave a seemingly successful stale visual save.
-    for (size_t i = 0; i < text_layers_.size(); ++i) {
-        if (text_layers_[i].translation == std::array<int32_t, 2>{0, 0}) continue;
-        if (!refreshedComposite)
-            fail("Text translation requires a refreshed merged composite.");
-        std::string exactNote;
-        const auto exact = translatedTextComposite(i, 0, exactNote);
-        if (exact && exact->rgb != refreshedComposite->rgb)
-            fail("Text translation requires a matching exact merged composite: " + exactNote);
+    //
+    // Verification follows edit ownership:
+    // - text-only visual edits must exactly match the full recomputed
+    //   editedTextCompositePreview (one translation keeps its exact proof;
+    //   multiple text edits use the same complete text renderer that produced
+    //   the caller's baseline);
+    // - image edits are composed by the UI owner after that text baseline is
+    //   validated. Save requires an explicit prevalidated text baseline for
+    //   this mixed case and never substitutes a single-layer translation for
+    //   the final multi-edit image. The caller must pass the text composite
+    //   validated through validateTextCompositeForSave before mutating images.
+    bool translationRequested = false;
+    bool hasTextCompositeEdit = false;
+    for (const auto& edit : text_layers_) {
+        if (edit.translation != std::array<int32_t, 2>{0, 0}) translationRequested = true;
+        if (edit.translation != std::array<int32_t, 2>{0, 0} ||
+            (edit.rasterized && edit.original_raster)) hasTextCompositeEdit = true;
+    }
+    bool hasImageCompositeEdit = false;
+    for (const auto& image : image_layers_) {
+        if (image.raster_replaced || image.bounds_replaced) {
+            hasImageCompositeEdit = true;
+            break;
+        }
+    }
+    if (translationRequested && !refreshedComposite)
+        fail("Text translation requires a refreshed merged composite.");
+    if (refreshedComposite && hasTextCompositeEdit) {
+        if (!hasImageCompositeEdit) {
+            std::string textNote;
+            validateTextCompositeForSave(*refreshedComposite, textNote);
+        } else {
+            if (!prevalidatedTextComposite)
+                fail("Mixed image and text save requires a prevalidated text composite baseline.");
+            if (prevalidatedTextComposite->width != refreshedComposite->width ||
+                prevalidatedTextComposite->height != refreshedComposite->height ||
+                prevalidatedTextComposite->rgb.size() !=
+                    static_cast<size_t>(prevalidatedTextComposite->width) *
+                    prevalidatedTextComposite->height * 3u) {
+                fail("Mixed image and text save has an invalid prevalidated text composite baseline.");
+            }
+        }
     }
     std::vector<uint8_t> refreshedBytes;
     if (refreshedComposite) refreshedBytes = encodeRefreshedComposite(*refreshedComposite);

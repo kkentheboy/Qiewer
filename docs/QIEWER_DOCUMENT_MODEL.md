@@ -728,31 +728,75 @@ active inspector instead of leaving a hidden mutation target. No second
 writable PSD model or history is introduced. Cross-version template mapping
 remains a separate future configuration feature.
 
-Fast image transform feedback (pointer drag, wheel, keyboard nudge and scale
+Fast image transform feedback (pointer drag, keyboard nudge and scale
 trackbar) uses a bounded D2D overlay only for a single ordinary target with
 supported upper raster/text layers. Their visible bounds are tracked after each
 transform frame: the overlay is paused while the moving target intersects an
 upper layer and resumes only after it leaves; the last accepted composite stays
 visible during the pause and while the exact result settles after release. Groups,
 adjustment/fill layers, unsupported blends, masks, effects, clipping and shared
-Smart Object instances remain on the exact-preview worker path. This is a
+Smart Object instances remain on the exact-preview worker path. The incremental
+fast backdrop always starts from the original accepted `g_imageBasePreview` and
+keeps that same raster as its merged-truth source; it never consumes the already
+composited preview as the next gesture base. Image-only fast composition is not
+used while committed text edits exist. This is a
 conservative presentation fallback, not an approximation of Photoshop
 occlusion.
 
 
 PsdQuickEdit restores text cancellation and Undo/Redo from its existing document
-snapshots. Image pointer drag, keyboard nudge, wheel, scale-trackbar and property
+snapshots. Image pointer drag, keyboard nudge, scale-trackbar and property
 input use one baseline/commit boundary owned by the same native session. A real
 change creates one history node and advances the existing revision; returning to
 the baseline creates no node, does not clear Redo and does not change Dirty. The
-image gesture commits on release/capture loss, while Escape/`WM_CANCELMODE`
-restores its baseline. Tool/layer changes, Undo/Redo, save and export finish an
+image gesture commits on pointer release, while Escape/`WM_CANCELMODE`
+restores its baseline. Capture loss (`WM_CAPTURECHANGED`), Escape,
+`WM_CANCELMODE`, disable, hide and destroy cancel an unfinished draft without a
+history node; pointer release and valid numeric confirmation/Enter commit it.
+The shared `numeric_scrub_edit.h` lifecycle owns numeric scrubbing, bounded
+steps, cancel-on-disable/hide/capture-loss and Enter handoff for PSD numeric
+properties; each accepted gesture still enters the PSD owner's single baseline
+and commit path. Tool/layer changes, Undo/Redo, save and export finish an
 active image gesture before operating on the document. During snapshot
 restoration, native text/image form collection is suppressed: reselecting and
 repopulating controls must not write the old form values into the restored
 document. Restoration uses the existing unified-layer selection path so the
 list highlight and Inspector refer to the same layer. Normal user edits resume
 after rehydration.
+
+The PSD canvas area owns a presentation-only `g_canvasZoom` factor (wheel zoom
+only); it is reset on open and never enters document state, Dirty, history,
+preview snapshots or PSD serialization. `WM_MOUSEWHEEL` over Inspector or
+History keeps scrolling those panes. Canvas-wheel input no longer edits layer
+scale; layer scale comes from property numeric fields, the scale trackbar or
+transform controls. The layer panel defaults to the complete stacked tree while
+keeping Quick edit as an explicit filter. Rows show type, visibility, protection,
+fx/mask indicators, clip target and shared row/thumbnail presentation; the
+selected row exposes capability-gated inline actions through the same PSD
+command and transaction owners. Clip-related rows share a secondary highlight.
+Text layers keep vector geometry scale and W/H disabled/read-only with a
+`textGeometryScale` reason until native non-destructive write-back is validated
+(Part 2); translation and text-content edits remain separate.
+
+Clipping children keep independent coordinates by default. Selecting a clipping
+base exposes session-only 独立移动/关联移动/取消 controls; linked movement is an
+explicit opt-in. Linked movement validates every attached child's transform
+capability before changing the base and computes children from the gesture
+baseline plus total floating displacement (one final rounding), not from
+per-frame rounded deltas. One base/child movement gesture produces one history
+node. Simple group movement uses the same baseline/commit boundary for all
+movable descendants in one transaction; unsupported/restricted children reject
+the operation rather than being silently skipped. Nested/complex group scale and
+deep clipping semantics remain Part 2 work.
+
+PSD save composite verification is edit-domain aware. Text-only visual edits
+recompute the complete `editedTextCompositePreview` and reject a mismatching
+`refreshedComposite` before any file is created; an isolated translation keeps
+its stronger exact proof. When image edits are also present, the UI owner first
+validates the text composite with `validateTextCompositeForSave` before image
+composition, then passes that prevalidated text baseline together with the final
+image+text composite to `saveAs`. The final mixed raster is never compared with
+a single translated text layer; missing prevalidated text evidence fails closed.
 
 The existing latest-only PSD preview lane carries a `PreviewOperation` value
 describing text, image replacement, image-content transform, image-container

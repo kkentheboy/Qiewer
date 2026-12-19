@@ -84,6 +84,8 @@ bool IsWorkspace(HWND hwnd) noexcept;
 // Accepted close owns presentation until the retained workspace is destroyed.
 bool IsClosing(HWND workspace) noexcept;
 bool IsDirty(HWND workspace) noexcept;
+// Presentation-only canvas zoom factor (1.0 = Fit). Never part of history.
+double CanvasZoomScale(HWND workspace) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
