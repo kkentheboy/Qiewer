@@ -180,7 +180,9 @@ std::wstring BuildImageStatus(const ImageLayerUiInfo& ii) {
         if (!contentCapability.supported) contentTransformReason = contentCapability.reason;
         if (!containerCapability.supported) containerTransformReason = containerCapability.reason;
     }
-    if (ii.smartObject && ii.smartObjectEmbedded && canReplace) {
+    if (ii.emptyLayer && !ii.sourceImage) {
+        out = canReplace ? L"空图层 · 可改名、导入图片" : L"空图层 · 可改名";
+    } else if (ii.smartObject && ii.smartObjectEmbedded && canReplace) {
         out = L"嵌入智能对象 · 真替换源内容（保留原置入变换）";
         const size_t sharedCount = SharedEmbeddedSmartObjectInstanceCount(ii);
         if (sharedCount > 1) {
@@ -443,6 +445,7 @@ void RestoreCurrentContainer() {
     const LayerContainerState prevContainer = ii.currentContainer;
     ii.currentContainer = ii.originalContainer;
     ii.containerMode = ContainerMode::Original;
+    if (ii.emptyLayer && ii.sourceImage) PrepareEmptyLayerImport(ii, *ii.sourceImage);
     ii.removedBaseValid = false;
     ii.removedScale = 1.0;
     ii.fitMode = ImageFitMode::Contain;
@@ -556,6 +559,14 @@ double PsdNumericFieldValue(PsdNumericField field) {
     }
 }
 
+psdtext::LayerOperation PsdImageNumericOperation(PsdNumericField field, const ImageLayerUiInfo& image) {
+    const bool movesContainer = image.containerMode == ContainerMode::Removed ||
+        field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation;
+    return movesContainer ? PsdMoveOperation(*g_doc, image.stackIndex) : psdtext::LayerOperation::TransformContent;
+}
+
 void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
     if (!std::isfinite(value) || !PsdNumericFieldCanInteract(field) || !g_doc) return;
     if (field == PsdNumericField::FontSize) {
@@ -582,6 +593,7 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
     const size_t index = static_cast<size_t>(g_selectedImageLayer);
     auto& ii = g_doc->imageInfo(index);
     const bool ownsContainer = ii.containerMode == ContainerMode::Removed;
+    if (g_imageInteractionBaseline && !CheckPsdInteractionCoverage(ii.stackIndex, PsdImageNumericOperation(field, ii))) return;
     const LayerContainerState prevContainer = ii.currentContainer;
     switch (field) {
         case PsdNumericField::ImageOffsetX:
@@ -651,7 +663,8 @@ void BeginPsdNumericFieldScrub(PsdNumericField field) {
         g_numericScrubState = PsdNumericScrubState{field, true, false};
         return;
     }
-    if (!BeginPsdImageInteractionTransaction()) return;
+    const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    if (!BeginPsdImageInteractionTransaction(PsdImageNumericOperation(field, image))) return;
     g_numericScrubState = PsdNumericScrubState{field, true, true};
 }
 
@@ -758,6 +771,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
             auto original = g_doc->originalImageRaster(static_cast<size_t>(g_selectedImageLayer));
             if (original) ii.originalRaster = std::make_shared<psdtext::ImageRaster>(std::move(*original));
         }
+        if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
         ii.sourceImage = decoded;
         ii.pendingRaster.reset();
         InvalidateFastInteractionBackdrop();
@@ -801,7 +815,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         UpdateImageTransformUi();
         const std::wstring status = BuildImageStatus(ii);
         SetPsdDynamicLabelText(g_imageStatus, status);
-        CommitOperationFromBaseline(std::move(operationBaseline), L"替换图片");
+        CommitOperationFromBaseline(std::move(operationBaseline), ii.emptyLayer ? L"导入图片" : L"替换图片");
         RebuildImagePreviewCache();
         RefreshUnifiedLayerRowsPreserveSelection();
         UpdateDirtyStatus();

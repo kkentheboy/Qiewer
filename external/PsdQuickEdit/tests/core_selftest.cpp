@@ -364,6 +364,79 @@ std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, 
     return b;
 }
 
+std::vector<uint8_t> makeLayerModelPsd() {
+    const auto nonRaster = [](const char* name, const std::vector<uint8_t>& blocks) {
+        std::vector<uint8_t> layer(16, 0);
+        a16(layer, 0);
+        str(layer, "8BIMnorm");
+        layer.insert(layer.end(), {255, 0, 0, 0});
+        std::vector<uint8_t> extra(8, 0);
+        const auto size = std::char_traits<char>::length(name);
+        extra.push_back(static_cast<uint8_t>(size));
+        extra.insert(extra.end(), name, name + size);
+        while (extra.size() % 4) extra.push_back(0);
+        extra.insert(extra.end(), blocks.begin(), blocks.end());
+        a32(layer, static_cast<uint32_t>(extra.size()));
+        layer.insert(layer.end(), extra.begin(), extra.end());
+        return layer;
+    };
+    std::vector<uint8_t> marker;
+    block(marker, "lsct", {0, 0, 0, 3});
+    const auto end = nonRaster("</Layer group>", marker);
+    const auto base = makePlainRasterLayerRecord("Base", 2, 1);
+    const auto clipped = makePlainRasterLayerRecord("Clipped", 2, 1, false, 0, false, 1);
+    marker.clear();
+    block(marker, "lsct", {0, 0, 0, 1, '8', 'B', 'I', 'M', 'p', 'a', 's', 's'});
+    std::vector<uint8_t> vectorMask;
+    a32(vectorMask, 3);
+    a32(vectorMask, 2); // unlinked
+    a16(vectorMask, 0); a16(vectorMask, 1);
+    vectorMask.insert(vectorMask.end(), 22, 0);
+    a16(vectorMask, 1); a32(vectorMask, 0xff800000u);
+    vectorMask.insert(vectorMask.end(), 20, 0);
+    a16(vectorMask, 8); a16(vectorMask, 1);
+    vectorMask.insert(vectorMask.end(), 22, 0);
+    block(marker, "vmsk", vectorMask);
+    block(marker, "iOpa", {128});
+    block(marker, "lfx2", {'8', 'B', 'I', 'M', 'D', 'r', 'S', 'h'});
+    const auto group = nonRaster("Group", marker);
+    std::vector<uint8_t> extra;
+    block(extra, "lyid", {0, 0, 0, 42});
+    block(extra, "zzzz", {0xde, 0xad, 0xbe});
+    extra.back() = 0xa5;
+    const auto empty = nonRaster("Empty", extra);
+    std::vector<uint8_t> li;
+    a16(li, 5);
+    for (const auto* layer : {&end, &base, &clipped, &group, &empty})
+        li.insert(li.end(), layer->begin(), layer->end());
+    for (unsigned channel = 0; channel < 8; ++channel) {
+        a16(li, 0);
+        li.push_back(channel % 4 == 0 ? 18 : 90);
+        li.push_back(channel % 4 == 0 ? 220 : 90);
+    }
+    if (li.size() % 2) li.push_back(0);
+    std::vector<uint8_t> lm;
+    a32(lm, static_cast<uint32_t>(li.size()));
+    lm.insert(lm.end(), li.begin(), li.end());
+    a32(lm, 0);
+    std::vector<uint8_t> file;
+    str(file, "8BPS");
+    a16(file, 1);
+    file.insert(file.end(), 6, 0);
+    a16(file, 3);
+    a32(file, 20);
+    a32(file, 20);
+    a16(file, 8);
+    a16(file, 3);
+    a32(file, 0);
+    a32(file, 0);
+    a32(file, static_cast<uint32_t>(lm.size()));
+    file.insert(file.end(), lm.begin(), lm.end());
+    a16(file, 0);
+    file.insert(file.end(), 20 * 20 * 3, 100);
+    return file;
+}
+
 // An exact two-layer RGB fixture, with a nonuniform background and glyph RGB.
 std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked = false) {
     constexpr int w=32, h=24, tw=8, th=4;
@@ -395,6 +468,85 @@ std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked =
 }
 
 void write(const std::filesystem::path&p,const std::vector<uint8_t>&d){std::ofstream f(p,std::ios::binary);f.write(reinterpret_cast<const char*>(d.data()),d.size());}
+
+void TestLayerModel() {
+    using Operation = psdtext::LayerOperation;
+    const auto in = std::filesystem::temp_directory_path() / "psd_layer_model_in.psd";
+    const auto out = std::filesystem::temp_directory_path() / "psd_layer_model_out.psd";
+    write(in, makeLayerModelPsd());
+    auto document = psdtext::Document::load(in);
+    const auto base = document.layerRecordInfo(1);
+    const auto child = document.layerRecordInfo(2);
+    const auto group = document.layerRecordInfo(3);
+    const auto empty = document.layerRecordInfo(4);
+    assert(base.parent_index == 3u && child.parent_index == 3u);
+    assert(!base.clipping_base_index && child.clipping_base_index == 1u);
+    assert(base.has_alpha && base.bounds.left == 6 && base.bounds.right == 8);
+    assert(group.kind == psdtext::LayerKind::Group && group.blend_mode == "pass");
+    assert(group.fill_opacity == 128 && group.has_vector_mask && group.has_layer_effects);
+    const auto metadata = document.layerMetadata(3);
+    assert(metadata.vector_mask && metadata.vector_mask->valid && !metadata.vector_mask->linked_to_layer);
+    assert(metadata.vector_mask->initial_fill && metadata.vector_mask->paths.size() == 1);
+    assert(metadata.vector_mask->paths[0].knots[0].coordinates[0] == -0.5);
+    assert((metadata.effect_names == std::vector<std::string>{"Drop Shadow"}));
+    assert(empty.kind == psdtext::LayerKind::Empty && empty.photoshop_id == 42u && empty.stable_id == 43);
+    assert(empty.image_index);
+    const auto rgba = document.imageLayerRawRaster(*base.image_index);
+    assert(rgba && rgba->rgba[3] == 18 && rgba->rgba[7] == 220);
+    const auto groupTargets = document.operationTargets(3, Operation::MoveGroup);
+    const auto linkedTargets = document.operationTargets(1, Operation::MoveLinked);
+    assert((groupTargets == std::vector<std::size_t>{3, 1, 2}));
+    assert((linkedTargets == std::vector<std::size_t>{1, 2}));
+    std::string reason;
+    assert(document.operationCovers(1, Operation::MoveLinked, linkedTargets, linkedTargets, reason));
+    assert(!document.operationCovers(1, Operation::MoveLinked, linkedTargets, {1, 2, 4}, reason));
+    assert(!reason.empty());
+    const auto import = document.operationCapability(4, Operation::ImportContent);
+    assert(import.canPreview && import.canCommitEdit && import.canSavePSD && import.canExportFlattened);
+    assert(document.operationCapability(4, Operation::Rename).canCommitEdit);
+    const auto scale = document.operationCapability(4, Operation::TextGeometryScale);
+    assert(!scale.canPreview && !scale.canCommitEdit && !scale.canSavePSD && !scale.canExportFlattened);
+    assert(!scale.commitReason.empty());
+    assert(!document.operationCapability(4, Operation::MoveContainer).canCommitEdit);
+    document.setImageLayerName(*empty.image_index, "Imported");
+    const psdtext::LayerBounds importBounds{0, -1, 1, 1};
+    document.setImageLayerBounds(*empty.image_index, importBounds.top, importBounds.left,
+                                 importBounds.bottom, importBounds.right);
+    const psdtext::ImageRaster importedPixels{2, 1, {20, 30, 40, 50, 60, 70, 80, 90}};
+    document.setImageRaster(*empty.image_index, importedPixels);
+    assert(document.operationCapability(4, Operation::MoveContainer).canCommitEdit);
+    auto merged = document.mergedCompositePreview(0, reason);
+    assert(merged && merged->rgb[0] == 100 && merged->rgb[3] == 100);
+    assert(psdtext::CompositeImportedTopLayer(*merged, importedPixels, importBounds, 255, 1.0, 1.0));
+    assert(merged->rgb[0] == 86 && merged->rgb[1] == 89 && merged->rgb[2] == 93 && merged->rgb[3] == 100);
+    bool rejected = false;
+    try {
+        document.saveAs(out, {}, true);
+    } catch (const std::exception& e) {
+        rejected = std::string_view(e.what()).find("requires a refreshed merged composite") != std::string_view::npos;
+    }
+    assert(rejected && !std::filesystem::exists(out));
+    const auto encoder = [](const std::vector<uint8_t>&, uint32_t, uint32_t) {
+        return std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9};
+    };
+    const auto report = document.saveAs(out, encoder, true, &*merged);
+    assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+    const auto saved = psdtext::Document::load(out);
+    const auto imported = saved.layerRecordInfo(4);
+    assert(imported.name_utf8 == "Imported" && imported.stable_id == empty.stable_id);
+    assert(imported.kind == psdtext::LayerKind::Raster && imported.has_alpha);
+    assert(imported.bounds.top == 0 && imported.bounds.left == -1);
+    assert(saved.mergedCompositePreview(0, reason)->rgb == merged->rgb);
+    assert(saved.imageLayerRawRaster(*imported.image_index)->rgba == importedPixels.rgba);
+    const auto& blocks = saved.layerAdditionalBlocks(4);
+    const auto unknown = std::find_if(blocks.begin(), blocks.end(), [](const auto& entry) { return entry.key == "zzzz"; });
+    assert(unknown != blocks.end() && unknown->signature == "8BIM" && unknown->length_bytes == 4);
+    assert((unknown->data == std::vector<uint8_t>{0xde, 0xad, 0xbe}));
+    assert((unknown->padding == std::vector<uint8_t>{0xa5}));
+    std::filesystem::remove(in);
+    std::filesystem::remove(out);
+}
+
 std::vector<uint8_t> read(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
 bool contains(const std::vector<uint8_t>&d,const std::string&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
 bool containsBytes(const std::vector<uint8_t>&d,const std::vector<uint8_t>&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
@@ -2072,6 +2224,7 @@ int InspectRealPsd(const std::filesystem::path& path) {
 int RunPsdGuiSelfTest();
 
 int RunCoreSelfTest(bool includeGui){
+    TestLayerModel();
     auto in=std::filesystem::temp_directory_path()/"psd_text_core_in.psd";
     auto out=std::filesystem::temp_directory_path()/"psd_text_core_out.psd";
     write(in,makePsd());

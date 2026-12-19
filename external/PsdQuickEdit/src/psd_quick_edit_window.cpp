@@ -1391,6 +1391,7 @@ struct LayerContainerState {
 };
 
 struct ImageLayerUiInfo {
+    bool emptyLayer = false;
     std::wstring originalName;
     std::wstring editedName;
     bool nameChanged = false;
@@ -1473,6 +1474,20 @@ void SyncImageBoundsFromContainer(ImageLayerUiInfo& ii) {
     ii.top = static_cast<int32_t>(std::lround(c.y));
     ii.right = ii.left + static_cast<int32_t>(std::max<long long>(1, std::llround(c.width)));
     ii.bottom = ii.top + static_cast<int32_t>(std::max<long long>(1, std::llround(c.height)));
+}
+
+void PrepareEmptyLayerImport(ImageLayerUiInfo& image, const DecodedReplacementImage& source) {
+    if (!image.emptyLayer) return;
+    if (source.width == 0 || source.height == 0 || source.width > 32768 || source.height > 32768 ||
+        static_cast<uint64_t>(source.width) * source.height > 134217728)
+        throw std::runtime_error("Imported image exceeds the PSD editor safety budget.");
+    auto& container = image.currentContainer;
+    container.x = std::clamp(container.x, 0.0, static_cast<double>(INT32_MAX) - source.width);
+    container.y = std::clamp(container.y, 0.0, static_cast<double>(INT32_MAX) - source.height);
+    container.width = source.width;
+    container.height = source.height;
+    image.containerMode = ContainerMode::Adjusted;
+    SyncImageBoundsFromContainer(image);
 }
 
 std::pair<double, double> ImageIntrinsicSize(const ImageLayerUiInfo& ii) {
@@ -1674,6 +1689,7 @@ bool ImageLayerVisibleInUnifiedPanel(const ImageLayerUiInfo& ii) {
     // The unified editor intentionally hides adjustment/fill/shape layers and
     // diagnostic-only layer records. Keep actual pixel layers and Smart Objects.
     if (ii.adjustmentOrFill) return false;
+    if (ii.emptyLayer) return true;
     if (ii.right <= ii.left || ii.bottom <= ii.top) return false;
     if (ii.smartObject) return true;
     return ii.replaceSupported;
@@ -1695,6 +1711,10 @@ public:
     virtual ImageLayerUiInfo& imageInfo(size_t i) = 0;
     virtual size_t rawLayerCount() const = 0;
     virtual psdtext::LayerRecordInfo rawLayerInfo(size_t i) const = 0;
+    virtual psdtext::OperationCapability operationCapability(size_t rawIndex, psdtext::LayerOperation operation) const = 0;
+    virtual std::vector<size_t> operationTargets(size_t rawIndex, psdtext::LayerOperation operation) const = 0;
+    virtual bool operationCovers(size_t rawIndex, psdtext::LayerOperation operation,
+        const std::vector<size_t>& captured, std::string& reason) const = 0;
     virtual const ImageLayerUiInfo& imageInfo(size_t i) const = 0;
     virtual uint16_t depth() const = 0;
     virtual uint16_t colorMode() const = 0;
@@ -1725,25 +1745,18 @@ bool DocumentHasTextTranslation(const ITextDocument& doc) {
     return false;
 }
 
-// Deliberately disabled until a native, non-destructive geometry write-back is
-// implemented and validated (Part 2). UI/capabilities must tell the truth.
-constexpr bool PsdTextGeometryScaleEnabled() noexcept { return false; }
+LayerCapability CommitCapability(const psdtext::OperationCapability& capability) {
+    return {capability.canCommitEdit, Utf8ToWide(capability.commitReason)};
+}
+
+bool PsdTextGeometryScaleEnabled(const ITextDocument& doc, size_t index) {
+    return doc.operationCapability(doc.info(index).stackIndex, psdtext::LayerOperation::TextGeometryScale)
+        .canCommitEdit;
+}
 
 LayerCapability TextVisualEditCapability(const ITextDocument& doc, size_t i) {
     if (i >= doc.layerCount()) return {false, L"文字图层索引无效"};
-    const auto& li = doc.info(i);
-    if (doc.colorMode() != 3 || doc.depth() != 8)
-        return {false, L"文字预览与保存同步目前仅开放 8-bit RGB；图层名称仍可修改"};
-    if (!doc.supportsCompositeRefresh())
-        return {false, L"当前 PSD 合并预览格式不能安全同步，文字仅查看"};
-    if (li.protectionFlags & 0x80000003u) return {false, L"文字图层内容已锁定"};
-    if (!li.visible) return {false, L"隐藏文字层仅查看，避免修改合成画面"};
-    if (li.pathText) return {false, L"路径文字需在 Photoshop 修改"};
-    if (li.verticalText) return {false, L"竖排文字需在 Photoshop 修改"};
-    if (li.warpedText) return {false, L"Warp 变形文字需在 Photoshop 修改"};
-    if (li.rotatedOrSkewed) return {false, L"旋转、斜切或翻转文字需在 Photoshop 修改"};
-    if (li.advancedTextStyle) return {false, L"高级文字排版需在 Photoshop 修改"};
-    return {true, L""};
+    return CommitCapability(doc.operationCapability(doc.info(i).stackIndex, psdtext::LayerOperation::EditText));
 }
 
 class TextDocument final : public ITextDocument {
@@ -1805,6 +1818,7 @@ public:
             ii.originalName = Utf8ToWide(src.name_utf8);
             ii.editedName = ii.originalName;
             ii.replaceSupported = src.replace_supported;
+            ii.emptyLayer = src.empty_layer;
             ii.smartObject = src.smart_object;
             ii.smartObjectEmbedded = src.smart_object_embedded;
             ii.smartObjectExternal = src.smart_object_external;
@@ -1831,8 +1845,8 @@ public:
             ii.top = src.top; ii.left = src.left; ii.bottom = src.bottom; ii.right = src.right;
             ii.originalContainer = LayerContainerState{
                 static_cast<double>(src.left), static_cast<double>(src.top),
-                static_cast<double>(std::max<int32_t>(0, src.right - src.left)),
-                static_cast<double>(std::max<int32_t>(0, src.bottom - src.top)), 0.0};
+                static_cast<double>(std::max<int64_t>(0, static_cast<int64_t>(src.right) - src.left)),
+                static_cast<double>(std::max<int64_t>(0, static_cast<int64_t>(src.bottom) - src.top)), 0.0};
             ii.currentContainer = ii.originalContainer;
             ii.unsupportedReason = Utf8ToWide(src.unsupported_reason);
             image_entries_.push_back(std::move(ii));
@@ -1847,12 +1861,31 @@ public:
     const ImageLayerUiInfo& imageInfo(size_t i) const override { return image_entries_.at(i); }
     size_t rawLayerCount() const override { return doc_->layerRecordCount(); }
     psdtext::LayerRecordInfo rawLayerInfo(size_t i) const override { return doc_->layerRecordInfo(i); }
+    psdtext::OperationCapability operationCapability(size_t rawIndex, psdtext::LayerOperation operation) const override {
+        if (rawIndex >= rawLayerCount()) return doc_->operationCapability(rawIndex, operation);
+        const auto record = doc_->layerRecordInfo(rawIndex);
+        const auto* image = record.image_index ? &image_entries_[*record.image_index] : nullptr;
+        const bool stagedContent = image && (image->sourceImage || image->pendingRaster.has_value());
+        return doc_->operationCapability(rawIndex, operation, {}, stagedContent);
+    }
+    std::vector<size_t> operationTargets(size_t rawIndex, psdtext::LayerOperation operation) const override {
+        return doc_->operationTargets(rawIndex, operation);
+    }
+    bool operationCovers(size_t rawIndex, psdtext::LayerOperation operation,
+        const std::vector<size_t>& captured, std::string& reason) const override {
+        const auto record = doc_->layerRecordInfo(rawIndex);
+        const auto* image = record.image_index ? &image_entries_[*record.image_index] : nullptr;
+        const bool stagedContent = image && (image->sourceImage || image->pendingRaster.has_value());
+        return doc_->operationCovers(rawIndex, operation, captured,
+            doc_->operationTargets(rawIndex, operation), reason, stagedContent);
+    }
     uint16_t depth() const override { return doc_->depth(); }
     uint16_t colorMode() const override { return doc_->colorMode(); }
     bool supportsCompositeRefresh() const override { return doc_->supportsCompositeRefresh(); }
     uint32_t documentWidth() const override { return doc_->width(); }
     uint32_t documentHeight() const override { return doc_->height(); }
     std::optional<psdtext::ImageRaster> originalImageRaster(size_t i) const override {
+        if (image_entries_.at(i).emptyLayer) return psdtext::ImageRaster{1, 1, {0, 0, 0, 0}};
         return doc_->imageLayerRaster(i);
     }
     std::optional<psdtext::AlphaMaskRaster> originalImageMask(size_t i) const override {
@@ -2057,7 +2090,7 @@ public:
                     transform.fit_mode = ImageFitMode::Stretch;
                 }
                 const auto pendingRaster = TransformReplacementImage(*effectiveSource, tw, th, transform);
-                if (!e.hasAlpha) {
+                if (!e.hasAlpha && !e.emptyLayer) {
                     bool transparent = false;
                     for (size_t px = 3; px < pendingRaster.rgba.size(); px += 4) {
                         if (pendingRaster.rgba[px] != 255) { transparent = true; break; }
@@ -2134,72 +2167,26 @@ public:
     }
 
     LayerCapability imageSourceReplacementCapability(size_t i) const override {
-        if (i >= image_entries_.size()) return { false, L"图层索引无效" };
-        if (!supportsCompositeRefresh()) return { false, L"当前 PSD 合并预览格式无法安全同步，图片仅查看" };
-        const auto& ii = image_entries_[i];
-        if (ii.protectionFlags & 0x80000000u) return { false, L"图层已完全锁定" };
-        if (ii.protectionFlags & 0x02u) return { false, L"图层复合内容已锁定" };
-        if (ii.shapeLayer) return { false, L"形状层需要保留矢量的原生能力，当前不支持像素替换" };
-        if (ii.adjustmentOrFill) return { false, L"调整或填充图层不支持图片替换" };
-        if (ii.smartObjectExternal) return { false, L"外部链接智能对象暂不支持替换" };
-        if (ii.right <= ii.left || ii.bottom <= ii.top) return { false, L"图层尺寸无效" };
-        if (doc_->depth() != 8 && doc_->depth() != 16)
-            return { false, L"当前 PSD 位深暂不支持安全图片替换" };
-        if (doc_->colorMode() != 3)
-            return { false, L"当前 PSD 颜色模式暂不支持安全图片替换" };
-        if (ii.smartObject) return { true, L"" };
-        if (!ii.replaceSupported) {
-            return { false, ii.unsupportedReason.empty() ? L"当前图层格式不支持直接替换" : ii.unsupportedReason };
-        }
-        return { true, L"" };
+        if (i >= image_entries_.size()) return {false, L"图层索引无效"};
+        const auto& image = image_entries_[i];
+        const auto op = image.emptyLayer && !image.sourceImage
+            ? psdtext::LayerOperation::ImportContent : psdtext::LayerOperation::ReplaceSource;
+        return CommitCapability(operationCapability(image.stackIndex, op));
     }
 
     LayerCapability imageContainerTransformCapability(size_t i) const override {
-        if (i >= image_entries_.size()) return { false, L"图层索引无效" };
-        if (!supportsCompositeRefresh()) return { false, L"当前 PSD 合并预览格式无法安全同步，图片仅查看" };
-        const auto& ii = image_entries_[i];
-        if (ii.protectionFlags & 0x80000000u) return { false, L"图层已完全锁定" };
-        if (ii.protectionFlags & 0x04u) return { false, L"图层位置已锁定" };
-        if (ii.shapeLayer) return { false, L"形状层需要保留矢量的原生能力，当前不支持容器变换" };
-        if (ii.adjustmentOrFill) return { false, L"调整或填充图层不支持容器变换" };
-        if (ii.smartObject && !ii.smartObjectEmbedded) return { false, L"外部链接智能对象暂不支持容器变换" };
-        if (!ii.replaceSupported) return { false, ii.unsupportedReason.empty() ? L"当前图层不能安全写入容器变换" : ii.unsupportedReason };
-        if (ii.right <= ii.left || ii.bottom <= ii.top) return { false, L"图层尺寸无效" };
-        if (doc_->depth() != 8 && doc_->depth() != 16)
-            return { false, L"当前 PSD 位深暂不支持安全容器变换" };
-        if (doc_->colorMode() != 3)
-            return { false, L"当前 PSD 颜色模式暂不支持安全容器变换" };
-        return { true, L"" };
+        if (i >= image_entries_.size()) return {false, L"图层索引无效"};
+        return CommitCapability(operationCapability(image_entries_[i].stackIndex, psdtext::LayerOperation::MoveContainer));
     }
 
     LayerCapability imageContentTransformCapability(size_t i) const override {
-        if (i >= image_entries_.size()) return { false, L"图层索引无效" };
-        if (!supportsCompositeRefresh()) return { false, L"当前 PSD 合并预览格式无法安全同步，图片仅查看" };
-        const auto& ii = image_entries_[i];
-        if (ii.protectionFlags & 0x80000000u) return { false, L"图层已完全锁定" };
-        if (ii.protectionFlags & 0x02u) return { false, L"图层复合内容已锁定" };
-        if (ii.shapeLayer) return { false, L"形状层需要保留矢量的原生能力，当前不支持内容变换" };
-        if (ii.adjustmentOrFill) return { false, L"调整或填充图层不支持内容变换" };
-        if (ii.sourceImage != nullptr || ii.pendingRaster.has_value()) {
-            if (doc_->depth() != 8 && doc_->depth() != 16)
-                return { false, L"当前 PSD 位深暂不支持安全内容变换" };
-            if (doc_->colorMode() != 3)
-                return { false, L"当前 PSD 颜色模式暂不支持安全内容变换" };
-            return { true, L"" };
-        }
-        if (ii.smartObject) return { false, L"智能对象原内容暂不支持直接变换，请先替换源内容" };
-        if (!ii.replaceSupported) return { false, ii.unsupportedReason.empty() ? L"当前图层不支持内容变换" : ii.unsupportedReason };
-        if (doc_->depth() != 8 && doc_->depth() != 16)
-            return { false, L"当前 PSD 位深暂不支持安全内容变换" };
-        if (doc_->colorMode() != 3)
-            return { false, L"当前 PSD 颜色模式暂不支持安全内容变换" };
-        return { true, L"" };
+        if (i >= image_entries_.size()) return {false, L"图层索引无效"};
+        return CommitCapability(operationCapability(image_entries_[i].stackIndex, psdtext::LayerOperation::TransformContent));
     }
 
     LayerCapability textContainerTransformCapability(size_t i) const override {
-        if (i >= entries_.size() || !doc_->supportsTextTranslation(i))
-            return {false, L"当前文字图层已锁定、隐藏或无有效边界，暂不支持移动"};
-        return {true, L""};
+        if (i >= entries_.size()) return {false, L"图层索引无效"};
+        return CommitCapability(operationCapability(entries_[i].stackIndex, psdtext::LayerOperation::MoveContainer));
     }
 
 private:
@@ -2319,107 +2306,37 @@ bool TextMoveProxyPresentationEligible(const ITextDocument& doc, size_t textInde
 }
 
 bool HasDeclaredAttachedChildren(const ITextDocument& doc, size_t baseStackIndex) {
-    for (size_t s = baseStackIndex + 1; s < doc.rawLayerCount(); ++s) {
-        const auto raw = doc.rawLayerInfo(s);
-        if (raw.section_type != psdtext::LayerSectionType::Content) break;
-        if (raw.image_index && *raw.image_index < doc.imageLayerCount()) {
-            if (doc.imageInfo(*raw.image_index).clipping == 0) break;
-            return true;
-        }
-        if (raw.text_index && *raw.text_index < doc.layerCount()) {
-            if (doc.info(*raw.text_index).clipping == 0) break;
-            return true;
-        }
-        break;
-    }
-    return false;
+    return doc.operationTargets(baseStackIndex, psdtext::LayerOperation::MoveLinked).size() > 1;
 }
 
 LinkedLayerTargets CollectAttachedChildrenForBase(const ITextDocument& doc, size_t baseStackIndex) {
     LinkedLayerTargets linked;
-    for (size_t s = baseStackIndex + 1; s < doc.rawLayerCount(); ++s) {
-        const auto raw = doc.rawLayerInfo(s);
-        if (raw.section_type != psdtext::LayerSectionType::Content) break;
-        if (raw.image_index && *raw.image_index < doc.imageLayerCount()) {
-            const auto& ii = doc.imageInfo(*raw.image_index);
-            if (ii.clipping == 0) break;
-            // Linked movement must never silently change a child whose own
-            // capabilities reject container movement (locked, unsupported
-            // structure, or non-transformable layer).
-            if (!ii.adjustmentOrFill && doc.imageContainerTransformCapability(*raw.image_index))
-                linked.imageIndices.push_back(*raw.image_index);
-        } else if (raw.text_index && *raw.text_index < doc.layerCount()) {
-            const auto& ti = doc.info(*raw.text_index);
-            if (ti.clipping == 0) break;
-            if (doc.textContainerTransformCapability(*raw.text_index))
-                linked.textIndices.push_back(*raw.text_index);
-        } else {
-            break;
-        }
+    for (const size_t index : doc.operationTargets(baseStackIndex, psdtext::LayerOperation::MoveLinked)) {
+        if (index == baseStackIndex) continue;
+        const auto raw = doc.rawLayerInfo(index);
+        if (raw.image_index && doc.imageContainerTransformCapability(*raw.image_index))
+            linked.imageIndices.push_back(*raw.image_index);
+        else if (raw.text_index && doc.textContainerTransformCapability(*raw.text_index))
+            linked.textIndices.push_back(*raw.text_index);
     }
     return linked;
 }
 
 bool AttachedChildrenCanTransform(
     const ITextDocument& doc, size_t baseStackIndex, std::wstring* reason = nullptr) {
-    for (size_t s = baseStackIndex + 1; s < doc.rawLayerCount(); ++s) {
-        const auto raw = doc.rawLayerInfo(s);
-        if (raw.section_type != psdtext::LayerSectionType::Content) break;
-        if (raw.image_index && *raw.image_index < doc.imageLayerCount()) {
-            const auto& ii = doc.imageInfo(*raw.image_index);
-            if (ii.clipping == 0) break;
-            const auto capability = doc.imageContainerTransformCapability(*raw.image_index);
-            if (!capability) {
-                if (reason) {
-                    *reason = capability.reason.empty()
-                        ? L"关联移动被拒绝：剪贴子图层当前不可变换。"
-                        : (L"关联移动被拒绝：" + capability.reason);
-                }
-                return false;
-            }
-        } else if (raw.text_index && *raw.text_index < doc.layerCount()) {
-            const auto& ti = doc.info(*raw.text_index);
-            if (ti.clipping == 0) break;
-            const auto capability = doc.textContainerTransformCapability(*raw.text_index);
-            if (!capability) {
-                if (reason) {
-                    *reason = capability.reason.empty()
-                        ? L"关联移动被拒绝：剪贴文字子图层当前不可移动。"
-                        : (L"关联移动被拒绝：" + capability.reason);
-                }
-                return false;
-            }
-        } else {
-            break;
-        }
-    }
-    return true;
+    if (!HasDeclaredAttachedChildren(doc, baseStackIndex)) return true;
+    const auto cap = CommitCapability(doc.operationCapability(baseStackIndex, psdtext::LayerOperation::MoveLinked));
+    if (!cap && reason) *reason = cap.reason;
+    return cap.supported;
 }
 
 std::optional<size_t> FindClippingBaseStackIndex(const ITextDocument& doc, size_t stackIndex) {
-    for (size_t s = stackIndex; s-- > 0;) {
-        const auto raw = doc.rawLayerInfo(s);
-        if (raw.section_type != psdtext::LayerSectionType::Content) break;
-        if (raw.image_index && *raw.image_index < doc.imageLayerCount()) {
-            const auto& ii = doc.imageInfo(*raw.image_index);
-            if (ii.clipping == 0) return s;
-        } else if (raw.text_index && *raw.text_index < doc.layerCount()) {
-            const auto& ti = doc.info(*raw.text_index);
-            if (ti.clipping == 0) return s;
-        }
-    }
-    return std::nullopt;
+    return doc.rawLayerInfo(stackIndex).clipping_base_index;
 }
 
 std::wstring FindClippingBaseName(const ITextDocument& doc, size_t stackIndex) {
-    if (const auto base = FindClippingBaseStackIndex(doc, stackIndex)) {
-        const auto raw = doc.rawLayerInfo(*base);
-        if (raw.image_index && *raw.image_index < doc.imageLayerCount())
-            return doc.imageInfo(*raw.image_index).editedName;
-        if (raw.text_index && *raw.text_index < doc.layerCount())
-            return doc.info(*raw.text_index).editedName;
-    }
-    return L"";
+    const auto base = FindClippingBaseStackIndex(doc, stackIndex);
+    return base ? Utf8ToWide(doc.rawLayerInfo(*base).name_utf8) : std::wstring{};
 }
 
 void TranslateAttachedChildren(ITextDocument& doc, size_t baseStackIndex, double dx, double dy) {
@@ -2479,45 +2396,20 @@ void TranslateAttachedChildrenFromBaseline(
 std::vector<UnifiedLayerRef> CollectGroupDescendantLayers(const UnifiedLayerRef& group) {
     std::vector<UnifiedLayerRef> descendants;
     if (!group.group) return descendants;
-    bool found = false;
+    if (!g_doc) return descendants;
+    const auto targets = g_doc->operationTargets(group.stackIndex, psdtext::LayerOperation::MoveGroup);
     for (const auto& ref : g_allUnifiedLayers) {
-        if (!found) {
-            if (ref.group && ref.stackIndex == group.stackIndex) found = true;
-            continue;
-        }
-        if (ref.depth <= group.depth) break;
-        if (ref.group) continue;
-        descendants.push_back(ref);
+        if (!ref.group && std::find(targets.begin(), targets.end(), ref.stackIndex) != targets.end())
+            descendants.push_back(ref);
     }
     return descendants;
 }
 
 bool GroupMoveCapability(const UnifiedLayerRef& group, std::wstring* reason) {
     if (!g_doc || !group.group) return false;
-    const auto descendants = CollectGroupDescendantLayers(group);
-    if (descendants.empty()) {
-        if (reason) *reason = L"该组没有可通过统一事务移动的可编辑子图层。";
-        return false;
-    }
-    for (const auto& child : descendants) {
-        if (child.kind == UnifiedLayerKind::Text) {
-            const auto cap = g_doc->textContainerTransformCapability(child.sourceIndex);
-            if (!cap) {
-                if (reason) *reason = L"分组整体移动被拒绝：" + cap.reason;
-                return false;
-            }
-        } else if (child.kind == UnifiedLayerKind::Image) {
-            const auto cap = g_doc->imageContainerTransformCapability(child.sourceIndex);
-            if (!cap) {
-                if (reason) *reason = L"分组整体移动被拒绝：" + cap.reason;
-                return false;
-            }
-        } else {
-            if (reason) *reason = L"分组内存在受保护或 Part 2 才能整体变换的只读结构，当前拒绝部分移动。";
-            return false;
-        }
-    }
-    return true;
+    const auto cap = CommitCapability(g_doc->operationCapability(group.stackIndex, psdtext::LayerOperation::MoveGroup));
+    if (!cap && reason) *reason = cap.reason;
+    return cap.supported;
 }
 
 void ShiftGroupDescendants(const UnifiedLayerRef& group, double dx, double dy) {
@@ -2647,31 +2539,27 @@ PsdOperationCapabilities DescribePsdLayerCapabilities(
     const bool ready = PsdCanMutate();
     out.canPreview = ready;
     if (!ready) out.reason = L"当前没有已接纳的精确预览；浏览与画布缩放仍可用，编辑已暂停";
-    bool editable = false;
-    if (ref.kind == UnifiedLayerKind::Text && ref.sourceIndex < doc.layerCount()) {
-        const auto visual = TextVisualEditCapability(doc, ref.sourceIndex);
-        const auto move = doc.textContainerTransformCapability(ref.sourceIndex);
-        editable = visual.supported || move.supported;
-        if (!editable) out.reason = !visual.reason.empty() ? visual.reason : move.reason;
-    } else if (ref.kind == UnifiedLayerKind::Image && ref.sourceIndex < doc.imageLayerCount()) {
-        const auto source = doc.imageSourceReplacementCapability(ref.sourceIndex);
-        const auto content = doc.imageContentTransformCapability(ref.sourceIndex);
-        const auto container = doc.imageContainerTransformCapability(ref.sourceIndex);
-        editable = source.supported || content.supported || container.supported;
-        if (!editable) {
-            out.reason = !source.reason.empty() ? source.reason :
-                (!content.reason.empty() ? content.reason : container.reason);
-        }
+    const auto include = [&](psdtext::LayerOperation operation) {
+        const auto cap = doc.operationCapability(ref.stackIndex, operation);
+        out.canCommitEdit |= ready && cap.canCommitEdit;
+        out.canSavePSD |= ready && cap.canSavePSD;
+        out.canExportFlattened |= ready && cap.canExportFlattened;
+        if (out.reason.empty()) out.reason = Utf8ToWide(cap.commitReason);
+    };
+    using Operation = psdtext::LayerOperation;
+    if (ref.kind == UnifiedLayerKind::Text) {
+        include(Operation::Rename);
+        include(Operation::EditText);
+        include(Operation::MoveContainer);
+    } else if (ref.kind == UnifiedLayerKind::Image) {
+        include(Operation::Rename);
+        include(Operation::ImportContent);
+        include(Operation::ReplaceSource);
+        include(Operation::MoveContainer);
+        include(Operation::TransformContent);
     } else if (ref.group) {
-        std::wstring groupReason;
-        editable = GroupMoveCapability(ref, &groupReason);
-        if (!editable) out.reason = groupReason;
-    } else if (out.reason.empty()) {
-        out.reason = L"该图层是只读诊断/受限结构，当前不允许快速编辑";
+        include(Operation::MoveGroup);
     }
-    out.canCommitEdit = ready && editable;
-    out.canSavePSD = out.canCommitEdit && doc.supportsCompositeRefresh();
-    out.canExportFlattened = ready && doc.supportsCompositeRefresh();
     if (!out.canCommitEdit && out.reason.empty()) out.reason = L"当前图层缺少安全可写能力";
     return out;
 }

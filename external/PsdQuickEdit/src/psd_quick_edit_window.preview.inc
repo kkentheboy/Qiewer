@@ -870,6 +870,12 @@ bool CompositeImageEditsIntoDocument(
             usedApproximation = true;
             continue;
         }
+        if (target.emptyLayer) {
+            const psdtext::LayerBounds bounds{target.top, target.left, target.bottom, target.right};
+            if (!targetSuppressed && !psdtext::CompositeImportedTopLayer(
+                    canvas, *newRaster, bounds, target.opacity, sxDoc, syDoc, cancelled)) return false;
+            continue;
+        }
         std::shared_ptr<psdtext::ImageRaster> fetchedOriginalRaster;
         const psdtext::ImageRaster* oldRasterPtr = target.originalRaster.get();
         if (!oldRasterPtr && useInteractionSourcePreview && target.interactionSourcePreview) {

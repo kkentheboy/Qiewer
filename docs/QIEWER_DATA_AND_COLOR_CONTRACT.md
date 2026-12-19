@@ -479,9 +479,19 @@ prompts so edits are neither silently discarded nor replaced by `displayPixels`/
   CMYK preview converts via standard ICC (`ConvertEmbeddedIccCmykToSrgb` / WIC fallback)
   rather than D50 paper-white proofing.
 
-`CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
+The PSD record projection preserves signed document-pixel bounds, including
+pixels outside the canvas. Original layer RGBA can be decoded lazily at those
+bounds for supported formats. The original Alpha is independent of the
+pixel mask. The projection carries group blend mode, opacity, fill opacity,
+and mask bounds, flags, default outside Alpha, and vector path coordinates.
+Curves LUTs, text affine transforms, effects, and Smart Object source and
+instance placement are available as parsed metadata. The native serializer
+retains additional blocks and their padding for features it does not rewrite.
 
-PSD 8/16/32-bit capability must never be inferred from this structural adapter alone; actual pixel backing must carry its real `ImageSurface` format/color descriptor when introduced.
+The existing PSD compositor consumes the native document and its operation
+capabilities. These structural projections establish input for future render
+work. PSD 8/16/32-bit output support depends on the actual backed surface and
+the existing raster decode and merged-composite write paths.
 
 ## 10. AI
 

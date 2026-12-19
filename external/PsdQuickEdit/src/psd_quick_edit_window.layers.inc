@@ -441,7 +441,7 @@ void LoadLayerIntoUi(int idx) {
         else
             featureSummary += L" · 可移动文字（拖动像素预览；松开后精确合成）";
     }
-    if (!PsdTextGeometryScaleEnabled()) {
+    if (!PsdTextGeometryScaleEnabled(*g_doc, static_cast<size_t>(idx))) {
         featureSummary += L" · 缩放/W/H：textGeometryScale 未开放，当前只读（缺少经验证的原生矢量几何写回）";
     }
     {
@@ -718,7 +718,7 @@ std::wstring PsdLayerActionDisabledReason(const UnifiedLayerRef& ref, PsdLayerRo
     if (action == PsdLayerRowAction::Scale) {
         if (ref.group) return L"分组整体缩放需同时保持蒙版/剪贴/效果语义，留交 Part 2；本阶段仅接通整体移动事务。";
         if (ref.kind == UnifiedLayerKind::Text) {
-            if (!PsdTextGeometryScaleEnabled())
+            if (!PsdTextGeometryScaleEnabled(*g_doc, ref.sourceIndex))
                 return L"textGeometryScale 未开放：文字矢量几何缩放需原生非破坏性写回验证；当前缩放按钮与 W/H 只读，请使用改内容或移动。";
             return L"当前阶段未实现文字几何缩放";
         }
@@ -1290,16 +1290,14 @@ void RefreshUnifiedLayerRowsPreserveSelection() {
 std::vector<UnifiedLayerRef> BuildUnifiedLayerRefs(const ITextDocument& document) {
     std::vector<UnifiedLayerRef> refs;
     refs.reserve(document.rawLayerCount());
-    unsigned depth = 0;
+    std::vector<unsigned> depth(document.rawLayerCount());
     for (size_t rawIndex = document.rawLayerCount(); rawIndex-- > 0;) {
         const auto raw = document.rawLayerInfo(rawIndex);
-        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) {
-            if (depth > 0) --depth;
-            continue;
-        }
+        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) continue;
+        if (raw.parent_index) depth[rawIndex] = depth[*raw.parent_index] + 1;
         UnifiedLayerRef ref;
         ref.stackIndex = raw.stack_index;
-        ref.depth = depth;
+        ref.depth = depth[rawIndex];
         const bool isGroup = raw.section_type == psdtext::LayerSectionType::GroupOpen ||
                              raw.section_type == psdtext::LayerSectionType::GroupClosed;
         ref.group = isGroup;
@@ -1318,7 +1316,6 @@ std::vector<UnifiedLayerRef> BuildUnifiedLayerRefs(const ITextDocument& document
             ref.sourceIndex = rawIndex;
         }
         refs.push_back(ref);
-        if (isGroup) ++depth;
     }
     return refs;
 }
@@ -2154,6 +2151,7 @@ void ConfirmBatchEdits() {
                 auto& ii = working->imageInfo(edit.sourceIndex);
                 if (!working->imageSourceReplacementCapability(edit.sourceIndex)) continue;
                 auto decoded = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(std::filesystem::path(edit.newContent)));
+                if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
                 ii.sourceImage = std::move(decoded); ii.replacementPath = edit.newContent;
                 ii.sourceWidth = ii.sourceImage->width; ii.sourceHeight = ii.sourceImage->height;
                 ii.fitMode = ImageFitMode::Cover; ii.userScale = 1.0; ii.offsetX = ii.offsetY = 0.0; ii.imageRotation = 0.0;

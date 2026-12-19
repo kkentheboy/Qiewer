@@ -67,6 +67,68 @@ enum class LayerSectionType : uint8_t {
     GroupEnd = 3,
 };
 
+enum class LayerKind : uint8_t {
+    Raster, Group, Text, SmartObject, Adjustment, Fill, Shape, Empty, Unknown
+};
+
+struct LayerBounds {
+    int32_t top = 0, left = 0, bottom = 0, right = 0;
+    bool valid() const noexcept { return bottom > top && right > left; }
+};
+
+// Mask coordinates are kept in their original coordinate system.  The flags
+// and optional parameters remain available even when a mask is disabled.
+struct LayerMaskInfo {
+    LayerBounds bounds{};
+    uint8_t default_value = 255;
+    uint8_t flags = 0;
+    bool relative_to_layer = false;
+    bool disabled = false;
+    bool inverted = false;
+    bool from_vector = false;
+    std::optional<uint8_t> density;
+    std::optional<double> feather;
+};
+
+struct VectorMaskKnot {
+    uint16_t selector = 0;
+    std::array<double, 6> coordinates{}; // normalized y,x for preceding/anchor/leaving
+};
+
+struct VectorMaskPath {
+    bool closed = false;
+    std::vector<VectorMaskKnot> knots;
+};
+
+struct VectorMaskInfo {
+    uint32_t version = 0, flags = 0;
+    bool valid = false;
+    bool disabled = false, inverted = false, linked_to_layer = true;
+    bool initial_fill = false;
+    std::optional<uint8_t> density;
+    std::optional<double> feather;
+    std::vector<VectorMaskPath> paths;
+};
+
+// The parser owns these bytes. Unrecognized blocks and their padding survive
+// round trips through the same layer record serializer.
+struct LayerAdditionalBlock {
+    std::string signature, key;
+    int length_bytes = 4;
+    std::vector<uint8_t> data, padding;
+};
+
+enum class LayerOperation : uint8_t {
+    Rename, ImportContent, MoveContainer, TransformContent, ReplaceSource,
+    EditText, TextGeometryScale, MoveGroup, MoveLinked, Count
+};
+
+struct OperationCapability {
+    bool canPreview = false, canCommitEdit = false;
+    bool canSavePSD = false, canExportFlattened = false;
+    std::string previewReason, commitReason, saveReason, exportReason;
+};
+
 struct LayerRecordInfo {
     std::string name_utf8;
     std::size_t stack_index = 0;
@@ -85,6 +147,32 @@ struct LayerRecordInfo {
     bool has_pixel_mask = false;
     bool has_vector_mask = false;
     bool has_layer_effects = false;
+    // A native ID is preserved separately. stable_id is unique within this
+    // document, including records without a unique native ID.
+    std::optional<uint32_t> photoshop_id;
+    uint64_t stable_id = 0;
+    LayerKind kind = LayerKind::Unknown;
+    LayerBounds bounds{};
+    std::optional<std::size_t> parent_index, clipping_base_index;
+    bool relationships_valid = true;
+    bool has_alpha = false;
+    std::string blend_mode = "norm";
+    uint8_t opacity = 255, fill_opacity = 255;
+};
+
+// The richer projection is requested only by consumers that need it.
+struct LayerMetadata {
+    std::optional<LayerMaskInfo> user_mask, real_mask;
+    std::optional<VectorMaskInfo> vector_mask;
+    CurvesAdjustmentInfo curves{};
+    std::vector<std::string> effect_names;
+    std::string smart_object_id, smart_object_filename, smart_object_filetype;
+    bool smart_object_embedded = false, smart_object_external = false;
+    bool has_smart_object_transform = false;
+    std::array<double, 8> smart_object_transform{};
+    uint32_t smart_object_source_width = 0, smart_object_source_height = 0;
+    std::array<double, 6> transform = {1, 0, 0, 1, 0, 0};
+    bool has_transform = false;
 };
 
 struct ImageLayerInfo {
@@ -94,6 +182,8 @@ struct ImageLayerInfo {
     int32_t bottom = 0;
     int32_t right = 0;
     bool replace_supported = false;
+    bool empty_layer = false;
+    bool import_supported = false;
     bool smart_object = false;
     bool smart_object_embedded = false;
     bool smart_object_external = false;
@@ -148,6 +238,10 @@ struct RgbRaster {
 
 // Read-only source proxy for the verified ordinary two-layer text move path.
 // The glyph bounds remain in native document coordinates when its pixels are reduced.
+bool CompositeImportedTopLayer(RgbRaster& canvas, const ImageRaster& raster, const LayerBounds& bounds,
+                               uint8_t opacity, double scaleX, double scaleY,
+                               const std::function<bool()>& cancelled = {});
+
 struct TextTranslationProxy {
     RgbRaster background;
     PositionedImageRaster glyph;
@@ -259,6 +353,16 @@ public:
     const ImageLayerInfo& imageLayer(std::size_t index) const;
     std::size_t layerRecordCount() const noexcept;
     LayerRecordInfo layerRecordInfo(std::size_t index) const;
+    const std::vector<LayerAdditionalBlock>& layerAdditionalBlocks(std::size_t index) const;
+    LayerMetadata layerMetadata(std::size_t index) const;
+    OperationCapability operationCapability(std::size_t recordIndex, LayerOperation operation,
+        const std::vector<std::size_t>& affected = {}, bool importedContent = false) const;
+    std::vector<std::size_t> operationTargets(std::size_t recordIndex, LayerOperation operation) const;
+    // A gesture captures the same target set at Begin and checks it again at Update.
+    bool operationCovers(std::size_t recordIndex, LayerOperation operation,
+        const std::vector<std::size_t>& affected, const std::vector<std::size_t>& requested,
+        std::string& reason, bool stagedContent = false) const;
+    std::optional<ImageRaster> imageLayerRawRaster(std::size_t index) const;
     std::optional<ImageRaster> imageLayerRaster(std::size_t index) const;
     std::optional<AlphaMaskRaster> imageLayerMask(std::size_t index) const;
     std::optional<PositionedImageRaster> textLayerRaster(std::size_t index) const;
@@ -331,13 +435,7 @@ public:
     uint32_t height() const noexcept { return height_; }
 
 private:
-    struct AdditionalBlock {
-        std::string signature;
-        std::string key;
-        int length_bytes = 4;
-        std::vector<uint8_t> data;
-        std::vector<uint8_t> padding;
-    };
+    using AdditionalBlock = LayerAdditionalBlock;
 
     struct LayerRecord {
         std::vector<uint8_t> fixed_prefix;
@@ -355,6 +453,11 @@ private:
         uint8_t clipping = 0;
         uint8_t flags = 0;
         uint32_t protection_flags = 0;
+        std::optional<uint32_t> photoshop_id;
+        uint64_t stable_id = 0;
+        std::optional<std::size_t> parent_index, clipping_base_index;
+        std::vector<std::size_t> clipping_children;
+        bool relationships_valid = true;
         std::optional<std::size_t> text_block_index;
         std::optional<std::size_t> public_text_index;
         std::optional<std::size_t> public_image_index;
@@ -423,6 +526,8 @@ private:
     };
 
     static Document parseSerialized(const std::vector<uint8_t>& bytes);
+    void buildLayerRelationships();
+    std::optional<ImageRaster> decodeImageLayer(std::size_t index, bool applyMask) const;
     std::vector<uint8_t> buildFile();
     std::optional<TextTranslationProxy> verifiedTextTranslationSource(
         std::size_t index, std::string& note) const;

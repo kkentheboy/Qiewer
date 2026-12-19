@@ -2069,6 +2069,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             return 0;
                         }
                     }
+                    FinishPsdImageInteraction();
                     g_clippingMoveMode = id == IDC_CLIPPING_MOVE_LINKED
                         ? PsdClippingMoveMode::Linked : PsdClippingMoveMode::Independent;
                     SetPsdOperationStatus(g_clippingMoveMode == PsdClippingMoveMode::Linked

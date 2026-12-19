@@ -299,7 +299,8 @@ check('PsdDocumentEditableStateEqual(*baseline, *g_doc)' in commit and
       'CancelExactPreviewWork();' in ui[ui.index('void ScheduleExactPreviewAsync() {'):ui.index('void StopPreviewWorker() {')] and
       'ScheduleExactPreviewAsync();' in commit,
       'PSD operation commit does not suppress no-op history/Dirty changes or retire transient preview work')
-check('bool BeginPsdImageInteractionTransaction()' in ui and
+check('bool BeginPsdImageInteractionTransaction(' in ui and
+      'CapturePsdInteractionCoverage' in ui and 'CheckPsdInteractionCoverage' in ui and
       'g_imageInteractionLayer == g_selectedImageLayer' in ui and
       'g_imageInteractionLayer = -1;' in ui and
       'changed = CommitOperationFromBaseline' in ui,
@@ -400,7 +401,8 @@ check('useInteractionSourcePreview' in ui and
       'PSD original-layer live preview does not use a bounded worker-prepared source')
 check('supportsMergedDeltaTransform' not in ui and 'supportsMergedDeltaReplacement' not in ui and
       'isLayerInsideGroup' not in ui and
-      '图层已完全锁定' in ui and '图层位置已锁定' in ui and '图层复合内容已锁定' in ui,
+      'Layer is fully locked.' in core and 'Layer position is locked.' in core and 'Layer content is locked.' in core and
+      'LayerOperation::TransformContent' in ui,
       'PSD transform capability must not lock layers solely for group/mask/effect structure')
 check('PreviewHashDouble(ii.imageRotation)' in ui and
       'PreviewHashDouble(ii.currentContainer.rotation)' in ui and
@@ -560,8 +562,8 @@ check('ZoomPsdCanvasByWheel(hwnd, wParam, lParam);' in preview_wheel and
       'g_canvasZoom' in zoom_helper and 'g_doc' not in zoom_helper and
       'ScrollPropertyWheel(wParam, lParam)' in preview_wheel,
       'PSD canvas wheel must change presentation zoom only and never edit layer geometry')
-check('bool TextGeometryScaleEnabled' in ui or 'PsdTextGeometryScaleEnabled' in ui and
-      'return false;' in ui[ui.index('PsdTextGeometryScaleEnabled'):ui.index('LayerCapability TextVisualEditCapability')] and
+check('LayerOperation::TextGeometryScale' in ui[ui.index('PsdTextGeometryScaleEnabled'):ui.index('LayerCapability TextVisualEditCapability')] and
+      'Native text geometry scaling has not been verified.' in core and
       'textGeometryScale 未开放' in ui and 'EM_SETREADONLY, TRUE' in ui,
       'PSD text vector geometry scale and W/H fields must remain disabled with a truthful reason')
 check('PsdClippingMoveMode::Independent' in ui and 'PsdClippingMoveMode::Linked' in ui and
@@ -581,13 +583,13 @@ check('NumericScrubCallbacks' in ui and 'AttachNumericScrubEdit' in ui and
       'BeginPsdNumericFieldScrub' in ui and 'FinishPsdNumericFieldScrub' in ui,
       'PSD numeric properties do not reuse the shared numeric scrub transaction lifecycle')
 
-text_capability = ui[ui.index('LayerCapability TextVisualEditCapability'):
-                     ui.index('class TextDocument final')]
-check('multipleStyleRuns' not in text_capability and
-      'multipleParagraphRuns' not in text_capability and
-      'hasLayerEffects' not in text_capability and
-      'hasPixelMask' not in text_capability and
-      'advancedTextStyle' in text_capability,
+text_capability = core[core.index('if (operation == LayerOperation::EditText)'):
+                       core.index('if (operation == LayerOperation::MoveContainer && info.text_index)')]
+check('LayerOperation::EditText' in ui[ui.index('LayerCapability TextVisualEditCapability'):
+                                      ui.index('class TextDocument final')] and
+      all(flag not in text_capability for flag in ('multiple_style_runs', 'multiple_paragraph_runs',
+                                                   'has_layer_effects', 'has_pixel_mask')) and
+      'advanced_text_style' in text_capability,
       'PSD text capability must allow multi-run/effect layers while only gating true geometry limits')
 rasterize_helper = ui[ui.index('psdtext::RasterizedText RasterizePsdTextLayer'):
                       ui.index('auto resolveFont', ui.index('psdtext::RasterizedText RasterizePsdTextLayer'))]

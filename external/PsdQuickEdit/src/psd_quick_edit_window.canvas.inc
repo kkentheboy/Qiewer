@@ -3,11 +3,41 @@
 int TextInteractionIdentity(int index) { return -2 - index; }
 constexpr int GroupInteractionIdentity = -1000001;
 
+psdtext::LayerOperation PsdMoveOperation(const ITextDocument& doc, size_t stackIndex) {
+    return g_clippingMoveMode == PsdClippingMoveMode::Linked && HasDeclaredAttachedChildren(doc, stackIndex)
+        ? psdtext::LayerOperation::MoveLinked : psdtext::LayerOperation::MoveContainer;
+}
+
+struct PsdInteractionCoverage {
+    size_t stackIndex = 0;
+    psdtext::LayerOperation operation = psdtext::LayerOperation::Count;
+    std::vector<size_t> targets;
+};
+
+PsdInteractionCoverage g_psdInteractionCoverage;
+
+void CapturePsdInteractionCoverage(size_t stackIndex, psdtext::LayerOperation operation) {
+    g_psdInteractionCoverage = {stackIndex, operation, g_doc->operationTargets(stackIndex, operation)};
+}
+
+bool CheckPsdInteractionCoverage(size_t stackIndex, psdtext::LayerOperation operation) {
+    if (!g_doc || !g_imageInteractionBaseline || stackIndex >= g_doc->rawLayerCount()) return false;
+    const auto& captured = g_psdInteractionCoverage;
+    if (captured.stackIndex != stackIndex || captured.operation != operation) {
+        SetPsdOperationStatus(L"操作目标或模式已变化，请结束当前操作后重试。");
+        return false;
+    }
+    std::string reason;
+    if (g_doc->operationCovers(stackIndex, operation, captured.targets, reason)) return true;
+    SetPsdOperationStatus(Utf8ToWide(reason));
+    return false;
+}
+
 bool BeginPsdGroupMoveTransaction(const UnifiedLayerRef& group) {
     if (!PsdCanMutate() || !g_doc || !group.group || g_textEditPending) return false;
     if (g_imageInteractionBaseline && g_imageInteractionLayer == GroupInteractionIdentity) {
         KillImagePreviewSettleTimer(g_hwnd);
-        return true;
+        return CheckPsdInteractionCoverage(group.stackIndex, psdtext::LayerOperation::MoveGroup);
     }
     std::wstring reason;
     if (!GroupMoveCapability(group, &reason)) {
@@ -22,6 +52,7 @@ bool BeginPsdGroupMoveTransaction(const UnifiedLayerRef& group) {
     }
     g_imageInteractionBaseline = std::move(baseline);
     g_imageInteractionLayer = GroupInteractionIdentity;
+    CapturePsdInteractionCoverage(group.stackIndex, psdtext::LayerOperation::MoveGroup);
     CancelExactPreviewWork();
     return true;
 }
@@ -55,13 +86,16 @@ bool BeginPsdTextMoveTransaction() {
     const int identity = TextInteractionIdentity(g_selectedLayer);
     if (g_imageInteractionBaseline && g_imageInteractionLayer == identity) {
         KillImagePreviewSettleTimer(g_hwnd);
-        return true;
+        const auto stackIndex = g_doc->info(index).stackIndex;
+        return CheckPsdInteractionCoverage(stackIndex, PsdMoveOperation(*g_doc, stackIndex));
     }
     FinishPsdImageInteraction();
     auto baseline = SnapshotPsdDocument(g_selectedLayer);
     if (!baseline) return false;
     g_imageInteractionBaseline = std::move(baseline);
     g_imageInteractionLayer = identity;
+    const auto stackIndex = g_doc->info(index).stackIndex;
+    CapturePsdInteractionCoverage(stackIndex, PsdMoveOperation(*g_doc, stackIndex));
     CancelExactPreviewWork();
     g_textMoveProxyLive = true;
     return true;
@@ -73,11 +107,20 @@ void SetTextMoveDraft(LayerInfo& layer, double x, double y) {
     layer.dirty = layer.nameChanged || HasVisualTextChange(layer);
 }
 
-bool BeginPsdImageInteractionTransaction() {
+bool BeginPsdImageInteractionTransaction(std::optional<psdtext::LayerOperation> requested = {}) {
     if (!PsdCanMutate() || !g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
+    const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    const auto operation = requested.value_or(
+        g_workspaceTool == PsdWorkspaceTool::SelectMove || image.containerMode == ContainerMode::Removed
+        ? PsdMoveOperation(*g_doc, image.stackIndex) : psdtext::LayerOperation::TransformContent);
+    const auto cap = CommitCapability(g_doc->operationCapability(image.stackIndex, operation));
+    if (!cap) {
+        SetPsdOperationStatus(cap.reason);
+        return false;
+    }
     if (g_imageInteractionBaseline) {
-        if (g_imageInteractionLayer == g_selectedImageLayer) return true;
+        if (g_imageInteractionLayer == g_selectedImageLayer) return CheckPsdInteractionCoverage(image.stackIndex, operation);
         FinishPsdImageInteraction();
     }
     if (g_clippingMoveMode == PsdClippingMoveMode::Linked) {
@@ -97,6 +140,7 @@ bool BeginPsdImageInteractionTransaction() {
             return false;
         }
         g_imageInteractionLayer = g_selectedImageLayer;
+        CapturePsdInteractionCoverage(image.stackIndex, operation);
         return true;
     } catch (...) {
         g_imageInteractionBaseline.reset();
@@ -819,6 +863,8 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
         const double sy = static_cast<double>(dr.bottom-dr.top) / g_doc->documentHeight();
         if (sx > 0 && sy > 0) {
             const size_t i = static_cast<size_t>(g_selectedLayer);
+            const auto stackIndex = g_doc->info(i).stackIndex;
+            if (!CheckPsdInteractionCoverage(stackIndex, PsdMoveOperation(*g_doc, stackIndex))) return;
             const auto& before = g_imageInteractionBaseline->info(i);
             auto& cur = g_doc->info(i);
             const double totalDx = static_cast<double>(g_previewDragLatest.x - g_previewDragLast.x) / sx;
@@ -848,6 +894,9 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
     const int dy = now.y - g_previewDragLast.y;
     if (dx == 0 && dy == 0) return;
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    const auto operation = g_workspaceTool == PsdWorkspaceTool::SelectMove || ii.containerMode == ContainerMode::Removed
+        ? PsdMoveOperation(*g_doc, ii.stackIndex) : psdtext::LayerOperation::TransformContent;
+    if (!CheckPsdInteractionCoverage(ii.stackIndex, operation)) return;
     const LayerContainerState prevContainer = ii.currentContainer;
     const double docDx = dx / displayScaleX;
     const double docDy = dy / displayScaleY;

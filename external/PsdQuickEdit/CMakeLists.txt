@@ -66,6 +66,7 @@ set_tests_properties(QiewerPsdQuickEditGuiTests PROPERTIES
 add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdBackendBoundaryTests PRIVATE cxx_std_20)
+target_compile_definitions(QiewerPsdBackendBoundaryTests PRIVATE NOMINMAX)
 if(MSVC)
     set_property(TARGET QiewerPsdBackendBoundaryTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerPsdBackendBoundaryTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)

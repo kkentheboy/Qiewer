@@ -1,8 +1,11 @@
 #pragma once
 
+#include "psd_text_core.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +37,8 @@ enum class LayerKind : std::uint8_t {
     SmartObject = 3,
     AdjustmentOrFill = 4,
     Unknown = 5,
+    Shape,
+    Empty,
 };
 
 struct MetadataEntry {
@@ -52,12 +57,18 @@ struct LayerBounds {
 struct LayerRecord {
     std::string nameUtf8;
     std::size_t stackIndex = 0;
+    std::uint64_t stableId = 0;
+    std::optional<std::uint32_t> photoshopId;
+    std::optional<std::size_t> parentIndex, clippingBaseIndex;
+    bool relationshipsValid = true;
+    bool hasAlpha = false;
     bool visible = true;
     LayerSection section = LayerSection::Content;
     LayerKind kind = LayerKind::Unknown;
     LayerBounds bounds{};
     std::string blendMode = "norm";
     float opacity = 1.0f;
+    float fillOpacity = 1.0f;
     std::uint8_t clipping = 0;
     std::uint32_t protectionFlags = 0;
     bool pixelMask = false;
@@ -71,6 +82,7 @@ struct LayerRecord {
     std::string smartObjectFiletype;
     std::string unsupportedReason;
     std::vector<MetadataEntry> fallbackMetadata;
+    psdtext::LayerMetadata metadata;
 };
 
 struct DocumentSnapshot {
@@ -82,6 +94,14 @@ struct DocumentSnapshot {
     std::uint32_t height = 0;
     Capabilities capabilities{};
     std::vector<LayerRecord> layers;
+
+    psdtext::OperationCapability LayerOperationCapability(std::size_t index, psdtext::LayerOperation operation) const;
+    std::optional<psdtext::ImageRaster> OriginalLayerPixels(std::size_t index) const;
+    const std::vector<psdtext::LayerAdditionalBlock>& AdditionalBlocks(std::size_t index) const;
+
+private:
+    friend class CurrentBackend;
+    std::shared_ptr<const psdtext::Document> native_;
 };
 
 class IPsdBackend {

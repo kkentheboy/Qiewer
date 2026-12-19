@@ -693,16 +693,33 @@ choice remains the Split-specific behavior; ordinary deletion now follows the
 standard native policy described above. The native-recycle setting is enabled
 and retains its persisted preference.
 
-Current Final HEAD has:
+The PSD boundary projects the native parser's layer records through
+`IPsdBackend::OpenStructure()`. The resulting `DocumentSnapshot` shares a
+const parser snapshot for lazy original pixels and additional blocks.
+`ToQiewerDocument()` uses the projected stable layer IDs, group parent
+indices, and stack order to build its read-only tree. The native PSD workspace
+uses the same record relations for its tree and movement dependencies.
+PSD operation checks and projections read the native document. PsdQuickEdit
+owns selection, staged edits, preview work, history, and save.
 
-```text
-PSD file
-  -> IPsdBackend / CurrentBackend
-  -> normalized psdbackend::DocumentSnapshot
-  -> ToQiewerDocument() read-only adaptation
-```
+Unique Photoshop layer IDs are preserved as provenance and mapped to
+document-local object IDs. Missing or duplicate Photoshop IDs use the
+unchanged record order within the native document's fallback range. Section
+end records stay structural. Clipping references the next lower unclipped
+sibling in the same group. Group moves cover real descendants. Linked moves
+carry the clipping dependency set under the existing gesture snapshot and
+recheck coverage before applying updates. Shared embedded Smart Object source
+edits cover its instances. A container move belongs to the selected instance.
 
-This seam is structural/read-only. Existing PsdQuickEdit model/UI retains production selection/edit/render/save authority. The adapter does not own Undo/Redo, dirty state, save, worker lifetime or UI state.
+The native operation matrix exposes preview, in-memory edit, PSD save, and
+flattened export permissions with a reason for each denied outcome. Visual
+admission also uses the workspace's existing preview and save prerequisites.
+Text geometry scaling stays disabled pending native write-back verification.
+Empty ordinary pixel layers can be renamed. Import uses the existing image
+replacement and undo path for visible, unlocked, unmasked normal topmost
+layers outside groups with compatible merged RGB data. Import creates RGB
+and Alpha channels and makes subsequent transforms available. The original
+zero-area layer contributes nothing to the merged preview.
 
 The native PSD workspace derives its Quick (default), Complete and typed layer
 views from the same complete `UnifiedLayerRef` index. Quick classification is
