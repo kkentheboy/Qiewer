@@ -165,7 +165,7 @@ bool D3D11PreviewRenderer::InitializeCommonStates(bool isWarp,std::wstring& erro
     if(FAILED(device_->CreateRasterizerState(&rd,&wireSolidRaster_))){error=L"创建实体线框偏移 RasterizerState 失败。";return false;}
     rd.CullMode=D3D11_CULL_BACK;
     if(FAILED(device_->CreateRasterizerState(&rd,&wireSolidRasterCull_))){error=L"创建实体线框背面偏移 RasterizerState 失败。";return false;}
-    D3D11_RASTERIZER_DESC srd{};srd.FillMode=D3D11_FILL_SOLID;srd.CullMode=D3D11_CULL_NONE;srd.DepthClipEnable=TRUE;srd.DepthBias=1500;srd.SlopeScaledDepthBias=2.0f;srd.DepthBiasClamp=0.01f;
+    D3D11_RASTERIZER_DESC srd{};srd.FillMode=D3D11_FILL_SOLID;srd.CullMode=D3D11_CULL_NONE;srd.DepthClipEnable=TRUE;srd.DepthBias=2500;srd.SlopeScaledDepthBias=3.5f;srd.DepthBiasClamp=0.02f;
     if(FAILED(device_->CreateRasterizerState(&srd,&shadowRaster_))){error=L"创建阴影 RasterizerState 失败。";return false;}
 
     D3D11_DEPTH_STENCIL_DESC dd{};dd.DepthEnable=TRUE;dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;dd.DepthFunc=D3D11_COMPARISON_LESS;
@@ -342,7 +342,7 @@ bool D3D11PreviewRenderer::CreateTargets(unsigned w,unsigned h){
     rtv_.Reset();hdrColorRtv_.Reset();hdrColorSrv_.Reset();hdrColor_.Reset();
     hdrResolvedSrv_.Reset();hdrResolved_.Reset();
     dsv_.Reset();depthSrv_.Reset();depth_.Reset();
-    depthResolveRtv_.Reset();depthResolveTex_.Reset();pickDepth_.Reset();
+    depthResolveSrv_.Reset();depthResolveRtv_.Reset();depthResolveTex_.Reset();pickDepth_.Reset();
     if(!swap_)return false;
     ComPtr<ID3D11Texture2D> back;if(FAILED(swap_->GetBuffer(0,IID_PPV_ARGS(&back))))return false;
     if(FAILED(device_->CreateRenderTargetView(back.Get(),nullptr,&rtv_)))return false;
@@ -362,19 +362,22 @@ bool D3D11PreviewRenderer::CreateTargets(unsigned w,unsigned h){
 
     D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;
     td.Format=DXGI_FORMAT_R32_TYPELESS;td.SampleDesc.Count=msaaSamples_;
-    td.BindFlags=D3D11_BIND_DEPTH_STENCIL|(msaaSamples_>1u?D3D11_BIND_SHADER_RESOURCE:0u);
+    td.BindFlags=D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE;
     if(FAILED(device_->CreateTexture2D(&td,nullptr,&depth_)))return false;
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};dsvd.Format=DXGI_FORMAT_D32_FLOAT;
     dsvd.ViewDimension=msaaSamples_>1u?D3D11_DSV_DIMENSION_TEXTURE2DMS:D3D11_DSV_DIMENSION_TEXTURE2D;
     dsvd.Texture2D.MipSlice=0;
     if(FAILED(device_->CreateDepthStencilView(depth_.Get(),&dsvd,&dsv_)))return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC dsrv{};dsrv.Format=DXGI_FORMAT_R32_FLOAT;
+    dsrv.ViewDimension=msaaSamples_>1u?D3D11_SRV_DIMENSION_TEXTURE2DMS:D3D11_SRV_DIMENSION_TEXTURE2D;
+    dsrv.Texture2D.MipLevels=1;
+    if(FAILED(device_->CreateShaderResourceView(depth_.Get(),&dsrv,&depthSrv_)))return false;
     if(msaaSamples_>1u){
-        D3D11_SHADER_RESOURCE_VIEW_DESC dsrv{};dsrv.Format=DXGI_FORMAT_R32_FLOAT;dsrv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DMS;
-        if(FAILED(device_->CreateShaderResourceView(depth_.Get(),&dsrv,&depthSrv_)))return false;
         D3D11_TEXTURE2D_DESC drd{};drd.Width=w;drd.Height=h;drd.MipLevels=1;drd.ArraySize=1;
-        drd.Format=DXGI_FORMAT_R32_FLOAT;drd.SampleDesc.Count=1;drd.BindFlags=D3D11_BIND_RENDER_TARGET;
+        drd.Format=DXGI_FORMAT_R32_FLOAT;drd.SampleDesc.Count=1;drd.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
         if(FAILED(device_->CreateTexture2D(&drd,nullptr,&depthResolveTex_)))return false;
         if(FAILED(device_->CreateRenderTargetView(depthResolveTex_.Get(),nullptr,&depthResolveRtv_)))return false;
+        if(FAILED(device_->CreateShaderResourceView(depthResolveTex_.Get(),nullptr,&depthResolveSrv_)))return false;
     }
     D3D11_TEXTURE2D_DESC pd{};pd.Width=w;pd.Height=h;pd.MipLevels=1;pd.ArraySize=1;
     pd.Format=msaaSamples_>1u?DXGI_FORMAT_R32_FLOAT:DXGI_FORMAT_R32_TYPELESS;
@@ -383,7 +386,7 @@ bool D3D11PreviewRenderer::CreateTargets(unsigned w,unsigned h){
     return true;
 }
 
-void D3D11PreviewRenderer::Resize(unsigned w,unsigned h){w=std::max(1u,w);h=std::max(1u,h);if(w==width_&&h==height_&&rtv_)return;width_=w;height_=h;ClampImagePan();if(!swap_)return;ctx_->OMSetRenderTargets(0,nullptr,nullptr);rtv_.Reset();hdrColorRtv_.Reset();hdrColorSrv_.Reset();hdrColor_.Reset();hdrResolvedSrv_.Reset();hdrResolved_.Reset();dsv_.Reset();depthSrv_.Reset();depth_.Reset();depthResolveRtv_.Reset();depthResolveTex_.Reset();pickDepth_.Reset();if(SUCCEEDED(swap_->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0)))CreateTargets(w,h);}
+void D3D11PreviewRenderer::Resize(unsigned w,unsigned h){w=std::max(1u,w);h=std::max(1u,h);if(w==width_&&h==height_&&rtv_)return;width_=w;height_=h;ClampImagePan();if(!swap_)return;ctx_->OMSetRenderTargets(0,nullptr,nullptr);rtv_.Reset();hdrColorRtv_.Reset();hdrColorSrv_.Reset();hdrColor_.Reset();hdrResolvedSrv_.Reset();hdrResolved_.Reset();dsv_.Reset();depthSrv_.Reset();depth_.Reset();depthResolveSrv_.Reset();depthResolveRtv_.Reset();depthResolveTex_.Reset();pickDepth_.Reset();if(SUCCEEDED(swap_->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0)))CreateTargets(w,h);}
 
 
 #pragma pack(push,1)
@@ -1013,6 +1016,29 @@ void D3D11PreviewRenderer::RenderPostProcess(){
         srcSrv=hdrColorSrv_.Get();
     }
     if(!srcSrv)return;
+    const bool skinSssWanted = mode_ == Mode::Model && !materialPreview_ && !wireframe_ && !xray_ &&
+                               modelMaterialPreset_ == ModelMaterialPreset::Skin;
+    ID3D11ShaderResourceView* depthReadSrv = nullptr;
+    if (skinSssWanted) {
+        if (msaaSamples_ > 1u) {
+            if (depthSrv_ && depthResolveTex_ && depthResolveRtv_ && depthResolveSrv_ && depthResolvePS_) {
+                ctx_->OMSetRenderTargets(1, depthResolveRtv_.GetAddressOf(), nullptr);
+                ctx_->OMSetDepthStencilState(nullptr, 0);
+                ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                D3D11_VIEWPORT dvp{};dvp.Width=(float)width_;dvp.Height=(float)height_;dvp.MinDepth=0;dvp.MaxDepth=1;
+                ctx_->RSSetViewports(1,&dvp);ctx_->RSSetState(raster_.Get());
+                ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(depthResolvePS_.Get(),nullptr,0);
+                ctx_->PSSetShaderResources(0,1,depthSrv_.GetAddressOf());
+                ctx_->Draw(3,0);
+                ID3D11ShaderResourceView* nullD=nullptr;ctx_->PSSetShaderResources(0,1,&nullD);
+                depthReadSrv = depthResolveSrv_.Get();
+            }
+        } else {
+            depthReadSrv = depthSrv_.Get();
+        }
+    }
+    const bool skinSssActive = skinSssWanted && depthReadSrv != nullptr;
     ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);
     ctx_->OMSetDepthStencilState(nullptr,0);
     ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);
@@ -1020,14 +1046,16 @@ void D3D11PreviewRenderer::RenderPostProcess(){
     ctx_->RSSetViewports(1,&vp);ctx_->RSSetState(raster_.Get());
     ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(postPS_.Get(),nullptr,0);
-    ctx_->PSSetShaderResources(0,1,&srcSrv);
+    ID3D11ShaderResourceView* postSrvs[2]={srcSrv,skinSssActive?depthReadSrv:nullptr};
+    ctx_->PSSetShaderResources(0,2,postSrvs);
     ctx_->PSSetSamplers(0,1,linearClampSampler_.GetAddressOf());
-    PostCB pcb{};pcb.postParams={advancedColorOutput_?1.0f:0.0f,0.0f,0.0f,0.0f};
+    const float sssStrength = skinSssActive ? ModelMaterialParameters(ModelMaterialPreset::Skin).subsurface : 0.0f;
+    PostCB pcb{};pcb.postParams={advancedColorOutput_?1.0f:0.0f,sssStrength,1.0f/(float)std::max(1u,width_),1.0f/(float)std::max(1u,height_)};
     D3D11_MAPPED_SUBRESOURCE map{};
     if(SUCCEEDED(ctx_->Map(postCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&pcb,sizeof(pcb));ctx_->Unmap(postCB_.Get(),0);}
     ctx_->PSSetConstantBuffers(0,1,postCB_.GetAddressOf());
     ctx_->Draw(3,0);
-    ID3D11ShaderResourceView* nullSrv=nullptr;ctx_->PSSetShaderResources(0,1,&nullSrv);
+    ID3D11ShaderResourceView* nullSrvs[2]={nullptr,nullptr};ctx_->PSSetShaderResources(0,2,nullSrvs);
 }
 
 void D3D11PreviewRenderer::Render() { Render(true); }
@@ -1116,7 +1144,7 @@ void D3D11PreviewRenderer::Render(bool present){
             cb.shadowParams = {
                 shadowActive ? 1.0f : 0.0f,
                 1.0f / static_cast<float>(std::max(1u, shadowMapSize_)),
-                materialPreview_ ? 0.0018f : 0.00045f,
+                materialPreview_ ? 0.0018f : 0.00085f,
                 iblReady ? 1.0f : 0.0f
             };
             const float metallicFactor=materialOverride?presetParameters.metallic:(materialPreview_&&!mg.metallic?std::clamp(pbrPreviewState_.scalarMetallic,0.0f,1.0f):m.metallic);
@@ -1180,8 +1208,8 @@ void D3D11PreviewRenderer::Render(bool present){
                 dcb.dotParams = {
                     1.0f / static_cast<float>(std::max(1u, width_)),
                     1.0f / static_cast<float>(std::max(1u, height_)),
-                    1.5f,
-                    xray_ ? 0.78f : 0.96f
+                    1.0f,
+                    xray_ ? 0.50f : 0.65f
                 };
                 D3D11_MAPPED_SUBRESOURCE dmap{};
                 if (SUCCEEDED(ctx_->Map(wireDotCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dmap))) {

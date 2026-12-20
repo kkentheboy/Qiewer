@@ -3560,8 +3560,8 @@
                 return WorkspaceSurface::ThumbnailBrowser;
             }
             if (advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-                modelStaticPreviewActive_ ||
-                modelRealtimeActivationPending_ || CurrentBrowseContentIsModel()) {
+                modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
+                CurrentBrowseContentIsModel() || startupDirectModelEntryPending_) {
                 return WorkspaceSurface::AdvancedPreview;
             }
             return WorkspaceSurface::Image;
@@ -3739,7 +3739,11 @@
                 rowCenteredLeft = centeredLeft;
                 rowShift = shift;
                 show(modeHelpButton_, helpVisible && left <= right);
-            } else if (toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit) {
+            } else if (toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit &&
+                       !(isAdvancedSurface &&
+                         (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
+                          CurrentBrowseContentIsModel() || startupDirectModelEntryPending_) &&
+                         ModeGuidancePopupAvailable() && !BuildModeGuidanceText().empty())) {
                 show(modeHelpButton_, false);
             }
             auto applyToolbarRowMoves = [&](std::vector<HWND>* movedControls) {
@@ -4368,6 +4372,10 @@
             } else if (profile == qiewer::preview::PreviewToolbarProfile::Hdr360) {
                 row.insert(row.end(), {previewToggle360Button_, previewResetButton_});
             } else {
+                if (modeHelpButton_ && settings_.showModeHelpButton &&
+                    ModeGuidancePopupAvailable() && !BuildModeGuidanceText().empty()) {
+                    row.push_back(modeHelpButton_);
+                }
                 row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
                     previewWireframeButton_, previewXRayButton_, previewMaterialButton_});
             }
@@ -5447,9 +5455,10 @@
         }
         const auto toolbarMode = toolbarSpec.mode;
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-            CurrentBrowseContentIsModel() ||
+            CurrentBrowseContentIsModel() || startupDirectModelEntryPending_ ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        const bool pinnedAdvanced = isAdvancedContent && !CurrentBrowseContentIsModel();
+        const bool pinnedAdvanced = isAdvancedContent &&
+            !CurrentBrowseContentIsModel() && !startupDirectModelEntryPending_;
         if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_ &&
             toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
             const bool preserveHidden = settings_.toolbarAutoHideEnabled &&

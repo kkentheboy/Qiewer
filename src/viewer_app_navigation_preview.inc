@@ -705,11 +705,21 @@
             routeOwner == fasticc::KeyRouteOwner::ContextPopup) {
             return false;
         }
-        if (settings_.showModeHelpButton &&
-            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
-            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
-            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
-            if (HandleModeGuidanceClick(hx, hy)) return true;
+        if (settings_.showModeHelpButton) {
+            if (modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left && modeHelpButton_) {
+                RECT helpRect{};
+                if (GetWindowRect(modeHelpButton_, &helpRect)) {
+                    MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+                    modeGuidanceTriggerRect_ = D2D1::RectF(
+                        static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                        static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
+                }
+            }
+            if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+                const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
+                const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
+                if (HandleModeGuidanceClick(hx, hy)) return true;
+            }
         }
         if (!(contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) &&
             !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) && !GetCapture()) {
@@ -1494,6 +1504,20 @@
                 if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
             } else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
+            else if (control && ((key >= '1' && key <= '7') || (key >= VK_NUMPAD1 && key <= VK_NUMPAD7))) {
+                if (!navigationKeyAutoRepeat_) {
+                    const UINT digit = (key >= '1' && key <= '7')
+                        ? static_cast<UINT>(key - '1')
+                        : static_cast<UINT>(key - VK_NUMPAD1);
+                    const UINT menuId = kModelMaterialMenuFirst + digit;
+                    if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) CloseContextPopup();
+                    if (menuId == kModelMaterialMenuFirst && !advancedPreviewHost_.HasOriginalModelMaterial()) {
+                        ShowToast(L"当前模型无原始材质", fasticc::UiToastKind::WarningOrError);
+                    } else {
+                        HandleModelMaterialCommand(menuId);
+                    }
+                }
+            }
             else if (!control && key == '1') {
                 if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuDefault);
             } else if (!control && key == '2') {
@@ -6747,7 +6771,8 @@
 
     std::vector<ContextPopupItem> BuildModelMaterialMenuItems() const {
         static constexpr const wchar_t* labels[] = {
-            L"原始材质", L"灰模", L"白模", L"金色金属", L"银色金属", L"皮肤", L"粘土"};
+            L"原始材质  Ctrl+1", L"灰模  Ctrl+2", L"白模  Ctrl+3", L"金色金属  Ctrl+4",
+            L"银色金属  Ctrl+5", L"皮肤  Ctrl+6", L"粘土  Ctrl+7"};
         std::vector<ContextPopupItem> items;
         for (UINT id = kModelMaterialMenuFirst; id <= kModelMaterialMenuLast; ++id) {
             const auto preset = ModelMaterialPresetForMenuId(id);
@@ -7373,9 +7398,11 @@
         if (CurrentHdrBrowse2D() && runningImagePanelWindows_.size() >= 2u) {
             appendOcclusion(BuildRunningImagePanelLayout().panel, Ui(16));
         }
-        if (advancedPreviewHost_.Browse2DActive() && ModeGuidancePopupAvailable() &&
+        if ((advancedPreviewHost_.Browse2DActive() ||
+             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) &&
+            ModeGuidancePopupAvailable() &&
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) {
-            appendOcclusion(modeGuidancePopupRect_, Ui(6));
+            appendOcclusion(modeGuidancePopupRect_, Ui(8));
         }
 
         const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
@@ -11944,6 +11971,7 @@
                 ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
                 ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false);
+                LayoutToolbarButtons();
                 UpdateTitle();
                 UpdateToolbarState();
                 InvalidateImageViewport();
@@ -11964,6 +11992,7 @@
                 ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
                 if (ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false)) {
+                    LayoutToolbarButtons();
                     UpdateTitle();
                     UpdateToolbarState();
                     InvalidateImageViewport();
@@ -11972,6 +12001,7 @@
             }
 
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+            LayoutToolbarButtons();
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();

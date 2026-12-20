@@ -9452,6 +9452,20 @@ public:
         }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            // Model3D material/environment shortcuts remain active even when a
+            // native toolbar button holds keyboard focus.
+            if (message.message == WM_KEYDOWN && message.hwnd != hwnd_ &&
+                IsChild(hwnd_, message.hwnd) && !EditImeComposing(message.hwnd) &&
+                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+                (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                ((message.wParam >= '1' && message.wParam <= '7') ||
+                 (message.wParam >= VK_NUMPAD1 && message.wParam <= VK_NUMPAD7))) {
+                navigationKeyAutoRepeat_ =
+                    (static_cast<std::uintptr_t>(message.lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                HandleAdvancedPreview3DKeyRoute(message.wParam, true);
+                navigationKeyAutoRepeat_ = false;
+                continue;
+            }
             // The main workspace owns original/result inspection, even with a
             // native inspector child focused. Do not consume IME composition.
             if (editWorkspaceRuntime_.Active() && message.hwnd != hwnd_ &&
@@ -12361,6 +12375,15 @@ private:
                 if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
                     reinterpret_cast<HWND>(lParam) == modeHelpButton_ &&
                     HIWORD(wParam) == BN_CLICKED) {
+                    if (modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left && modeHelpButton_) {
+                        RECT helpRect{};
+                        if (GetWindowRect(modeHelpButton_, &helpRect)) {
+                            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+                            modeGuidanceTriggerRect_ = D2D1::RectF(
+                                static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                                static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
+                        }
+                    }
                     if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
                         const int hx = static_cast<int>((modeGuidanceTriggerRect_.left +
                             modeGuidanceTriggerRect_.right) / 2.0f);
@@ -18599,7 +18622,9 @@ void RefreshUiFeedbackTicker() {
         if (modeGuidancePopupAnimating_) {
             if (feedbackNow - modeGuidancePopupAnimationStartedAt_ >= kModeGuidancePopupDurationMs) {
                 modeGuidancePopupAnimating_ = false;
+                if (!modeGuidancePopupOpen_) modeGuidancePopupRect_ = D2D1::RectF();
                 SyncModeGuidanceTooltipActivation();
+                SyncAdvancedPreviewToolbarOcclusion();
                 modeGuidancePopupAnimationStartedAt_ = 0u;
                 modeGuidancePopupAnimationFrom_ = modeGuidancePopupOpen_ ? 1.0f : 0.0f;
             }

@@ -12261,6 +12261,12 @@
                     hr = D2DERR_RECREATE_TARGET;
                 }
             }
+            if (SUCCEEDED(hr) &&
+                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+                modeGuidancePopupOpen_ &&
+                modeGuidancePopupRect_.right > modeGuidancePopupRect_.left) {
+                SyncAdvancedPreviewToolbarOcclusion();
+            }
             if (SUCCEEDED(hr) && comparePaintedRoles_ && fasticc::VerboseDiagnosticsEnabled()) {
                 for (std::size_t index = 0; index < compareSession_.PaneImage().size(); ++index) {
                     if (!(comparePaintedRoles_ & (1u << index))) continue;
@@ -13397,12 +13403,17 @@
 
     void CloseModeGuidancePopup() {
         if (!modeGuidancePopupOpen_) return;
+        const bool instantOverModel3D =
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
         const float progress = ModeGuidancePopupProgress();
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimationFrom_ = progress;
-        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
-        modeGuidancePopupAnimating_ = settings_.uiAnimations;
+        modeGuidancePopupAnimationStartedAt_ =
+            (settings_.uiAnimations && !instantOverModel3D) ? UiMotionNowMs() : 0u;
+        modeGuidancePopupAnimating_ = settings_.uiAnimations && !instantOverModel3D;
+        if (!modeGuidancePopupAnimating_) modeGuidancePopupRect_ = D2D1::RectF();
         SyncModeGuidanceTooltipActivation();
+        SyncAdvancedPreviewToolbarOcclusion();
         UpdateToolbarAutoHideFromCursor();
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
@@ -13459,13 +13470,25 @@
         if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left &&
             IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
             if (!toggleTrigger) return true;
+            const bool instantOverModel3D =
+                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
             const float current = ModeGuidancePopupProgress();
             modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
             if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
             modeGuidancePopupAnimationFrom_ = current;
-            modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
-            modeGuidancePopupAnimating_ = settings_.uiAnimations;
+            modeGuidancePopupAnimationStartedAt_ =
+                (settings_.uiAnimations && !instantOverModel3D) ? UiMotionNowMs() : 0u;
+            modeGuidancePopupAnimating_ = settings_.uiAnimations && !instantOverModel3D;
+            if (!modeGuidancePopupOpen_ && !modeGuidancePopupAnimating_) {
+                modeGuidancePopupRect_ = D2D1::RectF();
+            }
             SyncModeGuidanceTooltipActivation();
+            // For Model3D, closing removes the child cutout immediately; opening
+            // waits until Paint() has presented the opaque card to avoid flashing
+            // the black parent backdrop first.
+            if (!instantOverModel3D || !modeGuidancePopupOpen_) {
+                SyncAdvancedPreviewToolbarOcclusion();
+            }
             UpdateToolbarAutoHideFromCursor();
             RefreshUiFeedbackTicker();
             InvalidateImageViewport();
@@ -13512,11 +13535,15 @@
     }
 
     bool ModeGuidancePopupAvailable() const {
-        // External editors, OCR and interactive 3D have their own F1 help.
+        // External editors and OCR have their own F1 help; interactive 3D
+        // shares the standard toolbar help button and guidance popup.
+        const bool isModel3D =
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
+            CurrentBrowseContentIsModel() || startupDirectModelEntryPending_;
         return settings_.showModeHelpButton && !AiElementEditActive() && !PsdQuickEditActive() &&
             !ocrOverlay_.UsesSplitWorkspace() &&
-            ActiveWorkspaceSurface() != WorkspaceSurface::AdvancedPreview &&
-            !advancedPreviewHost_.AdvancedActive() &&
+            (isModel3D || (ActiveWorkspaceSurface() != WorkspaceSurface::AdvancedPreview &&
+                           !advancedPreviewHost_.AdvancedActive())) &&
             (!editWorkspaceRuntime_.Active() || FullEditorVisible());
     }
 
@@ -13670,7 +13697,7 @@
             addAction(view, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
             view.notes.push_back(L"鼠标拖拽调整当前窗格，使用工具栏导航和切换原图组");
             spec.sections.push_back(std::move(view));
-        } else if (CurrentBrowseContentIsModel() ||
+        } else if (CurrentBrowseContentIsModel() || startupDirectModelEntryPending_ ||
                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
             spec.title = L"3D 模型";
             const auto ctx = fasticc::ShortcutContext::Model3D;
@@ -13682,10 +13709,23 @@
             addAction(keys, fasticc::ShortcutAction::ZoomOut, ctx, L"推远");
             addAction(keys, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
             addAction(keys, fasticc::ShortcutAction::Fullscreen, ctx, L"全屏");
+            keys.items.push_back(ModeGuidanceEntry{L"X 光透视", L"Alt+Z"});
             addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
             spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection presets{L"材质与环境"};
+            presets.items.push_back(ModeGuidanceEntry{L"原始材质", L"Ctrl+1"});
+            presets.items.push_back(ModeGuidanceEntry{L"灰模 / 白模", L"Ctrl+2 / Ctrl+3"});
+            presets.items.push_back(ModeGuidanceEntry{L"金色 / 银色金属", L"Ctrl+4 / Ctrl+5"});
+            presets.items.push_back(ModeGuidanceEntry{L"皮肤 / 粘土", L"Ctrl+6 / Ctrl+7"});
+            presets.items.push_back(ModeGuidanceEntry{L"默认黑白 / 蓝天", L"1 / 2"});
+            presets.items.push_back(ModeGuidanceEntry{L"夕阳 / 自定义环境", L"3 / 4"});
+            spec.sections.push_back(std::move(presets));
             ModeGuidanceSection mouse{L"鼠标操作"};
-            mouse.notes.push_back(L"左键拖动旋转；中键拖动平移；滚轮推拉镜头；Ctrl + 滚轮调整焦距");
+            mouse.items.push_back(ModeGuidanceEntry{L"旋转镜头", L"左键拖动"});
+            mouse.items.push_back(ModeGuidanceEntry{L"旋转灯光", L"Shift + 左键拖动"});
+            mouse.items.push_back(ModeGuidanceEntry{L"平移 / 推拉镜头", L"中键拖动 / 滚轮"});
+            mouse.items.push_back(ModeGuidanceEntry{L"调整镜头焦距", L"Ctrl + 滚轮"});
+            mouse.notes.push_back(L"只读预览，不修改源文件");
             spec.sections.push_back(std::move(mouse));
         } else if (SequenceActive() || IsSequenceWorkspace()) {
             spec.title = L"序列帧";
@@ -13852,7 +13892,10 @@
             const bool wasActive = modeGuidancePopupOpen_ || modeGuidancePopupAnimating_;
             modeGuidancePopupOpen_ = false;
             modeGuidancePopupAnimating_ = false;
-            if (wasActive) SyncModeGuidanceTooltipActivation();
+            if (wasActive) {
+                SyncModeGuidanceTooltipActivation();
+                SyncAdvancedPreviewToolbarOcclusion();
+            }
             modeGuidanceScrollOffset_ = modeGuidanceScrollMaximum_ = 0.0f;
             return;
         }
@@ -14134,6 +14177,8 @@
             : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
                 finalPopupRect.left + finalWidth * progress, finalPopupRect.bottom);
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
+        // Model3D syncs the child window region right after EndDraw/Present1
+        // so the hole never opens over an unpresented black parent backdrop.
         if (advancedPreviewHost_.Browse2DActive() &&
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) SyncAdvancedPreviewToolbarOcclusion();
         modeGuidanceRect_ = D2D1::RectF(

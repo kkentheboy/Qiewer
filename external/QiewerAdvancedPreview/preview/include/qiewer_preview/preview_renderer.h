@@ -369,6 +369,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthResolveTex_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthResolveRtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthResolveSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> pickDepth_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterCull_;

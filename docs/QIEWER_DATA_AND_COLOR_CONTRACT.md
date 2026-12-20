@@ -39,7 +39,7 @@ Model3D material previews use the same scene-linear shading and display pass.
 `ModelMaterialPreset` and `ModelMaterialParameters` in `preview_api.h` define
 the preset constants. Gold and Silver use distinct roughness values; Skin adds
 a local backscatter approximation rather than a volumetric SSS simulation.
-Clay uses a red-brown dielectric base with a broad, soft specular highlight.
+Clay uses a dark, low-saturation red dielectric base with a broad, soft specular highlight.
 Overrides bypass source texture sampling and leave imported materials intact.
 Original uses the loaded model's materials.
 Models with usable source textures default to Original; otherwise they default

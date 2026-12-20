@@ -684,11 +684,11 @@
             ModelMaterialPresetForMenuId(modelMaterialMenu[0].id) == qiewer::preview::ModelMaterialPreset::Original &&
               modelMaterialMenu[1].id == kModelMaterialMenuFirst + 1u &&
               !modelMaterialMenu[0].checked && modelMaterialMenu[1].checked &&
-              modelMaterialMenu[1].text == L"灰模" &&
+              modelMaterialMenu[1].text == L"灰模  Ctrl+2" &&
               ModelMaterialPresetForMenuId(modelMaterialMenu[1].id) == qiewer::preview::ModelMaterialPreset::Gray &&
-              modelMaterialMenu[2].text == L"白模" && !modelMaterialMenu[2].checked &&
+              modelMaterialMenu[2].text == L"白模  Ctrl+3" && !modelMaterialMenu[2].checked &&
               ModelMaterialPresetForMenuId(modelMaterialMenu[2].id) == qiewer::preview::ModelMaterialPreset::White &&
-              modelMaterialMenu[5].text == L"皮肤" && !modelMaterialMenu[5].checked &&
+              modelMaterialMenu[5].text == L"皮肤  Ctrl+6" && !modelMaterialMenu[5].checked &&
               advancedPreviewHost_.ModelMaterialPreview() == qiewer::preview::ModelMaterialPreset::Gray,
               L"model-material menu puts disabled Original first, selects Gray and labels Skin without SSS");
         const auto materialBeforeNon3dCommand = advancedPreviewHost_.ModelMaterialPreview();
