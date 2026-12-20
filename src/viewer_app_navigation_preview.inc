@@ -7301,7 +7301,8 @@
             }
         };
 
-        if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_) {
+        if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_ &&
+            !ToolbarUsesLayeredAnimationOverlay()) {
             appendOcclusion(ToolbarPanelRect(), Ui(static_cast<int>(kToolbarPanelRadius)));
         }
 

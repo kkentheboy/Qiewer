@@ -11685,6 +11685,7 @@ private:
                 // Keep it attached logically and snap it once the move/size gesture ends.
                 if (!windowMoveSizeActive_) {
                     ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
+                    if (ToolbarUsesLayeredAnimationOverlay()) UpdateToolbarAnimationOverlay();
                 }
                 break;
 
@@ -13952,6 +13953,7 @@ private:
                 appliedToolbarCheckedState_.clear();
                 lastFloatingToolbarValid_ = false;
                 FlushPendingSettingsSave();
+                DestroyToolbarAnimationOverlay();
                 ocrOverlay_.Close();
                 PostQuitMessage(0);
                 return 0;
@@ -15003,8 +15005,138 @@ private:
         SetToolbarAutoHideTarget(true, true);
     }
 
+    bool ToolbarUsesLayeredAnimationOverlay() const noexcept {
+        return toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr &&
+            toolbarAnimationOverlay_.window != nullptr &&
+            IsWindow(toolbarAnimationOverlay_.window);
+    }
+
+    void DestroyToolbarAnimationOverlay() noexcept {
+        if (toolbarAnimationOverlay_.window) {
+            if (IsWindow(toolbarAnimationOverlay_.window)) DestroyWindow(toolbarAnimationOverlay_.window);
+            toolbarAnimationOverlay_.window = nullptr;
+        }
+        if (toolbarAnimationOverlay_.memory) {
+            if (toolbarAnimationOverlay_.previous && toolbarAnimationOverlay_.previous != HGDI_ERROR) {
+                SelectObject(toolbarAnimationOverlay_.memory, toolbarAnimationOverlay_.previous);
+            }
+            DeleteDC(toolbarAnimationOverlay_.memory);
+            toolbarAnimationOverlay_.memory = nullptr;
+        }
+        toolbarAnimationOverlay_.previous = nullptr;
+        if (toolbarAnimationOverlay_.dib) {
+            DeleteObject(toolbarAnimationOverlay_.dib);
+            toolbarAnimationOverlay_.dib = nullptr;
+        }
+        toolbarAnimationOverlay_.size = {};
+        toolbarAnimationOverlay_.lastPos = {};
+        toolbarAnimationOverlay_.lastSrcY = 0;
+        toolbarAnimationOverlay_.lastHeight = 0;
+        toolbarAnimationOverlay_.hasPosition = false;
+        toolbarAnimationOverlay_.visible = false;
+    }
+
+    bool PrepareToolbarAnimationOverlay(const D2D1_RECT_F& panel, const std::vector<HWND>& controls) {
+        DestroyToolbarAnimationOverlay();
+        if (!hwnd_ || !IsWindowVisible(hwnd_) || windowMinimized_ || controls.empty() ||
+            panel.right <= panel.left || panel.bottom <= panel.top) {
+            return false;
+        }
+        HBITMAP dib = nullptr;
+        CreateToolbarSnapshotBitmap(panel, controls, &dib);
+        if (!dib) return false;
+
+        BITMAP info{};
+        const int infoSize = static_cast<int>(sizeof(info));
+        if (GetObjectW(dib, infoSize, &info) != infoSize || info.bmWidth <= 0 || info.bmHeight <= 0) {
+            DeleteObject(dib);
+            return false;
+        }
+        HDC memory = CreateCompatibleDC(nullptr);
+        if (!memory) {
+            DeleteObject(dib);
+            return false;
+        }
+        HGDIOBJ previous = SelectObject(memory, dib);
+        if (!previous || previous == HGDI_ERROR) {
+            DeleteDC(memory);
+            DeleteObject(dib);
+            return false;
+        }
+        HWND overlay = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            L"STATIC", nullptr, WS_POPUP, 0, 0, info.bmWidth, info.bmHeight,
+            hwnd_, nullptr, instance_, nullptr);
+        if (!overlay) {
+            SelectObject(memory, previous);
+            DeleteDC(memory);
+            DeleteObject(dib);
+            return false;
+        }
+        toolbarAnimationOverlay_.window = overlay;
+        toolbarAnimationOverlay_.memory = memory;
+        toolbarAnimationOverlay_.dib = dib;
+        toolbarAnimationOverlay_.previous = previous;
+        toolbarAnimationOverlay_.size = SIZE{info.bmWidth, info.bmHeight};
+        toolbarAnimationOverlay_.hasPosition = false;
+        toolbarAnimationOverlay_.visible = false;
+        return true;
+    }
+
+    void UpdateToolbarAnimationOverlay() {
+        auto& overlay = toolbarAnimationOverlay_;
+        if (!overlay.window || !IsWindow(overlay.window) || !overlay.memory) return;
+        if (!hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) || windowMinimized_ || IsIconic(hwnd_)) {
+            if (overlay.visible) {
+                ShowWindow(overlay.window, SW_HIDE);
+                overlay.visible = false;
+            }
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const D2D1_RECT_F panel = ToolbarPanelRect();
+        const LONG panelLeft = static_cast<LONG>(std::lround(panel.left));
+        const LONG panelTop = static_cast<LONG>(std::lround(panel.top));
+        const LONG visibleTop = std::max<LONG>(client.top, panelTop);
+        const LONG visibleBottom = std::min<LONG>(client.bottom, panelTop + overlay.size.cy);
+        if (visibleBottom <= visibleTop || overlay.size.cx <= 0 || overlay.size.cy <= 0) {
+            if (overlay.visible) {
+                ShowWindow(overlay.window, SW_HIDE);
+                overlay.visible = false;
+            }
+            return;
+        }
+        const int visibleHeight = static_cast<int>(visibleBottom - visibleTop);
+        const int srcY = static_cast<int>(visibleTop - panelTop);
+        POINT position{panelLeft, visibleTop};
+        if (!ClientToScreen(hwnd_, &position)) return;
+        if (overlay.visible && overlay.hasPosition &&
+            overlay.lastPos.x == position.x && overlay.lastPos.y == position.y &&
+            overlay.lastSrcY == srcY && overlay.lastHeight == visibleHeight) {
+            return;
+        }
+        POINT source{0, srcY};
+        SIZE size{overlay.size.cx, visibleHeight};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (!UpdateLayeredWindow(overlay.window, nullptr, &position, &size, overlay.memory,
+                &source, 0, &blend, ULW_ALPHA)) {
+            DestroyToolbarAnimationOverlay();
+            return;
+        }
+        if (!overlay.visible) {
+            ShowWindow(overlay.window, SW_SHOWNOACTIVATE);
+            overlay.visible = true;
+        }
+        overlay.lastPos = position;
+        overlay.lastSrcY = srcY;
+        overlay.lastHeight = visibleHeight;
+        overlay.hasPosition = true;
+    }
+
     void ReleaseToolbarAnimationSnapshot() {
         SafeRelease(toolbarAnimationBitmap_);
+        DestroyToolbarAnimationOverlay();
     }
 
     void ReleaseToolbarLiveResizeSnapshot() {
@@ -15237,6 +15369,13 @@ private:
             IsWindowVisible(hwnd_) && !windowMinimized_) {
             *nativeHandoff = ShowToolbarHandoffFrame(base, controls);
         }
+        // In 3D / AdvancedPreview mode, animating the toolbar through a moving
+        // SetWindowRgn cutout exposes the black parent backdrop ahead of the
+        // swap-chain frame. Animate a premultiplied layered overlay over the
+        // intact preview surface instead.
+        if (PreviewSurfacePresentationActiveOrPending()) {
+            PrepareToolbarAnimationOverlay(base, controls);
+        }
         // Layout projects final positions without exposing HWNDs to the screen.
         CaptureToolbarControlsForAnimation(controls);
         toolbarAutoHideProgress_ = savedProgress;
@@ -15329,6 +15468,12 @@ private:
         // Snapshot capture and the native handoff can take a compositor frame.
         // Start motion after that preparation so the first visible step is smooth.
         toolbarAutoHideStartedAt_ = UiMotionNowMs();
+        if (ToolbarUsesLayeredAnimationOverlay()) {
+            // Place the layered toolbar above the preview before removing the
+            // stationary SetWindowRgn cutout so the 3D scene fills behind it cleanly.
+            UpdateToolbarAnimationOverlay();
+            SyncAdvancedPreviewToolbarOcclusion();
+        }
         InvalidateToolbarPanel();
         if (nativeToSnapshot) {
             RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_NOCHILDREN);
@@ -15573,8 +15718,13 @@ private:
         toolbarAutoHideProgress_ = toolbarAutoHideStartProgress_ +
             (toolbarAutoHideTarget_ - toolbarAutoHideStartProgress_) * eased;
         MoveToolbarControlsForAnimation(previousProgress);
-        SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateToolbarPanel();
+        const bool useLayeredOverlay = ToolbarUsesLayeredAnimationOverlay();
+        if (useLayeredOverlay) {
+            UpdateToolbarAnimationOverlay();
+        } else {
+            SyncAdvancedPreviewToolbarOcclusion();
+            InvalidateToolbarPanel();
+        }
         // Do not force a synchronous WM_PAINT at the animation ticker rate.
         // Let Windows/DWM coalesce invalidations so input and async image-ready
         // messages are not starved while the toolbar is moving.
@@ -15584,16 +15734,25 @@ private:
             const bool contentExpandComplete =
                 toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::Expanding;
             toolbarAutoHideProgress_ = toolbarAutoHideTarget_;
-            // When finishing an upward reveal, land the animated snapshot at
-            // progress=0 on the Flip-Model swapchain BEFORE the native handoff
-            // popup appears so the previous frame never peeks out beneath it.
-            if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+            const bool preserveOverlayForReveal = useLayeredOverlay &&
+                !contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+                toolbarAnimationOverlay_.window != nullptr &&
+                IsWindow(toolbarAnimationOverlay_.window);
+            if (preserveOverlayForReveal) {
+                // Land the layered overlay at progress=0 while LayoutToolbarButtons
+                // covers the reveal with its native handoff and cuts the settled hole.
+                UpdateToolbarAnimationOverlay();
+            } else if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
                 toolbarAnimationBitmap_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
+                // When finishing an upward reveal, land the animated snapshot at
+                // progress=0 on the Flip-Model swapchain BEFORE the native handoff
+                // popup appears so the previous frame never peeks out beneath it.
                 InvalidateToolbarPanel();
                 RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW);
             }
             toolbarAutoHideAnimating_ = false;
-            ReleaseToolbarAnimationSnapshot();
+            if (preserveOverlayForReveal) SafeRelease(toolbarAnimationBitmap_);
+            else ReleaseToolbarAnimationSnapshot();
 
             if (contentCollapseComplete) {
                 // The old toolbar is now fully below the viewport. Release its
@@ -15626,6 +15785,13 @@ private:
             // cover did not already present the settled frame.
             if (!toolbarLastLayoutUsedHandoff_) {
                 InvalidateImagePresentation();
+            }
+            if (preserveOverlayForReveal) {
+                if (!toolbarLastLayoutUsedHandoff_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
+                    RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    DwmFlush();
+                }
+                DestroyToolbarAnimationOverlay();
             }
         }
     }
@@ -18920,6 +19086,19 @@ private:
     int toolbarRevealMovementTolerancePx_ = 1;
     bool toolbarCursorWasInRevealZone_ = false;
     POINT toolbarIdleHideCursor_{};
+    struct ToolbarAnimationOverlay {
+        HWND window = nullptr;
+        HDC memory = nullptr;
+        HBITMAP dib = nullptr;
+        HGDIOBJ previous = nullptr;
+        SIZE size{};
+        POINT lastPos{};
+        int lastSrcY = 0;
+        int lastHeight = 0;
+        bool hasPosition = false;
+        bool visible = false;
+    };
+    ToolbarAnimationOverlay toolbarAnimationOverlay_{};
     ID2D1Bitmap* toolbarAnimationBitmap_ = nullptr;
     ID2D1Bitmap* toolbarLiveResizeSnapshot_ = nullptr;
     float toolbarLiveResizeSnapshotProgress_ = 1.0f;

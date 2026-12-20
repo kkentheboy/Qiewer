@@ -11959,6 +11959,7 @@
         SafeRelease(splitLensBitmap_);
         DiscardCollageGraphicsResources();
         SafeRelease(toolbarAnimationBitmap_);
+        DestroyToolbarAnimationOverlay();
         SafeRelease(toolbarLiveResizeSnapshot_);
         SafeRelease(toolbarLayer_);
         ReleaseEditorChromeDcResources();

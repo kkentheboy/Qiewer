@@ -13195,6 +13195,10 @@
             toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
             return;
         }
+        if (ToolbarUsesLayeredAnimationOverlay() &&
+            !(editWorkspaceRuntime_.Active() && !editWorkspacePresentationReady_)) {
+            return;
+        }
         const D2D1_RECT_F panel = ToolbarPanelRect();
         DrawSharedPanelChrome(panel, fasticc::UiPanelChromeVariant::Toolbar);
         if (editWorkspaceRuntime_.Active() && !editWorkspacePresentationReady_ && toolbarAnimationBitmap_) {
