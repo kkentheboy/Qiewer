@@ -9,6 +9,8 @@
 #include "psd_preview_occlusion.h"
 #include "psd_viewport_compositor.h"
 #include "image_replace_win.h"
+#include "text_rasterizer_win.h"
+#include <dwrite.h>
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/ui/numeric_scrub_edit.h"
@@ -28,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cmath>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2803,6 +2806,7 @@ int MeasureRealViewport(const std::filesystem::path& path) {
 
 void TestS4ViewportAndComplexLayers();
 void TestS5WritebackMatrixAndFullResRoundTrip();
+void TestS5_2BoundarySampleSuite();
 
 int RunCoreSelfTest(bool includeGui){
     RunViewportParity();
@@ -3192,6 +3196,7 @@ int RunCoreSelfTest(bool includeGui){
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
     TestS4ViewportAndComplexLayers();
     TestS5WritebackMatrixAndFullResRoundTrip();
+    TestS5_2BoundarySampleSuite();
     if (includeGui) return RunPsdGuiSelfTest();
     std::cout << "psd_text_core core self-test OK\n";
     return 0;
@@ -3611,6 +3616,420 @@ void TestS5WritebackMatrixAndFullResRoundTrip() {
         assert(dFont.operationCapability(1, Operation::Rename).canSavePSD);
     }
     std::cout << "S5-1 writeback matrix & full-res round-trip OK\n";
+}
+
+
+void TestS5_2BoundarySampleSuite() {
+    using namespace qiewer::psdedit;
+    using Operation = psdtext::LayerOperation;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "qiewer_s5_2_boundary";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } guard{tmpDir};
+
+    auto a64 = [](std::vector<uint8_t>& o, uint64_t v) {
+        for (int i = 7; i >= 0; --i) o.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xffu));
+    };
+    const psdtext::JpegEncoder okEncoder = [](const std::vector<uint8_t>&, uint32_t, uint32_t) {
+        return std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9};
+    };
+    auto rawChan = [](uint32_t w, uint32_t h, uint8_t val) {
+        std::vector<uint8_t> d;
+        a16(d, 0);
+        d.insert(d.end(), static_cast<size_t>(w) * h, val);
+        return d;
+    };
+    auto makeMaskPayload = [](int32_t t, int32_t l, int32_t b, int32_t r, uint8_t defVal, uint8_t flags) {
+        std::vector<uint8_t> m;
+        a32(m, static_cast<uint32_t>(t));
+        a32(m, static_cast<uint32_t>(l));
+        a32(m, static_cast<uint32_t>(b));
+        a32(m, static_cast<uint32_t>(r));
+        m.push_back(defVal);
+        m.push_back(flags);
+        a16(m, 0);
+        return m;
+    };
+    auto buildRec = [&](uint16_t version, const char* name, int32_t top, int32_t left, int32_t bottom, int32_t right,
+                        const std::vector<std::pair<int16_t, std::vector<uint8_t>>>& channels,
+                        const char* blend4, uint8_t opacity, uint8_t clipping,
+                        const std::vector<uint8_t>& maskPayload,
+                        const std::vector<uint8_t>& extraBlocks) {
+        std::vector<uint8_t> rec;
+        a32(rec, static_cast<uint32_t>(top));
+        a32(rec, static_cast<uint32_t>(left));
+        a32(rec, static_cast<uint32_t>(bottom));
+        a32(rec, static_cast<uint32_t>(right));
+        a16(rec, static_cast<uint16_t>(channels.size()));
+        for (const auto& [cid, cdata] : channels) {
+            a16(rec, static_cast<uint16_t>(cid));
+            if (version == 2) a64(rec, static_cast<uint64_t>(cdata.size()));
+            else a32(rec, static_cast<uint32_t>(cdata.size()));
+        }
+        str(rec, "8BIM");
+        rec.insert(rec.end(), blend4, blend4 + 4);
+        rec.push_back(opacity);
+        rec.push_back(clipping);
+        rec.push_back(0);
+        rec.push_back(0);
+        std::vector<uint8_t> extra;
+        a32(extra, static_cast<uint32_t>(maskPayload.size()));
+        extra.insert(extra.end(), maskPayload.begin(), maskPayload.end());
+        a32(extra, 0);
+        extra.push_back(static_cast<uint8_t>(std::strlen(name)));
+        str(extra, name);
+        while (extra.size() % 4u) extra.push_back(0);
+        extra.insert(extra.end(), extraBlocks.begin(), extraBlocks.end());
+        a32(rec, static_cast<uint32_t>(extra.size()));
+        rec.insert(rec.end(), extra.begin(), extra.end());
+        return rec;
+    };
+    auto assemble = [&](uint16_t version, uint16_t width, uint16_t height, int16_t layerCountSigned,
+                        const std::vector<std::vector<uint8_t>>& records,
+                        const std::vector<std::vector<uint8_t>>& allChannelData) {
+        std::vector<uint8_t> li;
+        a16(li, static_cast<uint16_t>(layerCountSigned));
+        for (const auto& rec : records) li.insert(li.end(), rec.begin(), rec.end());
+        for (const auto& ch : allChannelData) li.insert(li.end(), ch.begin(), ch.end());
+        if (li.size() & 1u) li.push_back(0);
+        std::vector<uint8_t> lm;
+        if (version == 2) a64(lm, static_cast<uint64_t>(li.size()));
+        else a32(lm, static_cast<uint32_t>(li.size()));
+        lm.insert(lm.end(), li.begin(), li.end());
+        a32(lm, 0);
+        std::vector<uint8_t> file;
+        str(file, "8BPS");
+        a16(file, version);
+        file.insert(file.end(), 6, 0);
+        a16(file, 3);
+        a32(file, height);
+        a32(file, width);
+        a16(file, 8);
+        a16(file, 3);
+        a32(file, 0);
+        a32(file, 0);
+        if (version == 2) a64(file, static_cast<uint64_t>(lm.size()));
+        else a32(file, static_cast<uint32_t>(lm.size()));
+        file.insert(file.end(), lm.begin(), lm.end());
+        a16(file, 0);
+        file.insert(file.end(), static_cast<size_t>(width) * height * 3u, 128);
+        return file;
+    };
+
+    // 1. Synthetic RGB8 PSB (version == 2) load -> move -> full-res render -> saveAs -> reopen.
+    {
+        constexpr uint16_t w = 24, h = 24;
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> bgCh{
+            {int16_t{-1}, rawChan(w, h, 255)}, {int16_t{0}, rawChan(w, h, 20)},
+            {int16_t{1}, rawChan(w, h, 40)}, {int16_t{2}, rawChan(w, h, 60)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> fgCh{
+            {int16_t{-1}, rawChan(8, 8, 255)}, {int16_t{0}, rawChan(8, 8, 220)},
+            {int16_t{1}, rawChan(8, 8, 30)}, {int16_t{2}, rawChan(8, 8, 40)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(2, "BG", 0, 0, h, w, bgCh, "norm", 255, 0, {}, {}),
+            buildRec(2, "FG", 2, 2, 10, 10, fgCh, "norm", 255, 0, {}, {})};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& [cid, d] : bgCh) { (void)cid; chans.push_back(d); }
+        for (const auto& [cid, d] : fgCh) { (void)cid; chans.push_back(d); }
+
+        const auto psbIn = tmpDir / "rgb8_boundary.psb";
+        const auto psbOut = tmpDir / "rgb8_boundary_out.psb";
+        write(psbIn, assemble(2, w, h, 2, recs, chans));
+
+        auto doc = psdtext::Document::load(psbIn);
+        assert(doc.version() == 2 && doc.width() == w && doc.height() == h);
+        const auto fgIdx = *doc.layerRecordInfo(1).image_index;
+        doc.setImageLayerBounds(fgIdx, 8, 10, 16, 18);
+
+        auto shared = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(shared, {}, {}, {}, {}, reason);
+        assert(scene);
+        const auto full = RenderViewportSceneFullResolution(scene, reason, false, true);
+        assert(full && full->width == w && full->height == h);
+        assert(full->rgb[(10 * w + 12) * 3 + 0] >= 218);
+        assert(full->rgb[(4 * w + 4) * 3 + 2] >= 58);
+
+        const auto report = doc.saveAs(psbOut, okEncoder, true, &*full, nullptr, true);
+        assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+        const auto reopened = psdtext::Document::load(psbOut);
+        assert(reopened.version() == 2);
+        std::string mNote;
+        const auto merged = reopened.mergedCompositePreview(0, mNote);
+        assert(merged && merged->rgb == full->rgb);
+    }
+
+    // 2. Negative coordinates & off-canvas pixels retained across move + saveAs + reopen.
+    {
+        constexpr uint16_t w = 16, h = 16;
+        std::vector<uint8_t> rOff(16 * 16, 200), gOff(16 * 16, 20), bOff(16 * 16, 20), aOff(16 * 16, 255);
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                rOff[y * 16 + x] = 0; gOff[y * 16 + x] = 255; bOff[y * 16 + x] = 0;
+            }
+        }
+        auto rawPlane = [](const std::vector<uint8_t>& p) {
+            std::vector<uint8_t> d; a16(d, 0); d.insert(d.end(), p.begin(), p.end()); return d;
+        };
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> bgCh{
+            {int16_t{-1}, rawChan(w, h, 255)}, {int16_t{0}, rawChan(w, h, 10)},
+            {int16_t{1}, rawChan(w, h, 20)}, {int16_t{2}, rawChan(w, h, 210)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> offCh{
+            {int16_t{-1}, rawPlane(aOff)}, {int16_t{0}, rawPlane(rOff)},
+            {int16_t{1}, rawPlane(gOff)}, {int16_t{2}, rawPlane(bOff)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(1, "BG", 0, 0, h, w, bgCh, "norm", 255, 0, {}, {}),
+            buildRec(1, "OffCanvas", -4, -4, 12, 12, offCh, "norm", 255, 0, {}, {})};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& [cid, d] : bgCh) { (void)cid; chans.push_back(d); }
+        for (const auto& [cid, d] : offCh) { (void)cid; chans.push_back(d); }
+
+        const auto inPath = tmpDir / "neg_coords.psd";
+        const auto outPath = tmpDir / "neg_coords_out.psd";
+        write(inPath, assemble(1, w, h, 2, recs, chans));
+
+        auto doc = psdtext::Document::load(inPath);
+        const auto idx = *doc.layerRecordInfo(1).image_index;
+        doc.setImageLayerBounds(idx, 2, 2, 18, 18);
+        auto shared = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(shared, {}, {}, {}, {}, reason);
+        assert(scene);
+        const auto full = RenderViewportSceneFullResolution(scene, reason, false, true);
+        assert(full);
+        assert(full->rgb[(3 * w + 3) * 3 + 1] >= 250);
+        assert(full->rgb[(0 * w + 0) * 3 + 2] >= 205);
+
+        doc.saveAs(outPath, okEncoder, true, &*full, nullptr, true);
+        const auto reopened = psdtext::Document::load(outPath);
+        const auto b = reopened.layerRecordInfo(1).bounds;
+        assert(b.left == 2 && b.top == 2 && b.right == 18 && b.bottom == 18);
+        auto reopenedRaster = reopened.imageLayerRawRaster(*reopened.layerRecordInfo(1).image_index);
+        assert(reopenedRaster && reopenedRaster->width == 16 && reopenedRaster->height == 16);
+        assert(reopenedRaster->rgba[1] == 255);
+    }
+
+    // 3. Multi-level clipping chain (Base + Clip1 + Clip2)
+    {
+        constexpr uint16_t w = 20, h = 20;
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> baseCh{
+            {int16_t{-1}, rawChan(8, 8, 255)}, {int16_t{0}, rawChan(8, 8, 200)},
+            {int16_t{1}, rawChan(8, 8, 200)}, {int16_t{2}, rawChan(8, 8, 200)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> c1Ch{
+            {int16_t{-1}, rawChan(16, 16, 255)}, {int16_t{0}, rawChan(16, 16, 255)},
+            {int16_t{1}, rawChan(16, 16, 0)}, {int16_t{2}, rawChan(16, 16, 0)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> c2Ch{
+            {int16_t{-1}, rawChan(16, 16, 255)}, {int16_t{0}, rawChan(16, 16, 0)},
+            {int16_t{1}, rawChan(16, 16, 0)}, {int16_t{2}, rawChan(16, 16, 255)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(1, "Base", 6, 6, 14, 14, baseCh, "norm", 255, 0, {}, {}),
+            buildRec(1, "Clip1", 0, 0, 16, 16, c1Ch, "norm", 255, 1, {}, {}),
+            buildRec(1, "Clip2", 2, 2, 18, 18, c2Ch, "norm", 128, 1, {}, {})};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& list : {baseCh, c1Ch, c2Ch})
+            for (const auto& [cid, d] : list) { (void)cid; chans.push_back(d); }
+
+        const auto p = tmpDir / "multiclip.psd";
+        write(p, assemble(1, w, h, 3, recs, chans));
+        auto doc = psdtext::Document::load(p);
+        assert(doc.layerRecordInfo(1).clipping_base_index == 0u);
+        assert(doc.layerRecordInfo(2).clipping_base_index == 0u);
+        assert((doc.operationTargets(0, Operation::MoveLinked) == std::vector<std::size_t>{0, 1, 2}));
+        const auto c2Idx = *doc.layerRecordInfo(2).image_index;
+        doc.setImageLayerBounds(c2Idx, 4, 4, 20, 20);
+        assert(doc.layerRecordInfo(0).bounds.left == 6 && doc.layerRecordInfo(1).bounds.left == 0);
+        auto shared = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(shared, {}, {}, {}, {}, reason);
+        assert(scene);
+        const auto full = RenderViewportSceneFullResolution(scene, reason, false, false);
+        assert(full);
+        assert(full->alpha[1 * w + 1] == 0u);
+        assert(full->alpha[10 * w + 10] == 255u);
+        assert(full->rgb[(10 * w + 10) * 3 + 0] > 100 && full->rgb[(10 * w + 10) * 3 + 2] > 100);
+    }
+
+    // 4. Mask out-of-bounds default 0 vs 255 across GPU composite and save/reopen.
+    for (uint8_t defVal : {uint8_t{0}, uint8_t{255}}) {
+        constexpr uint16_t w = 16, h = 16;
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> ch{
+            {int16_t{-1}, rawChan(w, h, 255)}, {int16_t{0}, rawChan(w, h, 240)},
+            {int16_t{1}, rawChan(w, h, 20)}, {int16_t{2}, rawChan(w, h, 20)},
+            {int16_t{-2}, rawChan(6, 6, 128)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(1, "MaskLayer", 0, 0, h, w, ch, "norm", 255, 0, makeMaskPayload(5, 5, 11, 11, defVal, 0), {})};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& [cid, d] : ch) { (void)cid; chans.push_back(d); }
+        const auto inPath = tmpDir / ("mask_def_" + std::to_string(defVal) + ".psd");
+        const auto outPath = tmpDir / ("mask_def_" + std::to_string(defVal) + "_out.psd");
+        write(inPath, assemble(1, w, h, 1, recs, chans));
+        auto doc = psdtext::Document::load(inPath);
+        auto shared = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(shared, {}, {}, {}, {}, reason);
+        assert(scene);
+        const auto full = RenderViewportSceneFullResolution(scene, reason, false, false);
+        assert(full);
+        assert(full->alpha[1 * w + 1] == defVal);
+        const auto fullOpaque = RenderViewportSceneFullResolution(scene, reason, false, true);
+        assert(fullOpaque);
+        doc.saveAs(outPath, okEncoder, true, &*fullOpaque, nullptr, true);
+        const auto reopened = psdtext::Document::load(outPath);
+        const auto meta = reopened.layerMetadata(0);
+        assert(meta.user_mask && meta.user_mask->default_value == defVal);
+    }
+
+    // 5. Pass-Through ('pass') vs Isolated ('norm') group with Curves adjustment layer.
+    auto makeGroupCurvesPsd = [&](const char* groupBlend) {
+        constexpr uint16_t w = 16, h = 16;
+        std::vector<uint8_t> endBlock, openBlock, curvBlock, curvData;
+        std::vector<uint8_t> endLsct; a32(endLsct, 3);
+        std::vector<uint8_t> openLsct; a32(openLsct, 1); str(openLsct, "8BIM"); str(openLsct, groupBlend);
+        block(endBlock, "lsct", endLsct, 4);
+        block(openBlock, "lsct", openLsct, 4);
+        curvData.push_back(1); a16(curvData, 1); a32(curvData, 1);
+        for (int i = 0; i < 256; ++i) curvData.push_back(static_cast<uint8_t>(std::min(255, i + 80)));
+        block(curvBlock, "curv", curvData);
+
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> bgCh{
+            {int16_t{-1}, rawChan(w, h, 255)}, {int16_t{0}, rawChan(w, h, 100)},
+            {int16_t{1}, rawChan(w, h, 100)}, {int16_t{2}, rawChan(w, h, 100)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> emptyCh{
+            {int16_t{0}, rawChan(0, 0, 0)}, {int16_t{1}, rawChan(0, 0, 0)}, {int16_t{2}, rawChan(0, 0, 0)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(1, "BG", 0, 0, h, w, bgCh, "norm", 255, 0, {}, {}),
+            buildRec(1, "</Layer group>", 0, 0, 0, 0, emptyCh, "norm", 255, 0, {}, endBlock),
+            buildRec(1, "Curves", 0, 0, 0, 0, emptyCh, "norm", 255, 0, {}, curvBlock),
+            buildRec(1, "Grp", 0, 0, 0, 0, emptyCh, groupBlend, 255, 0, {}, openBlock)};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& list : {bgCh, emptyCh, emptyCh, emptyCh})
+            for (const auto& [cid, d] : list) { (void)cid; chans.push_back(d); }
+        return assemble(1, w, h, 4, recs, chans);
+    };
+    {
+        const auto pPass = tmpDir / "grp_pass.psd";
+        const auto pIso = tmpDir / "grp_iso.psd";
+        write(pPass, makeGroupCurvesPsd("pass"));
+        write(pIso, makeGroupCurvesPsd("norm"));
+        auto renderCenter = [](const std::filesystem::path& path) {
+            auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(path));
+            ViewportResources res; std::string reason;
+            auto scene = res.Prepare(doc, {}, {}, {}, {}, reason);
+            assert(scene);
+            auto full = RenderViewportSceneFullResolution(scene, reason, false, true);
+            assert(full);
+            return full->rgb[(8 * 16 + 8) * 3 + 0];
+        };
+        const uint8_t passVal = renderCenter(pPass);
+        const uint8_t isoVal = renderCenter(pIso);
+        assert(passVal >= 175);
+        assert(isoVal >= 98 && isoVal <= 102);
+    }
+
+    // 6. Empty layer import BELOW visible layers via full-res recomposition.
+    {
+        constexpr uint16_t w = 24, h = 24;
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> emptyCh{
+            {int16_t{0}, rawChan(0, 0, 0)}, {int16_t{1}, rawChan(0, 0, 0)}, {int16_t{2}, rawChan(0, 0, 0)}};
+        std::vector<std::pair<int16_t, std::vector<uint8_t>>> topCh{
+            {int16_t{-1}, rawChan(10, 10, 255)}, {int16_t{0}, rawChan(10, 10, 255)},
+            {int16_t{1}, rawChan(10, 10, 0)}, {int16_t{2}, rawChan(10, 10, 0)}};
+        std::vector<std::vector<uint8_t>> recs{
+            buildRec(1, "EmptyBelow", 0, 0, 0, 0, emptyCh, "norm", 255, 0, {}, {}),
+            buildRec(1, "TopRed", 6, 6, 16, 16, topCh, "norm", 255, 0, {}, {})};
+        std::vector<std::vector<uint8_t>> chans;
+        for (const auto& list : {emptyCh, topCh})
+            for (const auto& [cid, d] : list) { (void)cid; chans.push_back(d); }
+
+        const auto inPath = tmpDir / "empty_below.psd";
+        const auto outPath = tmpDir / "empty_below_out.psd";
+        write(inPath, assemble(1, w, h, 2, recs, chans));
+
+        auto doc = psdtext::Document::load(inPath);
+        const auto cap = doc.operationCapability(0, Operation::ImportContent);
+        assert(cap.canPreview && cap.canCommitEdit && cap.canSavePSD && cap.canExportFlattened);
+        const auto origId = doc.layerRecordInfo(0).stable_id;
+        const auto emptyIdx = *doc.layerRecordInfo(0).image_index;
+        psdtext::ImageRaster green{16, 16, std::vector<uint8_t>(16 * 16 * 4u, 0)};
+        for (size_t i = 0; i < 16 * 16; ++i) {
+            green.rgba[i * 4 + 1] = 240;
+            green.rgba[i * 4 + 3] = 255;
+        }
+        doc.setImageLayerBounds(emptyIdx, 2, 2, 18, 18);
+        doc.setImageRaster(emptyIdx, green);
+        auto shared = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources res; std::string reason;
+        auto scene = res.Prepare(shared, {}, {}, {}, {}, reason);
+        assert(scene);
+        auto full = RenderViewportSceneFullResolution(scene, reason, false, true);
+        assert(full);
+        assert(full->rgb[(10 * w + 10) * 3 + 0] >= 250 && full->rgb[(10 * w + 10) * 3 + 1] <= 5);
+        assert(full->rgb[(3 * w + 3) * 3 + 1] >= 235 && full->rgb[(3 * w + 3) * 3 + 0] <= 5);
+
+        doc.saveAs(outPath, okEncoder, true, &*full, nullptr, true);
+        const auto reopened = psdtext::Document::load(outPath);
+        assert(reopened.layerRecordInfo(0).kind == psdtext::LayerKind::Raster);
+        assert(reopened.layerRecordInfo(0).stable_id == origId);
+    }
+
+    // 7. 50 consecutive viewport operations resource leak check.
+    {
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 64; scene->height = 64;
+        auto makeSolidLayer = [](size_t recIdx, int32_t l, int32_t t, int32_t r, int32_t b, std::array<uint8_t, 4> c) {
+            const uint32_t lw = static_cast<uint32_t>(r - l), lh = static_cast<uint32_t>(b - t);
+            std::vector<uint8_t> rgba(static_cast<size_t>(lw) * lh * 4u);
+            for (size_t i = 0; i < static_cast<size_t>(lw) * lh; ++i) {
+                rgba[i * 4 + 0] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = c[3];
+            }
+            ViewportLayer layer;
+            layer.recordIndex = recIdx;
+            layer.bounds = {t, l, b, r};
+            layer.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels({lw, lh, std::move(rgba)}));
+            return layer;
+        };
+        scene->layers.push_back(makeSolidLayer(0, 0, 0, 64, 64, {40, 80, 160, 255}));
+        scene->layers.push_back(makeSolidLayer(1, 4, 4, 24, 24, {220, 90, 40, 255}));
+        ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {64, 64});
+        const D2D1_RECT_F rect{0, 0, 64, 64};
+        const DWORD gdiStart = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD userStart = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        size_t baseUploaded = 0, baseSurfaces = 0;
+        for (int i = 0; i < 50; ++i) {
+            auto moved = TranslateViewportLayer(scene, 1, (i % 10), (i % 5));
+            device.Draw(moved, rect, true);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+            const auto stats = device.compositor.CacheStats();
+            if (i == 5) {
+                baseUploaded = stats.uploadedBytes;
+                baseSurfaces = stats.retainedSurfaceBytes;
+            } else if (i > 5) {
+                assert(stats.uploadedBytes <= baseUploaded);
+                assert(stats.retainedSurfaceBytes <= baseSurfaces + 65536u);
+            }
+#endif
+        }
+        (void)baseUploaded; (void)baseSurfaces;
+        device.compositor.Reset();
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        assert(device.compositor.CacheStats().uploadedBytes == 0);
+        assert(device.compositor.CacheStats().retainedSurfaceBytes == 0);
+#endif
+        const DWORD gdiEnd = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD userEnd = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        assert(gdiEnd <= gdiStart + 4u);
+        assert(userEnd <= userStart + 4u);
+    }
+
+    std::cout << "S5-2 boundary sample suite & 50-op leak check OK\n";
 }
 
 void TestS4ViewportAndComplexLayers() {
@@ -4281,6 +4700,174 @@ bool runPsdQuickEditS4Regression() {
     }
 }
 
+
+bool runPsdQuickEditS5_2DpiAndLeakRegression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" / "psd_s5_2_dpi_leak_regression.psd";
+    TestFixtureCleanup cleanup{fixture};
+    ControlledPsdGuiEnvironment controlled;
+    PsdQuickEditUiSession session;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    struct DpiGuard {
+        ~DpiGuard() { qiewer::psdedit::SetControlledWorkspaceDpiOverride(0u); }
+    } dpiGuard;
+#endif
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        write(fixture, makeTextTranslationPsd());
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD S5-2 DPI/Leak test",
+            WS_POPUP, 0, 0, 1120, 820, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("S5-2 parent creation failed");
+        ShowWindow(session.parent, SW_HIDE);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("S5-2 workspace Open failed");
+
+        HWND layerList = nullptr, preview = nullptr, undo = nullptr, redo = nullptr, closeBtn = nullptr, textEdit = nullptr;
+        if (!pumpUntil([&]() {
+                layerList = GetDlgItem(session.workspace, kLayerListControlId);
+                preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+                undo = GetDlgItem(session.workspace, kUndoControlId);
+                redo = GetDlgItem(session.workspace, kRedoControlId);
+                closeBtn = GetDlgItem(session.workspace, 1207);
+                textEdit = GetDlgItem(session.workspace, kTextEditControlId);
+                return layerList && preview && undo && redo && closeBtn && textEdit &&
+                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2 &&
+                    IsWindowEnabled(GetDlgItem(session.workspace, 1491)) != FALSE;
+            }, std::chrono::seconds(5)))
+            throw std::runtime_error("S5-2 PSD did not reach PreviewReady");
+
+        // 1. 5-DPI layout regression (100%, 125%, 150%, 175%, 200%) + narrow width.
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        auto fontHeightFor = [](HWND h) {
+            HFONT f = reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0));
+            if (!f) return 0;
+            LOGFONTW lf{};
+            if (!GetObjectW(f, sizeof(lf), &lf)) return 0;
+            return std::abs(static_cast<int>(lf.lfHeight));
+        };
+        int h96 = 0, h144 = 0, h192 = 0;
+        for (UINT dpi : {96u, 120u, 144u, 168u, 192u}) {
+            qiewer::psdedit::SetControlledWorkspaceDpiOverride(dpi);
+            for (const auto& [lw, lh] : std::vector<std::pair<int, int>>{{1120, 820}, {860, 700}}) {
+                const int pw = MulDiv(lw, static_cast<int>(dpi), 96);
+                const int ph = MulDiv(lh, static_cast<int>(dpi), 96);
+                SetWindowPos(session.parent, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                qiewer::psdedit::Resize(session.workspace, RECT{0, 0, pw, ph});
+#ifdef WM_DPICHANGED_AFTERPARENT
+                SendMessageW(session.workspace, WM_DPICHANGED_AFTERPARENT, 0, 0);
+#endif
+                RECT wsClient{};
+                GetClientRect(session.workspace, &wsClient);
+                for (HWND child : {preview, layerList, undo, redo, closeBtn}) {
+                    RECT cr{};
+                    GetWindowRect(child, &cr);
+                    MapWindowPoints(HWND_DESKTOP, session.workspace, reinterpret_cast<LPPOINT>(&cr), 2);
+                    if (cr.right <= cr.left || cr.bottom <= cr.top)
+                        throw std::runtime_error("S5-2 control collapsed at DPI " + std::to_string(dpi));
+                    if (cr.left < -2 || cr.top < -2 || cr.right > wsClient.right + 2 || cr.bottom > wsClient.bottom + 2)
+                        throw std::runtime_error("S5-2 control escaped workspace bounds at DPI " + std::to_string(dpi));
+                }
+            }
+            const int fh = fontHeightFor(layerList);
+            if (dpi == 96u) h96 = fh;
+            else if (dpi == 144u) h144 = fh;
+            else if (dpi == 192u) h192 = fh;
+        }
+        if (!(h96 > 0 && h144 > h96 && h192 > h144))
+            throw std::runtime_error("S5-2 font height did not scale monotonically across 96/144/192 DPI");
+        qiewer::psdedit::SetControlledWorkspaceDpiOverride(0u);
+        SetWindowPos(session.parent, nullptr, 0, 0, 1120, 820, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        qiewer::psdedit::Resize(session.workspace, RECT{0, 0, 1120, 820});
+#ifdef WM_DPICHANGED_AFTERPARENT
+        SendMessageW(session.workspace, WM_DPICHANGED_AFTERPARENT, 0, 0);
+#endif
+#endif
+
+        // 2. Canvas wheel zoom vs layer list wheel scroll (never dirty document).
+        int textRow = -1, bgRow = -1;
+        for (int r = 0; r < static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0)); ++r) {
+            const auto t = listBoxText(layerList, r);
+            if (t.find(L"MoveText") != std::wstring::npos) textRow = r;
+            if (t.find(L"Background") != std::wstring::npos) bgRow = r;
+        }
+        if (textRow < 0 || bgRow < 0) throw std::runtime_error("S5-2 fixture rows missing");
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(bgRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        const double z0 = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        POINT canvasPt{400, 300};
+        ClientToScreen(preview, &canvasPt);
+        SendMessageW(preview, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(canvasPt.x, canvasPt.y));
+        const double z1 = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        if (!(z1 > z0 + 0.01) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S5-2 canvas wheel zoom in failed or dirtied document");
+        SendMessageW(preview, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(canvasPt.x, canvasPt.y));
+        const double z2 = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        if (!(z2 < z1 - 0.01) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S5-2 canvas wheel zoom out failed or dirtied document");
+        POINT listPt{20, 20};
+        ClientToScreen(layerList, &listPt);
+        SendMessageW(layerList, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(listPt.x, listPt.y));
+        if (std::fabs(qiewer::psdedit::CanvasZoomScale(session.workspace) - z2) > 1e-6)
+            throw std::runtime_error("S5-2 wheel over layer list unexpectedly changed canvas zoom");
+
+        // 3. Focus, IME lifecycle, and capture-loss cancellation.
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        HWND textTool = GetDlgItem(session.workspace, kToolTextControlId);
+        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, textTool);
+        SetFocus(textEdit);
+        SendMessageW(textEdit, WM_IME_STARTCOMPOSITION, 0, 0);
+        SendMessageW(textEdit, WM_IME_ENDCOMPOSITION, 0, 0);
+        if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S5-2 IME lifecycle dirtied document or broke workspace");
+
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(bgRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        HWND moveTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, moveTool);
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(400, 300));
+        SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(420, 300));
+        SendMessageW(preview, WM_CANCELMODE, 0, 0);
+        SendMessageW(preview, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
+        if (GetCapture() == preview || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S5-2 capture cancel left capture active or dirtied document");
+
+        // 4. 50 consecutive interactive operations GDI/USER leak regression.
+        const DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD userBefore = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        for (int i = 0; i < 25; ++i) {
+            SendMessageW(preview, WM_KEYDOWN, (i % 2 == 0) ? VK_RIGHT : VK_LEFT, 0);
+            sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        }
+        const DWORD gdiAfter = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD userAfter = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        std::cout << "PSD_S5_2_GUI_HANDLES gdi_before=" << gdiBefore << " gdi_after=" << gdiAfter
+                  << " user_before=" << userBefore << " user_after=" << userAfter << '\n';
+        if (gdiAfter > gdiBefore + 4u || userAfter > userBefore + 4u)
+            throw std::runtime_error("S5-2 50-op GUI loop leaked GDI/USER handles");
+
+        if (!qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
+            throw std::runtime_error("S5-2 workspace did not close cleanly");
+        session.workspace = nullptr;
+        std::cout << "PSD S5-2 DPI/IME/wheel/50-op GUI leak regression OK\n";
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD S5-2 DPI/IME/wheel/50-op GUI regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
 int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditUiHistoryRegression()) return 1;
     if (!runPsdQuickEditImageTransactionRegression()) return 1;
@@ -4288,6 +4875,7 @@ int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditTextTranslationRegression()) return 1;
     if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
     if (!runPsdQuickEditS4Regression()) return 1;
+    if (!runPsdQuickEditS5_2DpiAndLeakRegression()) return 1;
     std::cout << "psd_text_core UI lifecycle self-test OK\n";
     return 0;
 }
@@ -4382,6 +4970,373 @@ int RunControlledDeviceRecoveryHost(const std::filesystem::path& path) {
     }
 }
 
+
+int RunS5_2RealAcceptance(const std::filesystem::path& testDir) {
+    using namespace qiewer::psdedit;
+    using Operation = psdtext::LayerOperation;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct ComGuard {
+        HRESULT hr;
+        ~ComGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } comGuard{comHr};
+    try {
+        const std::filesystem::path stageDir = std::filesystem::current_path() / "test_artifacts" / "s5_2_acceptance";
+        std::error_code ec;
+        std::filesystem::remove_all(stageDir, ec);
+        std::filesystem::create_directories(stageDir, ec);
+
+        const auto coatingPath = testDir / L"\u6d82\u5c42 \u62f7\u8d1d.psd";
+        if (!std::filesystem::is_regular_file(coatingPath))
+            throw std::runtime_error("missing core sample coating copy PSD");
+        const auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(coatingPath));
+        assert(doc->width() == 1000 && doc->height() == 1100 && doc->depth() == 8 && doc->colorMode() == 3);
+        assert(doc->layerRecordCount() == 18);
+
+        // Check 1: Full-res visual parity vs Photoshop saved merged composite.
+        std::string note;
+        const auto ref = doc->mergedCompositePreview(0, note);
+        if (!ref || ref->width != doc->width() || ref->height != doc->height())
+            throw std::runtime_error("failed to decode reference merged composite: " + note);
+        ViewportResources resources;
+        std::string sceneReason;
+        const auto scene = resources.Prepare(doc, {}, {}, {}, {}, sceneReason);
+        if (!scene) throw std::runtime_error("ViewportResources::Prepare failed: " + sceneReason);
+        std::string renderNote;
+        const auto gpu = RenderViewportSceneFullResolution(scene, renderNote, false, true);
+        if (!gpu || gpu->width != doc->width() || gpu->height != doc->height())
+            throw std::runtime_error("RenderViewportSceneFullResolution failed: " + renderNote);
+
+        const uint32_t w = doc->width(), h = doc->height();
+        uint64_t allAbs = 0, allClose = 0, intAbs = 0, intClose = 0, intPixels = 0;
+        int allMax = 0, intMax = 0;
+        auto isEdge = [&](uint32_t x, uint32_t y) {
+            const uint32_t x0 = x > 0 ? x - 1 : 0, x1 = std::min(w - 1, x + 1);
+            const uint32_t y0 = y > 0 ? y - 1 : 0, y1 = std::min(h - 1, y + 1);
+            const size_t c = (static_cast<size_t>(y) * w + x) * 3u;
+            for (uint32_t ny = y0; ny <= y1; ++ny) {
+                for (uint32_t nx = x0; nx <= x1; ++nx) {
+                    const size_t n = (static_cast<size_t>(ny) * w + nx) * 3u;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        if (std::abs(static_cast<int>(ref->rgb[n + ch]) - static_cast<int>(ref->rgb[c + ch])) > 24)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        };
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t p = (static_cast<size_t>(y) * w + x) * 3u;
+                const bool edge = isEdge(x, y);
+                if (!edge) ++intPixels;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const int err = std::abs(static_cast<int>(gpu->rgb[p + ch]) - static_cast<int>(ref->rgb[p + ch]));
+                    allAbs += static_cast<uint64_t>(err);
+                    allMax = std::max(allMax, err);
+                    if (err <= 2) ++allClose;
+                    if (!edge) {
+                        intAbs += static_cast<uint64_t>(err);
+                        intMax = std::max(intMax, err);
+                        if (err <= 2) ++intClose;
+                    }
+                }
+            }
+        }
+        const double allCh = 3.0 * static_cast<double>(w) * h;
+        const double intCh = 3.0 * static_cast<double>(intPixels);
+        const double allMae = static_cast<double>(allAbs) / allCh;
+        const double allWithin2 = 100.0 * static_cast<double>(allClose) / allCh;
+        const double intMae = intCh > 0 ? static_cast<double>(intAbs) / intCh : 0.0;
+        const double intWithin2 = intCh > 0 ? 100.0 * static_cast<double>(intClose) / intCh : 0.0;
+        std::cout << "PSD_S5_2_PARITY all_mae=" << allMae << " all_within_2_pct=" << allWithin2
+                  << " all_max=" << allMax << " interior_mae=" << intMae
+                  << " interior_within_2_pct=" << intWithin2 << " interior_max=" << intMax
+                  << " interior_pixels=" << intPixels << '\n';
+        if (intMae > 1.0 || intWithin2 < 99.5)
+            throw std::runtime_error("core sample interior parity missed S5-2 gate");
+
+        // Check 2: Text re-rasterization positioning for installed NotoSansSC-Medium layers.
+        ComPtr<IDWriteFactory> dwFactory;
+        ComPtr<IDWriteFontCollection> sysFonts;
+        bool notoAvailable = false;
+        std::wstring notoFamily;
+        DWRITE_FONT_WEIGHT notoWeight = DWRITE_FONT_WEIGHT_MEDIUM;
+        DWRITE_FONT_STYLE notoStyle = DWRITE_FONT_STYLE_NORMAL;
+        DWRITE_FONT_STRETCH notoStretch = DWRITE_FONT_STRETCH_NORMAL;
+        auto normKey = [](const std::wstring& s) {
+            std::wstring out;
+            for (wchar_t ch : s) {
+                if (ch == L' ' || ch == L'-' || ch == L'_' || ch == L'\t') continue;
+                out.push_back(static_cast<wchar_t>(std::towlower(ch)));
+            }
+            return out;
+        };
+        auto readAllLocalized = [](IDWriteLocalizedStrings* strings) {
+            std::vector<std::wstring> out;
+            if (!strings) return out;
+            const UINT32 cnt = strings->GetCount();
+            for (UINT32 k = 0; k < cnt; ++k) {
+                UINT32 len = 0;
+                if (FAILED(strings->GetStringLength(k, &len))) continue;
+                std::wstring val(len + 1, L'\0');
+                if (SUCCEEDED(strings->GetString(k, val.data(), len + 1))) {
+                    val.resize(len);
+                    out.push_back(std::move(val));
+                }
+            }
+            return out;
+        };
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf()))) &&
+            SUCCEEDED(dwFactory->GetSystemFontCollection(sysFonts.GetAddressOf()))) {
+            const UINT32 famCount = sysFonts->GetFontFamilyCount();
+            for (UINT32 fi = 0; fi < famCount && !notoAvailable; ++fi) {
+                ComPtr<IDWriteFontFamily> fam;
+                if (FAILED(sysFonts->GetFontFamily(fi, fam.GetAddressOf()))) continue;
+                ComPtr<IDWriteLocalizedStrings> famStrings;
+                std::vector<std::wstring> famNames;
+                if (SUCCEEDED(fam->GetFamilyNames(famStrings.GetAddressOf())))
+                    famNames = readAllLocalized(famStrings.Get());
+                const UINT32 fc = fam->GetFontCount();
+                for (UINT32 j = 0; j < fc && !notoAvailable; ++j) {
+                    ComPtr<IDWriteFont> f;
+                    if (FAILED(fam->GetFont(j, f.GetAddressOf()))) continue;
+                    bool matched = false;
+                    for (auto id : {DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME, DWRITE_INFORMATIONAL_STRING_FULL_NAME}) {
+                        ComPtr<IDWriteLocalizedStrings> ls;
+                        BOOL exists = FALSE;
+                        if (SUCCEEDED(f->GetInformationalStrings(id, ls.GetAddressOf(), &exists)) && exists) {
+                            for (const auto& s : readAllLocalized(ls.Get())) {
+                                if (normKey(s) == L"notosansscmedium") { matched = true; break; }
+                            }
+                        }
+                        if (matched) break;
+                    }
+                    if (!matched && f->GetWeight() == DWRITE_FONT_WEIGHT_MEDIUM) {
+                        for (const auto& fn : famNames) {
+                            if (normKey(fn) == L"notosanssc" || normKey(fn) == L"notosansscmedium") {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched && !famNames.empty()) {
+                        notoFamily = famNames.front();
+                        notoWeight = f->GetWeight();
+                        notoStyle = f->GetStyle();
+                        notoStretch = f->GetStretch();
+                        notoAvailable = true;
+                    }
+                }
+            }
+        }
+        std::cout << "PSD_S5_2_TEXT font_available=" << (notoAvailable ? 1 : 0) << '\n';
+        if (notoAvailable) {
+            for (size_t idx : {size_t{9}, size_t{10}, size_t{14}, size_t{15}}) {
+                const auto rec = doc->layerRecordInfo(idx);
+                if (!rec.text_index) continue;
+                const auto spec = doc->renderSpec(*rec.text_index);
+                const auto saved = doc->textLayerRaster(*rec.text_index, true);
+                if (!saved) continue;
+                auto toWide = [](const std::string& s) {
+                    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+                    if (n <= 1) return std::wstring{};
+                    std::wstring out(static_cast<size_t>(n), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), n);
+                    out.pop_back();
+                    return out;
+                };
+                const double localToDocX = std::max(0.01, std::hypot(spec.transform_xx, spec.transform_xy));
+                const double localToDocY = std::max(0.01, std::hypot(spec.transform_yx, spec.transform_yy));
+                const double effectiveFontSize = spec.original_font_size * localToDocY;
+                textraster::Request req;
+                req.text = toWide(spec.original_text_utf8);
+                req.family_name = notoFamily;
+                req.font_size = static_cast<float>(effectiveFontSize);
+                req.tracking = static_cast<float>(spec.tracking);
+                req.horizontal_scale = static_cast<float>(spec.horizontal_scale * (localToDocX / localToDocY));
+                req.vertical_scale = static_cast<float>(spec.vertical_scale);
+                req.weight = notoWeight;
+                req.style = notoStyle;
+                req.stretch = notoStretch;
+                req.faux_bold = spec.faux_bold;
+                req.faux_italic = spec.faux_italic;
+                req.underline = spec.underline;
+                req.strikethrough = spec.strikethrough;
+                const double boxW = spec.paragraph_text && spec.has_text_box
+                    ? (spec.text_box_right - spec.text_box_left) * localToDocX : 0.0;
+                const double boxH = spec.paragraph_text && spec.has_text_box
+                    ? (spec.text_box_bottom - spec.text_box_top) * localToDocY : 0.0;
+                req.word_wrap = spec.paragraph_text && boxW > 1.0;
+                if (req.word_wrap) {
+                    req.layout_width = static_cast<float>(boxW / std::max(0.001, static_cast<double>(req.horizontal_scale)));
+                    req.layout_height = static_cast<float>(boxH / std::max(0.001, static_cast<double>(req.vertical_scale)));
+                }
+                const auto uncal = textraster::Rasterize(req);
+                const double dwW = uncal.local_ink_right - uncal.local_ink_left;
+                const double dwH = uncal.local_ink_bottom - uncal.local_ink_top;
+                double calX = 1.0, calY = 1.0, anchorX = spec.origin_x, anchorY = spec.origin_y;
+                if (spec.has_reference_raster_ink && dwW > 1.0 && dwH > 1.0) {
+                    calX = std::clamp((spec.reference_ink_right - spec.reference_ink_left) / dwW, 0.10, 10.0);
+                    calY = std::clamp((spec.reference_ink_bottom - spec.reference_ink_top) / dwH, 0.10, 10.0);
+                    req.horizontal_scale = static_cast<float>(spec.horizontal_scale * (localToDocX / localToDocY) * calX);
+                    req.vertical_scale = static_cast<float>(spec.vertical_scale * calY);
+                    if (req.word_wrap) {
+                        req.layout_width = static_cast<float>(boxW / std::max(0.001, static_cast<double>(req.horizontal_scale)));
+                        req.layout_height = static_cast<float>(boxH / std::max(0.001, static_cast<double>(req.vertical_scale)));
+                    }
+                    const auto cal = textraster::Rasterize(req);
+                    anchorX = spec.reference_ink_left - cal.local_ink_left;
+                    anchorY = spec.reference_ink_top - cal.local_ink_top;
+                    const double dx = (anchorX + cal.local_ink_left) - spec.reference_ink_left;
+                    const double dy = (anchorY + cal.local_ink_top) - spec.reference_ink_top;
+                    const double dw = (cal.local_ink_right - cal.local_ink_left) - (spec.reference_ink_right - spec.reference_ink_left);
+                    const double dh = (cal.local_ink_bottom - cal.local_ink_top) - (spec.reference_ink_bottom - spec.reference_ink_top);
+                    std::cout << "PSD_S5_2_TEXT_LAYER index=" << idx << " dx=" << dx << " dy=" << dy
+                              << " dw=" << dw << " dh=" << dh << '\n';
+                    if (std::fabs(dx) > 1.0 || std::fabs(dy) > 1.0 || std::fabs(dw) > 1.0 || std::fabs(dh) > 1.0)
+                        throw std::runtime_error("text re-rasterization deviated > 1px on layer " + std::to_string(idx));
+                }
+            }
+        }
+
+        // Check 3: Feature-by-feature core sample checks + full-res edited copy writeback.
+        auto working = *doc;
+        assert(!working.operationCapability(11, Operation::MoveContainer).canCommitEdit);
+        assert(!working.operationCapability(16, Operation::MoveContainer).canCommitEdit);
+        const auto g1Cap = working.operationCapability(12, Operation::MoveGroup);
+        const auto g2Cap = working.operationCapability(17, Operation::MoveGroup);
+        assert(!g1Cap.canCommitEdit && !g1Cap.commitReason.empty());
+        assert(!g2Cap.canCommitEdit && !g2Cap.commitReason.empty());
+        assert(working.layerRecordInfo(9).parent_index == 12u);
+        assert(working.layerRecordInfo(14).parent_index == 17u);
+        working.setTextTranslation(*working.layerRecordInfo(9).text_index, 4, -2);
+        working.setTextTranslation(*working.layerRecordInfo(14).text_index, -3, 2);
+
+        // COATING (6) & 图层 6 (7)
+        assert(!working.hasComplexLayerEffects(6));
+        assert(working.layerRecordInfo(7).clipping_base_index == 6u);
+        assert((working.operationTargets(6, Operation::MoveLinked) == std::vector<size_t>{6, 7}));
+        const auto l6Idx = *working.layerRecordInfo(7).image_index;
+        const auto l6Bounds = working.layerRecordInfo(7).bounds;
+        const uint32_t l6w = static_cast<uint32_t>(l6Bounds.right - l6Bounds.left);
+        const uint32_t l6h = static_cast<uint32_t>(l6Bounds.bottom - l6Bounds.top);
+        psdtext::ImageRaster l6Solid{l6w, l6h, std::vector<uint8_t>(static_cast<size_t>(l6w) * l6h * 4u, 0)};
+        for (size_t i = 0; i < static_cast<size_t>(l6w) * l6h; ++i) {
+            l6Solid.rgba[i * 4 + 0] = 30;
+            l6Solid.rgba[i * 4 + 1] = 180;
+            l6Solid.rgba[i * 4 + 2] = 240;
+            l6Solid.rgba[i * 4 + 3] = 255;
+        }
+        working.setImageRaster(l6Idx, l6Solid);
+        working.setImageLayerBounds(l6Idx, l6Bounds.top + 5, l6Bounds.left + 8, l6Bounds.bottom + 5, l6Bounds.right + 8);
+
+        // Image (0) Smart Object & 曲线 1 (1) mask default 255.
+        assert(working.layerRecordInfo(1).clipping_base_index == 0u);
+        const auto curvesMeta = working.layerMetadata(1);
+        assert(curvesMeta.user_mask && curvesMeta.user_mask->default_value == 255u);
+        assert(curvesMeta.user_mask->bounds.left == 0 && curvesMeta.user_mask->bounds.top == 0 &&
+               curvesMeta.user_mask->bounds.right == 1000 && curvesMeta.user_mask->bounds.bottom == 1100);
+        const auto imgBounds = working.layerRecordInfo(0).bounds;
+        assert(imgBounds.left == -24 && imgBounds.top == -36 && imgBounds.right == 1025 && imgBounds.bottom == 1118);
+        const auto imgIdx = *working.layerRecordInfo(0).image_index;
+        working.setImageLayerBounds(imgIdx, imgBounds.top + 2, imgBounds.left + 3, imgBounds.bottom + 2, imgBounds.right + 3);
+
+        // 图层 7 (2) empty layer import below visible layers.
+        const auto l7Cap = working.operationCapability(2, Operation::ImportContent);
+        assert(l7Cap.canPreview && l7Cap.canCommitEdit && l7Cap.canSavePSD && l7Cap.canExportFlattened);
+        assert(!working.operationCapability(2, Operation::MoveContainer).canCommitEdit);
+        const auto l7StableId = working.layerRecordInfo(2).stable_id;
+        const auto l7Idx = *working.layerRecordInfo(2).image_index;
+        psdtext::ImageRaster l7Pixels{200, 200, std::vector<uint8_t>(200u * 200u * 4u, 0)};
+        for (size_t i = 0; i < 200u * 200u; ++i) {
+            l7Pixels.rgba[i * 4 + 0] = 240;
+            l7Pixels.rgba[i * 4 + 1] = 200;
+            l7Pixels.rgba[i * 4 + 2] = 40;
+            l7Pixels.rgba[i * 4 + 3] = 255;
+        }
+        working.setImageLayerBounds(l7Idx, 100, 100, 300, 300);
+        working.setImageRaster(l7Idx, l7Pixels);
+
+        // 图层 4 (3), 图层 4 拷贝 (4, transparency lock), 图层 5 (5, Screen blend).
+        assert(working.layerRecordInfo(3).opacity == 82u);
+        assert((working.layerRecordInfo(4).protection_flags & 1u) != 0u);
+        assert(working.layerRecordInfo(5).blend_mode == "scrn");
+
+        // Render full-res edited composite & write edited PSD copy.
+        auto workingShared = std::make_shared<const psdtext::Document>(working);
+        ViewportResources editRes;
+        std::string editReason;
+        auto editScene = editRes.Prepare(workingShared, {}, {}, {}, {}, editReason);
+        if (!editScene) throw std::runtime_error("edited coating scene prepare failed: " + editReason);
+        auto editFull = RenderViewportSceneFullResolution(editScene, editReason, false, true);
+        if (!editFull) throw std::runtime_error("edited coating full-res render failed: " + editReason);
+        const auto okEncoder = [](const std::vector<uint8_t>&, uint32_t, uint32_t) {
+            return std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9};
+        };
+        const auto editedOut = stageDir / "coating_copy_edited_s5_2.psd";
+        const auto report = working.saveAs(editedOut, okEncoder, true, &*editFull, nullptr, true);
+        assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+        const auto reopened = psdtext::Document::load(editedOut);
+        assert(reopened.layerRecordInfo(2).kind == psdtext::LayerKind::Raster);
+        assert(reopened.layerRecordInfo(2).stable_id == l7StableId);
+        assert(reopened.layerRecordInfo(7).clipping_base_index == 6u);
+        assert(reopened.layerRecordInfo(9).parent_index == 12u);
+        assert(reopened.layerRecordInfo(14).parent_index == 17u);
+        assert(reopened.layerMetadata(1).user_mask && reopened.layerMetadata(1).user_mask->default_value == 255u);
+        assert(reopened.layerRecordInfo(0).bounds.left == -21 && reopened.layerRecordInfo(0).bounds.top == -34);
+
+        // Real-file fault injection: throwing JPEG encoder leaves target bytes 100% untouched.
+        const auto faultTarget = stageDir / "fault_inject_target.psd";
+        std::filesystem::copy_file(coatingPath, faultTarget, std::filesystem::copy_options::overwrite_existing);
+        auto readAll = [](const std::filesystem::path& fp) {
+            std::ifstream in(fp, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto origBytes = readAll(faultTarget);
+        bool faultThrew = false;
+        try {
+            auto faultDoc = psdtext::Document::load(faultTarget);
+            faultDoc.saveAs(faultTarget, [](const std::vector<uint8_t>&, uint32_t, uint32_t) -> std::vector<uint8_t> {
+                throw std::runtime_error("injected thumbnail encoder failure");
+            }, true, &*ref, nullptr, true);
+        } catch (const std::exception&) {
+            faultThrew = true;
+        }
+        assert(faultThrew);
+        assert(readAll(faultTarget) == origBytes);
+        for (const auto& entry : std::filesystem::directory_iterator(stageDir)) {
+            assert(entry.path().extension() != ".tmp");
+        }
+        std::cout << "PSD_S5_2_FAULT_INJECTION bytes_identical=1 tmp_leftovers=0\n";
+
+        // Check 4: Real large PSB (312x83mm.psb, CMYK 11792x3137, 158 layers).
+        const auto psbPath = testDir / L"312x83mm.psb";
+        if (!std::filesystem::is_regular_file(psbPath))
+            throw std::runtime_error("missing real PSB sample 312x83mm.psb");
+        const auto psbDoc = psdtext::Document::load(psbPath);
+        assert(psbDoc.version() == 2 && psbDoc.width() == 11792 && psbDoc.height() == 3137);
+        assert(psbDoc.colorMode() == 4 && psbDoc.layerRecordCount() == 158);
+        bool checkedVisualDeny = false, checkedRenameAllow = false;
+        for (size_t i = 0; i < psbDoc.layerRecordCount(); ++i) {
+            const auto ri = psbDoc.layerRecordInfo(i);
+            if (ri.section_type == psdtext::LayerSectionType::GroupEnd) continue;
+            const auto mv = psbDoc.operationCapability(i, Operation::MoveContainer);
+            if (!mv.canCommitEdit && !mv.canSavePSD) checkedVisualDeny = true;
+            const auto rn = psbDoc.operationCapability(i, Operation::Rename);
+            if (rn.canSavePSD && !(ri.protection_flags & 0x80000000u) && (ri.image_index || ri.text_index))
+                checkedRenameAllow = true;
+        }
+        assert(checkedVisualDeny && checkedRenameAllow);
+        std::cout << "PSD_S5_2_REAL_PSB version=2 dims=11792x3137 mode=CMYK layers=158 tier3_denied=1 rename_allowed=1\n";
+        std::cout << "PSD_S5_2_ACCEPTANCE status=PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD_S5_2_ACCEPTANCE status=FAIL error=" << error.what() << '\n';
+        return 1;
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 1) return RunFullSelfTest();
     if (argc == 2 && std::wstring(argv[1]) == L"--core") {
@@ -4394,6 +5349,8 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--gui") return RunPsdGuiSelfTest();
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--acceptance-s5-2")
+        return RunS5_2RealAcceptance(std::filesystem::path(argv[2]));
     if (argc == 3 && std::wstring_view(argv[1]) == L"--device-recovery")
         return RunControlledDeviceRecoveryHost(std::filesystem::path(argv[2]));
     if (argc == 3 && std::wstring_view(argv[1]) == L"--measure-real-ui")

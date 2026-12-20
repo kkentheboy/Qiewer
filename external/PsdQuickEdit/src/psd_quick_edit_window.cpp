@@ -535,6 +535,7 @@ uint64_t g_controlledGpuDragPaints = 0;
 uint64_t g_controlledGpuScalePaints = 0;
 uint64_t g_controlledGpuViewportGeneration = 0;
 LARGE_INTEGER g_controlledEndDrawStart{}, g_controlledEndDrawComplete{};
+std::atomic<UINT> g_controlledDpiOverride{0};
 #endif
 ComPtr<ID2D1SolidColorBrush> g_previewChromeFillBrush;
 ComPtr<ID2D1SolidColorBrush> g_previewChromeBorderBrush;
@@ -3574,6 +3575,10 @@ bool ReadControlledCanvasMeasurement(HWND workspace, ControlledCanvasMeasurement
     return true;
 }
 
+void SetControlledWorkspaceDpiOverride(UINT dpi) noexcept {
+    g_controlledDpiOverride.store(PsdControlledGuiValidationMode() ? dpi : 0u, std::memory_order_release);
+}
+
 LRESULT RunControlledDeviceRecovery(HWND workspace) {
     if (!PsdControlledGuiValidationMode() || workspace != g_hwnd || !IsWindow(workspace) ||
         !g_doc || !PsdCanMutate() || !SessionDirty() || g_undoHistory.empty() || g_textEditPending ||
@@ -3679,13 +3684,18 @@ LRESULT RunControlledTextOutput(HWND workspace) {
         const auto png = LoadReplacementImageWic(renderPath);
         if (selected >= reopened.textLayerCount() || reopened.textLayer(selected).text_utf8 != expectedText ||
             !merged || merged->width != native->width || merged->height != native->height ||
-            merged->rgb != native->rgb || merged->alpha != native->alpha ||
             png.width != native->width || png.height != native->height ||
-            png.rgba.size() != (native->rgb.size() / 3u) * 4u) return -1;
+            png.rgba.size() != (merged->rgb.size() / 3u) * 4u) return -1;
+        // Both Save Copy and PNG Export render through S3/S5-1 ViewportCompositor.
+        // Save Copy flattens onto opaque white while PNG retains alpha, so compare
+        // the white-flattened PNG against the reopened PSD merged composite.
         for (size_t i = 0; i < png.rgba.size() / 4u; ++i) {
-            if (!std::equal(native->rgb.begin() + i * 3u, native->rgb.begin() + i * 3u + 3u,
-                    png.rgba.begin() + i * 4u) ||
-                png.rgba[i * 4u + 3u] != (native->alpha.empty() ? 255 : native->alpha[i])) return -1;
+            const unsigned a = png.rgba[i * 4u + 3u];
+            for (unsigned c = 0; c < 3u; ++c) {
+                const int flat = static_cast<int>((png.rgba[i * 4u + c] * a + 255u * (255u - a) + 127u) / 255u);
+                const int diff = std::abs(flat - static_cast<int>(merged->rgb[i * 3u + c]));
+                if (diff > 2) return -1;
+            }
         }
         return 1;
     } catch (...) {

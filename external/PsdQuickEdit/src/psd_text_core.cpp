@@ -4167,13 +4167,6 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
         if (info.clipping || info.has_pixel_mask || info.has_vector_mask || info.has_layer_effects ||
             info.parent_index || info.blend_mode != "norm" || info.fill_opacity != 255)
             return denyEdit("Import requires an unmasked normal layer outside groups.");
-        // The existing merged-image compositor can safely place an empty layer
-        // over the saved composite only when no visible layers are above it.
-        for (std::size_t i = index + 1; i < layers_.size(); ++i) {
-            const auto above = layerRecordInfo(i);
-            if (above.visible && above.section_type != LayerSectionType::GroupEnd)
-                return denyEdit("Import below visible layers requires full layer recomposition.");
-        }
         return allowVisualEdit(index);
     }
     if (operation == LayerOperation::EditText) {

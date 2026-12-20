@@ -872,6 +872,18 @@ bool CompositeImageEditsIntoDocument(
             continue;
         }
         if (target.emptyLayer) {
+            bool hasVisibleAbove = false;
+            for (size_t i = target.stackIndex + 1; i < doc.rawLayerCount(); ++i) {
+                const auto above = doc.rawLayerInfo(i);
+                if (above.visible && above.section_type != psdtext::LayerSectionType::GroupEnd) {
+                    hasVisibleAbove = true;
+                    break;
+                }
+            }
+            if (hasVisibleAbove) {
+                usedApproximation = true;
+                continue;
+            }
             const psdtext::LayerBounds bounds{target.top, target.left, target.bottom, target.right};
             if (!targetSuppressed && !psdtext::CompositeImportedTopLayer(
                     canvas, *newRaster, bounds, target.opacity, sxDoc, syDoc, cancelled)) return false;

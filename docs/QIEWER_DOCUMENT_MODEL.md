@@ -801,10 +801,21 @@ explicit opt-in. Linked movement validates every attached child's transform
 capability before changing the base and computes children from the gesture
 baseline plus total floating displacement (one final rounding), not from
 per-frame rounded deltas. One base/child movement gesture produces one history
-node. Simple group movement uses the same baseline/commit boundary for all
-movable descendants in one transaction; unsupported/restricted children reject
-the operation rather than being silently skipped. Nested/complex group scale and
-deep clipping semantics remain Part 2 work.
+node. Real layer groups (Pass-Through and Isolated) share the same
+baseline/commit boundary in one transaction with a single Undo node; group scale
+is allowed for image-only groups while groups containing text or unmodeled
+`vmsk`/`vogk` vector shape children fail closed with an explicit reason rather
+than being silently skipped. Linked and independent pixel/vector masks preserve
+relative/absolute coordinate semantics and `0`/`255` out-of-bounds defaults.
+Curves LUT adjustment layers, verified `Normal`/`Multiply`/`Screen`/`Overlay`
+blend modes, embedded Smart Object source replacement (separated from instance
+transform), and empty-layer `ImportContent` at any stack depth (including below
+visible layers) are supported under S3/S4 full-stack recomposition.
+
+`BuildFastInteractionBackdrop` is retired from production paths; interactive
+preview and real-Alpha hit-testing (`HitTestViewportScene`) run on the S3/S4
+`ViewportCompositor` GPU path so transparent text gaps drag the selected text
+without intercepting unselected clicks underneath.
 
 PSD save composite verification is edit-domain aware. Text-only visual edits
 recompute the complete `editedTextCompositePreview` and reject a mismatching
@@ -844,7 +855,33 @@ Unsupported PSD features keep metadata/fallback evidence; they are not silently 
 
 Text visual edits use a shared `HasVisualTextChange` predicate for text, font, size, fill color and justification. Text-only metadata rename is not a visual edit. `TextVisualEditCapability` is shared by the inspector, search/replace, batch, preview and PSD save. The current text composite implementation accepts visible, unlocked, ordinary 8-bit RGB text without unsupported layout, effects, masks, clipping, blend or opacity; other text is viewable and its visual properties are read-only with a reason. Layer renaming remains a metadata-only path. 16-bit RGB text pixel edits are not exposed because the current exact text composite implementation is 8-bit only. The font catalog must be ready before visual mutation; installed font and glyph checks remain required before saving. Real PSD/Photoshop visual equivalence and Windows behavior require the final acceptance phase.
 
-QuickEdit visual PSD Save/Save Copy now prepares a native-resolution composite from the same prepared text raster and existing exact image compositor before creating the owned stage. `Document::saveAs` accepts that raster explicitly, replaces the original RGB merged planes and refreshes the embedded JPEG thumbnail from the same raster before write; positive-count auxiliary channels retain their exact bytes (raw or RLE). Visual save refuses unsupported depth/mode, negative layer count (merged transparency), unsupported compression, non-native or transparent results, and failed thumbnail encoding/resource replacement. The existing staging/publication and dirty/history authority is unchanged. Metadata-only saves retain original composite/resources. The core serializer's legacy non-composite path remains for metadata/low-level callers, not QuickEdit visual saves. This is internal consistency, not proof of Photoshop visual parity.
+QuickEdit visual PSD Save/Save Copy freezes an immutable document snapshot and
+renders a native-resolution composite through `RenderViewportSceneFullResolution`
+(falling back to the legacy CPU exact compositor only when the unified renderer
+declines a case). `Document::saveAs` accepts that raster explicitly, replaces
+the original RGB merged planes, refreshes the embedded JPEG thumbnail from the
+same raster before write, retains unknown additional blocks byte-for-byte
+(including padding bytes), and stages/commits atomically through
+`PsdOutputStage` / `FileCommitTransaction` with external-modification conflict
+protection. Positive-count auxiliary channels retain their exact bytes (raw or
+RLE). The S5-1 three-tier writeback capability matrix is enforced before commit:
+- **Tier 1 (Native PSD writeback)**: 8-bit RGB, positive layer count, verified
+  `Normal`/`Multiply`/`Screen`/`Overlay` blend modes, Curves LUT, linked and
+  independent pixel masks, clipped layers, embedded Smart Object source updates,
+  empty-layer import, and unlocked metadata renames. Composite or thumbnail
+  encoding failures abort publication and leave the original file untouched.
+- **Tier 2 (Preview & flattened export only, `canSavePSD = false`)**: enabled
+  unmodeled complex layer effects (`lrFX`/`lfx2`/`lmfx`/`lfxs` such as
+  glow/bevel/shadow), 16-bit RGB visual/text edits, and negative layer count
+  (merged transparency) documents. `canExportFlattened` stays enabled with an
+  explicit reason explaining why native PSD writeback is blocked.
+- **Tier 3 (Read-only / visual write refused)**: CMYK/Lab/Indexed color modes,
+  locked layers (full/position/content/transparency per operation), unmodeled
+  `vmsk`/`vogk` vector shape geometry reshaping, and missing-font text
+  rasterization save. Unlocked metadata-only `Rename` remains permitted.
+
+Metadata-only saves retain original composite/resources. Dirty/history authority
+remains solely inside `PsdQuickEdit`.
 
 ## 6. AI import and neutral content
 

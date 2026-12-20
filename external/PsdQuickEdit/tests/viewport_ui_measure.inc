@@ -709,6 +709,7 @@ bool ViewportUiScale(HWND parent, HWND workspace, HWND list, HWND preview,
     ViewportUiSettle(100ms);
     if (qiewer::psdedit::IsDirty(workspace)) throw std::runtime_error("scale cancellation changed the document");
     SendMessageW(track, TBM_SETPOS, TRUE, 90);
+    SendMessageW(workspace, WM_HSCROLL, TB_THUMBTRACK, reinterpret_cast<LPARAM>(track));
     SendMessageW(workspace, WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(track));
     if (!qiewer::psdedit::IsDirty(workspace)) throw std::runtime_error("scale did not commit");
     sendCommand(workspace, kUndoControlId, BN_CLICKED, undo);

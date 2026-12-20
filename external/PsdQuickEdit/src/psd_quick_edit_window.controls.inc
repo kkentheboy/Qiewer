@@ -41,6 +41,12 @@ void OnFontSelectionChanged() {
 }
 
 UINT PsdWorkspaceDpi(HWND hwnd) noexcept {
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    if (PsdControlledGuiValidationMode()) {
+        const UINT overrideDpi = g_controlledDpiOverride.load(std::memory_order_acquire);
+        if (overrideDpi >= 96u) return overrideDpi;
+    }
+#endif
     const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96u;
     return dpi == 0u ? 96u : dpi;
 }
@@ -2747,6 +2753,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_exitAnimationStartedAt = 0u;
             g_hoveredOwnerDrawButton = nullptr;
             g_forceClose = false;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+            g_controlledDpiOverride.store(0u, std::memory_order_release);
+#endif
             if (g_parentHwnd && IsWindow(g_parentHwnd)) {
                 PostMessageW(g_parentHwnd, qiewer::psdedit::kMessageQuickEditClosed,
                              static_cast<WPARAM>(closingGeneration), 0);
