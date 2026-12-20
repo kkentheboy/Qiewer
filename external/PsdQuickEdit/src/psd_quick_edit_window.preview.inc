@@ -1821,7 +1821,6 @@ void QueueExactPreviewAsync() {
     if (!operation.supported) {
         g_psdReadiness = PsdWorkspaceReadiness::PreviewDegraded;
         g_psdDocumentViewportReady = false;
-        g_previewGpuLive = false;
         SetPsdOperationStatus(operation.unsupportedReason.empty()
             ? L"当前 PSD 变换无法安全生成预览，已保留最后一次有效画面。"
             : operation.unsupportedReason);
@@ -1869,7 +1868,6 @@ void QueueExactPreviewAsync() {
     if (!g_hwnd || !SetTimer(g_hwnd, IDT_PSD_ASYNC_RECOVERY, 100, nullptr)) {
         g_psdReadiness = PsdWorkspaceReadiness::PreviewDegraded;
         g_psdDocumentViewportReady = false;
-        g_previewGpuLive = false;
         SetPsdOperationStatus(L"无法启动 PSD 预览恢复定时器；当前修改已保留，编辑已暂停。");
         UpdatePsdWorkspaceReadinessUiState();
         return;
@@ -2023,15 +2021,10 @@ void ReleasePreviewD2DTarget() {
     g_previewD2dContext.Reset();
     g_previewD2dOutlineBrush.Reset();
     g_previewD2dExactBitmap.Reset();
-    g_previewD2dBackdropBitmap.Reset();
-    g_previewD2dSourceBitmap.Reset();
     g_textMoveBackgroundBitmap.Reset();
     g_textMoveGlyphBitmap.Reset();
     g_previewD2dTarget.Reset();
-    g_previewD2dSourceIdentity = nullptr;
     g_previewExactBitmapDirty = true;
-    g_previewBackdropBitmapDirty = true;
-    g_previewSourceBitmapDirty = true;
 }
 
 constexpr UINT_PTR kPreviewDeviceRecoveryTimer = 0x55e1u;
@@ -2121,9 +2114,6 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
             return false;
         }
         g_previewExactBitmapDirty = true;
-        g_previewBackdropBitmapDirty = true;
-        g_previewSourceBitmapDirty = true;
-        g_previewD2dSourceIdentity = nullptr;
     } else {
         const D2D1_SIZE_U current = g_previewD2dTarget->GetPixelSize();
         if (current.width != width || current.height != height) {
@@ -2189,160 +2179,13 @@ bool EnsurePreviewExactBitmap() {
     return SUCCEEDED(hr);
 }
 
-bool EnsurePreviewBackdropBitmap() {
-    if (!g_previewD2dTarget || g_imageFastBackdropBgra.empty() ||
-        g_imageFastBackdropPreview.width == 0 || g_imageFastBackdropPreview.height == 0) {
-        return false;
-    }
-    if (!g_previewBackdropBitmapDirty && g_previewD2dBackdropBitmap) return true;
-    const HRESULT hr = CreatePreviewD2DBitmap(
-        g_imageFastBackdropBgra,
-        g_imageFastBackdropPreview.width,
-        g_imageFastBackdropPreview.height,
-        D2D1_ALPHA_MODE_IGNORE,
-        g_previewD2dBackdropBitmap);
-    g_previewBackdropBitmapDirty = FAILED(hr);
-    return SUCCEEDED(hr);
-}
-
-bool EnsurePreviewSourceBitmap() {
-    if (!g_previewD2dTarget || !g_doc || g_selectedImageLayer < 0 ||
-        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) {
-        return false;
-    }
-    const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    const auto source = ii.sourceImage ? ii.sourceImage : ii.interactionSourcePreview;
-    if (!source || source->width == 0 || source->height == 0 ||
-        source->rgba.size() != static_cast<size_t>(source->width) * source->height * 4u) {
-        return false;
-    }
-    if (!g_previewSourceBitmapDirty && g_previewD2dSourceBitmap &&
-        g_previewD2dSourceIdentity == source.get()) {
-        return true;
-    }
-
-    const auto& src = *source;
-    const UINT deviceMax = g_previewD2dTarget->GetMaximumBitmapSize();
-    const uint32_t interactionMax = std::min<uint32_t>(
-        deviceMax, std::min<uint32_t>(
-            IMAGE_INTERACTION_SOURCE_MAX_EDGE, CurrentPreviewBudgetEdge()));
-    const double scale = std::min(
-        1.0,
-        static_cast<double>(interactionMax) /
-            std::max<uint32_t>(1u, std::max(src.width, src.height)));
-    const uint32_t outW = std::max<uint32_t>(1u,
-        static_cast<uint32_t>(std::lround(src.width * scale)));
-    const uint32_t outH = std::max<uint32_t>(1u,
-        static_cast<uint32_t>(std::lround(src.height * scale)));
-
-    // GPU interaction never needs the full replacement source. Sample directly
-    // into a <=1024 px/current-preview-budget premultiplied bitmap so a 13MP/40MP
-    // source does not cause a giant CPU
-    // conversion and PCIe upload on the first mouse move.
-    std::vector<uint8_t> premulBgra(static_cast<size_t>(outW) * outH * 4u);
-    struct SourceAxisSample {
-        uint32_t i0 = 0;
-        uint32_t i1 = 0;
-        float w = 0.0f;
-    };
-    std::vector<SourceAxisSample> xmap(outW);
-    for (uint32_t x = 0; x < outW; ++x) {
-        const double fx = ((static_cast<double>(x) + 0.5) * src.width / outW) - 0.5;
-        const int raw0 = static_cast<int>(std::floor(fx));
-        const int raw1 = raw0 + 1;
-        xmap[x].i0 = static_cast<uint32_t>(std::clamp(raw0, 0, static_cast<int>(src.width) - 1));
-        xmap[x].i1 = static_cast<uint32_t>(std::clamp(raw1, 0, static_cast<int>(src.width) - 1));
-        xmap[x].w = static_cast<float>(fx - raw0);
-    }
-    for (uint32_t y = 0; y < outH; ++y) {
-        const double fy = ((static_cast<double>(y) + 0.5) * src.height / outH) - 0.5;
-        const int rawY0 = static_cast<int>(std::floor(fy));
-        const int rawY1 = rawY0 + 1;
-        const uint32_t y0 = static_cast<uint32_t>(std::clamp(rawY0, 0, static_cast<int>(src.height) - 1));
-        const uint32_t y1 = static_cast<uint32_t>(std::clamp(rawY1, 0, static_cast<int>(src.height) - 1));
-        const float wy = static_cast<float>(fy - rawY0);
-        const float iy = 1.0f - wy;
-        const uint8_t* row0 = src.rgba.data() + static_cast<size_t>(y0) * src.width * 4u;
-        const uint8_t* row1 = src.rgba.data() + static_cast<size_t>(y1) * src.width * 4u;
-        uint8_t* dst = premulBgra.data() + static_cast<size_t>(y) * outW * 4u;
-        for (uint32_t x = 0; x < outW; ++x) {
-            const auto& xm = xmap[x];
-            const float wx = xm.w;
-            const float ix = 1.0f - wx;
-            const float w00 = ix * iy;
-            const float w10 = wx * iy;
-            const float w01 = ix * wy;
-            const float w11 = wx * wy;
-            const uint8_t* p00 = row0 + static_cast<size_t>(xm.i0) * 4u;
-            const uint8_t* p10 = row0 + static_cast<size_t>(xm.i1) * 4u;
-            const uint8_t* p01 = row1 + static_cast<size_t>(xm.i0) * 4u;
-            const uint8_t* p11 = row1 + static_cast<size_t>(xm.i1) * 4u;
-            const float a00 = p00[3] / 255.0f;
-            const float a10 = p10[3] / 255.0f;
-            const float a01 = p01[3] / 255.0f;
-            const float a11 = p11[3] / 255.0f;
-            const float a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-            const size_t d = static_cast<size_t>(x) * 4u;
-            // D2D wants premultiplied BGRA. Keep premultiplication inside the
-            // four source taps so transparent RGB never bleeds into edges.
-            for (int dc = 0; dc < 3; ++dc) {
-                const int sc = dc == 0 ? 2 : (dc == 2 ? 0 : 1);
-                const float v = w00 * p00[sc] * a00 + w10 * p10[sc] * a10 +
-                                w01 * p01[sc] * a01 + w11 * p11[sc] * a11;
-                dst[d + static_cast<size_t>(dc)] = static_cast<uint8_t>(std::clamp<int>(
-                    static_cast<int>(v + 0.5f), 0, 255));
-            }
-            dst[d + 3u] = static_cast<uint8_t>(std::clamp<int>(
-                static_cast<int>(a * 255.0f + 0.5f), 0, 255));
-        }
-    }
-    const HRESULT hr = CreatePreviewD2DBitmap(
-        premulBgra, outW, outH,
-        D2D1_ALPHA_MODE_PREMULTIPLIED,
-        g_previewD2dSourceBitmap);
-    if (FAILED(hr)) {
-        g_previewSourceBitmapDirty = true;
-        g_previewD2dSourceIdentity = nullptr;
-        return false;
-    }
-    g_previewSourceBitmapDirty = false;
-    g_previewD2dSourceIdentity = source.get();
-    return true;
-}
-
 D2D1_RECT_F PreviewRectF(const RECT& rc) {
     return D2D1::RectF(
         static_cast<FLOAT>(rc.left), static_cast<FLOAT>(rc.top),
         static_cast<FLOAT>(rc.right), static_cast<FLOAT>(rc.bottom));
 }
 
-D2D1_RECT_F FastReplacementDestRect(
-    const ImageLayerUiInfo& ii,
-    const DecodedReplacementImage& source,
-    const RECT& previewRect) {
-    const double targetW = std::max<double>(1.0, static_cast<double>(ii.right - ii.left));
-    const double targetH = std::max<double>(1.0, static_cast<double>(ii.bottom - ii.top));
-    const ImageFitMode fitMode = ii.sourceImage ? ii.fitMode : ImageFitMode::Stretch;
-    const ImagePlacement placement = ResolveImagePlacement(
-        static_cast<double>(source.width), static_cast<double>(source.height),
-        targetW, targetH, fitMode, ii.userScale, ii.offsetX, ii.offsetY);
-    const double drawW = placement.width;
-    const double drawH = placement.height;
-    const double localX = placement.offset_x;
-    const double localY = placement.offset_y;
-
-    const double sx = static_cast<double>(previewRect.right - previewRect.left) /
-        std::max<uint32_t>(1u, g_doc->documentWidth());
-    const double sy = static_cast<double>(previewRect.bottom - previewRect.top) /
-        std::max<uint32_t>(1u, g_doc->documentHeight());
-    return D2D1::RectF(
-        static_cast<FLOAT>(previewRect.left + (ii.left + localX) * sx),
-        static_cast<FLOAT>(previewRect.top + (ii.top + localY) * sy),
-        static_cast<FLOAT>(previewRect.left + (ii.left + localX + drawW) * sx),
-        static_cast<FLOAT>(previewRect.top + (ii.top + localY + drawH) * sy));
-}
-
-D2D1_RECT_F FastReplacementClipRect(const ImageLayerUiInfo& ii, const RECT& previewRect) {
+D2D1_RECT_F ImageLayerOutlineRect(const ImageLayerUiInfo& ii, const RECT& previewRect) {
     const double sx = static_cast<double>(previewRect.right - previewRect.left) /
         std::max<uint32_t>(1u, g_doc->documentWidth());
     const double sy = static_cast<double>(previewRect.bottom - previewRect.top) /
@@ -2354,135 +2197,26 @@ D2D1_RECT_F FastReplacementClipRect(const ImageLayerUiInfo& ii, const RECT& prev
         static_cast<FLOAT>(previewRect.top + ii.bottom * sy));
 }
 
-void InvalidateFastInteractionBackdrop() {
-    g_previewFastBackdropLayer = -1;
-    g_previewFastBackdropSourceIdentity = nullptr;
-    g_imageFastBackdropPreview = {};
-    g_imageFastBackdropBgra.clear();
-    g_previewFastSuppressedLayers.clear();
-    g_previewFastOccluderBounds.clear();
-    g_previewBackdropBitmapDirty = true;
-    g_previewD2dBackdropBitmap.Reset();
+D2D1_RECT_F GroupOutlineRect(const LayerContainerState& bounds, const RECT& previewRect) {
+    const double sx = static_cast<double>(previewRect.right - previewRect.left) /
+        std::max<uint32_t>(1u, g_doc->documentWidth());
+    const double sy = static_cast<double>(previewRect.bottom - previewRect.top) /
+        std::max<uint32_t>(1u, g_doc->documentHeight());
+    return D2D1::RectF(
+        static_cast<FLOAT>(previewRect.left + bounds.x * sx),
+        static_cast<FLOAT>(previewRect.top + bounds.y * sy),
+        static_cast<FLOAT>(previewRect.left + (bounds.x + bounds.width) * sx),
+        static_cast<FLOAT>(previewRect.top + (bounds.y + bounds.height) * sy));
 }
 
-bool BuildFastInteractionBackdrop() {
-    if (!g_doc || g_selectedImageLayer < 0 ||
-        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount() ||
-        g_imageBasePreview.width == 0 || g_imageBasePreview.height == 0 ||
-        g_imageBasePreview.rgb.empty()) {
-        return false;
-    }
-    const auto& selected = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    if (selected.right <= selected.left || selected.bottom <= selected.top) return false;
-    const auto sourceIdentity = selected.sourceImage
-        ? selected.sourceImage.get() : selected.interactionSourcePreview.get();
-    if (!sourceIdentity || (!selected.originalRaster && !selected.interactionSourcePreview)) return false;
-    const auto operation = DescribePreviewOperation(*g_doc);
-    // The fast image-only compositor cannot replay committed text raster
-    // edits. Keep the last accepted frame and let the exact worker settle.
-    if (!operation.supported || operation.hasTextEdit) return false;
-
-    // The D2D overlay is above the merged backdrop. It is safe around ordinary
-    // upper layers only while the moving target does not intersect their bounds.
-    g_previewFastOccluderBounds.clear();
-    for (size_t i = 0; i < g_doc->rawLayerCount(); ++i) {
-        const auto raw = g_doc->rawLayerInfo(i);
-        if (!raw.visible || raw.stack_index <= selected.stackIndex) continue;
-        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) continue;
-        if (raw.section_type == psdtext::LayerSectionType::GroupOpen ||
-            raw.section_type == psdtext::LayerSectionType::GroupClosed || raw.adjustment_or_fill) continue;
-        if (raw.text_index && raw.image_index) continue;
-        if (raw.text_index) {
-            if (*raw.text_index >= g_doc->layerCount()) continue;
-            const auto& upper = g_doc->info(*raw.text_index);
-            if (!upper.visible || upper.opacity == 0) continue;
-            if (upper.originalBounds) {
-                const auto& b = *upper.originalBounds;
-                if (b[3] > b[1] && b[2] > b[0])
-                    g_previewFastOccluderBounds.push_back({b[1] + upper.translationX, b[0] + upper.translationY,
-                                                           b[3] + upper.translationX, b[2] + upper.translationY});
-            }
-            continue;
-        }
-        if (raw.image_index) {
-            if (*raw.image_index >= g_doc->imageLayerCount()) continue;
-            const auto& upper = g_doc->imageInfo(*raw.image_index);
-            if (!upper.visible || upper.opacity == 0 || upper.clipping != 0) continue;
-            if (upper.right <= upper.left || upper.bottom <= upper.top) continue;
-            g_previewFastOccluderBounds.push_back({upper.left, upper.top, upper.right, upper.bottom});
-            continue;
-        }
-    }
-
-    // A fast backdrop is allowed to consume only the bounded source proxy that
-    // the thumbnail worker prepared. Never decode the full PSD layer on the UI.
-    if (g_previewFastBackdropLayer == g_selectedImageLayer &&
-        g_previewFastBackdropSourceIdentity == sourceIdentity &&
-        !g_imageFastBackdropBgra.empty() &&
-        g_imageFastBackdropPreview.width == g_imageBasePreview.width &&
-        g_imageFastBackdropPreview.height == g_imageBasePreview.height) {
-        return true;
-    }
-
-    g_previewFastSuppressedLayers =
-        selected.smartObjectEmbedded && !selected.smartObjectId.empty()
-            ? SharedEmbeddedSmartObjectInstances(static_cast<size_t>(g_selectedImageLayer))
-            : std::vector<size_t>{static_cast<size_t>(g_selectedImageLayer)};
-    if (selected.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked) {
-        const auto attached = CollectAttachedChildrenForBase(*g_doc, selected.stackIndex);
-        for (size_t childIdx : attached.imageIndices) {
-            if (std::find(g_previewFastSuppressedLayers.begin(), g_previewFastSuppressedLayers.end(), childIdx) ==
-                g_previewFastSuppressedLayers.end()) {
-                g_previewFastSuppressedLayers.push_back(childIdx);
-            }
-        }
-    }
-    std::unordered_set<size_t> suppressed(
-        g_previewFastSuppressedLayers.begin(), g_previewFastSuppressedLayers.end());
-
-    // Never run the native-resolution delta synchronously from mouse/slider
-    // input. A preview-sized neutral backdrop is cheap enough for the first
-    // frame; the worker replaces it with the native-quality backdrop later.
-    const std::wstring settledNote = g_imageStackApproxNote;
-    // Incremental fast composition always starts from the original-sized
-    // accepted base. Reusing an already composited preview as the next base
-    // stack folded the previous gesture's pixels into every new frame (ghosts).
-    const psdtext::RgbRaster& baseCanvas = g_imageBasePreview;
-    g_imageFastBackdropPreview = baseCanvas;
-    const bool composed = CompositeImageEditsInto(
-        g_imageFastBackdropPreview, &suppressed, &baseCanvas, true);
-    g_imageStackApproxNote = settledNote;
-    if (!composed) {
-        g_imageFastBackdropPreview = baseCanvas;
-    }
-    ConvertRasterToBgra(g_imageFastBackdropPreview, g_imageFastBackdropBgra);
-    g_previewFastBackdropLayer = g_selectedImageLayer;
-    g_previewFastBackdropSourceIdentity = sourceIdentity;
-    g_previewBackdropBitmapDirty = true;
-    g_previewD2dBackdropBitmap.Reset();
-    return !g_imageFastBackdropBgra.empty();
-}
-
-// Determine whether the current image target intersects any supported upper-layer bounds.
-bool FastImageOverlayOccludedByUpperLayer() {
-    if (!g_doc || g_selectedImageLayer < 0 ||
-        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return true;
-    const auto& target = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    const qiewer::psdedit::PreviewLayerBounds targetBounds{
-        target.left, target.top, target.right, target.bottom};
-    return std::any_of(g_previewFastOccluderBounds.begin(), g_previewFastOccluderBounds.end(),
-        [&](const auto& upper) {
-            return qiewer::psdedit::PreviewLayerBoundsOverlap(targetBounds, upper);
-        });
-}
-
-void UpdateFastImageOverlayOcclusionState() {
-    if (g_previewFastBackdropLayer != g_selectedImageLayer) return;
-    // During an active drag or scale gesture, always keep the live GPU overlay
-    // visible so the user sees real-time pixel movement instead of only a yellow
-    // outline; exact upper-layer occlusion is composited on release/settle.
-    const bool canDrawFast = g_previewDragging || !FastImageOverlayOccludedByUpperLayer();
-    if (canDrawFast == g_previewFastInteraction) return;
-    g_previewFastInteraction = canDrawFast;
-    g_previewGpuLive = canDrawFast;
+std::shared_ptr<const qiewer::psdedit::ViewportScene> ResolveActiveViewportScene() {
+    if (!g_doc) return nullptr;
+    if (g_viewportDragPreview.frame && g_viewportDragPreview.revision == g_currentRevision)
+        return g_viewportDragPreview.frame;
+    if (g_viewportScene &&
+        g_viewportSceneGeneration == g_previewGeneration.load(std::memory_order_relaxed))
+        return g_viewportScene;
+    if (!g_doc->hasVisualTextEdit() && !HasPendingImagePreviewEdit() && g_originalViewportScene)
+        return g_originalViewportScene;
+    return nullptr;
 }

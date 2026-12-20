@@ -104,6 +104,11 @@ int main() {
     child.opacity = 0.5f;
     child.protectionFlags = 4u;
     child.bounds = {10, 20, 110, 220, true};
+    psdtext::LayerMaskInfo childMask;
+    childMask.bounds = {10, 20, 110, 220};
+    childMask.relative_to_layer = true;
+    childMask.default_value = 0;
+    child.metadata.user_mask = childMask;
     snapshot.layers.push_back(child);
 
     qiewer::psdbackend::LayerRecord group;
@@ -111,6 +116,7 @@ int main() {
     group.stackIndex = 2u;
     group.kind = qiewer::psdbackend::LayerKind::Group;
     group.section = qiewer::psdbackend::LayerSection::GroupOpen;
+    group.blendMode = "pass";
     snapshot.layers.push_back(group);
 
     qiewer::psdbackend::LayerRecord text;
@@ -118,6 +124,10 @@ int main() {
     text.stackIndex = 3u;
     text.kind = qiewer::psdbackend::LayerKind::Text;
     text.vectorMask = true;
+    psdtext::VectorMaskInfo textVectorMask;
+    textVectorMask.valid = true;
+    textVectorMask.linked_to_layer = false;
+    text.metadata.vector_mask = textVectorMask;
     text.fallbackMetadata.push_back({"psd.text.warped", "1"});
     snapshot.layers.push_back(text);
 
@@ -129,13 +139,17 @@ int main() {
     assert(document.Roots()[0].kind == fasticc::DocumentObjectKind::Text);
     assert(document.Roots()[0].name == L"Title");
     assert(document.Roots()[0].mask.key == L"psd-current://mask/3");
+    assert(HasMetadata(document.Roots()[0].metadata, L"psd.vector_mask.linked", L"0"));
     assert(document.Roots()[1].kind == fasticc::DocumentObjectKind::Group);
+    assert(HasMetadata(document.Roots()[1].metadata, L"psd.group.pass_through", L"1"));
     assert(document.Roots()[1].children.size() == 1u);
     const auto& mappedChild = document.Roots()[1].children[0];
     assert(mappedChild.id == fasticc::ObjectId{42u});
     assert(!mappedChild.visible);
     assert(mappedChild.blendMode == fasticc::DocumentBlendMode::Multiply);
     assert(mappedChild.mask.key == L"psd-current://mask/1");
+    assert(HasMetadata(mappedChild.metadata, L"psd.pixel_mask.relative", L"1"));
+    assert(HasMetadata(mappedChild.metadata, L"psd.pixel_mask.default", L"0"));
     assert(mappedChild.resource.uri == L"psd-current://layer/1");
     assert(HasMetadata(mappedChild.metadata, L"psd.protection_flags", L"4"));
     assert(document.Find(fasticc::ObjectId{42u}) != nullptr);

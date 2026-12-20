@@ -3991,7 +3991,7 @@ const std::vector<LayerAdditionalBlock>& Document::layerAdditionalBlocks(std::si
 std::vector<std::size_t> Document::operationTargets(std::size_t index, LayerOperation operation) const {
     if (index >= layers_.size()) return {};
     std::vector<std::size_t> result{index};
-    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+    if (operation == LayerOperation::ReplaceSource) {
         const auto imageIndex = layers_[index].public_image_index;
         if (!imageIndex) return result;
         const auto& image = image_layers_[*imageIndex].info;
@@ -4108,6 +4108,10 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
         return denyEdit("Layer position is locked.");
     if ((operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) &&
         (info.protection_flags & 2u)) return denyEdit("Layer content is locked.");
+    if (operation == LayerOperation::MoveContainer && image.curves_adjustment && image.curves.valid) {
+        if (info.protection_flags & 4u) return denyEdit("Layer position is locked.");
+        return allowEdit(refresh);
+    }
     if (image.shape_layer || image.adjustment_or_fill || image.smart_object_external)
         return denyEdit("This layer requires native structure editing.");
     if (image.empty_layer && importedContent) {
@@ -4118,7 +4122,7 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
     }
     if (!image.replace_supported) return denyEdit(image.unsupported_reason.empty()
         ? "The layer cannot be safely rewritten." : image.unsupported_reason);
-    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+    if (operation == LayerOperation::ReplaceSource) {
         for (const auto target : operationTargets(index, operation)) {
             if (target == index) continue;
             const auto& dependent = image_layers_[*layers_[target].public_image_index].info;

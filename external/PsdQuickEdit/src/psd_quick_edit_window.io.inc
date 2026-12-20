@@ -256,8 +256,7 @@ std::wstring BuildImageStatus(const ImageLayerUiInfo& ii) {
 
 void LoadImageLayerIntoUi(int idx) {
     if (!g_doc || idx < 0 || static_cast<size_t>(idx) >= g_doc->imageLayerCount()) return;
-    if (g_previewFastInteraction) EndFastImageInteraction(true);
-    InvalidateFastInteractionBackdrop();
+    if (g_imageInteractionBaseline) EndFastImageInteraction(true);
     g_loadingUi = true;
     g_selectedImageLayer = idx;
     g_selectedLayer = -1;
@@ -283,7 +282,8 @@ void LoadImageLayerIntoUi(int idx) {
     const auto replCap = g_doc->imageSourceReplacementCapability(static_cast<size_t>(idx));
     const auto contCap = g_doc->imageContainerTransformCapability(static_cast<size_t>(idx));
     const auto contentCap = g_doc->imageContentTransformCapability(static_cast<size_t>(idx));
-    const bool interactionSourceReady = ii.sourceImage || ii.interactionSourcePreview;
+    const bool interactionSourceReady = ii.sourceImage || ii.interactionSourcePreview ||
+        ii.curvesAdjustment || static_cast<bool>(ResolveActiveViewportScene());
     for (HWND field : {g_containerXEdit, g_containerYEdit, g_containerWEdit,
                        g_containerHEdit, g_containerRotationEdit}) {
         if (field) SendMessageW(field, EM_SETREADONLY, FALSE, 0);
@@ -319,7 +319,7 @@ void LoadImageLayerIntoUi(int idx) {
     g_loadingUi = false;
     const bool needsSourceProxy = !ii.interactionSourcePreview &&
         (!ii.sourceImage || !ii.originalRaster);
-    if (needsSourceProxy && !ii.smartObjectExternal && (contentCap || contCap)) {
+    if (needsSourceProxy && !ii.curvesAdjustment && !ii.smartObjectExternal && (contentCap || contCap)) {
         UnifiedLayerRef sourceRef;
         sourceRef.kind = UnifiedLayerKind::Image;
         sourceRef.sourceIndex = static_cast<size_t>(idx);
@@ -364,8 +364,93 @@ void LoadContainerControls() {
     g_loadingUi = false;
 }
 
+void UpdateGroupTransformUi() {
+    if (!g_doc) return;
+    const auto sel = CurrentUnifiedSelectionRef();
+    if (!sel || !sel->group) return;
+    const auto gb = ComputeGroupBounds(*g_doc, *sel);
+    if (!gb) return;
+    const bool wasLoading = g_loadingUi;
+    g_loadingUi = true;
+    SetDoubleControl(g_containerXEdit, gb->x);
+    SetDoubleControl(g_containerYEdit, gb->y);
+    SetDoubleControl(g_containerWEdit, gb->width);
+    SetDoubleControl(g_containerHEdit, gb->height);
+    if (g_imageScaleTrack && g_groupInteractionBaselineBounds &&
+        g_groupInteractionBaselineBounds->width > 0.0) {
+        const int pct = static_cast<int>(std::lround(gb->width * 100.0 / g_groupInteractionBaselineBounds->width));
+        SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, std::clamp(pct, 25, 400));
+    }
+    g_loadingUi = wasLoading;
+}
+
+void LoadGroupLayerIntoUi(const UnifiedLayerRef& group) {
+    if (!g_doc || !group.group) return;
+    const auto raw = g_doc->rawLayerInfo(group.sourceIndex);
+    const bool passThrough = raw.blend_mode == "pass";
+    std::wstring moveReason, scaleReason;
+    const bool canMove = GroupMoveCapability(group, &moveReason);
+    const bool canScale = GroupScaleCapability(group, &scaleReason);
+    const auto projected = DescribePsdLayerCapabilities(*g_doc, group);
+    std::wstring status = passThrough ? L"穿透组（Pass-Through）" : L"隔离组（Isolated）";
+    status += L" · 能力：预览" + std::wstring(projected.canPreview ? L"✓" : L"—") +
+        L" / 提交" + (projected.canCommitEdit ? L"✓" : L"—") +
+        L" / 保存" + (projected.canSavePSD ? L"✓" : L"—") +
+        L" / 导出" + (projected.canExportFlattened ? L"✓" : L"—");
+    if (!canMove && !moveReason.empty()) status += L" · 移动不可用：" + moveReason;
+    if (!canScale && !scaleReason.empty()) status += L" · 缩放不可用：" + scaleReason;
+    SetPsdDynamicLabelText(g_layerFeatureStatus, status);
+    const bool wasLoading = g_loadingUi;
+    g_loadingUi = true;
+    if (const auto gb = ComputeGroupBounds(*g_doc, group)) {
+        SetDoubleControl(g_containerXEdit, gb->x);
+        SetDoubleControl(g_containerYEdit, gb->y);
+        SetDoubleControl(g_containerWEdit, gb->width);
+        SetDoubleControl(g_containerHEdit, gb->height);
+    }
+    if (g_imageScaleTrack) SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, 100);
+    g_loadingUi = wasLoading;
+    const BOOL canEdit = PsdCanMutate() ? TRUE : FALSE;
+    for (HWND field : {g_containerXEdit, g_containerYEdit}) {
+        if (field) {
+            SendMessageW(field, EM_SETREADONLY, FALSE, 0);
+            EnableWindow(field, (canEdit && canMove) ? TRUE : FALSE);
+        }
+    }
+    for (HWND field : {g_containerWEdit, g_containerHEdit}) {
+        if (field) {
+            SendMessageW(field, EM_SETREADONLY, FALSE, 0);
+            EnableWindow(field, (canEdit && canScale) ? TRUE : FALSE);
+        }
+    }
+    if (g_imageScaleTrack) EnableWindow(g_imageScaleTrack, (canEdit && canScale) ? TRUE : FALSE);
+}
+
 bool ApplyContainerControlsAsOperation() {
-    if (!g_doc || g_selectedImageLayer < 0 ||
+    if (!g_doc) return false;
+    if (g_editorMode == 2) {
+        const auto sel = CurrentUnifiedSelectionRef();
+        if (!sel || !sel->group) return false;
+        double x = 0, y = 0, w = 0, h = 0;
+        if (!ParseDoubleControl(g_containerXEdit, x) || !ParseDoubleControl(g_containerYEdit, y) ||
+            !ParseDoubleControl(g_containerWEdit, w) || !ParseDoubleControl(g_containerHEdit, h) ||
+            w < 1.0 || h < 1.0) return false;
+        const auto oldBounds = ComputeGroupBounds(*g_doc, *sel);
+        if (!oldBounds) return false;
+        const bool scaling = std::fabs(w - oldBounds->width) > 1e-6 || std::fabs(h - oldBounds->height) > 1e-6;
+        if (!BeginPsdGroupInteractionTransaction(*sel, scaling)) return false;
+        if (scaling) {
+            ScaleGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline,
+                *g_groupInteractionBaselineBounds, LayerContainerState{x, y, w, h, 0.0});
+        } else {
+            ShiftGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline,
+                x - g_groupInteractionBaselineBounds->x, y - g_groupInteractionBaselineBounds->y);
+        }
+        UpdateViewportDragPreview();
+        EndFastImageInteraction(true);
+        return true;
+    }
+    if (g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
     if (!g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) return false;
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -491,6 +576,10 @@ struct PsdNumericScrubState {
 };
 PsdNumericScrubState g_numericScrubState{};
 
+void ClearPsdImageNumericScrubState() noexcept {
+    if (g_numericScrubState.imageTransaction) g_numericScrubState = {};
+}
+
 bool IsPsdImageNumericField(PsdNumericField field) noexcept {
     return field != PsdNumericField::None && field != PsdNumericField::FontSize;
 }
@@ -501,6 +590,13 @@ bool PsdNumericFieldCanInteract(PsdNumericField field) noexcept {
         return g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
             (!g_textEditPending ||
              g_pendingTextLayerIndex == static_cast<size_t>(g_selectedLayer));
+    }
+    if (g_editorMode == 2 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)) {
+        const auto sel = CurrentUnifiedSelectionRef();
+        if (!sel || !sel->group) return false;
+        return (field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)
+            ? GroupScaleCapability(*sel) : GroupMoveCapability(*sel);
     }
     if (!IsPsdImageNumericField(field) || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
@@ -549,6 +645,19 @@ double PsdNumericFieldValue(PsdNumericField field) {
         static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
         return g_doc->info(static_cast<size_t>(g_selectedLayer)).editedFontSize;
     }
+    if (g_editorMode == 2 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)) {
+        const auto sel = CurrentUnifiedSelectionRef();
+        if (sel && sel->group) {
+            if (const auto gb = ComputeGroupBounds(*g_doc, *sel)) {
+                if (field == PsdNumericField::ContainerX) return gb->x;
+                if (field == PsdNumericField::ContainerY) return gb->y;
+                if (field == PsdNumericField::ContainerW) return gb->width;
+                if (field == PsdNumericField::ContainerH) return gb->height;
+            }
+        }
+        return 0.0;
+    }
     if (!IsPsdImageNumericField(field) || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return 0.0;
     const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -596,6 +705,27 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
         RefreshTextOverflowWarningUi();
         UpdateDirtyStatus();
         ScheduleExactPreviewAsync();
+        return;
+    }
+    if (g_editorMode == 2 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)) {
+        const auto sel = CurrentUnifiedSelectionRef();
+        if (!sel || !sel->group || !g_imageInteractionBaseline || !g_groupInteractionBaselineBounds) return;
+        const auto base = *g_groupInteractionBaselineBounds;
+        const auto cur = ComputeGroupBounds(*g_doc, *sel).value_or(base);
+        LayerContainerState next = cur;
+        if (field == PsdNumericField::ContainerX) next.x = value;
+        else if (field == PsdNumericField::ContainerY) next.y = value;
+        else if (field == PsdNumericField::ContainerW) next.width = std::max(1.0, value);
+        else if (field == PsdNumericField::ContainerH) next.height = std::max(1.0, value);
+        if (field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)
+            ScaleGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline, base, next);
+        else
+            ShiftGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline, next.x - base.x, next.y - base.y);
+        UpdateViewportDragPreview();
+        UpdateGroupTransformUi();
+        UpdateDirtyStatus();
+        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
         return;
     }
     if (g_selectedImageLayer < 0 ||
@@ -654,9 +784,10 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
         PropagateSharedSmartObjectTransformFast(index);
     }
     if (g_clippingMoveMode == PsdClippingMoveMode::Linked && ii.clipping == 0 &&
-        std::fabs(ii.currentContainer.width - prevContainer.width) > 1e-6) {
+        !SameContainerState(ii.currentContainer, prevContainer)) {
         RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
     }
+    UpdateViewportDragPreview();
     g_loadingUi = true;
     UpdateImageTransformUi();
     LoadContainerControls();
@@ -673,8 +804,18 @@ void BeginPsdNumericFieldScrub(PsdNumericField field) {
         g_numericScrubState = PsdNumericScrubState{field, true, false};
         return;
     }
+    if (g_editorMode == 2) {
+        const auto sel = CurrentUnifiedSelectionRef();
+        if (!sel || !sel->group) return;
+        const bool scaling = field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH;
+        if (!BeginPsdGroupInteractionTransaction(*sel, scaling)) return;
+        g_numericScrubState = PsdNumericScrubState{field, true, true};
+        return;
+    }
     const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
     if (!BeginPsdImageInteractionTransaction(PsdImageNumericOperation(field, image))) return;
+    PrepareViewportDragPreviewBase(
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH);
     g_numericScrubState = PsdNumericScrubState{field, true, true};
 }
 
@@ -784,10 +925,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
         ii.sourceImage = decoded;
         ii.pendingRaster.reset();
-        InvalidateFastInteractionBackdrop();
-        g_previewSourceBitmapDirty = true;
-        g_previewD2dSourceBitmap.Reset();
-        g_previewD2dSourceIdentity = nullptr;
+        ii.cachedReplacementViewportPixels.reset();
         ii.replacementPath = path;
         ii.sourceWidth = decoded->width;
         ii.sourceHeight = decoded->height;
@@ -1052,8 +1190,6 @@ void HandlePsdAsyncDeliveryRecovery() {
         g_viewportScene.reset();
         g_viewportDragPreview = {};
         g_viewportCompositor.Reset();
-        g_previewGpuLive = false;
-        g_previewFastInteraction = false;
         g_imagePreviewSourceNote = previewFailure->reason.empty()
             ? L"PSD 精确预览失败；当前修改已保留，编辑已暂停。"
             : previewFailure->reason;

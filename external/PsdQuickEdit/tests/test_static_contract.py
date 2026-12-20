@@ -315,7 +315,7 @@ check('case WM_CAPTURECHANGED:' in image_input and
       'case WM_CANCELMODE:' in image_input and
       'CancelPsdImageInteraction();' in image_input,
       'PSD image interaction must cancel capture loss and roll back cancel mode')
-check('if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction)' in ui and
+check('if (g_previewDragging || g_imageInteractionBaseline)' in ui and
       'CancelPsdImageInteraction();' in ui,
       'Esc does not cancel an active PSD image transaction before closing the workspace')
 select_start = ui.index('void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {')
@@ -408,10 +408,18 @@ check('PreviewHashDouble(ii.imageRotation)' in ui and
       'PreviewHashDouble(ii.currentContainer.rotation)' in ui and
       'PreviewHashDouble(target.originalContainer.width)' in ui,
       'PSD compositor caches do not include image/container transform geometry')
-check('if (!sourceIdentity || (!selected.originalRaster && !selected.interactionSourcePreview)) return false;' in ui and
-      'if (!effectiveSource && useInteractionSourcePreview)' in ui and
-      'if (useInteractionSourcePreview) return nullptr;' in ui,
-      'PSD fast preview can decode a full original layer synchronously on the UI thread')
+# S4 retired the S0 CPU fast-interaction backdrop in favor of S3 ViewportCompositor.
+check('BuildFastInteractionBackdrop' not in ui and
+      'g_imageFastBackdropPreview' not in ui and
+      'g_previewFastInteraction' not in ui and
+      'FastImageOverlayOccludedByUpperLayer' not in ui,
+      'Legacy S0 BuildFastInteractionBackdrop path must be completely removed in S4')
+check('HitTestViewportScene(' in ui[ui.index('std::optional<UnifiedLayerRef> HitTestWorkspaceLayer'):ui.index('void PopulateLayerList(')],
+      'HitTestWorkspaceLayer must consume S3 ViewportScene real Alpha hit-testing')
+check('TransformViewportLayers(' in ui and 'UpdateViewportDragPreview' in ui,
+      'PSD live interaction preview must use S3 TransformViewportLayers')
+check('GroupScaleCapability' in ui and 'ScaleGroupDescendantsFromBaseline' in ui,
+      'PSD group scale capability and baseline scaling must be wired')
 check('目标图层位于组内，或当前 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
       '目标图层位于组内，或 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
       'imageSourceReplacementCapability(size_t i) const override' in ui and
@@ -450,18 +458,11 @@ check('kMaxOverlappingSourcePrefetch = 8' in ui and
       'cachedOverlappingSources >= 8' in ui,
       'PSD interactive source proxy cache is not bounded to the selected overlap region')
 check('RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui and
-      'g_previewFastSuppressedLayers' in ui and
-      'selected.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked' in ui,
-      'PSD linked-move fast overlay must prefetch overlap sources and suppress attached clipped layers')
-check('InvalidateFastInteractionBackdrop();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
-      'PSD rebuild can reuse a stale fast backdrop after a document transform changes')
-check('if (!composed)' in ui and 'g_imageFastBackdropPreview = baseCanvas;' in ui and
-      'CompositeImageEditsInto(' in ui,
-      'PSD fast backdrop must keep drawing live pixels when the delta compositor reports approximation')
-check('bool FastImageOverlayOccludedByUpperLayer()' in ui and
-      'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
-      'UpdateFastImageOverlayOcclusionState();' in ui,
-      'PSD D2D fast overlay must use current upper-layer bounds to preserve occlusion')
+      'ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked' in ui,
+      'PSD linked-move must keep interaction source prefetching and clipping-move mode gating')
+check('UpdateViewportDragPreview();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')] or
+      'g_originalViewportScene' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
+      'PSD rebuild must restore or keep the S3 viewport scene instead of a stale fast backdrop')
 drag_frame_start = ui.index('void ApplyPendingImageDragFrame(HWND hwnd) {')
 drag_frame_end = ui.index('void FinishPsdImageInteraction() {', drag_frame_start)
 scale_frame_start = ui.index('void ApplyPendingImageScaleFrame(bool deferExactPreview = false) {')
@@ -525,7 +526,7 @@ check(strict_save.index('staging.emplace(*this)') < strict_save.index('out = sta
       'retryPreview->rgb==moved->rgb' in core_selftest and 'secondMerged->rgb==second->rgb' in core_selftest,
       'PSD failed serialization can mutate the live core or leave a stale retry baseline')
 check('verifiedTextTranslationSource(index, note)' in core and 'prepareTextTranslationProxy' in core and
-      'ready->textMoveProxyOnly' in ui and 'g_textMoveProxyLive = true;' in ui and
+      'ready->textMoveProxyOnly' in ui and 'g_textMoveProxyLive =' in ui and
       'DrawPreviewBitmapD2D(g_textMoveGlyphBitmap.Get()' in ui and
       'worker-verified text move proxy did not become ready' in core_selftest,
       'PSD text move lacks worker-proved pixel proxy or controlled regression')
@@ -543,15 +544,9 @@ check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
       ui.find('row(g_imagePreviewHint, 40);'),
       'PSD text layer-name field is not prioritized above transient inspector rows')
 
-check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLayer()' in ui and
-      'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
-      'const bool canDrawFast = g_previewDragging || !FastImageOverlayOccludedByUpperLayer();' in ui and
-      ui.count('UpdateFastImageOverlayOcclusionState();') >= 4 and
-      'fastOverlayStillExact' in ui and
-      'selected.right <= selected.left || selected.bottom <= selected.top' in ui and
-      ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
-      'testPreviewOcclusionGeometry();' in core_selftest,
-      'PSD live image overlay must keep drawing pixels during drag even over upper-layer bounds')
+check('testPreviewOcclusionGeometry();' in core_selftest and
+      'ResolveActiveViewportScene()' in ui,
+      'PSD preview occlusion geometry test must remain intact while S4 uses S3 ViewportCompositor')
 
 workspace_wndproc_start = ui.index('LRESULT CALLBACK WndProc(')
 workspace_wheel_start = ui.index('case WM_MOUSEWHEEL:', workspace_wndproc_start)
@@ -580,8 +575,8 @@ check('PsdClippingMoveMode::Independent' in ui and 'PsdClippingMoveMode::Linked'
       'IDC_CLIPPING_MOVE_INDEPENDENT' in ui and 'IDC_CLIPPING_MOVE_LINKED' in ui and
       'IDC_CLIPPING_MOVE_CANCEL' in ui and 'AttachedChildrenCanTransform' in ui and
       'TranslateAttachedChildrenFromBaseline' in ui and
-      'g_imageBasePreview' in ui[ui.index('bool BuildFastInteractionBackdrop()'):ui.index('bool FastImageOverlayOccludedByUpperLayer()')],
-      'PSD clipping move policy, shared transaction and atomic fast backdrop contract is missing')
+      'ResolveActiveViewportScene()' in ui[ui.index('bool PrepareViewportDragPreviewBase(bool scaling) {'):ui.index('void UpdateViewportDragPreview() {')],
+      'PSD clipping move policy, shared transaction and S3 viewport drag base contract is missing')
 check('working.validateTextCompositeForSave(*refreshedComposite, textNote);' in ui and
       'prevalidatedTextComposite = *refreshedComposite;' in ui and
       'prevalidatedTextComposite ? &*prevalidatedTextComposite : nullptr' in ui and

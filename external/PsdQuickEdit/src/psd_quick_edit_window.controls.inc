@@ -175,9 +175,16 @@ void RunPsdLayerRowAction(const UnifiedLayerRef& ref, PsdLayerRowAction action) 
         return;
     }
     if (action == PsdLayerRowAction::Scale) {
-        SetWorkspaceTool(PsdWorkspaceTool::ImageReplace);
-        if (g_imageScaleTrack) SetFocus(g_imageScaleTrack);
-        SetPsdOperationStatus(L"可在下方属性区使用缩放滑轨或数值调整图层；滚轮只缩放画布。");
+        if (ref.group) {
+            SetWorkspaceTool(PsdWorkspaceTool::Transform);
+            LoadGroupLayerIntoUi(ref);
+            if (g_imageScaleTrack) SetFocus(g_imageScaleTrack);
+            SetPsdOperationStatus(L"组缩放模式：使用滑轨或 W/H 数值等比缩放图层组，一次提交一条历史。");
+        } else {
+            SetWorkspaceTool(PsdWorkspaceTool::ImageReplace);
+            if (g_imageScaleTrack) SetFocus(g_imageScaleTrack);
+            SetPsdOperationStatus(L"可在下方属性区使用缩放滑轨或数值调整图层；滚轮只缩放画布。");
+        }
         return;
     }
     if (action == PsdLayerRowAction::Reset) {
@@ -608,6 +615,13 @@ void Layout(HWND hwnd) {
             if (g_editorMode == 0) {
                 pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
                 pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
+            } else if (const auto sel = CurrentUnifiedSelectionRef(); sel && sel->group) {
+                pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
+                pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
+                if (g_workspaceTool == PsdWorkspaceTool::Transform ||
+                    g_workspaceTool == PsdWorkspaceTool::ImageReplace) {
+                    row(g_imageScaleTrack, 28);
+                }
             }
             row(g_layerFeatureStatus, measureLabelH(g_layerFeatureStatus, 24, 260));
         }
@@ -896,14 +910,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ENABLE:
             if (!wParam && !g_closing) {
-                if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                if (g_imageInteractionBaseline || g_previewDragging)
                     CancelPsdImageInteraction();
                 if (g_textEditPending) CancelPendingTextEdit();
             }
             break;
         case WM_SHOWWINDOW:
             if (!wParam && !g_closing) {
-                if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                if (g_imageInteractionBaseline || g_previewDragging)
                     CancelPsdImageInteraction();
                 if (g_textEditPending) CancelPendingTextEdit();
                 break;
@@ -1587,7 +1601,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_psdDocumentViewportReady = false;
             g_psdReadiness = PsdWorkspaceReadiness::ModelReady;
             g_psdReadiness = PsdWorkspaceReadiness::PreviewPending;
-            InvalidateFastInteractionBackdrop();
             UpdateImagePreviewHint();
 
             SetWindowTextW(g_pathLabel, g_openPath.c_str());
@@ -1654,7 +1667,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         std::make_shared<const psdtext::RgbRaster>(g_imageBasePreview);
                 }
                 g_imagePreviewSourceNote = std::move(result->previewNote);
-                InvalidateFastInteractionBackdrop();
                 UpdateImagePreviewHint();
                 RebuildImagePreviewCache();
                 g_psdDocumentViewportReady = !g_imageCompositedPreview.rgb.empty() &&
@@ -1788,12 +1800,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (keepSource) {
                         auto& image = g_doc->imageInfo(ready->sourceIndex);
                         image.interactionSourcePreview = std::move(ready->interactionSource);
-                        InvalidateFastInteractionBackdrop();
                         if (g_selectedImageLayer == static_cast<int>(ready->sourceIndex)) {
-                            if (!image.sourceImage) {
-                                g_previewSourceBitmapDirty = true;
-                                g_previewD2dSourceBitmap.Reset();
-                            }
                             LoadImageLayerIntoUi(g_selectedImageLayer);
                             SetPsdOperationStatus(L"图层交互预览已准备完成。");
                         }
@@ -1846,7 +1853,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_originalViewportScene = std::move(result->viewportScene);
                     return 0;
                 }
-                g_viewportDragPreview = {};
+                if (!g_imageInteractionBaseline) g_viewportDragPreview = {};
                 g_viewportScene = std::move(result->viewportScene);
                 g_viewportSceneGeneration = result->generation;
                 if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
@@ -1863,7 +1870,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (result->exactReady) {
                 const bool viewportChanged = result->viewportSampling != CurrentViewportSampling();
-                g_viewportDragPreview = {};
+                if (!g_imageInteractionBaseline) g_viewportDragPreview = {};
                 g_viewportScene = viewportChanged ? nullptr : std::move(result->viewportScene);
                 g_viewportSceneGeneration = result->generation;
                 if (!g_viewportScene) g_viewportCompositor.Reset();
@@ -1882,7 +1889,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 RefreshTextOverflowWarningUi();
                 g_previewExactBitmapDirty = true;
                 g_previewD2dExactBitmap.Reset();
-                g_previewGpuLive = false;
                 UpdateImagePreviewHint();
                 if (provisional) {
                     SetPsdOperationStatus(g_imageStackApproxNote);
@@ -1929,15 +1935,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_imagePreviewSettleTimerId && wParam == g_imagePreviewSettleTimerId) {
                 KillImagePreviewSettleTimer(hwnd);
                 if (g_imageInteractionBaseline && !g_previewDragging &&
-                    !g_previewScaleFramePending) {
+                    !g_previewScaleFramePending && !g_numericScrubState.active) {
                     CommitImageInteractionUiFeedback();
-                    EndFastImageInteraction(g_previewFastInteraction);
+                    EndFastImageInteraction(true);
                 }
                 return 0;
             }
             if (wParam == IDT_IMAGE_EXACT_PREVIEW_QUEUE) {
                 KillTimer(hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
-                if (!g_previewFastInteraction && g_doc &&
+                if (!g_imageInteractionBaseline && g_doc &&
                     (HasPendingImagePreviewEdit() || g_doc->hasVisualTextEdit())) {
                     QueueExactPreviewAsync();
                 }
@@ -2010,6 +2016,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_HSCROLL: {
             if (!PsdCanMutate()) return 0;
+            if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi && g_doc && g_editorMode == 2) {
+                const auto sel = CurrentUnifiedSelectionRef();
+                if (sel && sel->group && GroupScaleCapability(*sel)) {
+                    const int scrollCode = LOWORD(wParam);
+                    if (scrollCode == TB_ENDTRACK && !g_imageInteractionBaseline) return 0;
+                    const int scalePosition = static_cast<int>(SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
+                    if (!BeginPsdGroupInteractionTransaction(*sel, true)) return 0;
+                    if (!g_groupInteractionBaselineBounds) return 0;
+                    const auto base = *g_groupInteractionBaselineBounds;
+                    const double factor = std::clamp(scalePosition / 100.0, 0.25, 4.0);
+                    const double cx = base.x + base.width * 0.5;
+                    const double cy = base.y + base.height * 0.5;
+                    const double nw = std::max(1.0, base.width * factor);
+                    const double nh = std::max(1.0, base.height * factor);
+                    ScaleGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline, base,
+                        LayerContainerState{cx - nw * 0.5, cy - nh * 0.5, nw, nh, 0.0});
+                    UpdateViewportDragPreview();
+                    UpdateGroupTransformUi();
+                    const bool thumbGesture =
+                        scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION;
+                    if (scrollCode == TB_ENDTRACK || !thumbGesture) {
+                        EndFastImageInteraction(true);
+                    } else if (g_imagePreview) {
+                        InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    }
+                }
+                return 0;
+            }
             if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi &&
                 g_doc && g_selectedImageLayer >= 0) {
                 const size_t imageIndex = static_cast<size_t>(g_selectedImageLayer);
@@ -2018,6 +2052,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_doc->imageContentTransformCapability(imageIndex) ||
                     (imageOwnsContainer && g_doc->imageContainerTransformCapability(imageIndex))) {
                     const int scrollCode = LOWORD(wParam);
+                    if (scrollCode == TB_ENDTRACK && !g_imageInteractionBaseline) return 0;
                     const int scalePosition = static_cast<int>(SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
                     BeginFastImageInteraction(true);
                     if (!g_imageInteractionBaseline || g_imageInteractionLayer != g_selectedImageLayer)
@@ -2028,25 +2063,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                     const bool thumbGesture =
                         scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION;
-                    if (g_previewFastInteraction || g_viewportDragPreview.base) {
-                        if (scrollCode == TB_ENDTRACK || !thumbGesture) {
-                            // Flush the final thumb position before committing the
-                            // single gesture. Line/page clicks are discrete operations.
-                            StopImageScaleFrameTimer();
-                            ApplyPendingImageScaleFrame();
-                            CommitImageInteractionUiFeedback();
-                            EndFastImageInteraction(true);
-                        } else if (g_viewportDragPreview.base) {
-                            if (!scaleFramePending && g_imagePreview)
-                                InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
-                        } else {
-                            if (!ScheduleImageScaleFrame()) ApplyPendingImageScaleFrame(true);
-                        }
-                    } else {
+                    if (scrollCode == TB_ENDTRACK || !thumbGesture) {
+                        // Flush the final thumb position before committing the
+                        // single gesture. Line/page clicks are discrete operations.
                         StopImageScaleFrameTimer();
                         ApplyPendingImageScaleFrame(true);
-                        if (!thumbGesture || scrollCode == TB_ENDTRACK)
-                            EndFastImageInteraction(false);
+                        CommitImageInteractionUiFeedback();
+                        EndFastImageInteraction(true);
+                    } else if (g_viewportDragPreview.base) {
+                        if (!scaleFramePending && g_imagePreview)
+                            InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    } else {
+                        if (!ScheduleImageScaleFrame()) ApplyPendingImageScaleFrame(true);
                     }
                 }
                 return 0;
@@ -2130,7 +2158,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (id == IDC_CLIPPING_MOVE_CANCEL) {
-                    if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                    if (g_imageInteractionBaseline || g_previewDragging)
                         CancelPsdImageInteraction();
                     g_clippingMoveMode = PsdClippingMoveMode::Independent;
                     SetPsdOperationStatus(L"已取消当前移动并恢复独立移动。");
@@ -2472,8 +2500,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     UpdateImageTransformUi();
                     SetPsdDynamicLabelText(g_imageStatus, BuildImageStatus(ii));
-                    if (fast) EndFastImageInteraction(true);
-                    else { RebuildImagePreviewCache(); EndFastImageInteraction(false); }
+                    (void)fast;
+                    UpdateViewportDragPreview();
+                    EndFastImageInteraction(true);
                     UpdateDirtyStatus();
                 }
                 return 0;
@@ -2591,7 +2620,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
-                if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction) {
+                if (g_previewDragging || g_imageInteractionBaseline) {
                     CancelPsdImageInteraction();
                     return 0;
                 }

@@ -28,6 +28,7 @@ struct ViewportRect {
 struct ViewportPlacement {
     ViewportRect destination;
     std::optional<ViewportRect> clip;
+    float rotationDegrees = 0.0f;
     bool operator==(const ViewportPlacement&) const noexcept = default;
 };
 
@@ -45,9 +46,38 @@ struct ViewportLayer {
     std::optional<ViewportPlacement> placement;
     std::shared_ptr<const ViewportPixels> pixels;
     std::shared_ptr<const psdtext::AlphaMaskRaster> mask;
+    bool maskLinked = false;
+    std::optional<ViewportRect> maskBounds;
+    std::shared_ptr<const psdtext::AlphaMaskRaster> vectorMask;
+    bool vectorMaskLinked = true;
+    std::optional<ViewportRect> vectorMaskBounds;
     std::shared_ptr<const psdtext::CurvesAdjustmentInfo> curves;
     std::optional<psdtext::LayerColorOverlay> overlay;
     std::vector<ViewportLayer> children;
+};
+
+struct ViewportLayerOverride {
+    size_t recordIndex = 0;
+    std::shared_ptr<const ViewportPixels> pixels;
+    std::optional<psdtext::LayerBounds> bounds;
+    std::optional<ViewportPlacement> placement;
+    std::optional<ViewportRect> maskBounds;
+    std::optional<ViewportRect> vectorMaskBounds;
+    bool forceVisibleEmpty = false;
+};
+
+struct ViewportLayerUpdate {
+    size_t recordIndex = 0;
+    int64_t dx = 0, dy = 0;
+    std::optional<ViewportPlacement> placement;
+    std::optional<ViewportRect> maskBounds;
+    std::optional<ViewportRect> vectorMaskBounds;
+    bool moveUnlinkedMask = false;
+};
+
+struct ViewportHitTestOptions {
+    uint8_t alphaThreshold = 10;
+    std::optional<size_t> selectedTextRecordIndex;
 };
 
 struct ViewportScene {
@@ -65,10 +95,18 @@ struct ViewportTranslation {
 
 psdtext::LayerRasterRequest SelectLayerRasterRequest(uint32_t width, uint32_t height,
     D2D1_RECT_F document, D2D1_RECT_F viewport);
+std::shared_ptr<const ViewportScene> TransformViewportLayers(
+    const std::shared_ptr<const ViewportScene>& scene,
+    std::span<const ViewportLayerUpdate> updates);
 std::shared_ptr<const ViewportScene> TranslateViewportLayer(
     const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, int64_t x, int64_t y);
 std::shared_ptr<const ViewportScene> PlaceViewportLayer(
     const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, const ViewportPlacement& placement);
+std::optional<size_t> HitTestViewportScene(
+    const ViewportScene& scene,
+    double docX,
+    double docY,
+    const ViewportHitTestOptions& options = {});
 
 // Worker-local source cache. Its keys are scoped to the immutable native
 // document instance. Edited text resources are provided by its rasterizer.
@@ -89,7 +127,8 @@ public:
         const std::function<bool()>& canceled,
         std::string& reason,
         std::optional<psdtext::LayerRasterRequest> sampling = std::nullopt,
-        bool warmShader = true);
+        bool warmShader = true,
+        std::span<const ViewportLayerOverride> overrides = {});
 private:
     struct State;
     std::unique_ptr<State> state_;

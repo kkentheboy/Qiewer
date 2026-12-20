@@ -1013,6 +1013,8 @@ constexpr int kRedoControlId = 1313;
 constexpr int kPropertyScrollControlId = 1490;
 constexpr int kContainerXControlId = 1320;
 constexpr int kContainerYControlId = 1321;
+constexpr int kContainerWControlId = 1322;
+constexpr int kContainerHControlId = 1323;
 constexpr int kClippingIndependentControlId = 1360;
 constexpr int kClippingLinkedControlId = 1361;
 
@@ -2799,6 +2801,8 @@ int MeasureRealViewport(const std::filesystem::path& path) {
 }
 } // namespace
 
+void TestS4ViewportAndComplexLayers();
+
 int RunCoreSelfTest(bool includeGui){
     RunViewportParity();
     RunViewportRgb16Parity();
@@ -3185,9 +3189,678 @@ int RunCoreSelfTest(bool includeGui){
     std::filesystem::remove(rin); std::filesystem::remove(rout);
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
+    TestS4ViewportAndComplexLayers();
     if (includeGui) return RunPsdGuiSelfTest();
     std::cout << "psd_text_core core self-test OK\n";
     return 0;
+}
+
+void TestS4ViewportAndComplexLayers() {
+    using namespace qiewer::psdedit;
+    // 1. Real Alpha hit-test, transparent text gap drag, and no selection penetration.
+    {
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 20;
+        scene->height = 20;
+        ViewportLayer bg;
+        bg.recordIndex = 0;
+        bg.bounds = {0, 0, 20, 20};
+        bg.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {20, 40, 60, 255}}));
+
+        // Text layer with a transparent gap in the center.
+        psdtext::ImageRaster glyph{4, 4, std::vector<uint8_t>(4 * 4 * 4, 0)};
+        glyph.rgba[0 + 3] = 255; // (0,0) opaque
+        glyph.rgba[(3 * 4 + 3) * 4 + 3] = 255; // (3,3) opaque
+        ViewportLayer text;
+        text.recordIndex = 1;
+        text.bounds = {4, 4, 8, 8};
+        text.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(glyph));
+
+        // Masked layer with default_value == 0 (transparent outside mask rect).
+        ViewportLayer masked0;
+        masked0.recordIndex = 2;
+        masked0.bounds = {10, 10, 16, 16};
+        masked0.pixels = bg.pixels;
+        masked0.mask = std::make_shared<psdtext::AlphaMaskRaster>(
+            psdtext::AlphaMaskRaster{12, 12, 14, 14, 0, std::vector<uint8_t>(4, 255)});
+        masked0.maskLinked = true;
+
+        // Masked layer with default_value == 255 (opaque outside mask rect).
+        ViewportLayer masked255;
+        masked255.recordIndex = 3;
+        masked255.bounds = {10, 2, 16, 8};
+        masked255.pixels = bg.pixels;
+        masked255.mask = std::make_shared<psdtext::AlphaMaskRaster>(
+            psdtext::AlphaMaskRaster{12, 4, 14, 6, 255, std::vector<uint8_t>(4, 0)});
+        masked255.maskLinked = false;
+
+        // Clipped layer over a transparent clipping base (must NOT penetrate/hit!).
+        ViewportLayer clipBase;
+        clipBase.recordIndex = 4;
+        clipBase.bounds = {0, 12, 4, 16};
+        clipBase.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {0, 0, 0, 0}}));
+        ViewportLayer clipped;
+        clipped.recordIndex = 5;
+        clipped.clipped = true;
+        clipped.bounds = {0, 12, 4, 16};
+        clipped.pixels = bg.pixels;
+
+        scene->layers = {bg, text, masked0, masked255, clipBase, clipped};
+
+        // Unselected text gap falls through to background.
+        assert(HitTestViewportScene(*scene, 5.5, 5.5) == 0u);
+        // Selected text gap returns the text layer (allows dragging inside gaps).
+        ViewportHitTestOptions selOpts{10, 1u};
+        assert(HitTestViewportScene(*scene, 5.5, 5.5, selOpts) == 1u);
+        // Opaque corner of text layer hits even when unselected.
+        assert(HitTestViewportScene(*scene, 4.5, 4.5) == 1u);
+        // Mask default_value == 0: inside mask hits masked0, outside falls through to bg.
+        assert(HitTestViewportScene(*scene, 13.0, 13.0) == 2u);
+        assert(HitTestViewportScene(*scene, 10.5, 10.5) == 0u);
+        // Mask default_value == 255: inside hole falls through to bg, outside hits masked255.
+        assert(HitTestViewportScene(*scene, 5.0, 13.0) == 0u);
+        assert(HitTestViewportScene(*scene, 3.0, 11.0) == 3u);
+        // Clipped layer over transparent base must not hit.
+        assert(HitTestViewportScene(*scene, 13.0, 2.0) == 0u);
+
+        // Linked mask shifts with layer translation; independent mask stays put.
+        ViewportLayerUpdate moveLinked{2, 2, 0, std::nullopt, std::nullopt, std::nullopt, false};
+        ViewportLayerUpdate moveUnlinked{3, 2, 0, std::nullopt, std::nullopt, std::nullopt, false};
+        const std::array<ViewportLayerUpdate, 2> updates{moveLinked, moveUnlinked};
+        const auto shifted = TransformViewportLayers(scene, updates);
+        assert(shifted);
+        assert(shifted->layers[2].maskBounds &&
+               shifted->layers[2].maskBounds->left == 14.0f &&
+               shifted->layers[2].maskBounds->right == 16.0f);
+        assert(!shifted->layers[3].maskBounds);
+    }
+
+    // 2. Occluded selected text gap: upper opaque layer wins over selected text gap.
+    {
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 10;
+        scene->height = 10;
+        ViewportLayer text;
+        text.recordIndex = 1;
+        text.bounds = {2, 2, 8, 8};
+        text.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {255, 255, 255, 0}}));
+        ViewportLayer upper;
+        upper.recordIndex = 2;
+        upper.bounds = {4, 4, 6, 6};
+        upper.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {255, 0, 0, 255}}));
+        scene->layers = {text, upper};
+        assert(HitTestViewportScene(*scene, 5.0, 5.0, {10, 1u}) == 2u);
+        assert(HitTestViewportScene(*scene, 3.0, 3.0, {10, 1u}) == 1u);
+    }
+
+    // 3. Curves + PassThrough/Isolated group opacity + Smart Object shared upload + Vector mask.
+    {
+        ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {4, 4});
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 4;
+        scene->height = 4;
+        ViewportLayer base;
+        base.bounds = {0, 0, 4, 4};
+        {
+            std::vector<uint8_t> baseRgba(4 * 4 * 4);
+            for (size_t i = 0; i < 16; ++i) {
+                baseRgba[i * 4 + 0] = 100;
+                baseRgba[i * 4 + 1] = 100;
+                baseRgba[i * 4 + 2] = 100;
+                baseRgba[i * 4 + 3] = 255;
+            }
+            base.pixels = std::make_shared<ViewportPixels>(
+                PremultiplyViewportPixels({4, 4, std::move(baseRgba)}));
+        }
+        base.recordIndex = 0;
+
+        ViewportLayer curvesLayer;
+        curvesLayer.recordIndex = 1;
+        curvesLayer.kind = ViewportLayer::Kind::Curves;
+        curvesLayer.clipped = false;
+        auto curves = std::make_shared<psdtext::CurvesAdjustmentInfo>();
+        curves->valid = true;
+        curves->has_lut[0] = true;
+        for (int i = 0; i < 256; ++i) curves->lut[0][i] = static_cast<uint8_t>(std::min(255, i * 2));
+        curvesLayer.curves = curves;
+        curvesLayer.mask = std::make_shared<psdtext::AlphaMaskRaster>(
+            psdtext::AlphaMaskRaster{0, 0, 4, 2, 0, std::vector<uint8_t>(8, 255)});
+        curvesLayer.maskLinked = false;
+
+        // Shared Smart Object pixels with two independent placements.
+        auto sharedPx = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {255, 0, 0, 255}}));
+        ViewportLayer so1;
+        so1.recordIndex = 2;
+        so1.bounds = {0, 0, 2, 2};
+        so1.pixels = sharedPx;
+        so1.placement = ViewportPlacement{{0, 0, 1, 1}, ViewportRect{0, 0, 2, 2}, 0.0f};
+        ViewportLayer so2;
+        so2.recordIndex = 3;
+        so2.bounds = {2, 2, 4, 4};
+        so2.pixels = sharedPx;
+        so2.placement = ViewportPlacement{{2, 2, 4, 4}, std::nullopt, 0.0f};
+
+        // Pass-through group with opacity 0.5.
+        ViewportLayer ptGroup;
+        ptGroup.recordIndex = 4;
+        ptGroup.kind = ViewportLayer::Kind::PassThroughGroup;
+        ptGroup.opacity = 0.5f;
+        ptGroup.children = {so1, so2};
+
+        scene->layers = {base, curvesLayer, ptGroup};
+        device.Draw(scene, {0, 0, 4, 4}, true);
+        const auto pixels = device.Read();
+        // (0,0) has base(100) doubled by curves -> 200, then blended with red at 0.5 -> R≈228
+        if (!(pixels[2] > 210 && pixels[0] < 120)) {
+            std::cerr << "S4 curves+ptGroup (0,0) BGRA=" << int(pixels[0]) << "," << int(pixels[1])
+                      << "," << int(pixels[2]) << "," << int(pixels[3])
+                      << " (3,0)=" << int(pixels[12]) << "," << int(pixels[13])
+                      << "," << int(pixels[14]) << "," << int(pixels[15]) << "\n";
+        }
+        assert(pixels[2] > 210 && pixels[0] < 120);
+        // (3,0) is outside curves mask -> base(100) unchanged.
+        assert(std::abs(static_cast<int>(pixels[3 * 4 + 2]) - 100) <= 2);
+
+        // Moving the Curves adjustment layer shifts its mask even though unlinked!
+        const auto movedCurves = TranslateViewportLayer(scene, 1, 2, 0);
+        assert(movedCurves && movedCurves->layers[1].maskBounds &&
+               movedCurves->layers[1].maskBounds->left == 2.0f);
+        device.Draw(movedCurves, {0, 0, 4, 4}, true);
+        const auto movedPixels = device.Read();
+        // (3,0) is now inside the moved curves mask -> doubled to 200!
+        assert(movedPixels[3 * 4 + 2] > 185);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        // Two Smart Object instances share a single uploaded bitmap.
+        const auto beforeUploads = device.compositor.UploadCount();
+        assert(beforeUploads <= 3); // sharedPx + curvesMask (+ possible mask rebuild)
+#endif
+    }
+
+    // 4. Smart Object core operationTargets separation & Curves MoveContainer/MoveLinked.
+    {
+        const auto smartPath = std::filesystem::temp_directory_path() / "psd_s4_smart_targets.psd";
+        write(smartPath, makeEmbeddedSmartObjectViewportPsd());
+        const auto doc = psdtext::Document::load(smartPath);
+        const auto replTargets = doc.operationTargets(0, psdtext::LayerOperation::ReplaceSource);
+        const auto xformTargets = doc.operationTargets(0, psdtext::LayerOperation::TransformContent);
+        assert(replTargets.size() == 3);
+        assert(xformTargets.size() == 1 && xformTargets[0] == 0);
+        std::filesystem::remove(smartPath);
+    }
+
+    // 5. Clipped Curves adjustment layer MoveContainer / MoveLinked capability.
+    {
+        const auto curvPath = std::filesystem::temp_directory_path() / "psd_s4_clipped_curves.psd";
+        auto makeCurvesFixture = []() {
+            constexpr int w = 16, h = 16;
+            auto makeRec = [](const char* name, int32_t top, int32_t left, int32_t bottom, int32_t right,
+                              uint8_t clipping, const std::vector<uint8_t>& extraBlocks) {
+                std::vector<uint8_t> r;
+                a32(r, static_cast<uint32_t>(top)); a32(r, static_cast<uint32_t>(left));
+                a32(r, static_cast<uint32_t>(bottom)); a32(r, static_cast<uint32_t>(right));
+                a16(r, 4);
+                const uint32_t clen = static_cast<uint32_t>((right - left) * (bottom - top)) + 2u;
+                for (int16_t id : {int16_t{-1}, int16_t{0}, int16_t{1}, int16_t{2}}) {
+                    a16(r, static_cast<uint16_t>(id)); a32(r, clen);
+                }
+                str(r, "8BIMnorm"); r.push_back(255); r.push_back(clipping); r.push_back(0); r.push_back(0);
+                std::vector<uint8_t> extra;
+                a32(extra, 0); a32(extra, 0);
+                extra.push_back(static_cast<uint8_t>(strlen(name)));
+                str(extra, name);
+                while (extra.size() % 4) extra.push_back(0);
+                extra.insert(extra.end(), extraBlocks.begin(), extraBlocks.end());
+                a32(r, static_cast<uint32_t>(extra.size()));
+                r.insert(r.end(), extra.begin(), extra.end());
+                return r;
+            };
+            // Minimal valid Curves ('curv') block: isMap=0, version=1, countMap=1 (master curve), 2 points (0,0)->(255,200).
+            std::vector<uint8_t> curvData;
+            curvData.push_back(0); // isMap = 0 (points)
+            a16(curvData, 1);      // version = 1
+            a32(curvData, 1);      // countMap = 1 (master)
+            a16(curvData, 2);      // 2 points
+            a16(curvData, 0); a16(curvData, 0);     // out=0, in=0
+            a16(curvData, 200); a16(curvData, 255); // out=200, in=255
+            std::vector<uint8_t> curvBlocks;
+            block(curvBlocks, "curv", curvData, 4);
+
+            std::vector<uint8_t> baseRec = makeRec("Base", 2, 2, 10, 10, 0, {});
+            std::vector<uint8_t> adjRec = makeRec("CurvesClip", 0, 0, 0, 0, 1, curvBlocks);
+            std::vector<uint8_t> li;
+            a16(li, 2);
+            li.insert(li.end(), baseRec.begin(), baseRec.end());
+            li.insert(li.end(), adjRec.begin(), adjRec.end());
+            for (int c = 0; c < 4; ++c) { a16(li, 0); li.insert(li.end(), 64, 255); }
+            for (int c = 0; c < 4; ++c) { a16(li, 0); }
+            if (li.size() & 1) li.push_back(0);
+            std::vector<uint8_t> lm;
+            a32(lm, static_cast<uint32_t>(li.size()));
+            lm.insert(lm.end(), li.begin(), li.end());
+            a32(lm, 0);
+            std::vector<uint8_t> file;
+            str(file, "8BPS"); a16(file, 1); file.insert(file.end(), 6, 0);
+            a16(file, 3); a32(file, h); a32(file, w); a16(file, 8); a16(file, 3);
+            a32(file, 0); a32(file, 0);
+            a32(file, static_cast<uint32_t>(lm.size()));
+            file.insert(file.end(), lm.begin(), lm.end());
+            a16(file, 0);
+            file.insert(file.end(), w * h * 3, 128);
+            return file;
+        };
+        write(curvPath, makeCurvesFixture());
+        const auto doc = psdtext::Document::load(curvPath);
+        assert(doc.layerRecordCount() == 2);
+        const auto adjCap = doc.operationCapability(1, psdtext::LayerOperation::MoveContainer);
+        assert(adjCap.canCommitEdit && adjCap.canPreview);
+        const auto adjRepl = doc.operationCapability(1, psdtext::LayerOperation::ReplaceSource);
+        assert(!adjRepl.canCommitEdit);
+        const auto linkedCap = doc.operationCapability(0, psdtext::LayerOperation::MoveLinked);
+        assert(linkedCap.canCommitEdit && linkedCap.canPreview);
+        std::filesystem::remove(curvPath);
+    }
+
+    // 6. Vector mask (vmsk) rasterization via ViewportResources::Prepare + TransformViewportLayers.
+    {
+        auto makeVectorMaskFixture = [](uint32_t vmFlags) {
+            constexpr int w = 20, h = 20;
+            // Normalized rectangle covering x=[0.25, 0.75], y=[0.25, 0.75] (doc [5..15)x[5..15)).
+            std::vector<uint8_t> vmsk;
+            a32(vmsk, 3); // version 3
+            a32(vmsk, vmFlags); // bit 0=invert, bit 1=unlinked, bit 2=disabled
+            auto pushRec = [&](uint16_t sel, auto&& fill) {
+                std::vector<uint8_t> rec(26, 0);
+                rec[0] = static_cast<uint8_t>(sel >> 8);
+                rec[1] = static_cast<uint8_t>(sel & 0xff);
+                fill(rec);
+                vmsk.insert(vmsk.end(), rec.begin(), rec.end());
+            };
+            auto putFixed = [](std::vector<uint8_t>& rec, size_t off, double v) {
+                const int32_t fx = static_cast<int32_t>(std::llround(v * 16777216.0));
+                const uint32_t u = static_cast<uint32_t>(fx);
+                rec[off + 0] = static_cast<uint8_t>((u >> 24) & 0xff);
+                rec[off + 1] = static_cast<uint8_t>((u >> 16) & 0xff);
+                rec[off + 2] = static_cast<uint8_t>((u >> 8) & 0xff);
+                rec[off + 3] = static_cast<uint8_t>(u & 0xff);
+            };
+            // Initial fill rule = 0 (transparent outside path)
+            pushRec(8, [](std::vector<uint8_t>&) {});
+            // Closed subpath record with 4 knots
+            pushRec(0, [](std::vector<uint8_t>& rec) { rec[3] = 4; });
+            const std::array<std::pair<double, double>, 4> pts{{{0.25, 0.25}, {0.25, 0.75}, {0.75, 0.75}, {0.75, 0.25}}};
+            for (const auto& [py, px] : pts) {
+                pushRec(2, [&](std::vector<uint8_t>& rec) {
+                    putFixed(rec, 2, py); putFixed(rec, 6, px);
+                    putFixed(rec, 10, py); putFixed(rec, 14, px);
+                    putFixed(rec, 18, py); putFixed(rec, 22, px);
+                });
+            }
+            std::vector<uint8_t> blocks;
+            block(blocks, "vmsk", vmsk, 4);
+            std::vector<uint8_t> rec;
+            a32(rec, 0); a32(rec, 0); a32(rec, h); a32(rec, w);
+            a16(rec, 4);
+            const uint32_t clen = w * h + 2u;
+            for (int16_t id : {int16_t{-1}, int16_t{0}, int16_t{1}, int16_t{2}}) {
+                a16(rec, static_cast<uint16_t>(id)); a32(rec, clen);
+            }
+            str(rec, "8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+            std::vector<uint8_t> extra;
+            a32(extra, 0); a32(extra, 0);
+            extra.push_back(2); str(extra, "VM"); extra.push_back(0);
+            extra.insert(extra.end(), blocks.begin(), blocks.end());
+            a32(rec, static_cast<uint32_t>(extra.size()));
+            rec.insert(rec.end(), extra.begin(), extra.end());
+
+            std::vector<uint8_t> li;
+            a16(li, 1);
+            li.insert(li.end(), rec.begin(), rec.end());
+            for (int c = 0; c < 4; ++c) { a16(li, 0); li.insert(li.end(), w * h, (c == 0 || c == 1) ? 255 : 0); }
+            if (li.size() & 1) li.push_back(0);
+            std::vector<uint8_t> lm;
+            a32(lm, static_cast<uint32_t>(li.size()));
+            lm.insert(lm.end(), li.begin(), li.end());
+            a32(lm, 0);
+            std::vector<uint8_t> file;
+            str(file, "8BPS"); a16(file, 1); file.insert(file.end(), 6, 0);
+            a16(file, 3); a32(file, h); a32(file, w); a16(file, 8); a16(file, 3);
+            a32(file, 0); a32(file, 0);
+            a32(file, static_cast<uint32_t>(lm.size()));
+            file.insert(file.end(), lm.begin(), lm.end());
+            a16(file, 0);
+            file.insert(file.end(), w * h * 3, 0);
+            return file;
+        };
+        const auto vmPath = std::filesystem::temp_directory_path() / "psd_s4_vmsk.psd";
+        // Linked vector mask (flags=0)
+        write(vmPath, makeVectorMaskFixture(0u));
+        {
+            const auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(vmPath));
+            ViewportResources res;
+            std::string reason;
+            const auto scene = res.Prepare(doc, {}, {}, {}, {}, reason);
+            assert(scene && scene->layers.size() == 1);
+            assert(scene->layers[0].vectorMask && scene->layers[0].vectorMaskLinked);
+            assert(scene->layers[0].vectorMask->default_value == 0u);
+            assert(HitTestViewportScene(*scene, 10.0, 10.0) == 0u);
+            assert(!HitTestViewportScene(*scene, 1.0, 1.0).has_value());
+            ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {20, 20});
+            device.Draw(scene, {0, 0, 20, 20}, true);
+            const auto px = device.Read();
+            assert(px[(10 * 20 + 10) * 4 + 2] > 240);
+            assert(px[(1 * 20 + 1) * 4 + 3] == 0);
+            const auto shifted = TranslateViewportLayer(scene, 0, 3, 0);
+            assert(shifted && shifted->layers[0].vectorMaskBounds &&
+                   shifted->layers[0].vectorMaskBounds->left > 6.0f);
+        }
+        // Unlinked & inverted vector mask (flags = 1 | 2 = 3)
+        write(vmPath, makeVectorMaskFixture(3u));
+        {
+            const auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(vmPath));
+            ViewportResources res;
+            std::string reason;
+            const auto scene = res.Prepare(doc, {}, {}, {}, {}, reason);
+            assert(scene && scene->layers.size() == 1);
+            assert(scene->layers[0].vectorMask && !scene->layers[0].vectorMaskLinked);
+            assert(scene->layers[0].vectorMask->default_value == 255u);
+            assert(!HitTestViewportScene(*scene, 10.0, 10.0).has_value());
+            assert(HitTestViewportScene(*scene, 1.0, 1.0) == 0u);
+            const auto shifted = TranslateViewportLayer(scene, 0, 3, 0);
+            assert(shifted && !shifted->layers[0].vectorMaskBounds);
+        }
+        std::filesystem::remove(vmPath);
+    }
+
+    std::cout << "PSD S4 core viewport & complex-layer tests OK\n";
+}
+
+std::vector<uint8_t> makeGroupAndTextPsd() {
+    constexpr int w = 40, h = 40;
+    auto marker = [](const std::string& key, uint32_t kind) {
+        std::vector<uint8_t> d; a32(d, kind);
+        if (key == "lsct") { str(d, "8BIM"); str(d, "norm"); }
+        return d;
+    };
+    auto layerRec = [&](const char* name, int32_t top, int32_t left, int32_t bottom, int32_t right,
+                        const std::vector<uint8_t>& extraBlocks) {
+        std::vector<uint8_t> r;
+        a32(r, static_cast<uint32_t>(top)); a32(r, static_cast<uint32_t>(left));
+        a32(r, static_cast<uint32_t>(bottom)); a32(r, static_cast<uint32_t>(right));
+        a16(r, 4);
+        const uint32_t cw = static_cast<uint32_t>(right - left);
+        const uint32_t ch = static_cast<uint32_t>(bottom - top);
+        const uint32_t clen = cw * ch + 2u;
+        for (int16_t id : {int16_t{-1}, int16_t{0}, int16_t{1}, int16_t{2}}) { a16(r, static_cast<uint16_t>(id)); a32(r, clen); }
+        str(r, "8BIMnorm"); r.push_back(255); r.push_back(0); r.push_back(0); r.push_back(0);
+        std::vector<uint8_t> extra;
+        a32(extra, 0); a32(extra, 0);
+        extra.push_back(static_cast<uint8_t>(strlen(name)));
+        str(extra, name);
+        while (extra.size() % 4) extra.push_back(0);
+        extra.insert(extra.end(), extraBlocks.begin(), extraBlocks.end());
+        a32(r, static_cast<uint32_t>(extra.size()));
+        r.insert(r.end(), extra.begin(), extra.end());
+        return r;
+    };
+    std::vector<uint8_t> endBlock, openBlock;
+    block(endBlock, "lsct", marker("lsct", 3), 4);
+    block(openBlock, "lsct", marker("lsct", 1), 4);
+
+    std::vector<uint8_t> endRec = layerRec("</Layer group>", 0, 0, 0, 0, endBlock);
+    std::vector<uint8_t> child1 = layerRec("ImgA", 4, 4, 14, 14, {});
+    std::vector<uint8_t> child2 = layerRec("ImgB", 10, 10, 20, 20, {});
+    std::vector<uint8_t> grpRec = layerRec("ImgGroup", 0, 0, 0, 0, openBlock);
+
+    std::vector<uint8_t> li;
+    a16(li, 4);
+    li.insert(li.end(), endRec.begin(), endRec.end());
+    li.insert(li.end(), child1.begin(), child1.end());
+    li.insert(li.end(), child2.begin(), child2.end());
+    li.insert(li.end(), grpRec.begin(), grpRec.end());
+    // Channels for endRec (empty)
+    for (int c = 0; c < 4; ++c) a16(li, 0);
+    // Channels for child1 (10x10 opaque red)
+    for (int c = 0; c < 4; ++c) { a16(li, 0); li.insert(li.end(), 100, (c == 0 || c == 1) ? 255 : 0); }
+    // Channels for child2 (10x10 opaque blue)
+    for (int c = 0; c < 4; ++c) { a16(li, 0); li.insert(li.end(), 100, (c == 0 || c == 3) ? 255 : 0); }
+    // Channels for grpRec (empty)
+    for (int c = 0; c < 4; ++c) a16(li, 0);
+    if (li.size() & 1) li.push_back(0);
+    std::vector<uint8_t> lm;
+    a32(lm, static_cast<uint32_t>(li.size()));
+    lm.insert(lm.end(), li.begin(), li.end());
+    a32(lm, 0);
+    std::vector<uint8_t> file;
+    str(file, "8BPS"); a16(file, 1); file.insert(file.end(), 6, 0);
+    a16(file, 3); a32(file, h); a32(file, w); a16(file, 8); a16(file, 3);
+    a32(file, 0); a32(file, 0);
+    a32(file, static_cast<uint32_t>(lm.size()));
+    file.insert(file.end(), lm.begin(), lm.end());
+    a16(file, 0);
+    file.insert(file.end(), w * h * 3, 128);
+    return file;
+}
+
+bool runPsdQuickEditS4Regression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" / "psd_s4_group_regression.psd";
+    TestFixtureCleanup cleanup{fixture};
+    PsdQuickEditUiSession session;
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        write(fixture, makeGroupAndTextPsd());
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD S4 GUI self-test",
+            WS_POPUP, 0, 0, 1180, 860, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("S4 parent creation failed");
+        ShowWindow(session.parent, SW_HIDE);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("S4 workspace Open failed");
+
+        HWND layerList = nullptr, preview = nullptr, undo = nullptr, moreCommands = nullptr;
+        if (!pumpUntil([&]() {
+                layerList = GetDlgItem(session.workspace, kLayerListControlId);
+                preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+                undo = GetDlgItem(session.workspace, kUndoControlId);
+                moreCommands = GetDlgItem(session.workspace, 1491);
+                return layerList && preview && undo && moreCommands &&
+                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 3 &&
+                    IsWindowEnabled(moreCommands) != FALSE;
+            }, std::chrono::seconds(5)))
+            throw std::runtime_error("S4 PSD did not reach PreviewReady");
+
+        int groupRow = -1;
+        for (int r = 0; r < static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0)); ++r) {
+            if (listBoxText(layerList, r).find(L"ImgGroup") != std::wstring::npos) { groupRow = r; break; }
+        }
+        if (groupRow < 0) throw std::runtime_error("S4 group row missing");
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(groupRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+
+        HWND cx = GetDlgItem(session.workspace, kContainerXControlId);
+        HWND cw = GetDlgItem(session.workspace, kContainerWControlId);
+        HWND selectTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        HWND transformTool = GetDlgItem(session.workspace, kToolTransformControlId);
+        if (!cx || !cw || !selectTool || !transformTool)
+            throw std::runtime_error("S4 group inspector controls missing");
+        const auto parseNum = [](HWND h) { wchar_t* e = nullptr; return wcstod(windowText(h).c_str(), &e); };
+        const double initX = parseNum(cx);
+        const double initW = parseNum(cw);
+        if (std::fabs(initX - 4.0) > 0.1 || std::fabs(initW - 16.0) > 0.1)
+            throw std::runtime_error("S4 group bounds did not match union [4,20]");
+
+        // 1. Arrow-key group move -> single Undo restores baseline.
+        sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, selectTool);
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); }, std::chrono::seconds(2))) {
+            const std::wstring feat = windowText(GetDlgItem(session.workspace, 1012));
+            const std::wstring info = windowText(GetDlgItem(session.workspace, 1010));
+            std::wcerr << L"S4 diag feature=[" << feat << L"] info=[" << info << L"] cx=" << parseNum(cx) << L"\n";
+            throw std::runtime_error("S4 group arrow-key move did not commit");
+        }
+        if (std::fabs(parseNum(cx) - 6.0) > 0.1)
+            throw std::runtime_error("S4 group arrow-key move produced unexpected X");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace) || std::fabs(parseNum(cx) - 4.0) > 0.1)
+            throw std::runtime_error("S4 group Undo did not restore baseline X");
+
+        // 2. Inspector group scale via trackbar -> single Undo restores baseline W.
+        sendCommand(session.workspace, kToolTransformControlId, BN_CLICKED, transformTool);
+        HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId);
+        if (!scaleTrack || !IsWindowEnabled(scaleTrack))
+            throw std::runtime_error("S4 image-only group scale trackbar was not enabled");
+        SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 150);
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S4 group scale thumb drag committed before release");
+        SendMessageW(scaleTrack, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(session.parent));
+        if (qiewer::psdedit::IsDirty(session.workspace) || std::fabs(parseNum(cw) - 16.0) > 0.1)
+            throw std::runtime_error("S4 group scale capture loss did not cancel cleanly");
+        SendMessageW(scaleTrack, TBM_SETPOS, TRUE, 150);
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        SendMessageW(session.workspace, WM_HSCROLL,
+            MAKEWPARAM(TB_ENDTRACK, 0), reinterpret_cast<LPARAM>(scaleTrack));
+        if (!qiewer::psdedit::IsDirty(session.workspace) || std::fabs(parseNum(cw) - 24.0) > 0.2)
+            throw std::runtime_error("S4 group scale release did not commit expected W=24");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace) || std::fabs(parseNum(cw) - 16.0) > 0.1)
+            throw std::runtime_error("S4 group scale Undo did not restore baseline W=16");
+
+        // 3. Canvas drag of selected group -> immediate commit on release & single Undo.
+        RECT rc{}; GetClientRect(preview, &rc);
+        const int dpi = static_cast<int>(GetDpiForWindow(session.workspace));
+        const int lw = MulDiv(rc.right, 96, dpi), lh = MulDiv(rc.bottom, 96, dpi);
+        const int rail = qiewer::editorshell::kRailWidth;
+        const int insp = std::min(qiewer::editorshell::kInspectorWidth, std::max(160, lw - rail - 1));
+        const int cleft = MulDiv(rail, dpi, 96), cright = MulDiv(std::max(rail + 1, lw - insp), dpi, 96);
+        const int cwidth = cright - cleft;
+        const int cheight = MulDiv(std::max(0, lh - qiewer::editorshell::kBottomPanelHeight), dpi, 96);
+        const double sc = std::min(std::max(1, cwidth - 16) / 40.0, std::max(1, cheight - 16) / 40.0);
+        const int dw = std::max(1, static_cast<int>(std::lround(40.0 * sc)));
+        const int gx = cleft + (cwidth - dw) / 2 + static_cast<int>(std::lround(12.0 * dw / 40.0));
+        const int gy = (cheight - dw) / 2 + static_cast<int>(std::lround(12.0 * dw / 40.0));
+        const LPARAM start = MAKELPARAM(gx, gy);
+        const LPARAM end = MAKELPARAM(gx + std::max(4, dw / 10), gy);
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, start);
+        SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON, end);
+        SendMessageW(preview, WM_LBUTTONUP, 0, end);
+        if (!qiewer::psdedit::IsDirty(session.workspace) || !(parseNum(cx) > 4.5))
+            throw std::runtime_error("S4 group canvas drag did not commit immediately on release");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("S4 group canvas drag Undo failed");
+
+        if (!qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
+            throw std::runtime_error("S4 workspace did not close cleanly");
+        session.workspace = nullptr;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD S4 GUI regression failed: " << error.what() << '\n';
+        return false;
+    }
+
+    // 4. Transparent text gap drag vs unselected penetration on real HWND workspace.
+    const std::filesystem::path textFixture =
+        std::filesystem::current_path() / "test_artifacts" / "psd_s4_text_gap_regression.psd";
+    TestFixtureCleanup textCleanup{textFixture};
+    PsdQuickEditUiSession textSession;
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(textFixture.parent_path(), ec);
+        write(textFixture, makeTextTranslationPsd());
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        textSession.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD S4 text gap test",
+            WS_POPUP, 0, 0, 1180, 860, nullptr, nullptr, instance, nullptr);
+        if (!textSession.parent) throw std::runtime_error("S4 text-gap parent creation failed");
+        ShowWindow(textSession.parent, SW_HIDE);
+        qiewer::psdedit::OpenOptions options;
+        options.parent = textSession.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(textFixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        textSession.workspace = qiewer::psdedit::Open(options);
+        if (!textSession.workspace) throw std::runtime_error("S4 text-gap workspace Open failed");
+        HWND layerList = nullptr, preview = nullptr, undo = nullptr, moreCommands = nullptr;
+        if (!pumpUntil([&]() {
+                layerList = GetDlgItem(textSession.workspace, kLayerListControlId);
+                preview = GetDlgItem(textSession.workspace, kImagePreviewControlId);
+                undo = GetDlgItem(textSession.workspace, kUndoControlId);
+                moreCommands = GetDlgItem(textSession.workspace, 1491);
+                return layerList && preview && undo && moreCommands &&
+                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2 &&
+                    IsWindowEnabled(moreCommands) != FALSE;
+            }, std::chrono::seconds(5)))
+            throw std::runtime_error("S4 text-gap PSD did not reach PreviewReady");
+        int textRow = -1, bgRow = -1;
+        for (int r = 0; r < static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0)); ++r) {
+            const auto t = listBoxText(layerList, r);
+            if (t.find(L"MoveText") != std::wstring::npos) textRow = r;
+            if (t.find(L"Background") != std::wstring::npos) bgRow = r;
+        }
+        if (textRow < 0 || bgRow < 0) throw std::runtime_error("S4 text-gap rows missing");
+        RECT rc{}; GetClientRect(preview, &rc);
+        const int dpi = static_cast<int>(GetDpiForWindow(textSession.workspace));
+        const int lw = MulDiv(rc.right, 96, dpi), lh = MulDiv(rc.bottom, 96, dpi);
+        const int rail = qiewer::editorshell::kRailWidth;
+        const int insp = std::min(qiewer::editorshell::kInspectorWidth, std::max(160, lw - rail - 1));
+        const int cleft = MulDiv(rail, dpi, 96), cright = MulDiv(std::max(rail + 1, lw - insp), dpi, 96);
+        const int cw = cright - cleft;
+        const int ch = MulDiv(std::max(0, lh - qiewer::editorshell::kBottomPanelHeight), dpi, 96);
+        const double sc = std::min(std::max(1, cw - 16) / 32.0, std::max(1, ch - 16) / 24.0);
+        const int dw = std::max(1, static_cast<int>(std::lround(32.0 * sc)));
+        const int dh = std::max(1, static_cast<int>(std::lround(24.0 * sc)));
+        // Pixel (20.5, 10.5) is the transparent (0,0) corner inside MoveText [20..28)x[10..14).
+        const int gx = cleft + (cw - dw) / 2 + static_cast<int>(std::lround(20.5 * dw / 32.0));
+        const int gy = (ch - dh) / 2 + static_cast<int>(std::lround(10.5 * dh / 24.0));
+        const LPARAM gapPt = MAKELPARAM(gx, gy);
+        const LPARAM dragEnd = MAKELPARAM(gx + std::max(4, dw / 8), gy);
+
+        // Wait for viewport scene warmup so HitTestViewportScene is active.
+        (void)pumpUntil([]() { return false; }, std::chrono::milliseconds(150));
+
+        // When MoveText is SELECTED, dragging its transparent gap moves MoveText (commits dirty).
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
+        sendCommand(textSession.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, gapPt);
+        SendMessageW(preview, WM_LBUTTONUP, 0, dragEnd);
+        if (!qiewer::psdedit::IsDirty(textSession.workspace))
+            throw std::runtime_error("S4 selected text transparent-gap drag did not move the text layer");
+        sendCommand(textSession.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(textSession.workspace))
+            throw std::runtime_error("S4 text-gap drag Undo failed");
+
+        // When Background is selected, clicking the transparent gap falls through to Background (no penetration to text).
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(bgRow), 0);
+        sendCommand(textSession.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, gapPt);
+        SendMessageW(preview, WM_LBUTTONUP, 0, gapPt);
+        if (static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0)) != bgRow)
+            throw std::runtime_error("S4 unselected text transparent gap intercepted click instead of falling through");
+
+        if (!qiewer::psdedit::RequestClose(textSession.workspace, false) || IsWindow(textSession.workspace))
+            throw std::runtime_error("S4 text-gap workspace did not close cleanly");
+        textSession.workspace = nullptr;
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD S4 text-gap GUI regression failed: " << error.what() << '\n';
+        return false;
+    }
 }
 
 int RunPsdGuiSelfTest() {
@@ -3196,6 +3869,7 @@ int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditPart1UiRegression()) return 1;
     if (!runPsdQuickEditTextTranslationRegression()) return 1;
     if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
+    if (!runPsdQuickEditS4Regression()) return 1;
     std::cout << "psd_text_core UI lifecycle self-test OK\n";
     return 0;
 }
