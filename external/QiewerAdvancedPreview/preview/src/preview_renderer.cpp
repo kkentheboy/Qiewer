@@ -91,7 +91,55 @@ bool D3D11PreviewRenderer::ConfigureOutputColorSpace(bool advancedColorRequested
     return true;
 }
 
-bool D3D11PreviewRenderer::Initialize(NativeSurfaceHandle surface,std::wstring& error){hostSurface_=surface;HWND hwnd=reinterpret_cast<HWND>(surface);if(!hwnd){error=L"PreviewCore: host surface is null.";return false;}if(!CreateDevice(surface,error))return false;if(!CreateShaders(error))return false;RECT rc{};GetClientRect(hwnd,&rc);Resize(std::max<LONG>(1,rc.right),std::max<LONG>(1,rc.bottom));return true;}
+bool D3D11PreviewRenderer::InitializeBlitOnly(std::wstring& error){
+    D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;
+    if(FAILED(device_->CreateRasterizerState(&rd,&raster_))){error=L"创建 Blit RasterizerState 失败。";return false;}
+    D3D11_SAMPLER_DESC es{};es.Filter=D3D11_FILTER_ANISOTROPIC;es.AddressU=D3D11_TEXTURE_ADDRESS_WRAP;es.AddressV=D3D11_TEXTURE_ADDRESS_CLAMP;es.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;es.MaxAnisotropy=8;es.MaxLOD=D3D11_FLOAT32_MAX;
+    if(FAILED(device_->CreateSamplerState(&es,&environmentSampler_))){error=L"创建环境采样器失败。";return false;}
+    using namespace shader_bytecode;
+    if(FAILED(device_->CreateVertexShader(image_vs,sizeof(image_vs),nullptr,&imageVS_))||
+       FAILED(device_->CreatePixelShader(image_ps,sizeof(image_ps),nullptr,&imagePS_))){
+        error=L"创建图像 Shader 失败。";return false;
+    }
+    D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(ImageCB);bd.Usage=D3D11_USAGE_DYNAMIC;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;bd.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+    if(FAILED(device_->CreateBuffer(&bd,nullptr,&imageCB_))){error=L"创建图像常量缓冲失败。";return false;}
+    return true;
+}
+
+bool D3D11PreviewRenderer::EnsureFullPipeline(std::wstring& error) const {
+    if (fullPipelineReady_) return true;
+    std::lock_guard<std::mutex> lock(fullPipelineMutex_);
+    if (fullPipelineReady_) return true;
+    if (fullPipelineFailed_) { error = fullPipelineError_; return false; }
+    auto* self = const_cast<D3D11PreviewRenderer*>(this);
+    if (!self->device_ || !self->ctx_) { error = L"D3D11 设备未初始化。"; return false; }
+    if (!self->InitializeCommonStates(self->isWarp_, error) || !self->CreateShaders(error)) {
+        fullPipelineFailed_ = true;
+        fullPipelineError_ = error;
+        return false;
+    }
+    displayOnlyTargets_ = false;
+    fullPipelineReady_ = true;
+    if (self->swap_ && self->width_ > 0u && self->height_ > 0u) {
+        self->CreateTargets(self->width_, self->height_);
+    }
+    return true;
+}
+
+bool D3D11PreviewRenderer::Initialize(NativeSurfaceHandle surface,std::wstring& error){
+    hostSurface_=surface;
+    HWND hwnd=reinterpret_cast<HWND>(surface);
+    if(!hwnd){error=L"PreviewCore: host surface is null.";return false;}
+    displayOnlyTargets_=true;
+    fullPipelineReady_=false;
+    fullPipelineFailed_=false;
+    fullPipelineError_.clear();
+    if(!CreateDevice(surface,error))return false;
+    if(!InitializeBlitOnly(error))return false;
+    RECT rc{};GetClientRect(hwnd,&rc);
+    Resize(std::max<LONG>(1,rc.right),std::max<LONG>(1,rc.bottom));
+    return true;
+}
 
 bool D3D11PreviewRenderer::CreateDevice(void* surface,std::wstring& error){HWND hwnd=reinterpret_cast<HWND>(surface);
     const bool advancedColorRequested=HostMonitorUsesAdvancedColor(hwnd);
@@ -125,7 +173,8 @@ bool D3D11PreviewRenderer::CreateDevice(void* surface,std::wstring& error){HWND 
     if(swapFormat_==DXGI_FORMAT_R16G16B16A16_FLOAT){
         if(!advancedColorOutput_&&!ConfigureOutputColorSpace(true)){error=L"Advanced Color swap chain 配置失败。";return false;}
     }else{ConfigureOutputColorSpace(false);}
-    return InitializeCommonStates(usedWarp,error);
+    isWarp_=usedWarp;
+    return true;
 }
 
 bool D3D11PreviewRenderer::InitializeCommonStates(bool isWarp,std::wstring& error){
@@ -346,6 +395,7 @@ bool D3D11PreviewRenderer::CreateTargets(unsigned w,unsigned h){
     if(!swap_)return false;
     ComPtr<ID3D11Texture2D> back;if(FAILED(swap_->GetBuffer(0,IID_PPV_ARGS(&back))))return false;
     if(FAILED(device_->CreateRenderTargetView(back.Get(),nullptr,&rtv_)))return false;
+    if(displayOnlyTargets_ && !fullPipelineReady_) return true;
 
     D3D11_TEXTURE2D_DESC cd{};cd.Width=w;cd.Height=h;cd.MipLevels=1;cd.ArraySize=1;
     cd.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;cd.SampleDesc.Count=msaaSamples_;cd.Usage=D3D11_USAGE_DEFAULT;
@@ -552,7 +602,7 @@ bool D3D11PreviewRenderer::CreateImmutableMeshBuffers(
         }
     }
     const auto& dotSource = (wireEdges && !wireEdges->empty()) ? *wireEdges : indices;
-    if (!dotSource.empty() && vertices.size() <= 4000000u) {
+    if (!dotSource.empty() && vertices.size() <= 100000u) {
         std::vector<uint8_t> seen(vertices.size(), 0u);
         std::vector<uint32_t> uniqueVertices;
         uniqueVertices.reserve(std::min(vertices.size(), dotSource.size()));
@@ -606,6 +656,7 @@ bool D3D11PreviewRenderer::PrepareShadingGeometry(const ModelShadingGeometry& ge
 }
 
 bool D3D11PreviewRenderer::PrepareModel(const ModelData&m,PreparedModel&out,std::wstring&error) const{
+    if(!EnsureFullPipeline(error))return false;
     out={};if(!CreateImmutableMeshBuffers(m.vertices,m.indices,&m.wireframeEdgeIndices,out.vb,out.ib,out.wireEdgeIb,out.wireEdgeIndexCount,out.wireVertexIb,out.wireVertexIndexCount,error))return false;std::unordered_map<const TextureImageData*,ComPtr<ID3D11ShaderResourceView>> linear,srgb;
     auto upload=[&](const TextureImagePtr&p,bool isSrgb){if(!p)return ComPtr<ID3D11ShaderResourceView>{};auto&map=isSrgb?srgb:linear;auto it=map.find(p.get());if(it!=map.end())return it->second;auto s=CreateLdrTexture(p,isSrgb);map[p.get()]=s;return s;};
     out.materials.reserve(m.materials.size());for(const auto&mat:m.materials){PreparedMaterial g{};g.data=mat;g.baseColor=upload(mat.baseColorTexture,true);g.normal=upload(mat.normalTexture,false);g.roughness=upload(mat.roughnessTexture,false);g.metallic=upload(mat.metallicTexture,false);g.ao=upload(mat.aoTexture,false);g.height=upload(mat.heightTexture,false);g.opacity=upload(mat.opacityTexture,false);g.data.baseColorTexture.reset();g.data.normalTexture.reset();g.data.roughnessTexture.reset();g.data.metallicTexture.reset();g.data.aoTexture.reset();g.data.heightTexture.reset();g.data.opacityTexture.reset();out.materials.push_back(std::move(g));}
@@ -622,8 +673,36 @@ bool D3D11PreviewRenderer::PrepareModel(const ModelData&m,PreparedModel&out,std:
     return true;
 }
 
-bool D3D11PreviewRenderer::PrepareHdr(const HdrImageData&img,bool buildMips,PreparedImage&out,std::wstring&error) const{out={};if(!CreateHdrTexture(img,buildMips,out.texture,out.srv,error))return false;out.width=img.width;out.height=img.height;out.equirectangular=img.explicitEquirectangular;out.suggestedEquirectangular=img.suggestedEquirectangular;out.hdrImage=true;return true;}
-bool D3D11PreviewRenderer::PrepareLdrImage(const TextureImagePtr&img,PreparedImage&out,std::wstring&error) const{out={};if(!img||img->empty()){error=L"图片数据为空。";return false;}out.hdrImage=DdsPayloadIsHdr(img);out.srv=CreateLdrTexture(img,!out.hdrImage);if(!out.srv){error=L"创建 TGA/DDS GPU 纹理失败，格式可能不受当前 D3D11 路径支持。";return false;}ComPtr<ID3D11Resource>res;out.srv->GetResource(&res);if(res)res.As(&out.texture);out.width=img->width;out.height=img->height;return true;}
+bool D3D11PreviewRenderer::UpdateCommittedModelTextures(const std::vector<MaterialData>& materials) {
+    if (!device_ || !ctx_ || materials_.empty() || materials.empty()) return false;
+    if (materials.size() != materials_.size()) return false;
+    std::unordered_map<const TextureImageData*, ComPtr<ID3D11ShaderResourceView>> linear, srgb;
+    auto upload = [&](const TextureImagePtr& p, bool isSrgb) {
+        if (!p || p->empty()) return ComPtr<ID3D11ShaderResourceView>{};
+        auto& map = isSrgb ? srgb : linear;
+        auto it = map.find(p.get());
+        if (it != map.end()) return it->second;
+        auto s = CreateLdrTexture(p, isSrgb);
+        map[p.get()] = s;
+        return s;
+    };
+    bool updatedAny = false;
+    for (size_t i = 0; i < materials.size(); ++i) {
+        const auto& src = materials[i];
+        auto& dst = materials_[i];
+        if (src.baseColorTexture) { auto s = upload(src.baseColorTexture, true); if (s) { dst.baseColor = std::move(s); updatedAny = true; } }
+        if (src.normalTexture) { auto s = upload(src.normalTexture, false); if (s) { dst.normal = std::move(s); updatedAny = true; } }
+        if (src.roughnessTexture) { auto s = upload(src.roughnessTexture, false); if (s) { dst.roughness = std::move(s); updatedAny = true; } }
+        if (src.metallicTexture) { auto s = upload(src.metallicTexture, false); if (s) { dst.metallic = std::move(s); updatedAny = true; } }
+        if (src.aoTexture) { auto s = upload(src.aoTexture, false); if (s) { dst.ao = std::move(s); updatedAny = true; } }
+        if (src.heightTexture) { auto s = upload(src.heightTexture, false); if (s) { dst.height = std::move(s); updatedAny = true; } }
+        if (src.opacityTexture) { auto s = upload(src.opacityTexture, false); if (s) { dst.opacity = std::move(s); updatedAny = true; } }
+    }
+    return updatedAny;
+}
+
+bool D3D11PreviewRenderer::PrepareHdr(const HdrImageData&img,bool buildMips,PreparedImage&out,std::wstring&error) const{if(!EnsureFullPipeline(error))return false;out={};if(!CreateHdrTexture(img,buildMips,out.texture,out.srv,error))return false;out.width=img.width;out.height=img.height;out.equirectangular=img.explicitEquirectangular;out.suggestedEquirectangular=img.suggestedEquirectangular;out.hdrImage=true;return true;}
+bool D3D11PreviewRenderer::PrepareLdrImage(const TextureImagePtr&img,PreparedImage&out,std::wstring&error) const{if(!EnsureFullPipeline(error))return false;out={};if(!img||img->empty()){error=L"图片数据为空。";return false;}out.hdrImage=DdsPayloadIsHdr(img);out.srv=CreateLdrTexture(img,!out.hdrImage);if(!out.srv){error=L"创建 TGA/DDS GPU 纹理失败，格式可能不受当前 D3D11 路径支持。";return false;}ComPtr<ID3D11Resource>res;out.srv->GetResource(&res);if(res)res.As(&out.texture);out.width=img->width;out.height=img->height;return true;}
 
 void D3D11PreviewRenderer::UnbindModelInputAssembler() noexcept {
     if (!ctx_) return;

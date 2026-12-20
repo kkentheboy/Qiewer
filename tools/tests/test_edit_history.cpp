@@ -420,6 +420,31 @@ static bool TestColorRenderSessionSemantics() {
         require(up && down && StraightLuma(*up, 40) > StraightLuma(impulse, 40) &&
             StraightLuma(*down, 40) < StraightLuma(impulse, 40), "detail enhancement/smoothing");
     }
+    // Verify Texture boosts real high-variance weave-like detail strongly without
+    // guided-filter variance suppression or phase inversion on negative amounts.
+    {
+        DecodedImage weave;
+        weave.width = weave.sourceWidth = 32u;
+        weave.height = weave.sourceHeight = 32u;
+        weave.srgbPixels.resize(32u * 32u * 4u);
+        for (std::uint32_t y = 0u; y < 32u; ++y) {
+            for (std::uint32_t x = 0u; x < 32u; ++x) {
+                const bool bright = ((x + y) % 4u) < 2u;
+                const float v = bright ? 0.45f : 0.25f;
+                SetPbgraPixel(weave, x, y, v, v, v);
+            }
+        }
+        const auto texUp = renderColor(weave, &ColorAdjustmentState::texture, 100.0f);
+        const auto texDown = renderColor(weave, &ColorAdjustmentState::texture, -100.0f);
+        require(texUp && texDown, "texture weave render");
+        const std::size_t hiIdx = 16u * 32u + 16u;
+        const std::size_t loIdx = 16u * 32u + 18u;
+        const float baseSpan = StraightLuma(weave, hiIdx) - StraightLuma(weave, loIdx);
+        const float upSpan = StraightLuma(*texUp, hiIdx) - StraightLuma(*texUp, loIdx);
+        const float downSpan = StraightLuma(*texDown, hiIdx) - StraightLuma(*texDown, loIdx);
+        require(baseSpan > 0.15f && upSpan > baseSpan * 1.8f && downSpan > 0.0f && downSpan < baseSpan * 0.6f,
+            "texture weave boost and non-inverting smoothing");
+    }
     EditSessionState cancelledEffects;
     cancelledEffects.color.texture = cancelledEffects.color.clarity = cancelledEffects.color.dehaze = 100;
     int cancellationChecks = 0;

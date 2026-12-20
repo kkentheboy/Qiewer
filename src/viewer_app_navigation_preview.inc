@@ -7354,7 +7354,8 @@
         // Its D3D child must not redefine the normal 2D canvas policy. Black is
         // reserved for an actual interactive 3D/environment presentation.
         return (advancedPreviewHost_.AdvancedActive() && !advancedPreviewHost_.Browse2DActive()) ||
-            modelStaticPreviewActive_ || modelRealtimeActivationPending_;
+            modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
+            startupDirectModelEntryPending_;
     }
 
     void SyncAdvancedPreviewToolbarOcclusion() {
@@ -7568,6 +7569,7 @@
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         modelStaticPreviewActive_ = false;
+        CancelDelayedLoadOverlay();
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         ArmDeferredFolderScanCommitFallback();
         LayoutToolbarButtons();
@@ -7630,8 +7632,27 @@
         const std::uint64_t generation = imageLoad_.CurrentGeneration();
         if (path.empty()) return false;
         const auto mode = qiewer::preview::AdvancedPreviewMode::Model3D;
+        const RECT targetViewport = ImageCanvasRect();
+        const bool overlapWorkerLaunch = !advancedPreviewHost_.SurfaceReady() &&
+            advancedPreviewHost_.ModelWorkerAvailable();
+        if (overlapWorkerLaunch && !modelRealtimeRequestIssued_) {
+            // Overlap QiewerModelWorker spawn/D3D11 init/model parse with the
+            // host D3D11CreateDeviceAndSwapChain call inside EnsureSurface().
+            advancedPreviewHost_.SetInitialViewportSize(targetViewport);
+            if (!ArmOwnerCompletionTimer() ||
+                !advancedPreviewHost_.RequestAdvanced(
+                    path, generation, mode, false, qiewer::preview::PreviewShape::Sphere, false, true)) {
+                FailAdvancedPreviewActivation(mode, path, L"无法启动实时 3D");
+                return false;
+            }
+            modelRealtimeRequestIssued_ = true;
+        }
         std::wstring error;
-        if (!advancedPreviewHost_.EnsureSurface(ImageCanvasRect(), error)) {
+        if (!advancedPreviewHost_.EnsureSurface(targetViewport, error)) {
+            if (overlapWorkerLaunch && modelRealtimeRequestIssued_) {
+                modelRealtimeRequestIssued_ = false;
+                advancedPreviewHost_.LeaveAdvanced();
+            }
             FailAdvancedPreviewActivation(mode, path, error.empty() ? L"无法启动实时 3D" : error);
             return false;
         }
@@ -7645,7 +7666,7 @@
             modelRealtimeRequestIssued_ = true;
         }
         modelRealtimeActivationPending_ = true;
-        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, generation, L"正在进入实时 3D…");
+        ArmDelayedLoadOverlay(generation, L"正在进入实时 3D…", 280u);
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
         if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
@@ -11917,7 +11938,8 @@
                     std::to_wstring(generation) + L" path=" + requestedPath);
         }
         if (!requestedPath.empty() &&
-            previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster) {
+            previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster &&
+            previewRoute.route != qiewer::integration::BrowseRoute::ModelPlaceholder) {
             advancedPreviewHost_.RequestProbe(requestedPath, generation);
         }
 

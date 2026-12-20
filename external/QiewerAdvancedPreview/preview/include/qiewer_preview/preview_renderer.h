@@ -10,6 +10,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <dxgi1_6.h>
+#include <mutex>
 #include <wrl/client.h>
 #include <vector>
 
@@ -242,6 +243,11 @@ public:
     // UI-thread commit/presentation.
     void CommitModel(PreparedModel&& model);
     void CommitModelPreservingViewAndEnvironment(PreparedModel&& model);
+    // Updates only the PBR texture SRVs on the currently committed model, leaving
+    // geometry buffers, camera, material preset, and shading mode untouched.
+    // Intended for progressive texture upgrades (e.g. 2K first frame -> 4K refined).
+    bool UpdateCommittedModelTextures(const std::vector<MaterialData>& materials);
+    bool EnsureFullPipeline(std::wstring& error) const;
     void CommitShadingGeometry(PreparedShadingGeometry&& geometry,
                                ModelShadingMode mode,
                                std::uint16_t angleDeg) noexcept;
@@ -306,6 +312,7 @@ public:
 private:
     enum class Mode { Empty, Model, Image };
 
+    bool InitializeBlitOnly(std::wstring& error);
     bool CreateDevice(void* hwnd, std::wstring& error);
     bool InitializeCommonStates(bool isWarp, std::wstring& error);
     bool ConfigureOutputColorSpace(bool advancedColorRequested);
@@ -356,6 +363,11 @@ private:
     DXGI_FORMAT swapFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
     bool advancedColorOutput_ = false;
     bool isWarp_ = false;
+    mutable std::mutex fullPipelineMutex_;
+    mutable bool fullPipelineReady_ = false;
+    mutable bool fullPipelineFailed_ = false;
+    mutable std::wstring fullPipelineError_;
+    mutable bool displayOnlyTargets_ = false;
     UINT msaaSamples_ = 1u;
     UINT shadowMapSize_ = 2048u;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;

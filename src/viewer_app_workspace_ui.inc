@@ -4230,7 +4230,7 @@
             if (presentationReady && editorInspectorVisible_ && editActiveTool_ == fasticc::EditTool::Mask) {
                 for (HWND edit : {chromaToleranceEdit_, chromaConnectivityEdit_}) {
                     if (edit && IsWindow(edit)) {
-                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, RGB(255, 255, 255));
+                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, qiewer::editorshell::kSurfaceCard);
                         SetWindowPos(edit, HWND_TOP, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         InvalidateRect(edit, nullptr, FALSE);
@@ -10522,7 +10522,12 @@
         std::optional<fasticc::ScopedPerformanceStage> iconTiming;
         if (UiResourceProfilingEnabled()) iconTiming.emplace(fasticc::PerformanceStage::UiLucide);
         const COLORREF iconColor = qiewer::editorshell::ResolveIconColor(color);
-        if (!lucideGlyphCache_.Draw(dc, glyph, icon, iconColor)) {
+        if (FullEditorVisible() && id == kButtonModeGuidanceHelp) {
+            constexpr float kEditRailStrokeWidth = qiewer::lucide::kDefaultStrokeWidth;
+            if (!lucideGlyphCache_.Draw(dc, glyph, icon, iconColor, kEditRailStrokeWidth)) {
+                qiewer::lucide::Draw(dc, glyph, icon, iconColor, kEditRailStrokeWidth);
+            }
+        } else if (!lucideGlyphCache_.Draw(dc, glyph, icon, iconColor)) {
             qiewer::lucide::Draw(dc, glyph, icon, iconColor);
         }
         return true;
@@ -10823,6 +10828,7 @@
         const bool inInspectorCard = (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) || isInspectorScrub || isInspectorChoice ||
             cropCardControl || (EditorInspectorSurfaceVisible() && (id == kButtonCropAspectMenu || id == kButtonRedactFill || id == kButtonChromaSwatch ||
                 id == kEditorAutoToggle || id == kEditorAutoReset || id == kEditorCropReset || id == kEditorClearAppliedCrop ||
+                id == kEditorMaskReset || id == kEditorAnnotationDeleteLast ||
                 id == kButtonTransformUnit || id == kButtonTransformPreset || id == kButtonTransformSwapOrientation ||
                 id == kButtonTransformApply));
         const bool inToolbarSegmentedGroup =
@@ -11116,13 +11122,17 @@
         const bool parameterChevron = id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount;
         const bool editorGlyphOnly = FullEditorVisible() && (parameterChevron || id == kButtonModeGuidanceHelp);
         if (editorGlyphOnly) {
-            drawSurface = parameterChevron && enabled && (hovered || pressed);
+            drawSurface = enabled && (hovered || pressed);
             drawBorder = false;
             if (drawSurface) {
-                background = pressed ? qiewer::editorshell::kToolSelectedPress : qiewer::editorshell::kToolSelectedFill;
+                background = pressed
+                    ? (parameterChevron ? qiewer::editorshell::kToolSelectedPress : qiewer::editorshell::kToolbarPressFill)
+                    : (parameterChevron ? qiewer::editorshell::kToolSelectedFill : qiewer::editorshell::kToolbarHoverFill);
             }
             text = !enabled ? qiewer::editorshell::kTextDisabled
-                : (active || hovered || pressed ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextMuted);
+                : (active || hovered || pressed
+                    ? (parameterChevron ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kBrandLightText)
+                    : qiewer::editorshell::kTextMuted);
         }
         if (toleranceLabel) {
             drawSurface = false;
@@ -11162,8 +11172,8 @@
             RECT focusRect = rect;
             InflateRect(&focusRect, -Ui(1), -Ui(1));
             roundRectSurfaceCache_.Paint(
-                item->hDC, focusRect, UiF(6.0f), drawSurface ? background : baseColor,
-                false, 0, true, RGB(196, 130, 68), std::max(1.0f, UiF(1.2f)));
+                item->hDC, focusRect, cornerRadiusPx, drawSurface ? background : baseColor,
+                false, 0, true, qiewer::editorshell::kBrandAccent, std::max(1.0f, UiF(1.2f)));
         }
 
         SetBkMode(item->hDC, TRANSPARENT);
@@ -11215,21 +11225,6 @@
             icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
             icon.right = icon.left + extent; icon.bottom = icon.top + extent;
             qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyph);
-        } else if (EditorInspectorSurfaceVisible() &&
-            (id == kButtonRedactRect || id == kButtonRedactLasso ||
-             id == kButtonRedactBrush || id == kEditorAnnotationEraser)) {
-            // Inspector tool choices use the Demos' linear icon with a short
-            // label below, while the floating Redact strip keeps its icon-only
-            // presentation.
-            const int iconExtent = std::min<int>({Ui(18), rect.right - rect.left, rect.bottom - rect.top});
-            const int iconTop = rect.top + std::max<int>(0,
-                (static_cast<int>(rect.bottom - rect.top) - iconExtent - Ui(13)) / 2);
-            const int iconLeft = (rect.left + rect.right - iconExtent) / 2;
-            const RECT iconRect{iconLeft, iconTop, iconLeft + iconExtent, iconTop + iconExtent};
-            DrawToolbarGlyph(item->hDC, id, iconRect, text, pressed);
-            RECT labelRect{rect.left, iconRect.bottom, rect.right, rect.bottom};
-            DrawTextW(item->hDC, caption, -1, &labelRect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         } else if (const auto kind = EditorParameterForControl(item->hwndItem);
             FullEditorVisible() && kind != EditorParameterKind::None) {
             RECT label = rect;
@@ -11405,31 +11400,44 @@
         } else if (id == kButtonChromaSwatch) {
             RECT swatch = rect;
             InflateRect(&swatch, -Ui(4), -Ui(4));
+            const COLORREF swatchBase = drawSurface ? background : baseColor;
+            const COLORREF swatchBorder = hovered
+                ? qiewer::editorshell::kBrandAccent
+                : qiewer::editorshell::kControlBorder;
             if (chromaSample_.valid) {
-                HBRUSH brush = CreateSolidBrush(RGB(chromaSample_.red, chromaSample_.green, chromaSample_.blue));
-                FillRect(item->hDC, &swatch, brush);
-                DeleteObject(brush);
+                roundRectSurfaceCache_.Paint(
+                    item->hDC, swatch, UiF(3.0f), swatchBase,
+                    true, RGB(chromaSample_.red, chromaSample_.green, chromaSample_.blue),
+                    true, swatchBorder, std::max(1.0f, UiF(1.0f)));
             } else {
-                // Empty swatch uses the standard transparency checkerboard.
+                // Empty swatch uses the shared rounded transparency checkerboard.
+                roundRectSurfaceCache_.Paint(
+                    item->hDC, swatch, UiF(3.0f), swatchBase,
+                    true, RGB(246, 247, 249), true, swatchBorder, std::max(1.0f, UiF(1.0f)));
                 const int cell = std::max(2, Ui(4));
-                HBRUSH checkerDark = CreateSolidBrush(RGB(210, 210, 210));
-                HBRUSH checkerLight = CreateSolidBrush(RGB(245, 245, 245));
-                for (int y = swatch.top; y < swatch.bottom; y += cell) {
-                    for (int x = swatch.left; x < swatch.right; x += cell) {
-                        const bool alternate = (((x - swatch.left) / cell) + ((y - swatch.top) / cell)) & 1;
-                        RECT cellRect{
-                            static_cast<LONG>(x), static_cast<LONG>(y),
-                            std::min<LONG>(static_cast<LONG>(x + cell), swatch.right),
-                            std::min<LONG>(static_cast<LONG>(y + cell), swatch.bottom)};
-                        FillRect(item->hDC, &cellRect, alternate ? checkerDark : checkerLight);
+                const int clipRadius = std::max(3, Ui(6));
+                HRGN clipRgn = CreateRoundRectRgn(
+                    swatch.left + 1, swatch.top + 1, swatch.right, swatch.bottom, clipRadius, clipRadius);
+                const int savedDc = SaveDC(item->hDC);
+                if (clipRgn && savedDc) {
+                    SelectClipRgn(item->hDC, clipRgn);
+                    HBRUSH checkerDark = CreateSolidBrush(RGB(196, 200, 206));
+                    for (int y = swatch.top + 1; y < swatch.bottom - 1; y += cell) {
+                        for (int x = swatch.left + 1; x < swatch.right - 1; x += cell) {
+                            const bool alternate = (((x - swatch.left) / cell) + ((y - swatch.top) / cell)) & 1;
+                            if (!alternate) continue;
+                            RECT cellRect{
+                                static_cast<LONG>(x), static_cast<LONG>(y),
+                                std::min<LONG>(static_cast<LONG>(x + cell), swatch.right - 1),
+                                std::min<LONG>(static_cast<LONG>(y + cell), swatch.bottom - 1)};
+                            FillRect(item->hDC, &cellRect, checkerDark);
+                        }
                     }
+                    DeleteObject(checkerDark);
                 }
-                DeleteObject(checkerLight);
-                DeleteObject(checkerDark);
+                if (savedDc) RestoreDC(item->hDC, savedDc);
+                if (clipRgn) DeleteObject(clipRgn);
             }
-            HBRUSH frameBrush = CreateSolidBrush(hovered ? RGB(197, 137, 78) : RGB(112, 118, 116));
-            FrameRect(item->hDC, &swatch, frameBrush);
-            DeleteObject(frameBrush);
         } else if (id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
             id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor) {
             SIZE textSize{};
@@ -11441,25 +11449,38 @@
             const int left = rect.left + std::max(Ui(5), static_cast<int>((rect.right - rect.left - contentWidth) / 2));
             const int cy = (rect.top + rect.bottom) / 2;
             const int iconTop = cy - iconSize / 2;
+            const COLORREF ringColor = (active && (isInspectorChoice || chromaChoice))
+                ? qiewer::editorshell::kToolAccent : qiewer::editorshell::kControlBorder;
             if (id == kButtonChromaBackgroundTransparent || id == kButtonTransformExpandBgTransparent) {
                 const RECT iconRect{left, iconTop, left + iconSize, iconTop + iconSize};
+                qiewer::editorshell::PaintSmoothCircle(
+                    item->hDC,
+                    static_cast<float>(left) + static_cast<float>(iconSize) * 0.5f,
+                    static_cast<float>(cy),
+                    static_cast<float>(iconSize) * 0.5f,
+                    RGB(246, 247, 249),
+                    true,
+                    ringColor,
+                    std::max(1.0f, UiF(1.2f)));
                 const int cell = std::max(2, iconSize / 3);
-                HBRUSH darkBrush = CreateSolidBrush(RGB(196, 200, 206));
-                HBRUSH lightBrush = CreateSolidBrush(RGB(246, 247, 249));
-                for (int y = iconRect.top; y < iconRect.bottom; y += cell) {
-                    for (int x = iconRect.left; x < iconRect.right; x += cell) {
-                        const bool alt = (((x - iconRect.left) / cell) + ((y - iconRect.top) / cell)) & 1;
-                        RECT cellRc{x, y, std::min<LONG>(x + cell, iconRect.right), std::min<LONG>(y + cell, iconRect.bottom)};
-                        FillRect(item->hDC, &cellRc, alt ? darkBrush : lightBrush);
+                HRGN clipRgn = CreateEllipticRgn(
+                    iconRect.left + 1, iconRect.top + 1, iconRect.right, iconRect.bottom);
+                const int savedDc = SaveDC(item->hDC);
+                if (clipRgn && savedDc) {
+                    SelectClipRgn(item->hDC, clipRgn);
+                    HBRUSH darkBrush = CreateSolidBrush(RGB(196, 200, 206));
+                    for (int y = iconRect.top + 1; y < iconRect.bottom - 1; y += cell) {
+                        for (int x = iconRect.left + 1; x < iconRect.right - 1; x += cell) {
+                            const bool alt = (((x - iconRect.left) / cell) + ((y - iconRect.top) / cell)) & 1;
+                            if (!alt) continue;
+                            RECT cellRc{x, y, std::min<LONG>(x + cell, iconRect.right - 1), std::min<LONG>(y + cell, iconRect.bottom - 1)};
+                            FillRect(item->hDC, &cellRc, darkBrush);
+                        }
                     }
+                    DeleteObject(darkBrush);
                 }
-                DeleteObject(lightBrush);
-                DeleteObject(darkBrush);
-                const COLORREF frameColor = (active && (isInspectorChoice || chromaChoice))
-                    ? qiewer::editorshell::kToolAccent : qiewer::editorshell::kControlBorder;
-                HBRUSH frame = CreateSolidBrush(frameColor);
-                FrameRect(item->hDC, &iconRect, frame);
-                DeleteObject(frame);
+                if (savedDc) RestoreDC(item->hDC, savedDc);
+                if (clipRgn) DeleteObject(clipRgn);
             } else {
                 const std::uint32_t swatchRgb = (id == kButtonTransformExpandBgWhite)
                     ? 0xFFFFFFu
@@ -11468,8 +11489,6 @@
                     (swatchRgb >> 16) & 0xffu,
                     (swatchRgb >> 8) & 0xffu,
                     swatchRgb & 0xffu);
-                const COLORREF ringColor = (active && (isInspectorChoice || chromaChoice))
-                    ? qiewer::editorshell::kToolAccent : qiewer::editorshell::kControlBorder;
                 qiewer::editorshell::PaintSmoothCircle(
                     item->hDC,
                     static_cast<float>(left) + static_cast<float>(iconSize) * 0.5f,

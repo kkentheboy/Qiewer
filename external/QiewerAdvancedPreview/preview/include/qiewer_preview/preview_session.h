@@ -92,7 +92,13 @@ public:
                          std::wstring& error, const pbr::CancelFn& cancelled = {},
                          bool forceSelectedAsBaseColor = false,
                          PreviewShape pbrShape = PreviewShape::Sphere,
-                         bool deferModelGpuUpload = false) const;
+                         bool deferModelGpuUpload = false,
+                         unsigned maxTextureEdge = 0u,
+                         bool deferHeavyTopology = false,
+                         bool* outHadDownscaledTextures = nullptr) const;
+    bool UpdateCommittedModelTextures(const std::vector<MaterialData>& materials) {
+        return renderer_.UpdateCommittedModelTextures(materials);
+    }
     bool RealizeDeferredModel(PreparedPreview& prepared, std::wstring& error,
                               const pbr::CancelFn& cancelled = {}) const;
     bool PrepareEnvironment(const std::wstring& sourcePath, std::uint64_t generation,

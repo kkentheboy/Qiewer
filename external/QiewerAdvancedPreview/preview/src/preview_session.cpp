@@ -162,7 +162,10 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
                                      std::wstring& error, const pbr::CancelFn& cancelled,
                                      bool forceSelectedAsBaseColor,
                                      PreviewShape pbrShape,
-                                     bool deferModelGpuUpload) const {
+                                     bool deferModelGpuUpload,
+                                     unsigned maxTextureEdge,
+                                     bool deferHeavyTopology,
+                                     bool* outHadDownscaledTextures) const {
     out = {};
     out.generation = generation;
     out.sourcePath = path;
@@ -171,7 +174,12 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
     if (mode == AdvancedPreviewMode::Model3D) {
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         ModelData model;
-        if (!LoadModelAsset(path, model, error, true)) return false;
+        ModelLoadOptions loadOpts{};
+        loadOpts.collectShadingTopology = true;
+        loadOpts.maxTextureEdge = maxTextureEdge;
+        loadOpts.deferHeavyTopology = deferHeavyTopology;
+        loadOpts.outHadDownscaledTextures = outHadDownscaledTextures;
+        if (!LoadModelAssetWithOptions(path, model, error, loadOpts)) return false;
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         out.kind = PreparedPreviewKind::AdvancedModel;
         out.formatLabel = model.formatLabel;

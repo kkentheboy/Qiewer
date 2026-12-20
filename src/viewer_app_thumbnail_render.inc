@@ -7552,6 +7552,10 @@
 
     void DrawCurrentModelStaticPlaceholder() {
         if (!renderTarget_ || !modelStaticPreviewActive_ || !CurrentBrowseContentIsModel()) return;
+        // When entering realtime 3D directly, keep the black backdrop drawn by
+        // RequiresBlackPreviewBackdrop() so the viewport changes to black
+        // immediately without flashing a gray placeholder behind the loading card.
+        if (modelRealtimeActivationPending_ || startupDirectModelEntryPending_) return;
         // The loading canvas extends behind the floating toolbar, just like a
         // complete image. A Fit-safe rectangle would expose the black backdrop.
         const RECT viewport = ImageCanvasRect();
@@ -12715,7 +12719,7 @@
                 IDWriteTextFormat* titleFormat = editorInspectorTitleFormat_ ? editorInspectorTitleFormat_ : timelineTextFormat_;
                 IDWriteTextFormat* hintFormat = editorInspectorHintFormat_ ? editorInspectorHintFormat_ : timelineTextFormat_;
                 target.DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat,
-                    D2D1::RectF(inspector.left + UiF(25.0f), inspector.top + UiF(4.0f), titleRight, inspector.top + UiF(40.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1::RectF(inspector.left + UiF(25.0f), inspector.top, titleRight, inspector.top + UiF(40.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if (editActiveTool_ == fasticc::EditTool::None || !editorInspectorVisible_) {
                     const wchar_t* hint = L"选择左侧工具以显示参数";
                     auto* hintBrush = acquireBrush(PaletteColor(fasticc::UiPalette::kTextSecondary));
@@ -12786,7 +12790,7 @@
             ID2D1SolidColorBrush* headerAccent = acquireBrush(PaletteColor(fasticc::UiPalette::kBrandAccent));
             ID2D1SolidColorBrush* headerMuted = acquireBrush(PaletteColor(fasticc::UiPalette::kNeutralIcon));
 
-            const auto roundedHeader = D2D1::RoundedRect(headerBox, UiF(6.0f), UiF(6.0f));
+            const auto roundedHeader = D2D1::RoundedRect(headerBox, UiF(8.0f), UiF(8.0f));
             if (headerBg) target.FillRoundedRectangle(roundedHeader, headerBg);
             if (headerBorder) target.DrawRoundedRectangle(roundedHeader, headerBorder, 1.0f);
 

@@ -9415,7 +9415,10 @@ public:
         // Start filesystem/path resolution before the window is shown. The worker
         // can probe the requested file and, for direct 2D cold launch, resolve the
         // monitor profile in parallel with the UI becoming message-pump ready.
-        if (startupHasInitialPath_) {
+        // Direct 3D launches skip the WIC/path-resolve hop and dispatch straight
+        // into the model worker right after PresentStartupWindow() fixes the final
+        // canvas geometry.
+        if (startupHasInitialPath_ && !startupDirectModelEntryPending_) {
             StartInitialPathResolve(startupPath);
         }
 
@@ -9440,9 +9443,26 @@ public:
         } else {
             // The hidden window was created at the persisted last normal rectangle.
             // Maximizing from that real normal geometry lets Windows own native Restore.
-            PresentStartupWindow();
-            if (!startupHasInitialPath_) {
-                QueueDeferredStartupInitialization();
+            if (startupDirectModelEntryPending_) {
+                const std::wstring fullModelPath = FullPath(startupPath);
+                const DWORD attrs = GetFileAttributesW(fullModelPath.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    // Present the black 3D backdrop immediately before the
+                    // synchronous EnsureSurface() D3D11 device creation so the
+                    // user gets instant visual feedback on launch.
+                    PresentStartupWindow();
+                    OpenResolvedPath(fullModelPath);
+                } else {
+                    PresentStartupWindow();
+                    startupDirectModelEntryPending_ = false;
+                    startupDirectModelPath_.clear();
+                    StartInitialPathResolve(startupPath);
+                }
+            } else {
+                PresentStartupWindow();
+                if (!startupHasInitialPath_) {
+                    QueueDeferredStartupInitialization();
+                }
             }
         }
 
@@ -12627,7 +12647,8 @@ private:
                     KillTimer(hwnd_, kForegroundLoadOverlayTimerId);
                     delayedLoadOverlayTimerArmed_ = false;
                     if (delayedLoadOverlayGeneration_ == imageLoad_.CurrentGeneration() &&
-                        imageLoad_.IsForegroundActive() && !delayedLoadOverlayText_.empty()) {
+                        (imageLoad_.IsForegroundActive() || modelRealtimeActivationPending_) &&
+                        !delayedLoadOverlayText_.empty()) {
                         delayedLoadOverlayVisible_ = true;
                         BeginOverlayLease(fasticc::OverlayLeaseKind::DelayedForegroundLoad, delayedLoadOverlayGeneration_, delayedLoadOverlayText_);
                     }
@@ -14952,6 +14973,27 @@ private:
             SetControlVisibleIfChanged(modeHelpButton_, true);
         } else {
             HideModeGuidanceHelpControl();
+        }
+        const std::array<HWND, 4> actions = {
+            editorSaveButton_, editorSaveCopyButton_, editorFitButton_, editorExitButton_};
+        int actionY = static_cast<int>(rail.bottom) - Ui(8) -
+            static_cast<int>(actions.size()) * (buttonSize + gap) + gap;
+        std::array<RECT, 4> actionTargets{};
+        std::array<bool, 4> actionFits{};
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            actionTargets[i] = RECT{railX, actionY, railX + railWidth, actionY + buttonSize};
+            actionFits[i] = visible && buttonSize > 0 && railWidth > 0 && actionY >= railY - gap;
+            actionY += buttonSize + gap;
+        }
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            if (!actionFits[i]) SetControlVisibleIfChanged(actions[i], false);
+        }
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            if (!actionFits[i]) continue;
+            const RECT& target = actionTargets[i];
+            MoveControlIfChanged(actions[i], target.left, target.top,
+                target.right - target.left, target.bottom - target.top);
+            SetControlVisibleIfChanged(actions[i], true);
         }
     }
 

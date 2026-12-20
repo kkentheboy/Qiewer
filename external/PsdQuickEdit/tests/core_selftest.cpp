@@ -7,12 +7,20 @@
 #include "psd_text_core.h"
 #include "psd_layer_view_preferences.h"
 #include "psd_preview_occlusion.h"
+#include "psd_viewport_compositor.h"
+#include "image_replace_win.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
 #include <commctrl.h>
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <dwmapi.h>
+#include <psapi.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <mutex>
 #include <cassert>
@@ -21,10 +29,12 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -192,6 +202,9 @@ std::vector<uint8_t> makeRasterLayerRecord(const char* name, const std::vector<u
     a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
     return rec;
 }
+std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart,
+    uint32_t lockFlags, bool shape, uint8_t clipping, const std::vector<uint8_t>& extraBlocks);
+
 std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     constexpr int w=8,h=4;
     std::vector<uint8_t> b;
@@ -200,12 +213,19 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     auto firstTySh=makeTySh(u"Hello",u"ArialMT",0,twoTextLayers);
     firstTySh[1]=1;
     auto rec=makeRasterLayerRecord("RasterText",firstTySh,w,h);
-    std::vector<uint8_t> li; a16(li,twoTextLayers ? 2 : 1); li.insert(li.end(),rec.begin(),rec.end());
+    auto background=makePlainRasterLayerRecord("Background",100,100,false,0,false,0,{});
+    std::fill_n(background.begin(),16,uint8_t{0}); background[11]=100; background[15]=100;
+    std::vector<uint8_t> li; a16(li,twoTextLayers ? 3 : 2);
+    li.insert(li.end(),background.begin(),background.end());
+    li.insert(li.end(),rec.begin(),rec.end());
     if(twoTextLayers){
         auto secondTySh=makeTySh(u"Other",u"TimesNewRomanPSMT",1,true);
         secondTySh[1]=1;
         const auto second=makeRasterLayerRecord("OtherText",secondTySh,w,h);
         li.insert(li.end(),second.begin(),second.end());
+    }
+    for (const uint8_t value : std::array<uint8_t,4>{255,40,80,120}) {
+        a16(li,0); li.insert(li.end(),100u*100u,value);
     }
     for(int layer=0;layer<(twoTextLayers ? 2 : 1);++layer) for(int c=0;c<4;++c){
         a16(li,0);
@@ -221,14 +241,14 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
     auto txt2=makeTxt2(); block(lm,"Txt2",txt2,4);
     a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
-    // Merged composite: raw 8-bit RGBA, 100x100. The thumbnail refresh path
-    // starts from this Photoshop-style composite instead of rebuilding the
-    // entire layer stack.
+    // The saved merge contains the original text over the image background.
+    // The last plane is auxiliary for a positive layer count.
     a16(b,0);
     for(int c=0;c<4;++c){
         for(int y=0;y<100;++y){
             for(int x=0;x<100;++x){
-                uint8_t v = c==0 ? 40 : (c==1 ? 80 : (c==2 ? 120 : 255));
+                const bool glyph = x>=21 && x<=26 && y>=11 && y<=12;
+                uint8_t v = c==3 ? 255 : glyph ? 0 : static_cast<uint8_t>((c+1)*40);
                 b.push_back(v);
             }
         }
@@ -283,7 +303,8 @@ std::vector<uint8_t> makeRasterPsd16(){
     return b;
 }
 
-std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false, uint32_t lockFlags=0, bool shape=false, uint8_t clipping=0){
+std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false,
+    uint32_t lockFlags=0, bool shape=false, uint8_t clipping=0, const std::vector<uint8_t>& extraBlocks={}){
     std::vector<uint8_t> rec;
     a32(rec,5); a32(rec,6); a32(rec,static_cast<uint32_t>(5+h)); a32(rec,static_cast<uint32_t>(6+w));
     a16(rec,4);
@@ -307,6 +328,7 @@ std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, 
         a32(lspfData, lockFlags);
         block(extra,"lspf",lspfData,2);
     }
+    extra.insert(extra.end(), extraBlocks.begin(), extraBlocks.end());
     a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
     return rec;
 }
@@ -334,12 +356,13 @@ std::vector<uint8_t> makeClippedImagesPsd(){
         b.push_back(c==3?255:static_cast<uint8_t>(70+c*30));
     return b;
 }
-std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, uint32_t lockFlags=0, bool shape=false){
+std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, uint32_t lockFlags=0,
+    bool shape=false, const std::vector<uint8_t>& extraBlocks={}){
     constexpr int w=4,h=3;
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,20); a32(b,20); a16(b,8); a16(b,3);
     a32(b,0); a32(b,0);
-    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart,lockFlags,shape);
+    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart,lockFlags,shape,0,extraBlocks);
     std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
     for(int c=0;c<4;++c){
         a16(li,0);
@@ -362,6 +385,69 @@ std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, 
         }
     }
     return b;
+}
+
+std::vector<uint8_t> makeEmbeddedSmartObjectViewportPsd() {
+    const auto header = [](uint16_t channels, uint32_t width, uint32_t height) {
+        std::vector<uint8_t> bytes;
+        str(bytes, "8BPS"); a16(bytes, 1); bytes.insert(bytes.end(), 6, 0);
+        a16(bytes, channels); a32(bytes, height); a32(bytes, width);
+        a16(bytes, 8); a16(bytes, 3); a32(bytes, 0); a32(bytes, 0);
+        return bytes;
+    };
+    const auto appendU64 = [](std::vector<uint8_t>& bytes, uint64_t value) {
+        a32(bytes, static_cast<uint32_t>(value >> 32u));
+        a32(bytes, static_cast<uint32_t>(value));
+    };
+    auto source = header(3, 4, 3);
+    a32(source, 0); a16(source, 0);
+    for (const uint8_t value : {uint8_t{70}, uint8_t{110}, uint8_t{150}})
+        source.insert(source.end(), 12, value);
+
+    std::vector<uint8_t> descriptor;
+    str(descriptor, "IdntTEXT"); a32(descriptor, 2); u16be(descriptor, std::u16string{u'S', 0});
+    str(descriptor, "TrnfVlLs"); a32(descriptor, 8);
+    for (const double value : {6.0, 5.0, 10.0, 5.0, 10.0, 8.0, 6.0, 8.0}) {
+        str(descriptor, "doub"); appendU64(descriptor, std::bit_cast<uint64_t>(value));
+    }
+    str(descriptor, "Wdthdoub"); appendU64(descriptor, std::bit_cast<uint64_t>(4.0));
+    str(descriptor, "Hghtdoub"); appendU64(descriptor, std::bit_cast<uint64_t>(3.0));
+    std::vector<uint8_t> blocks;
+    block(blocks, "SoLd", descriptor);
+    std::vector<uint8_t> layerInfo;
+    a16(layerInfo, 3);
+    for (const char* name : {"First instance", "Second instance", "Different cache"}) {
+        const auto record = makePlainRasterLayerRecord(name, 4, 3, false, 0, false, 0, blocks);
+        layerInfo.insert(layerInfo.end(), record.begin(), record.end());
+    }
+    for (const uint8_t red : {uint8_t{70}, uint8_t{70}, uint8_t{71}}) {
+        for (const uint8_t value : {uint8_t{255}, red, uint8_t{110}, uint8_t{150}}) {
+            a16(layerInfo, 0);
+            layerInfo.insert(layerInfo.end(), 12, value);
+        }
+    }
+    std::vector<uint8_t> linkedRecord;
+    str(linkedRecord, "liFD"); a32(linkedRecord, 4);
+    linkedRecord.insert(linkedRecord.end(), {1, 'S'});
+    a32(linkedRecord, 1); u16be(linkedRecord, u"x");
+    str(linkedRecord, "8BPS8BIM"); appendU64(linkedRecord, source.size());
+    linkedRecord.push_back(0);
+    linkedRecord.insert(linkedRecord.end(), source.begin(), source.end());
+    std::vector<uint8_t> linkedLayers;
+    appendU64(linkedLayers, linkedRecord.size());
+    linkedLayers.insert(linkedLayers.end(), linkedRecord.begin(), linkedRecord.end());
+    while (linkedLayers.size() % 4u) linkedLayers.push_back(0);
+
+    std::vector<uint8_t> layerAndMask;
+    a32(layerAndMask, static_cast<uint32_t>(layerInfo.size()));
+    layerAndMask.insert(layerAndMask.end(), layerInfo.begin(), layerInfo.end());
+    a32(layerAndMask, 0); block(layerAndMask, "lnk2", linkedLayers, 4);
+    auto document = header(3, 20, 20);
+    a32(document, static_cast<uint32_t>(layerAndMask.size()));
+    document.insert(document.end(), layerAndMask.begin(), layerAndMask.end());
+    a16(document, 0);
+    document.insert(document.end(), 20u * 20u * 3u, 0);
+    return document;
 }
 
 std::vector<uint8_t> makeLayerModelPsd() {
@@ -448,11 +534,11 @@ std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked =
     auto bg=makePlainRasterLayerRecord("Background",w,h);
     // Replace the fixture helper's offset rectangle with the full canvas.
     std::fill_n(bg.begin(),16,uint8_t{0}); bg[11]=h; bg[15]=w;
-    std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),text.begin(),text.end()); li.insert(li.end(),bg.begin(),bg.end());
+    std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),bg.begin(),bg.end()); li.insert(li.end(),text.begin(),text.end());
     auto glyph=[](int c,int x,int y)->uint8_t { return c==0 ? (x>=1 && x<=6 && y>=1 && y<=2 ? 255 : 0) : static_cast<uint8_t>(20+c*30+x*7+y); };
     auto background=[](int c,int x,int y)->uint8_t { return c==0 ? 255 : static_cast<uint8_t>((c*20+x*3+y*7)&255); };
-    for(int c=0;c<4;++c) { a16(li,0); for(int y=0;y<th;++y) for(int x=0;x<tw;++x) li.push_back(glyph(c,x,y)); }
     for(int c=0;c<4;++c) { a16(li,0); for(int y=0;y<h;++y) for(int x=0;x<w;++x) li.push_back(background(c,x,y)); }
+    for(int c=0;c<4;++c) { a16(li,0); for(int y=0;y<th;++y) for(int x=0;x<tw;++x) li.push_back(glyph(c,x,y)); }
     if(li.size()&1) li.push_back(0);
     std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
     if(locked) block(lm,"Txt2",makeTxt2(),4); // unsynchronized document text metadata must gate movement
@@ -461,7 +547,7 @@ std::vector<uint8_t> makeTextTranslationPsd(bool mismatch = false, bool locked =
         const int gx=x-20, gy=y-10;
         uint8_t value=background(c,x,y);
         if(gx>=0 && gx<tw && gy>=0 && gy<th && glyph(0,gx,gy)) value=glyph(c,gx,gy);
-        if(mismatch && c==1 && x==0 && y==0) value^=1;
+        if(mismatch && c==1 && x==21 && y==11) value^=0x40;
         b.push_back(value);
     }
     return b;
@@ -823,7 +909,12 @@ void testTextTranslation() {
     auto pixel=[](const psdtext::RgbRaster& r,int x,int y,int c) {return r.rgb[(y*r.width+x)*3+c];};
     assert(pixel(*moved,21,11,0)==static_cast<uint8_t>(20+21*3+11*7));
     assert(pixel(*moved,17,14,0)==pixel(*original,21,11,0));
-    auto downscaled=doc.editedTextCompositePreview(16,note); assert(downscaled && downscaled->width==16 && downscaled->height==12);
+    auto downscaled=doc.editedTextCompositePreview(16,note);
+    if (!downscaled || downscaled->width != 16 || downscaled->height != 12) {
+        throw std::runtime_error("Bounded translated composite was " +
+            (downscaled ? std::to_string(downscaled->width) + "x" + std::to_string(downscaled->height)
+                        : std::string("unavailable")) + ": " + note);
+    }
     bool rejected=false;
     const psdtext::JpegEncoder encoder=[](const auto&,uint32_t,uint32_t){return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};};
     try {doc.saveAs(refused,encoder,false,&*original);} catch(const std::exception&) {rejected=true;}
@@ -868,21 +959,21 @@ void testTextTranslation() {
         secondMerged && secondMerged->rgb==second->rgb);
     std::filesystem::remove(refused);
     write(in,makeTextTranslationPsd(true)); doc=psdtext::Document::load(in);
-    // A mismatching two-layer proof must no longer lock the whole layer: the
-    // bounded preview proxy falls back to the merged composite + clean glyph
-    // inpaint, while save/export still produce a refreshed matching composite.
+    // The gesture remains available when its source pixels cannot be proved.
+    // A provisional fallback must fail save before it creates a destination.
     const auto mismatchProxy = doc.prepareTextTranslationProxy(0,1024u,note);
     assert(mismatchProxy && mismatchProxy->background.width > 0 && mismatchProxy->background.height > 0);
     doc.setTextTranslation(0,1,0);
-    auto mismatchMoved = doc.editedTextCompositePreview(0,note);
+    psdtext::TextCompositeFidelity mismatchFidelity{};
+    auto mismatchMoved = doc.editedTextCompositePreview(0,note,&mismatchFidelity);
     assert(mismatchMoved && mismatchMoved->width == original->width && mismatchMoved->height == original->height);
-    doc.saveAs(refused,encoder,false,&*mismatchMoved);
-    {
-        auto reopenedMismatch = psdtext::Document::load(refused);
-        const auto movedGlyph = reopenedMismatch.textLayerRaster(0);
-        assert(movedGlyph && movedGlyph->left == glyph->left + 1 && movedGlyph->top == glyph->top);
+    assert(mismatchFidelity == psdtext::TextCompositeFidelity::Provisional);
+    bool mismatchRejected = false;
+    try { doc.saveAs(refused,encoder,false,&*mismatchMoved); }
+    catch (const std::exception& e) {
+        mismatchRejected = std::string_view(e.what()).find("provisional text preview") != std::string_view::npos;
     }
-    std::filesystem::remove(refused);
+    assert(mismatchRejected && !std::filesystem::exists(refused));
     write(in,makeTextTranslationPsd(false,true)); doc=psdtext::Document::load(in);
     // Txt2 documents with ordinary local text metadata remain movable; text
     // changes that would desynchronize Txt2 are still gated separately.
@@ -2223,7 +2314,536 @@ int InspectRealPsd(const std::filesystem::path& path) {
 
 int RunPsdGuiSelfTest();
 
+namespace {
+using Microsoft::WRL::ComPtr;
+using namespace qiewer::psdedit;
+
+void RequireViewportHr(HRESULT hr, const char* operation) {
+    if (SUCCEEDED(hr)) return;
+    std::cerr << operation << " HRESULT=0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << '\n';
+    throw std::runtime_error(operation);
+}
+
+struct ViewportTestDevice {
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID3D11DeviceContext> immediate;
+    ComPtr<IDXGIAdapter3> adapter;
+    ComPtr<ID2D1DeviceContext> context;
+    ComPtr<ID2D1Bitmap1> target;
+    ViewportCompositor compositor;
+    D2D1_SIZE_U size;
+
+    ViewportTestDevice(D3D_DRIVER_TYPE driver, D2D1_SIZE_U dimensions,
+        DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM) : size(dimensions) {
+        RequireViewportHr(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr, 0, D3D11_SDK_VERSION, d3d.GetAddressOf(), nullptr, immediate.GetAddressOf()),
+            "create D3D11 device");
+        ComPtr<IDXGIDevice> dxgi;
+        RequireViewportHr(d3d.As(&dxgi), "get DXGI device");
+        ComPtr<IDXGIAdapter> baseAdapter;
+        if (SUCCEEDED(dxgi->GetAdapter(baseAdapter.GetAddressOf()))) baseAdapter.As(&adapter);
+        ComPtr<ID2D1Factory1> factory;
+        RequireViewportHr(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()),
+            "create D2D factory");
+        ComPtr<ID2D1Device> device;
+        RequireViewportHr(factory->CreateDevice(dxgi.Get(), device.GetAddressOf()), "create D2D device");
+        RequireViewportHr(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, context.GetAddressOf()),
+            "create D2D context");
+        context->SetDpi(96, 96);
+        const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1::PixelFormat(format, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        RequireViewportHr(context->CreateBitmap(size, nullptr, 0, &properties, target.GetAddressOf()),
+            "create viewport target");
+        context->SetTarget(target.Get());
+    }
+
+    void Draw(const std::shared_ptr<const ViewportScene>& scene, D2D1_RECT_F document, bool interactive) {
+        context->BeginDraw();
+        context->Clear(D2D1::ColorF(0, 0, 0, 0));
+        const HRESULT draw = compositor.Draw(context.Get(), scene, document,
+            D2D1::RectF(0, 0, static_cast<float>(size.width), static_cast<float>(size.height)), interactive);
+        const HRESULT endDraw = context->EndDraw();
+        if (draw == S_FALSE) throw std::runtime_error("PSD viewport source does not cover the requested output");
+        RequireViewportHr(draw, "build PSD viewport graph");
+        RequireViewportHr(endDraw, "finish PSD viewport render");
+    }
+
+    std::vector<uint8_t> Read() {
+        ComPtr<ID2D1Bitmap1> readable;
+        const auto properties = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            target->GetPixelFormat(), 96, 96);
+        RequireViewportHr(context->CreateBitmap(size, nullptr, 0, &properties, readable.GetAddressOf()),
+            "create readback bitmap");
+        context->SetTarget(nullptr);
+        RequireViewportHr(readable->CopyFromBitmap(nullptr, target.Get(), nullptr), "copy PSD viewport");
+        D2D1_MAPPED_RECT mapped{};
+        RequireViewportHr(readable->Map(D2D1_MAP_OPTIONS_READ, &mapped), "map PSD viewport");
+        const size_t rowBytes = static_cast<size_t>(size.width) *
+            (target->GetPixelFormat().format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16u : 4u);
+        std::vector<uint8_t> result(rowBytes * size.height);
+        for (size_t y = 0; y < size.height; ++y)
+            std::copy_n(mapped.bits + y * mapped.pitch, rowBytes, result.data() + y * rowBytes);
+        RequireViewportHr(readable->Unmap(), "unmap PSD viewport");
+        context->SetTarget(target.Get());
+        return result;
+    }
+};
+
+void RunViewportRgb16Parity() {
+    constexpr std::array<std::array<uint16_t, 2>, 4> samples{{
+        {{32769, 65535}}, {{46321, 46322}}, {{12901, 21700}}, {{6337, 21701}}}};
+    auto record = makePlainRasterLayerRecord("Native 16", 2, 1);
+    std::fill_n(record.begin(), 16, uint8_t{0});
+    record[11] = 1;
+    record[15] = 2;
+    std::vector<uint8_t> channels;
+    for (size_t channel = 0; channel < samples.size(); ++channel) {
+        const bool packBits = (channel % 2) != 0;
+        record[23 + channel * 6] = packBits ? 9 : 6;
+        a16(channels, packBits ? 1 : 0);
+        if (packBits) {
+            a16(channels, 5);
+            channels.push_back(3); // One literal run with four sample bytes.
+        }
+        for (const auto sample : samples[channel]) a16(channels, sample);
+    }
+    std::vector<uint8_t> layerInfo;
+    a16(layerInfo, 1);
+    layerInfo.insert(layerInfo.end(), record.begin(), record.end());
+    layerInfo.insert(layerInfo.end(), channels.begin(), channels.end());
+    std::vector<uint8_t> section(8, 0); // Empty primary layer info and global mask.
+    block(section, "Lr16", layerInfo, 4);
+    std::vector<uint8_t> psd;
+    str(psd, "8BPS"); a16(psd, 1); psd.resize(12, 0);
+    a16(psd, 3); a32(psd, 1); a32(psd, 2); a16(psd, 16); a16(psd, 3);
+    a32(psd, 0); a32(psd, 0);
+    a32(psd, static_cast<uint32_t>(section.size()));
+    psd.insert(psd.end(), section.begin(), section.end());
+    a16(psd, 0); // Raw merged RGB16 pixels.
+    for (size_t c = 1; c < samples.size(); ++c)
+        for (const auto sample : samples[c]) a16(psd, sample);
+    const auto path = std::filesystem::temp_directory_path() / "psd_viewport_rgb16.psd";
+    const auto saved = std::filesystem::temp_directory_path() / "psd_viewport_rgb16_named.psd";
+    write(path, psd);
+    auto doc = psdtext::Document::load(path);
+    assert(doc.depth() == 16 && doc.layerRecordCount() == 1);
+    const psdtext::LayerRasterRequest sampled{{0, 0, 1, 2}, 2};
+    const auto crop = doc.previewLayerRaster16(0, &sampled, 1);
+    assert(crop && crop->width == 1 && crop->height == 1);
+    assert(std::abs(crop->rgba[0] - samples[1][1] / 65535.0f) < 1e-7f);
+    doc.setImageLayerName(0, "Native renamed");
+    doc.saveAs(saved);
+    auto reopened = std::make_shared<const psdtext::Document>(psdtext::Document::load(saved));
+    assert(reopened->imageLayer(0).name_utf8 == "Native renamed");
+
+    ViewportResources resources;
+    std::string reason;
+    const auto scene = resources.Prepare(reopened, {}, {}, {}, {}, reason);
+    assert(scene && scene->sourceDepth == 16);
+    ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {2, 1}, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    device.Draw(scene, D2D1::RectF(0, 0, 2, 1), false);
+    const auto result = device.Read();
+    for (size_t pixel = 0; pixel < 2; ++pixel) {
+        const float alpha = samples[0][pixel] / 65535.0f;
+        for (size_t component = 0; component < 4; ++component) {
+            std::array<uint8_t, 4> bytes{};
+            std::copy_n(result.data() + pixel * 16 + component * 4, bytes.size(), bytes.data());
+            const auto actual = std::bit_cast<float>(bytes);
+            const auto expected = component == 3 ? alpha : (samples[component + 1][pixel] / 65535.0f) * alpha;
+            assert(std::abs(actual - expected) < 2e-6f);
+        }
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(saved, ignored);
+}
+
+ViewportLayer ViewportSolid(std::array<uint8_t, 4> rgba, int32_t x = 0) {
+    ViewportLayer layer;
+    layer.bounds = {0, x, 1, x + 1};
+    layer.pixels = std::make_shared<ViewportPixels>(
+        PremultiplyViewportPixels({1, 1, {rgba.begin(), rgba.end()}}));
+    return layer;
+}
+
+double ReferenceBlend(ViewportBlend mode, double backdrop, double source) {
+    switch (mode) {
+    case ViewportBlend::Normal: return source;
+    case ViewportBlend::Multiply: return backdrop * source;
+    case ViewportBlend::Screen: return 1 - (1 - backdrop) * (1 - source);
+    case ViewportBlend::Overlay:
+        return backdrop < 0.5 ? 2 * backdrop * source : 1 - 2 * (1 - backdrop) * (1 - source);
+    }
+    std::abort();
+}
+
+void CheckViewportPixel(const std::vector<uint8_t>& result, size_t offset,
+    std::array<double, 4> expected) {
+    for (size_t channel = 0; channel < expected.size(); ++channel) {
+        const auto actual = result.at(offset + channel);
+        const auto reference = std::lround(expected[channel] * 255);
+        if (std::abs(actual - reference) > 2) {
+            std::cerr << "PSD viewport mismatch at " << offset << '+' << channel
+                      << ": expected " << reference << ", got " << unsigned(actual) << '\n';
+            throw std::runtime_error("PSD CPU/GPU pixel mismatch");
+        }
+    }
+}
+
+void RunViewportParity() {
+    ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {2, 1});
+    constexpr double base = 102.0 / 255, source = 204.0 / 255;
+    constexpr double alpha = 128.0 / 255, mask = 192.0 / 255;
+    for (const auto blend : {ViewportBlend::Normal, ViewportBlend::Multiply,
+                            ViewportBlend::Screen, ViewportBlend::Overlay}) {
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 2;
+        scene->height = 1;
+        scene->layers = {ViewportSolid({102, 102, 102, 128}), ViewportSolid({204, 204, 204, 128})};
+        auto& top = scene->layers.back();
+        top.blend = blend;
+        top.mask = std::make_shared<psdtext::AlphaMaskRaster>(psdtext::AlphaMaskRaster{0, 0, 1, 1, 255, {192}});
+        device.Draw(scene, {0, 0, 2, 1}, true);
+        auto pixels = device.Read();
+        const double topAlpha = alpha * mask;
+        const double color = base * alpha * (1 - topAlpha) + source * topAlpha * (1 - alpha)
+            + ReferenceBlend(blend, base, source) * alpha * topAlpha;
+        CheckViewportPixel(pixels, 0, {color, color, color, alpha + topAlpha * (1 - alpha)});
+        CheckViewportPixel(pixels, 4, {0, 0, 0, 0});
+
+        scene = std::make_shared<ViewportScene>(*scene);
+        scene->layers.back().clipped = true;
+        device.Draw(scene, {0, 0, 2, 1}, true);
+        const double clipped = alpha * (base * (1 - topAlpha) + ReferenceBlend(blend, base, source) * topAlpha);
+        CheckViewportPixel(device.Read(), 0, {clipped, clipped, clipped, alpha});
+    }
+    auto scene = std::make_shared<ViewportScene>();
+    scene->width = 2;
+    scene->height = 1;
+    scene->layers = {ViewportSolid({0, 0, 0, 128})};
+    ViewportLayer adjustment;
+    adjustment.kind = ViewportLayer::Kind::Curves;
+    auto curves = std::make_shared<psdtext::CurvesAdjustmentInfo>();
+    curves->valid = true;
+    curves->has_lut[0] = true;
+    curves->lut[0].fill(255);
+    adjustment.curves = std::move(curves);
+    scene->layers.push_back(adjustment);
+    device.compositor.Reset();
+    device.Draw(scene, {0, 0, 2, 1}, true);
+    CheckViewportPixel(device.Read(), 0, {alpha, alpha, alpha, alpha});
+
+    scene = std::make_shared<ViewportScene>();
+    scene->width = 2;
+    scene->height = 1;
+    scene->layers.push_back(ViewportSolid({0, 0, 0, 128}));
+    scene->layers.front().overlay = psdtext::LayerColorOverlay{"norm", {1, 0, 0}, 0.5f};
+    device.Draw(scene, {0, 0, 2, 1}, true);
+    CheckViewportPixel(device.Read(), 0, {0, 0, alpha * 0.5, alpha});
+
+    scene = std::make_shared<ViewportScene>();
+    scene->width = 2;
+    scene->height = 1;
+    scene->layers = {ViewportSolid({0, 119, 184, 255}), ViewportSolid({255, 255, 255, 85})};
+    scene->layers.back().textGamma = true;
+    device.Draw(scene, {0, 0, 2, 1}, true);
+    CheckViewportPixel(device.Read(), 0, {209.0 / 255, 172.0 / 255, 125.0 / 255, 1});
+
+    for (const auto kind : {ViewportLayer::Kind::PassThroughGroup, ViewportLayer::Kind::IsolatedGroup}) {
+        scene = std::make_shared<ViewportScene>();
+        scene->width = 2;
+        scene->height = 1;
+        scene->layers.push_back(ViewportSolid({102, 102, 102, 255}));
+        ViewportLayer group;
+        group.kind = kind;
+        group.children.push_back(ViewportSolid({204, 204, 204, 255}));
+        group.children.front().blend = ViewportBlend::Multiply;
+        scene->layers.push_back(std::move(group));
+        device.Draw(scene, {0, 0, 2, 1}, true);
+        const double value = kind == ViewportLayer::Kind::PassThroughGroup ? base * source : source;
+        CheckViewportPixel(device.Read(), 0, {value, value, value, 1});
+    }
+
+    ViewportTestDevice tiled(D3D_DRIVER_TYPE_WARP, {1026, 1});
+    scene = std::make_shared<ViewportScene>();
+    scene->width = 1026;
+    scene->height = 1;
+    scene->layers = {ViewportSolid({255, 0, 0, 255}, 511), ViewportSolid({0, 255, 0, 255}, 1024)};
+    scene->layers.back().recordIndex = 1;
+    tiled.Draw(scene, {0, 0, 1026, 1}, true);
+    CheckViewportPixel(tiled.Read(), 511 * 4, {0, 0, 1, 1});
+    const auto moved = TranslateViewportLayer(scene, 0, 1, 0);
+    assert(moved && moved->layers.front().pixels == scene->layers.front().pixels);
+    tiled.Draw(moved, {0, 0, 1026, 1}, true);
+    const auto tiles = tiled.Read();
+    CheckViewportPixel(tiles, 511 * 4, {0, 0, 0, 0});
+    CheckViewportPixel(tiles, 512 * 4, {0, 0, 1, 1});
+    CheckViewportPixel(tiles, 1024 * 4, {0, 1, 0, 1});
+}
+
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+void RunViewportCacheReuse() {
+    ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {3, 1});
+    auto scene = std::make_shared<ViewportScene>();
+    scene->width = 3;
+    scene->height = 1;
+    auto lower = ViewportSolid({0, 255, 0, 255});
+    lower.recordIndex = 1;
+    ViewportLayer group;
+    group.recordIndex = 2;
+    group.kind = ViewportLayer::Kind::IsolatedGroup;
+    group.children.push_back(ViewportSolid({0, 0, 255, 255}, 1));
+    group.children.back().recordIndex = 3;
+    auto upper = ViewportSolid({255, 0, 0, 255});
+    upper.recordIndex = 4;
+    scene->layers = {lower, group, upper};
+    constexpr D2D1_RECT_F rect{0, 0, 3, 1};
+    device.Draw(scene, rect, true);
+    CheckViewportPixel(device.Read(), 0, {0, 0, 1, 1});
+    const auto uploads = device.compositor.UploadCount();
+
+    auto moved = TranslateViewportLayer(scene, 4, 1, 0);
+    assert(moved);
+    device.Draw(moved, rect, true);
+    CheckViewportPixel(device.Read(), 0, {0, 1, 0, 1});
+    assert(device.compositor.CacheStats().groupHits > 0);
+    auto movedAgain = TranslateViewportLayer(scene, 4, 2, 0);
+    assert(movedAgain);
+    device.Draw(movedAgain, rect, true);
+    auto pixels = device.Read();
+    CheckViewportPixel(pixels, 0, {0, 1, 0, 1});
+    CheckViewportPixel(pixels, 4, {1, 0, 0, 1});
+    CheckViewportPixel(pixels, 8, {0, 0, 1, 1});
+    assert(device.compositor.CacheStats().backdropHits > 0);
+    assert(device.compositor.UploadCount() == uploads);
+    const auto reused = device.compositor.CacheStats();
+    std::cout << "PSD_VIEWPORT_CACHE unchanged_uploads=" << uploads
+              << " texture_bytes=" << reused.uploadedBytes
+              << " retained_surface_bytes=" << reused.retainedSurfaceBytes
+              << " backdrop_hits=" << reused.backdropHits << " group_hits=" << reused.groupHits << '\n';
+
+    auto edited = std::make_shared<ViewportScene>(*movedAgain);
+    edited->layers.front().pixels = ViewportSolid({255, 255, 0, 255}).pixels;
+    edited->layers[1].children.front().pixels = ViewportSolid({0, 255, 255, 255}).pixels;
+    device.Draw(edited, rect, true);
+    pixels = device.Read();
+    CheckViewportPixel(pixels, 0, {0, 1, 1, 1});
+    CheckViewportPixel(pixels, 4, {1, 1, 0, 1});
+    CheckViewportPixel(pixels, 8, {0, 0, 1, 1});
+    assert(device.compositor.CacheStats().uploadedBytes == 3 * 4u);
+    device.compositor.Reset();
+    assert(device.compositor.CacheStats().uploadedBytes == 0);
+    assert(device.compositor.CacheStats().retainedSurfaceBytes == 0);
+}
+#endif
+
+int ComparePhotoshopViewport(const std::filesystem::path& path, const std::filesystem::path& reference) {
+    const auto native = std::make_shared<const psdtext::Document>(psdtext::Document::load(path));
+    const auto png = LoadReplacementImageWic(reference);
+    if (!png.width || png.width != native->width() || png.height != native->height())
+        throw std::runtime_error("Photoshop reference PNG must use the original PSD size");
+    ViewportResources resources;
+    std::string reason;
+    const auto scene = resources.Prepare(native, {}, {}, {}, {}, reason);
+    if (!scene) throw std::runtime_error(reason);
+    ViewportTestDevice device(D3D_DRIVER_TYPE_HARDWARE, {png.width, png.height});
+    device.Draw(scene, {0, 0, static_cast<float>(png.width), static_cast<float>(png.height)}, true);
+    const auto gpu = device.Read();
+    uint64_t absoluteError = 0, close = 0, alphaMismatch = 0;
+    int maximumError = 0;
+    for (size_t i = 0; i < gpu.size(); i += 4) {
+        if (gpu[i + 3] != png.rgba[i + 3]) ++alphaMismatch;
+        for (size_t c = 0; c < 3; ++c) {
+            const int expected = (png.rgba[i + c] * png.rgba[i + 3] + 127) / 255;
+            const int error = std::abs(gpu[i + 2 - c] - expected);
+            absoluteError += error;
+            maximumError = std::max(maximumError, error);
+            if (error <= 2) ++close;
+        }
+    }
+    const double channels = 3.0 * png.width * png.height;
+    std::cout << "PSD_PHOTOSHOP dimensions=" << png.width << 'x' << png.height
+              << " mae_byte=" << static_cast<double>(absoluteError) / channels
+              << " within_2_percent=" << 100.0 * static_cast<double>(close) / channels
+              << " max_byte=" << maximumError << " alpha_mismatch_pixels=" << alphaMismatch << '\n';
+    return maximumError <= 2 && alphaMismatch == 0 ? 0 : 1;
+}
+
+int MeasureRealViewport(const std::filesystem::path& path) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto started = Clock::now();
+    const auto document = std::make_shared<const psdtext::Document>(psdtext::Document::load(path));
+    const double load = elapsed(started);
+    std::cout << "PSD_VIEWPORT document=" << document->width() << 'x' << document->height()
+              << " load_ms=" << load << '\n';
+
+    ViewportTestDevice device(D3D_DRIVER_TYPE_HARDWARE, {900, 900});
+    if (device.adapter) {
+        DXGI_ADAPTER_DESC description{};
+        if (SUCCEEDED(device.adapter->GetDesc(&description)))
+            std::wcout << L"PSD_VIEWPORT adapter=" << description.Description << L'\n';
+    }
+    ComPtr<ID3D11Query> complete;
+    const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+    RequireViewportHr(device.d3d->CreateQuery(&query, complete.GetAddressOf()), "create GPU completion query");
+    const auto drawAndWait = [&](const std::shared_ptr<const ViewportScene>& scene, D2D1_RECT_F rect) {
+        const auto draw = Clock::now();
+        device.Draw(scene, rect, true);
+        device.immediate->End(complete.Get());
+        HRESULT result;
+        while ((result = device.immediate->GetData(complete.Get(), nullptr, 0, 0)) == S_FALSE) {
+            if (elapsed(draw) > 5000) throw std::runtime_error("timeout waiting for PSD viewport GPU");
+            SwitchToThread();
+        }
+        RequireViewportHr(result, "wait for PSD viewport GPU");
+        return elapsed(draw);
+    };
+    ViewportResources resources;
+    for (const bool fit : {true, false}) {
+        device.compositor.Reset();
+        const float width = static_cast<float>(document->width());
+        const float height = static_cast<float>(document->height());
+        const float scale = fit ? std::min(device.size.width / width, device.size.height / height) : 1.0f;
+        const float left = (device.size.width - width * scale) * 0.5f;
+        const float top = (device.size.height - height * scale) * 0.5f;
+        const D2D1_RECT_F placement{left, top, left + width * scale, top + height * scale};
+        constexpr D2D1_RECT_F padded{-32, -32, 932, 932};
+        const auto sampling = SelectLayerRasterRequest(document->width(), document->height(), placement, padded);
+        const auto preparing = Clock::now();
+        std::string reason;
+        const auto scene = resources.Prepare(document, {}, {}, {}, {}, reason, sampling);
+        const double prep = elapsed(preparing);
+        if (!scene) throw std::runtime_error(reason);
+        const double cold = drawAndWait(scene, placement);
+        std::vector<double> durations;
+        uint64_t peakVideoBytes = 0;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        auto cache = device.compositor.CacheStats();
+        auto peakTextureBytes = cache.uploadedBytes;
+        auto peakSurfaceBytes = cache.retainedSurfaceBytes;
+#endif
+        for (size_t i = 0; i < 60; ++i) {
+            const float offset = static_cast<float>(i % 25) - 12.0f;
+            durations.push_back(drawAndWait(scene, {placement.left + offset, placement.top + offset,
+                placement.right + offset, placement.bottom + offset}));
+            DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+            if (device.adapter && SUCCEEDED(device.adapter->QueryVideoMemoryInfo(
+                0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory))) {
+                peakVideoBytes = std::max<uint64_t>(peakVideoBytes, memory.CurrentUsage);
+            }
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+            cache = device.compositor.CacheStats();
+            peakTextureBytes = std::max(peakTextureBytes, cache.uploadedBytes);
+            peakSurfaceBytes = std::max(peakSurfaceBytes, cache.retainedSurfaceBytes);
+#endif
+        }
+        std::ranges::sort(durations);
+        PROCESS_MEMORY_COUNTERS counters{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+        std::cout << "PSD_VIEWPORT mode=" << (fit ? "fit" : "center_1x")
+                  << " physical=900x900 source=" << (sampling.area.right - sampling.area.left)
+                  << 'x' << (sampling.area.bottom - sampling.area.top) << " step=" << sampling.step
+                  << " prepare_ms=" << prep << " cold_ms=" << cold
+                  << " gpu_complete_p50_ms=" << durations[29] << " gpu_complete_p95_ms=" << durations[56]
+                  << " peak_gpu_process_bytes=" << peakVideoBytes
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+                  << " peak_texture_bytes=" << peakTextureBytes
+                  << " peak_reserved_surface_bytes=" << peakSurfaceBytes
+                  << " retained_source_bytes=" << resources.RetainedBytes()
+                  << " uploads=" << device.compositor.UploadCount()
+                  << " backdrop_hits=" << cache.backdropHits << " group_hits=" << cache.groupHits
+#endif
+                  << " peak_working_set_bytes=" << counters.PeakWorkingSetSize << '\n';
+    }
+    return 0;
+}
+} // namespace
+
 int RunCoreSelfTest(bool includeGui){
+    RunViewportParity();
+    RunViewportRgb16Parity();
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    RunViewportCacheReuse();
+#endif
+    const auto descriptorPath = std::filesystem::temp_directory_path() / "psd_viewport_effect_descriptor.psd";
+    for (const bool enabled : {false, true}) {
+        std::vector<uint8_t> descriptor;
+        const auto id = [&](const char* value) {
+            const auto length = std::char_traits<char>::length(value);
+            a32(descriptor, length == 4 ? 0 : static_cast<uint32_t>(length));
+            str(descriptor, value);
+        };
+        a32(descriptor, 0); a32(descriptor, 16); a32(descriptor, 0); id("null"); a32(descriptor, 2);
+        id("masterFXSwitch"); str(descriptor, "bool"); descriptor.push_back(1);
+        id("dropShadowMulti"); str(descriptor, "VlLs"); a32(descriptor, 1);
+        str(descriptor, "Objc"); a32(descriptor, 0); id("DrSh"); a32(descriptor, 1);
+        id("enab"); str(descriptor, "bool"); descriptor.push_back(enabled ? 1 : 0);
+        std::vector<uint8_t> extra;
+        block(extra, "lfx2", descriptor);
+        write(descriptorPath, makePlainRasterPsd(false, false, 0, false, extra));
+        auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(descriptorPath));
+        ViewportResources resources;
+        std::string reason;
+        const psdtext::LayerRasterRequest request{{5, 7, 8, 10}, 2};
+        const auto scene = resources.Prepare(doc, {}, {}, {}, {}, reason, request);
+        assert(static_cast<bool>(scene) == !enabled);
+        if (scene) {
+            const auto& layer = scene->layers.front();
+            assert((layer.bounds == psdtext::LayerBounds{5, 7, 8, 10}));
+            assert(layer.pixels->width == 2 && layer.pixels->height == 2);
+        }
+    }
+    // Modern Photoshop Color Overlay descriptors retain their blend mode,
+    // document-space RGB values and opacity. Unsupported modes and invalid
+    // values must use the exact fallback instead of publishing an approximation.
+    for (const auto& [mode, expected, red] : std::vector<std::tuple<const char*, const char*, double>>{
+        {"Nrml", "norm", 255.0}, {"Mltp", "mul ", 255.0}, {"Scrn", "scrn", 255.0},
+        {"Ovrl", "over", 255.0}, {"Dfrn", nullptr, 255.0}, {"Nrml", nullptr, 256.0}}) {
+        std::vector<uint8_t> descriptor;
+        const auto id = [&](const char* value) {
+            const auto length = std::char_traits<char>::length(value);
+            a32(descriptor, length == 4 ? 0 : static_cast<uint32_t>(length));
+            str(descriptor, value);
+        };
+        const auto number = [&](double value) {
+            const auto bits = std::bit_cast<uint64_t>(value);
+            a32(descriptor, static_cast<uint32_t>(bits >> 32));
+            a32(descriptor, static_cast<uint32_t>(bits));
+        };
+        a32(descriptor, 0); a32(descriptor, 16); a32(descriptor, 0); id("null"); a32(descriptor, 2);
+        id("masterFXSwitch"); str(descriptor, "bool"); descriptor.push_back(1);
+        id("SoFi"); str(descriptor, "Objc"); a32(descriptor, 0); id("SoFi"); a32(descriptor, 5);
+        id("enab"); str(descriptor, "bool"); descriptor.push_back(1);
+        id("present"); str(descriptor, "bool"); descriptor.push_back(1);
+        id("Md  "); str(descriptor, "enum"); id("BlnM"); id(mode);
+        id("Clr "); str(descriptor, "Objc"); a32(descriptor, 0); id("RGBC"); a32(descriptor, 3);
+        id("Rd  "); str(descriptor, "doub"); number(red);
+        id("Grn "); str(descriptor, "doub"); number(128);
+        id("Bl  "); str(descriptor, "doub"); number(0);
+        id("Opct"); str(descriptor, "UntF"); str(descriptor, "#Prc"); number(50);
+        std::vector<uint8_t> extra;
+        block(extra, "lfx2", descriptor);
+        write(descriptorPath, makePlainRasterPsd(false, false, 0, false, extra));
+        auto doc = std::make_shared<const psdtext::Document>(psdtext::Document::load(descriptorPath));
+        bool supported = false;
+        const auto overlay = doc->previewColorOverlay(0, supported);
+        assert(supported == (expected != nullptr));
+        assert(static_cast<bool>(overlay) == supported);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(doc, {}, {}, {}, {}, reason);
+        assert(static_cast<bool>(scene) == supported);
+        if (overlay) {
+            assert(overlay->blend_mode == expected && std::abs(overlay->opacity - 0.5f) < 0.0001f);
+            assert(overlay->rgb[0] == 1 && std::abs(overlay->rgb[1] - 128.0f / 255) < 0.0001f);
+            assert(scene->layers.front().overlay == overlay);
+        }
+    }
+    std::filesystem::remove(descriptorPath);
     TestLayerModel();
     auto in=std::filesystem::temp_directory_path()/"psd_text_core_in.psd";
     auto out=std::filesystem::temp_directory_path()/"psd_text_core_out.psd";
@@ -2402,6 +3022,27 @@ int RunCoreSelfTest(bool includeGui){
     auto imageOut=std::filesystem::temp_directory_path()/"psd_image_core_out.psd";
     write(imageIn,makePlainRasterPsd());
     auto imgDoc=psdtext::Document::load(imageIn);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    {
+        const auto native = std::make_shared<const psdtext::Document>(psdtext::Document::load(imageIn));
+        ViewportResources resources;
+        std::string reason;
+        constexpr psdtext::LayerRasterRequest fit{{0, 0, 20, 20}, 2};
+        constexpr psdtext::LayerRasterRequest nativeRegion{{0, 0, 10, 10}, 1};
+        constexpr psdtext::LayerRasterRequest nextRegion{{0, 0, 15, 15}, 1};
+        const auto preparedFit = resources.Prepare(native, {}, {}, {}, {}, reason, fit);
+        const auto preparedNative = resources.Prepare(native, {}, {}, {}, {}, reason, nativeRegion);
+        assert(preparedFit && preparedNative && preparedFit != preparedNative);
+        const auto retained = resources.RetainedBytes();
+        size_t checks = 0;
+        const auto canceled = [&] { return ++checks == 2; };
+        assert(!resources.Prepare(native, {}, {}, {}, canceled, reason, nextRegion));
+        assert(resources.Prepare(native, {}, {}, {}, {}, reason, fit) == preparedFit);
+        assert(resources.Prepare(native, {}, {}, {}, {}, reason, nativeRegion) == preparedNative);
+        assert(resources.RetainedBytes() == retained && retained > 0);
+        std::cout << "PSD_VIEWPORT_CACHE source_level_reuse=2 canceled=1 retained_source_bytes=" << retained << '\n';
+    }
+#endif
     assert(imgDoc.textLayerCount()==0);
     assert(imgDoc.imageLayerCount()==1);
     assert(imgDoc.imageLayer(0).replace_supported);
@@ -2478,6 +3119,24 @@ int RunCoreSelfTest(bool includeGui){
     assert(!smartDoc.imageLayer(0).unsupported_reason.empty());
     auto smartRaster=smartDoc.imageLayerRaster(0);
     assert(smartRaster && smartRaster->width==4 && smartRaster->height==3);
+    assert(!smartDoc.previewEmbeddedSmartObjectRaster(0, 12));
+
+    write(smartIn, makeEmbeddedSmartObjectViewportPsd());
+    {
+        const auto embedded = std::make_shared<const psdtext::Document>(psdtext::Document::load(smartIn));
+        assert(embedded->imageLayerCount() == 3);
+        std::string reason;
+        auto source = embedded->previewEmbeddedSmartObjectRaster(0, 12);
+        assert(source && source->width == 4 && source->height == 3);
+        assert(source->rgba[0] == 70 && source->rgba[3] == 255);
+        assert(!embedded->previewEmbeddedSmartObjectRaster(0, 11));
+        ViewportResources resources;
+        const auto scene = resources.Prepare(embedded, {}, {}, {}, {}, reason);
+        assert(scene && scene->layers.size() == 3);
+        assert(scene->layers[0].pixels == scene->layers[1].pixels);
+        assert(scene->layers[2].pixels != scene->layers[0].pixels);
+        assert(scene->layers[2].pixels->bgra[2] == 71);
+    }
 
     auto lockIn=std::filesystem::temp_directory_path()/"psd_image_lock_in.psd";
     write(lockIn,makePlainRasterPsd(false,false,4u));
@@ -2506,10 +3165,130 @@ int RunPsdGuiSelfTest() {
 }
 
 int RunFullSelfTest() { return RunCoreSelfTest(true); }
+#include "viewport_ui_measure.inc"
+
+int RunControlledDeviceRecoveryHost(const std::filesystem::path& path) {
+    try {
+#if !defined(QIEWER_ENABLE_TEST_HOOKS)
+        (void)path;
+        throw std::runtime_error("device recovery requires controlled test hooks");
+#else
+        const auto source = std::filesystem::canonical(path);
+        if (!InViewportUiBuild(source))
+            throw std::runtime_error("stage a disposable PSD copy inside the project build directory");
+        ControlledPsdGuiEnvironment controlled;
+        struct RestoreRoot {
+            std::wstring value;
+            bool existed = false;
+            RestoreRoot(const std::filesystem::path& dir) {
+                wchar_t previous[32768]{};
+                const DWORD n = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", previous,
+                    static_cast<DWORD>(std::size(previous)));
+                if (n && n < std::size(previous)) { existed = true; value.assign(previous, n); }
+                if (!SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", dir.c_str()))
+                    throw std::runtime_error("cannot set controlled test root");
+            }
+            ~RestoreRoot() {
+                SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", existed ? value.c_str() : nullptr);
+            }
+        } restore(source.parent_path());
+        PsdQuickEditUiSession session;
+        RECT work{};
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+            throw std::runtime_error("cannot locate desktop work area");
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD device recovery test",
+            WS_POPUP | WS_CLIPCHILDREN, work.left, work.top,
+            std::min(1180L, work.right - work.left), std::min(920L, work.bottom - work.top),
+            nullptr, nullptr, instance, nullptr);
+        if (!session.parent || !SetWindowPos(session.parent, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW))
+            throw std::runtime_error("cannot show owned recovery host");
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = source.wstring();
+        options.generation = 1;
+        options.animateEntry = false;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("cannot open PSD recovery workspace");
+        HWND list = nullptr, preview = nullptr;
+        if (!pumpUntil([&] {
+                list = GetDlgItem(session.workspace, kLayerListControlId);
+                preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+                return list && preview && SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 &&
+                    IsWindowEnabled(GetDlgItem(session.workspace, 1491));
+            }, std::chrono::seconds(8)))
+            throw std::runtime_error("PSD preview did not become ready");
+        ShowWindow(session.workspace, SW_SHOW);
+        selectCompleteLayerView(session.workspace);
+        const HWND tool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        if (!tool) throw std::runtime_error("select/move tool unavailable");
+        sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, tool);
+        const int count = static_cast<int>(SendMessageW(list, LB_GETCOUNT, 0, 0));
+        bool edited = false;
+        for (int row = 0; row < count; ++row) {
+            if (listBoxText(list, row).find(L"[\u56fe\u50cf]") == std::wstring::npos) continue;
+            SendMessageW(list, LB_SETCURSEL, row, 0);
+            sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, list);
+            SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+            if (pumpUntil([&] { return qiewer::psdedit::IsDirty(session.workspace); },
+                    std::chrono::milliseconds(750))) { edited = true; break; }
+        }
+        if (!edited) throw std::runtime_error("no editable image layer produced a history node");
+        LRESULT result = -2;
+        if (!pumpUntil([&] {
+                result = qiewer::psdedit::RunControlledDeviceRecovery(session.workspace);
+                return result != -2;
+            }, std::chrono::seconds(8)))
+            throw std::runtime_error("edited canvas did not settle before device recovery");
+        std::cout << "PSD_DEVICE_RECOVERY result=" << result
+                  << " cases=D2DERR_RECREATE_TARGET,DXGI_ERROR_DEVICE_REMOVED,DXGI_ERROR_DEVICE_RESET"
+                  << " checks=document_revision_history_canvas_write_guard_recreate\n";
+        return result == 0 ? 0 : 1;
+#endif
+    } catch (const std::exception& error) {
+        std::cerr << "PSD_DEVICE_RECOVERY failed=" << error.what() << '\n';
+        return 1;
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 1) return RunFullSelfTest();
-    if (argc == 2 && std::wstring(argv[1]) == L"--core") return RunCoreSelfTest(false);
+    if (argc == 2 && std::wstring(argv[1]) == L"--core") {
+        _set_error_mode(_OUT_TO_STDERR);
+        try {
+            return RunCoreSelfTest(false);
+        } catch (const std::exception& error) {
+            std::cerr << "PSD core self-test failed: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 2 && std::wstring(argv[1]) == L"--gui") return RunPsdGuiSelfTest();
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--device-recovery")
+        return RunControlledDeviceRecoveryHost(std::filesystem::path(argv[2]));
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--measure-real-ui")
+        return MeasureRealViewportUi(std::filesystem::path(argv[2]));
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--measure-real-ui" &&
+        std::wstring_view(argv[3]) == L"--verify-text-output")
+        return MeasureRealViewportUi(std::filesystem::path(argv[2]), true);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--compare-photoshop") {
+        try {
+            return ComparePhotoshopViewport(std::filesystem::path(argv[2]), std::filesystem::path(argv[3]));
+        } catch (const std::exception& error) {
+            std::cerr << "PSD_PHOTOSHOP failed: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--measure-viewport") {
+        try {
+            return MeasureRealViewport(std::filesystem::path(argv[2]));
+        } catch (const std::exception& error) {
+            std::cerr << "PSD_VIEWPORT failed: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--inspect-real") {
         try {
             return InspectRealPsd(std::filesystem::path(argv[2]));
@@ -2518,6 +3297,8 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
     }
-    std::wcerr << L"usage: QiewerPsdQuickEditTests [--core|--gui|--inspect-real <psd-path>]\n";
+    std::wcerr << L"usage: QiewerPsdQuickEditTests [--core|--gui|--inspect-real <psd-path>|"
+                  L"--measure-viewport <psd-path>|--measure-real-ui <psd-copy> [--verify-text-output]|"
+                  L"--compare-photoshop <psd-path> <reference-png>]\n";
     return 2;
 }

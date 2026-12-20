@@ -125,7 +125,7 @@ check('enum class PsdWorkspaceReadiness' in ui and
                                     'PreviewDegraded', 'Failed', 'Closing']) and
       'g_psdInitialPreviewPending' not in ui and
       'return g_doc && g_psdReadiness == PsdWorkspaceReadiness::PreviewReady &&' in readiness_helpers and
-      'g_psdDocumentViewportReady;' in readiness_helpers and
+      'g_psdDocumentViewportReady && !g_previewDeviceRecovering;' in readiness_helpers and
       'case PsdWorkspaceReadiness::PreviewPending:' in readiness_helpers and
       'case PsdWorkspaceReadiness::PreviewDegraded:' in readiness_helpers,
       'PSD workspace still couples model readiness to initial preview completion')
@@ -491,14 +491,24 @@ check('FinishPsdImageInteraction();' in close_request and
       'CancelExactPreviewWork' not in close_request and
       'if (answer != IDOK) return 0;' in ui and 'MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2' in ui,
       'PSD canceled close retires live work or degraded dirty workspace cannot exit safely')
-check('SetTimer(g_hwnd, IDT_IMAGE_SCALE_FRAME, IMAGE_DRAG_FRAME_MS, nullptr) != 0' in ui and
-      'SetTimer(hwnd, IDT_IMAGE_DRAG_FRAME, IMAGE_DRAG_FRAME_MS, nullptr) != 0' in ui,
-      'PSD frame timer failure is not observed')
+check('SetTimer(g_hwnd, IDT_IMAGE_SCALE_FRAME, IMAGE_SCALE_FRAME_MS, nullptr) != 0' in ui,
+      'PSD scale frame timer failure is not observed')
+drag_input = ui[ui.index('LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {'):]
+pointer_move = drag_input[drag_input.index('case WM_MOUSEMOVE:'):drag_input.index('case WM_TIMER:')]
+check('g_previewDragLatest = POINT' in pointer_move and
+      'if (!g_previewDragFramePending) InvalidateRect(hwnd, &g_canvasRect, FALSE);' in pointer_move and
+      'if (g_previewDragFramePending) ApplyPendingImageDragFrame(hwnd);' in drag_input and
+      drag_input.index('ApplyPendingImageDragFrame(hwnd);') < drag_input.index('PaintImagePreviewCanvas(hwnd);') and
+      'ApplyPendingImageDragFrame(g_imagePreview);' in ui[drag_frame_end:],
+      'PSD drag must coalesce the latest point into the next paint and consume the final point on release')
 
 # Visual Save/Save Copy must use the native composite, not the legacy metadata path.
 core = read(ROOT / 'src' / 'psd_text_core.cpp')
 save_impl = ui[ui.index('psdtext::SaveReport saveAs(const std::wstring& path) const override'):ui.index('std::shared_ptr<ITextDocument> snapshot() const override')]
-check('working.editedTextCompositePreview(0, note)' in save_impl and
+check('working.editedTextCompositePreview(0, note, &fidelity)' in save_impl and
+      'if (!refreshedComposite || fidelity == psdtext::TextCompositeFidelity::Provisional)' in save_impl and
+      save_impl.index('fidelity == psdtext::TextCompositeFidelity::Provisional') <
+      save_impl.index('working.validateTextCompositeForSave(*refreshedComposite, textNote)') and
       'ComposeImageEditsForSave(*this, *refreshedComposite, imageNote)' in save_impl and
       'refreshedComposite ? &*refreshedComposite : nullptr' in save_impl and
       'if (!supportsCompositeRefresh())' in save_impl,

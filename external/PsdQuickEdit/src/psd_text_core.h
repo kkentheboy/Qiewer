@@ -58,6 +58,7 @@ struct AlphaMaskRaster {
     int32_t right = 0;
     uint8_t default_value = 255;
     std::vector<uint8_t> alpha;
+    uint32_t sample_width = 0, sample_height = 0;
 };
 
 enum class LayerSectionType : uint8_t {
@@ -74,6 +75,17 @@ enum class LayerKind : uint8_t {
 struct LayerBounds {
     int32_t top = 0, left = 0, bottom = 0, right = 0;
     bool valid() const noexcept { return bottom > top && right > left; }
+    bool operator==(const LayerBounds& other) const noexcept {
+        return top == other.top && left == other.left && bottom == other.bottom && right == other.right;
+    }
+};
+
+struct LayerRasterRequest {
+    LayerBounds area;
+    uint32_t step = 1;
+    bool operator==(const LayerRasterRequest& other) const noexcept {
+        return area == other.area && step == other.step;
+    }
 };
 
 // Mask coordinates are kept in their original coordinate system.  The flags
@@ -175,6 +187,15 @@ struct LayerMetadata {
     bool has_transform = false;
 };
 
+struct LayerColorOverlay {
+    std::string blend_mode;
+    std::array<float, 3> rgb{};
+    float opacity = 0;
+    bool operator==(const LayerColorOverlay& other) const noexcept {
+        return blend_mode == other.blend_mode && rgb == other.rgb && opacity == other.opacity;
+    }
+};
+
 struct ImageLayerInfo {
     std::string name_utf8;
     int32_t top = 0;
@@ -226,6 +247,12 @@ struct PositionedImageRaster {
     ImageRaster raster;
 };
 
+struct PositionedFloatRaster {
+    LayerBounds bounds;
+    uint32_t width = 0, height = 0;
+    std::vector<float> rgba; // Row-major premultiplied RGBA in the document space.
+};
+
 struct RgbRaster {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -235,6 +262,8 @@ struct RgbRaster {
     // transparent after Replace Contents (e.g. Contain letterboxing).
     std::vector<uint8_t> alpha;
 };
+
+enum class TextCompositeFidelity { Native, Reconstructed, Provisional };
 
 // Read-only source proxy for the verified ordinary two-layer text move path.
 // The glyph bounds remain in native document coordinates when its pixels are reduced.
@@ -355,6 +384,9 @@ public:
     LayerRecordInfo layerRecordInfo(std::size_t index) const;
     const std::vector<LayerAdditionalBlock>& layerAdditionalBlocks(std::size_t index) const;
     LayerMetadata layerMetadata(std::size_t index) const;
+    // Empty overlay with supported=true means all legacy effects are disabled.
+    std::optional<LayerColorOverlay> previewColorOverlay(std::size_t index, bool& supported) const;
+    bool previewLayerHasDefaultBlending(std::size_t index) const;
     OperationCapability operationCapability(std::size_t recordIndex, LayerOperation operation,
         const std::vector<std::size_t>& affected = {}, bool importedContent = false) const;
     std::vector<std::size_t> operationTargets(std::size_t recordIndex, LayerOperation operation) const;
@@ -363,9 +395,18 @@ public:
         const std::vector<std::size_t>& affected, const std::vector<std::size_t>& requested,
         std::string& reason, bool stagedContent = false) const;
     std::optional<ImageRaster> imageLayerRawRaster(std::size_t index) const;
+    std::optional<PositionedFloatRaster> previewLayerRaster16(std::size_t recordIndex,
+        const LayerRasterRequest* request, std::size_t maxPixels) const;
+    std::optional<ImageRaster> previewEmbeddedSmartObjectRaster(std::size_t index,
+        std::size_t maxPixels) const;
+    std::optional<PositionedImageRaster> previewImageLayerRaster(std::size_t index,
+        const LayerRasterRequest& request, std::size_t maxPixels) const;
     std::optional<ImageRaster> imageLayerRaster(std::size_t index) const;
     std::optional<AlphaMaskRaster> imageLayerMask(std::size_t index) const;
-    std::optional<PositionedImageRaster> textLayerRaster(std::size_t index) const;
+    std::optional<AlphaMaskRaster> previewLayerMask(
+        std::size_t recordIndex, std::size_t maxPixels, bool& supported,
+        const LayerRasterRequest* request = nullptr) const;
+    std::optional<PositionedImageRaster> textLayerRaster(std::size_t index, bool originalOnly = false) const;
 
     // Integer document-pixel translation of existing glyph channels (no font rasterization).
     std::optional<std::array<int32_t, 4>> textLayerBounds(std::size_t index) const;
@@ -405,10 +446,12 @@ public:
     std::optional<RgbRaster> mergedCompositePreview(
         uint32_t maxEdge, std::string& note) const;
 
-    // Decode the merged composite and patch any currently prepared text raster
-    // edits into it. maxEdge==0 keeps full document resolution.
+    // Reconstruct changed regions from the native layer stack when verified
+    // against the saved merge. A provisional result is for display only.
+    // maxEdge==0 keeps full document resolution.
     std::optional<RgbRaster> editedTextCompositePreview(
-        uint32_t maxEdge, std::string& note) const;
+        uint32_t maxEdge, std::string& note, TextCompositeFidelity* fidelity = nullptr,
+        const std::function<bool()>& canceled = {}) const;
 
     // Save-time text-domain verification. Recompute the complete text-edited
     // composite from the document state and require the caller's raster to
@@ -433,6 +476,9 @@ public:
     uint16_t colorMode() const noexcept { return color_mode_; }
     uint32_t width() const noexcept { return width_; }
     uint32_t height() const noexcept { return height_; }
+    const std::vector<uint8_t>& imageResourcePrefix() const noexcept {
+        return file_prefix_before_layer_mask_length_;
+    }
 
 private:
     using AdditionalBlock = LayerAdditionalBlock;
@@ -462,6 +508,9 @@ private:
         std::optional<std::size_t> public_text_index;
         std::optional<std::size_t> public_image_index;
     };
+    std::optional<AlphaMaskRaster> decodeLayerMask(const LayerRecord& layer,
+        int32_t layerLeft, int32_t layerTop, std::size_t maxPixels, bool* supported,
+        const LayerRasterRequest* request = nullptr) const;
 
     struct TextRasterSnapshot {
         int32_t top = 0;
@@ -511,9 +560,10 @@ private:
 
     std::vector<uint8_t> file_prefix_before_layer_mask_length_;
     std::vector<uint8_t> file_suffix_after_layer_mask_;
-    std::vector<uint8_t> channel_image_data_;
     std::vector<uint8_t> global_layer_mask_bytes_;
     std::vector<AdditionalBlock> document_blocks_;
+    std::optional<std::size_t> layer_info_block_index_;
+    std::vector<uint8_t> primary_layer_info_;
     std::vector<uint8_t> document_extra_tail_;
     std::vector<LayerRecord> layers_;
     std::vector<TextEditState> text_layers_;

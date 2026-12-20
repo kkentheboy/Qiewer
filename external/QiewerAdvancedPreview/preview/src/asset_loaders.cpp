@@ -274,24 +274,38 @@ static void FinalizeBounds(ModelData& m) {
 
 // ---- WIC texture decoding ---------------------------------------------------
 
-static bool DecodeWicSource(IWICBitmapSource* source, TextureImageData& out) {
+static bool DecodeWicSource(IWICBitmapSource* source, TextureImageData& out,
+                            IWICImagingFactory* sharedFactory = nullptr,
+                            unsigned maxEdgeOverride = 0u,
+                            bool* outDownscaled = nullptr) {
     if (!source) return false;
     UINT w = 0, h = 0;
     if (FAILED(source->GetSize(&w, &h)) || w == 0 || h == 0) return false;
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return false;
+    ComPtr<IWICImagingFactory> ownedFactory;
+    IWICImagingFactory* factory = sharedFactory;
+    if (!factory) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ownedFactory)))) return false;
+        factory = ownedFactory.Get();
+    }
 
+    const UINT limitEdge = maxEdgeOverride > 0u
+        ? std::min<UINT>(maxEdgeOverride, kMaxPreviewTextureEdge)
+        : kMaxPreviewTextureEdge;
     IWICBitmapSource* decodeSource = source;
     ComPtr<IWICBitmapScaler> scaler;
-    if (w > kMaxPreviewTextureEdge || h > kMaxPreviewTextureEdge) {
-        const double scale = std::min(static_cast<double>(kMaxPreviewTextureEdge) / w,
-                                      static_cast<double>(kMaxPreviewTextureEdge) / h);
+    if (w > limitEdge || h > limitEdge) {
+        const double scale = std::min(static_cast<double>(limitEdge) / w,
+                                      static_cast<double>(limitEdge) / h);
         const UINT scaledW = std::max<UINT>(1u, static_cast<UINT>(std::floor(w * scale + 0.5)));
         const UINT scaledH = std::max<UINT>(1u, static_cast<UINT>(std::floor(h * scale + 0.5)));
+        const WICBitmapInterpolationMode mode = (maxEdgeOverride > 0u && maxEdgeOverride < kMaxPreviewTextureEdge)
+            ? WICBitmapInterpolationModeLinear
+            : WICBitmapInterpolationModeFant;
         if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-            FAILED(scaler->Initialize(source, scaledW, scaledH, WICBitmapInterpolationModeFant))) return false;
+            FAILED(scaler->Initialize(source, scaledW, scaledH, mode))) return false;
         decodeSource = scaler.Get();
         w = scaledW; h = scaledH;
+        if (outDownscaled) *outDownscaled = true;
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(w) * h * 4u;
     if (bytes == 0u || bytes > kMaxDecodedTextureBytes || bytes > UINT_MAX) return false;
@@ -304,23 +318,34 @@ static bool DecodeWicSource(IWICBitmapSource* source, TextureImageData& out) {
     return SUCCEEDED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(bytes), out.rgba8.data()));
 }
 
-static TextureImagePtr LoadWicFile(const std::wstring& path) {
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return {};
+static TextureImagePtr LoadWicFile(const std::wstring& path, IWICImagingFactory* sharedFactory = nullptr,
+                                   unsigned maxEdgeOverride = 0u, bool* outDownscaled = nullptr) {
+    ComPtr<IWICImagingFactory> ownedFactory;
+    IWICImagingFactory* factory = sharedFactory;
+    if (!factory) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ownedFactory)))) return {};
+        factory = ownedFactory.Get();
+    }
     ComPtr<IWICBitmapDecoder> decoder;
     if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) return {};
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, &frame))) return {};
     auto img = std::make_shared<TextureImageData>();
-    if (!DecodeWicSource(frame.Get(), *img)) return {};
+    if (!DecodeWicSource(frame.Get(), *img, factory, maxEdgeOverride, outDownscaled)) return {};
     img->sourceLabel = path;
     return img;
 }
 
-static TextureImagePtr LoadWicMemory(const void* data, size_t size, const std::wstring& label) {
+static TextureImagePtr LoadWicMemory(const void* data, size_t size, const std::wstring& label,
+                                     IWICImagingFactory* sharedFactory = nullptr,
+                                     unsigned maxEdgeOverride = 0u, bool* outDownscaled = nullptr) {
     if (!data || size == 0 || size > 0xffffffffu) return {};
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return {};
+    ComPtr<IWICImagingFactory> ownedFactory;
+    IWICImagingFactory* factory = sharedFactory;
+    if (!factory) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ownedFactory)))) return {};
+        factory = ownedFactory.Get();
+    }
     ComPtr<IWICStream> stream;
     if (FAILED(factory->CreateStream(&stream))) return {};
     if (FAILED(stream->InitializeFromMemory((BYTE*)data, (DWORD)size))) return {};
@@ -329,7 +354,7 @@ static TextureImagePtr LoadWicMemory(const void* data, size_t size, const std::w
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, &frame))) return {};
     auto img = std::make_shared<TextureImageData>();
-    if (!DecodeWicSource(frame.Get(), *img)) return {};
+    if (!DecodeWicSource(frame.Get(), *img, factory, maxEdgeOverride, outDownscaled)) return {};
     img->sourceLabel = label;
     return img;
 }
@@ -730,7 +755,10 @@ static XMFLOAT3 TransformNormal(const float m[16], const XMFLOAT3& n) {
 }
 
 static TextureImagePtr LoadCgltfImage(const cgltf_texture_view& tv, const std::wstring& modelPath,
-                                      std::unordered_map<const cgltf_image*, TextureImagePtr>& cache) {
+                                      std::unordered_map<const cgltf_image*, TextureImagePtr>& cache,
+                                      IWICImagingFactory* sharedFactory = nullptr,
+                                      unsigned maxEdgeOverride = 0u,
+                                      bool* outDownscaled = nullptr) {
     if (!tv.texture) return {};
     const cgltf_image* image = tv.texture->image;
     if (!image && tv.texture->has_webp) image = tv.texture->webp_image;
@@ -739,24 +767,129 @@ static TextureImagePtr LoadCgltfImage(const cgltf_texture_view& tv, const std::w
     TextureImagePtr result;
     if (image->buffer_view) {
         const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
-        if (ptr && image->buffer_view->size) result = LoadWicMemory(ptr, image->buffer_view->size, L"GLB embedded image");
+        if (ptr && image->buffer_view->size) {
+            result = LoadWicMemory(ptr, image->buffer_view->size, L"GLB embedded image",
+                                   sharedFactory, maxEdgeOverride, outDownscaled);
+        }
     } else if (image->uri) {
         std::string uri=image->uri;
         if (uri.rfind("data:",0)==0) {
             size_t comma=uri.find(',');
             if(comma!=std::string::npos && uri.substr(0,comma).find(";base64")!=std::string::npos) {
                 auto bytes=DecodeBase64(uri.data()+comma+1,uri.size()-comma-1);
-                result=LoadWicMemory(bytes.data(),bytes.size(),L"glTF data URI");
+                result=LoadWicMemory(bytes.data(),bytes.size(),L"glTF data URI",
+                                     sharedFactory, maxEdgeOverride, outDownscaled);
             }
         } else {
             std::vector<char> decoded(uri.begin(), uri.end()); decoded.push_back('\0');
             cgltf_size len=cgltf_decode_uri(decoded.data());
             std::string dec(decoded.data(), (size_t)len);
             fs::path p=fs::path(modelPath).parent_path()/Utf8ToWide(dec);
-            result=LoadWicFile(p.lexically_normal().wstring());
+            result=LoadWicFile(p.lexically_normal().wstring(), sharedFactory, maxEdgeOverride, outDownscaled);
         }
     }
     cache[image]=result; return result;
+}
+
+static void PredecodeCgltfImagesParallel(
+    const cgltf_data* data,
+    std::unordered_map<const cgltf_image*, TextureImagePtr>& imgCache,
+    unsigned maxEdgeOverride,
+    bool* outAnyDownscaled) {
+    if (!data) return;
+    std::vector<const cgltf_image*> uniqueImages;
+    std::unordered_set<const cgltf_image*> seen;
+    auto collect = [&](const cgltf_texture_view& tv) {
+        if (!tv.texture) return;
+        const cgltf_image* image = tv.texture->image;
+        if (!image && tv.texture->has_webp) image = tv.texture->webp_image;
+        if (!image || !image->buffer_view) return;
+        const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
+        if (!ptr || image->buffer_view->size == 0u) return;
+        if (seen.insert(image).second) uniqueImages.push_back(image);
+    };
+    for (cgltf_size mi = 0; mi < data->materials_count; ++mi) {
+        const auto& mat = data->materials[mi];
+        if (mat.has_pbr_metallic_roughness) {
+            collect(mat.pbr_metallic_roughness.base_color_texture);
+            collect(mat.pbr_metallic_roughness.metallic_roughness_texture);
+        }
+        if (mat.normal_texture.texture) collect(mat.normal_texture);
+        if (mat.occlusion_texture.texture) collect(mat.occlusion_texture);
+    }
+    if (uniqueImages.empty()) return;
+
+    const size_t count = uniqueImages.size();
+    std::vector<TextureImagePtr> decoded(count);
+    std::atomic<bool> anyDownscaled{false};
+    std::atomic<size_t> nextIndex{0u};
+    const unsigned workerCount = (count >= 2u)
+        ? std::min<unsigned>(4u, static_cast<unsigned>(count))
+        : 1u;
+    struct PoolContext {
+        const std::vector<const cgltf_image*>* images;
+        std::vector<TextureImagePtr>* decoded;
+        std::atomic<bool>* anyDownscaled;
+        std::atomic<size_t>* nextIndex;
+        unsigned maxEdgeOverride;
+    } ctx{&uniqueImages, &decoded, &anyDownscaled, &nextIndex, maxEdgeOverride};
+    auto runWorker = [](PoolContext* c) {
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ComPtr<IWICImagingFactory> factory;
+        (void)CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        const size_t total = c->images->size();
+        for (;;) {
+            const size_t idx = c->nextIndex->fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total) break;
+            const cgltf_image* image = (*c->images)[idx];
+            const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
+            bool downscaled = false;
+            (*c->decoded)[idx] = LoadWicMemory(ptr, image->buffer_view->size, L"GLB embedded image",
+                                               factory.Get(), c->maxEdgeOverride, &downscaled);
+            if (downscaled) c->anyDownscaled->store(true, std::memory_order_relaxed);
+        }
+        factory.Reset();
+        if (SUCCEEDED(comHr)) CoUninitialize();
+    };
+    if (workerCount <= 1u) {
+        runWorker(&ctx);
+    } else {
+        auto tpCallback = [](PTP_CALLBACK_INSTANCE, PVOID param, PTP_WORK) {
+            auto* c = static_cast<PoolContext*>(param);
+            // Inline execution helper (MSVC allows stateless lambda decay)
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ComPtr<IWICImagingFactory> factory;
+            (void)CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+            const size_t total = c->images->size();
+            for (;;) {
+                const size_t idx = c->nextIndex->fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= total) break;
+                const cgltf_image* image = (*c->images)[idx];
+                const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
+                bool downscaled = false;
+                (*c->decoded)[idx] = LoadWicMemory(ptr, image->buffer_view->size, L"GLB embedded image",
+                                                   factory.Get(), c->maxEdgeOverride, &downscaled);
+                if (downscaled) c->anyDownscaled->store(true, std::memory_order_relaxed);
+            }
+            factory.Reset();
+            if (SUCCEEDED(comHr)) CoUninitialize();
+        };
+        PTP_WORK work = CreateThreadpoolWork(tpCallback, &ctx, nullptr);
+        if (work) {
+            for (unsigned i = 1u; i < workerCount; ++i) SubmitThreadpoolWork(work);
+            runWorker(&ctx);
+            WaitForThreadpoolWorkCallbacks(work, FALSE);
+            CloseThreadpoolWork(work);
+        } else {
+            runWorker(&ctx);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        imgCache[uniqueImages[i]] = std::move(decoded[i]);
+    }
+    if (outAnyDownscaled && anyDownscaled.load(std::memory_order_relaxed)) {
+        *outAnyDownscaled = true;
+    }
 }
 
 static TextureWrap CgltfWrap(cgltf_wrap_mode mode) {
@@ -785,8 +918,9 @@ static TextureSamplingData CgltfSampling(const cgltf_texture_view& tv) {
     return s;
 }
 
-static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring& error, bool collectTopology) {
-    ShadingTopologyCollector topology(collectTopology, shading::Identity::IndexedWithSeams);
+static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring& error,
+                          bool collectTopology, unsigned maxTextureEdge = 0u,
+                          bool deferHeavyTopology = false, bool* outHadDownscaled = nullptr) {
     std::vector<uint8_t> bytes;
     if (!ReadAll(path, bytes)) { error = L"无法读取文件。"; return false; }
     cgltf_options opts{}; opts.file.read = CgltfRead; opts.file.release = CgltfRelease;
@@ -800,66 +934,93 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
     if (r != cgltf_result_success) { cgltf_free(data); error = L"glTF 结构校验失败。"; return false; }
     if (data->materials_count > kMaxPreviewMaterials) { cgltf_free(data); error = L"glTF 材质数量超过预览安全上限。"; return false; }
 
+    // Pre-count geometry so vectors reserve once and heavy models can defer
+    // synchronous shading-topology construction.
+    std::uint64_t totalVerts = 0u, totalIndices = 0u;
+    for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+        cgltf_node* node = &data->nodes[ni];
+        if (!node->mesh) continue;
+        for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
+            const cgltf_primitive& prim = node->mesh->primitives[pi];
+            if (prim.type != cgltf_primitive_type_triangles && prim.type != cgltf_primitive_type_invalid) continue;
+            const cgltf_accessor *pos = nullptr, *nor = nullptr;
+            for (cgltf_size ai = 0; ai < prim.attributes_count; ++ai) {
+                const auto& a = prim.attributes[ai];
+                if (a.type == cgltf_attribute_type_position && a.index == 0) pos = a.data;
+                else if (a.type == cgltf_attribute_type_normal && a.index == 0) nor = a.data;
+            }
+            if (!pos) continue;
+            const std::uint64_t addIdx = static_cast<std::uint64_t>(prim.indices ? prim.indices->count : pos->count);
+            totalIndices += addIdx;
+            totalVerts += nor ? static_cast<std::uint64_t>(pos->count) : (addIdx / 3u) * 3u;
+        }
+    }
+    const bool enableTopology = collectTopology && !(deferHeavyTopology && totalIndices > 300000u);
+    ShadingTopologyCollector topology(enableTopology, shading::Identity::IndexedWithSeams);
+
     out = {}; out.sourcePath = path; out.formatLabel = LowerExt(path) == L".glb" ? L"GLB" : L"glTF";
     out.materials.push_back({});
-    std::unordered_map<const cgltf_material*, uint32_t> matMap;
+    if (totalVerts <= kMaxPreviewVertices) out.vertices.reserve(static_cast<size_t>(totalVerts));
+    if (totalIndices <= kMaxPreviewIndices) out.indices.reserve(static_cast<size_t>(totalIndices));
+
+    // Overlap parallel texture decode with geometry extraction + bounds/tangents
+    // using the OS threadpool (no ad-hoc thread lifecycle inside PreviewCore).
     std::unordered_map<const cgltf_image*, TextureImagePtr> imgCache;
-    std::unordered_set<const TextureImageData*> budgetTextures;
-    std::uint64_t decodedTextureBytes = 0u;
-    bool budgetExceeded = false;
-    auto accountTexture = [&](const TextureImagePtr& image) {
-        if (!image || !budgetTextures.insert(image.get()).second) return true;
-        const std::uint64_t bytes = TextureBudgetBytes(image);
-        if (bytes > kMaxDecodedTextureBytes - std::min(kMaxDecodedTextureBytes, decodedTextureBytes)) { budgetExceeded = true; return false; }
-        decodedTextureBytes += bytes; return true;
-    };
-    auto getMat = [&](const cgltf_material* mat) -> uint32_t {
-        if (!mat) return 0;
-        auto it = matMap.find(mat); if (it != matMap.end()) return it->second;
-        MaterialData md{};
-        md.sourceAuthored = true;
-        if (mat->has_pbr_metallic_roughness) {
-            const auto& p = mat->pbr_metallic_roughness;
-            md.baseColor = {p.base_color_factor[0],p.base_color_factor[1],p.base_color_factor[2],p.base_color_factor[3]};
-            md.metallic = std::clamp(p.metallic_factor,0.0f,1.0f);
-            md.roughness = std::clamp(p.roughness_factor,0.02f,1.0f);
-            md.baseColorTexture = LoadCgltfImage(p.base_color_texture,path,imgCache);
-            md.baseColorSampling = CgltfSampling(p.base_color_texture);
-            auto mr = LoadCgltfImage(p.metallic_roughness_texture,path,imgCache);
-            if (mr) {
-                md.roughnessTexture=mr; md.metallicTexture=mr;
-                md.roughnessSampling=CgltfSampling(p.metallic_roughness_texture); md.roughnessSampling.channel=1;
-                md.metallicSampling=md.roughnessSampling; md.metallicSampling.channel=2;
+    bool predecodeDownscaled = false;
+    struct TexTaskCtx {
+        const cgltf_data* data;
+        std::unordered_map<const cgltf_image*, TextureImagePtr>* cache;
+        unsigned maxEdge;
+        bool* downscaled;
+    } texCtx{data, &imgCache, maxTextureEdge, &predecodeDownscaled};
+    PTP_WORK texWork = CreateThreadpoolWork(
+        [](PTP_CALLBACK_INSTANCE, PVOID param, PTP_WORK) {
+            auto* c = static_cast<TexTaskCtx*>(param);
+            PredecodeCgltfImagesParallel(c->data, *c->cache, c->maxEdge, c->downscaled);
+        },
+        &texCtx, nullptr);
+    struct TpWorkGuard {
+        PTP_WORK w;
+        ~TpWorkGuard() {
+            if (w) {
+                WaitForThreadpoolWorkCallbacks(w, FALSE);
+                CloseThreadpoolWork(w);
             }
         }
-        if (mat->normal_texture.texture) {
-            md.normalTexture=LoadCgltfImage(mat->normal_texture,path,imgCache);
-            md.normalScale=mat->normal_texture.scale!=0.0f?mat->normal_texture.scale:1.0f;
-            md.normalSampling=CgltfSampling(mat->normal_texture);
-        }
-        if (mat->occlusion_texture.texture) {
-            md.aoTexture=LoadCgltfImage(mat->occlusion_texture,path,imgCache);
-            md.ao=mat->occlusion_texture.scale!=0.0f?std::clamp(mat->occlusion_texture.scale,0.0f,1.0f):1.0f;
-            md.aoSampling=CgltfSampling(mat->occlusion_texture); md.aoSampling.channel=0;
-        }
-        md.opacity = 1.0f;
-        if (!accountTexture(md.baseColorTexture) || !accountTexture(md.normalTexture) ||
-            !accountTexture(md.roughnessTexture) || !accountTexture(md.metallicTexture) ||
-            !accountTexture(md.aoTexture) || !accountTexture(md.heightTexture) ||
-            !accountTexture(md.opacityTexture)) { budgetExceeded = true; return 0; }
-        md.doubleSided = mat->double_sided != 0;
-        if (mat->alpha_mode == cgltf_alpha_mode_mask) { md.alphaMode=AlphaMode::Mask; md.alphaCutoff=mat->alpha_cutoff > 0.0f ? mat->alpha_cutoff : 0.5f; }
-        else if (mat->alpha_mode == cgltf_alpha_mode_blend) md.alphaMode=AlphaMode::Blend;
-        else md.alphaMode=AlphaMode::Opaque;
-        uint32_t ix = (uint32_t)out.materials.size(); out.materials.push_back(std::move(md)); matMap[mat]=ix; return ix;
+    } texJoin{texWork};
+    if (texWork) SubmitThreadpoolWork(texWork);
+    else PredecodeCgltfImagesParallel(data, imgCache, maxTextureEdge, &predecodeDownscaled);
+
+    std::unordered_map<const cgltf_material*, uint32_t> matMap;
+    std::vector<const cgltf_material*> matOrder;
+    auto registerMat = [&](const cgltf_material* mat) -> uint32_t {
+        if (!mat) return 0u;
+        auto it = matMap.find(mat);
+        if (it != matMap.end()) return it->second;
+        uint32_t ix = static_cast<uint32_t>(matOrder.size() + 1u);
+        matMap[mat] = ix;
+        matOrder.push_back(mat);
+        return ix;
     };
 
+    auto accessorRawPtr = [](const cgltf_accessor* acc) -> const uint8_t* {
+        if (!acc || acc->is_sparse || !acc->buffer_view || !acc->buffer_view->buffer || !acc->buffer_view->buffer->data)
+            return nullptr;
+        return static_cast<const uint8_t*>(acc->buffer_view->buffer->data) +
+               acc->buffer_view->offset + acc->offset;
+    };
+
+    bool budgetExceeded = false;
     for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
         cgltf_node* node = &data->nodes[ni]; if (!node->mesh) continue;
         float world[16]; cgltf_node_transform_world(node, world);
         const float det = Determinant3(world);
         const bool reverseWinding = det >= 0.0f; // RH->LH adds one mirror; a mirrored node cancels it.
         const float tangentHandednessScale = det >= 0.0f ? -1.0f : 1.0f;
+        const float m0=world[0],m1=world[1],m2=world[2],m4=world[4],m5=world[5],m6=world[6],m8=world[8],m9=world[9],m10=world[10],m12=world[12],m13=world[13],m14=world[14];
+        const float c00=m5*m10-m6*m9, c01=m6*m8-m4*m10, c02=m4*m9-m5*m8;
+        const float c10=m2*m9-m1*m10, c11=m0*m10-m2*m8, c12=m1*m8-m0*m9;
+        const float c20=m1*m6-m2*m5,  c21=m2*m4-m0*m6,  c22=m0*m5-m1*m4;
         for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
             cgltf_primitive& prim = node->mesh->primitives[pi];
             if (prim.type != cgltf_primitive_type_triangles && prim.type != cgltf_primitive_type_invalid) continue;
@@ -884,18 +1045,45 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
                 budgetExceeded = true; break;
             }
             uint32_t base = (uint32_t)out.vertices.size();
+            const uint8_t* posPtr = (pos->type == cgltf_type_vec3 && pos->component_type == cgltf_component_type_r_32f) ? accessorRawPtr(pos) : nullptr;
+            const uint8_t* norPtr = (nor && nor->type == cgltf_type_vec3 && nor->component_type == cgltf_component_type_r_32f) ? accessorRawPtr(nor) : nullptr;
+            const uint8_t* uv0Ptr = (uv0 && uv0->type == cgltf_type_vec2 && uv0->component_type == cgltf_component_type_r_32f) ? accessorRawPtr(uv0) : nullptr;
+            const uint8_t* uv1Ptr = (uv1 && uv1->type == cgltf_type_vec2 && uv1->component_type == cgltf_component_type_r_32f) ? accessorRawPtr(uv1) : nullptr;
+            const uint8_t* tanPtr = (nor && tan && tan->type == cgltf_type_vec4 && tan->component_type == cgltf_component_type_r_32f) ? accessorRawPtr(tan) : nullptr;
             const auto readVertex = [&](cgltf_size vi) {
                 float p[3]={0,0,0}, n[3]={0,1,0}, t0[2]={0,0}, t1[2]={0,0}, tg[4]={1,0,0,1};
-                cgltf_accessor_read_float(pos,vi,p,3); if (nor) cgltf_accessor_read_float(nor,vi,n,3);
-                if (uv0) cgltf_accessor_read_float(uv0,vi,t0,2); if (uv1) cgltf_accessor_read_float(uv1,vi,t1,2); else {t1[0]=t0[0];t1[1]=t0[1];}
-                if (nor && tan) cgltf_accessor_read_float(tan,vi,tg,4);
-                Vertex v{}; v.position=TransformPoint(world,{p[0],p[1],p[2]}); v.normal=TransformNormal(world,{n[0],n[1],n[2]});
+                if (posPtr) std::memcpy(p, posPtr + vi * pos->stride, 12); else cgltf_accessor_read_float(pos,vi,p,3);
+                if (nor) { if (norPtr) std::memcpy(n, norPtr + vi * nor->stride, 12); else cgltf_accessor_read_float(nor,vi,n,3); }
+                if (uv0) { if (uv0Ptr) std::memcpy(t0, uv0Ptr + vi * uv0->stride, 8); else cgltf_accessor_read_float(uv0,vi,t0,2); }
+                if (uv1) { if (uv1Ptr) std::memcpy(t1, uv1Ptr + vi * uv1->stride, 8); else cgltf_accessor_read_float(uv1,vi,t1,2); }
+                else { t1[0]=t0[0]; t1[1]=t0[1]; }
+                if (nor && tan) { if (tanPtr) std::memcpy(tg, tanPtr + vi * tan->stride, 16); else cgltf_accessor_read_float(tan,vi,tg,4); }
+                Vertex v{};
+                v.position = { m0*p[0]+m4*p[1]+m8*p[2]+m12, m1*p[0]+m5*p[1]+m9*p[2]+m13, -(m2*p[0]+m6*p[1]+m10*p[2]+m14) };
+                {
+                    float nx = c00*n[0]+c01*n[1]+c02*n[2];
+                    float ny = c10*n[0]+c11*n[1]+c12*n[2];
+                    float nz = -(c20*n[0]+c21*n[1]+c22*n[2]);
+                    const float lenSq = nx*nx+ny*ny+nz*nz;
+                    if (lenSq < 1.0e-20f) { v.normal = {0,1,0}; }
+                    else { const float inv = 1.0f / std::sqrt(lenSq); v.normal = {nx*inv,ny*inv,nz*inv}; }
+                }
                 v.uv0={t0[0],t0[1]}; v.uv1={t1[0],t1[1]};
-                if (nor && tan) { XMFLOAT3 tt=TransformDirection(world,{tg[0],tg[1],tg[2]}); v.tangent={tt.x,tt.y,tt.z,tg[3]*tangentHandednessScale}; }
+                if (nor && tan) {
+                    float tx = m0*tg[0]+m4*tg[1]+m8*tg[2];
+                    float ty = m1*tg[0]+m5*tg[1]+m9*tg[2];
+                    float tz = -(m2*tg[0]+m6*tg[1]+m10*tg[2]);
+                    const float lenSq = tx*tx+ty*ty+tz*tz;
+                    if (lenSq < 1.0e-20f) { v.tangent = {0,1,0,tg[3]*tangentHandednessScale}; }
+                    else { const float inv = 1.0f / std::sqrt(lenSq); v.tangent = {tx*inv,ty*inv,tz*inv,tg[3]*tangentHandednessScale}; }
+                }
                 return v;
             };
             if (nor) {
-                for (cgltf_size vi=0; vi<pos->count; ++vi) out.vertices.push_back(readVertex(vi));
+                const size_t oldSize = out.vertices.size();
+                out.vertices.resize(oldSize + static_cast<size_t>(pos->count));
+                Vertex* dst = out.vertices.data() + oldSize;
+                for (cgltf_size vi=0; vi<pos->count; ++vi) dst[vi] = readVertex(vi);
             }
             uint32_t start=(uint32_t)out.indices.size();
             const auto positionAccessorId = static_cast<uint64_t>(pos-data->accessors);
@@ -917,26 +1105,166 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
                         out.vertices.push_back(corner);
                     }
                 }
-                if (collectTopology) {
+                if (enableTopology) {
                     const uint64_t accessor = positionAccessorId << 32u;
                     topology.Triangle(ni, accessor | a, accessor | b, accessor | c, out);
                 }
             };
             if (prim.indices) {
-                for (cgltf_size ii=0; ii+2<prim.indices->count; ii+=3) {
-                    pushTri((uint32_t)cgltf_accessor_read_index(prim.indices,ii),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+1),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+2));
+                const cgltf_size idxCount = prim.indices->count;
+                const uint8_t* idxRaw = accessorRawPtr(prim.indices);
+                if (nor && !enableTopology && idxRaw &&
+                    (prim.indices->component_type == cgltf_component_type_r_32u ||
+                     prim.indices->component_type == cgltf_component_type_r_16u)) {
+                    const cgltf_size triCount = idxCount / 3u;
+                    const size_t oldIdxSize = out.indices.size();
+                    out.indices.resize(oldIdxSize + static_cast<size_t>(triCount * 3u));
+                    uint32_t* dst = out.indices.data() + oldIdxSize;
+                    const size_t stride = prim.indices->stride;
+                    if (prim.indices->component_type == cgltf_component_type_r_32u) {
+                        for (cgltf_size t = 0; t < triCount; ++t) {
+                            const size_t off = t * 3u;
+                            uint32_t a, b, c;
+                            std::memcpy(&a, idxRaw + (off) * stride, 4);
+                            std::memcpy(&b, idxRaw + (off + 1u) * stride, 4);
+                            std::memcpy(&c, idxRaw + (off + 2u) * stride, 4);
+                            if (reverseWinding) std::swap(b, c);
+                            dst[off] = base + a; dst[off + 1u] = base + b; dst[off + 2u] = base + c;
+                        }
+                    } else {
+                        for (cgltf_size t = 0; t < triCount; ++t) {
+                            const size_t off = t * 3u;
+                            uint16_t a, b, c;
+                            std::memcpy(&a, idxRaw + (off) * stride, 2);
+                            std::memcpy(&b, idxRaw + (off + 1u) * stride, 2);
+                            std::memcpy(&c, idxRaw + (off + 2u) * stride, 2);
+                            if (reverseWinding) std::swap(b, c);
+                            dst[off] = base + a; dst[off + 1u] = base + b; dst[off + 2u] = base + c;
+                        }
+                    }
+                } else {
+                    for (cgltf_size ii=0; ii+2<idxCount; ii+=3) {
+                        pushTri((uint32_t)cgltf_accessor_read_index(prim.indices,ii),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+1),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+2));
+                    }
                 }
             } else {
                 for (cgltf_size ii=0; ii+2<pos->count; ii+=3) pushTri((uint32_t)ii,(uint32_t)ii+1,(uint32_t)ii+2);
             }
             uint32_t count=(uint32_t)out.indices.size()-start;
-            if (count) out.submeshes.push_back({start,count,getMat(prim.material),{}});
+            if (count) out.submeshes.push_back({start,count,registerMat(prim.material),{}});
         }
     }
+
+    // Ensure background parallel texture decode has finished before reading imgCache.
+    if (texJoin.w) {
+        WaitForThreadpoolWorkCallbacks(texJoin.w, FALSE);
+        CloseThreadpoolWork(texJoin.w);
+        texJoin.w = nullptr;
+    }
+
+    std::unordered_set<const TextureImageData*> budgetTextures;
+    std::uint64_t decodedTextureBytes = 0u;
+    auto accountTexture = [&](const TextureImagePtr& image) {
+        if (!image || !budgetTextures.insert(image.get()).second) return true;
+        const std::uint64_t bytes = TextureBudgetBytes(image);
+        if (bytes > kMaxDecodedTextureBytes - std::min(kMaxDecodedTextureBytes, decodedTextureBytes)) { budgetExceeded = true; return false; }
+        decodedTextureBytes += bytes; return true;
+    };
+    out.materials.reserve(matOrder.size() + 1u);
+    for (const cgltf_material* mat : matOrder) {
+        MaterialData md{};
+        md.sourceAuthored = true;
+        if (mat->has_pbr_metallic_roughness) {
+            const auto& p = mat->pbr_metallic_roughness;
+            md.baseColor = {p.base_color_factor[0],p.base_color_factor[1],p.base_color_factor[2],p.base_color_factor[3]};
+            md.metallic = std::clamp(p.metallic_factor,0.0f,1.0f);
+            md.roughness = std::clamp(p.roughness_factor,0.02f,1.0f);
+            md.baseColorTexture = LoadCgltfImage(p.base_color_texture,path,imgCache,nullptr,maxTextureEdge,&predecodeDownscaled);
+            md.baseColorSampling = CgltfSampling(p.base_color_texture);
+            auto mr = LoadCgltfImage(p.metallic_roughness_texture,path,imgCache,nullptr,maxTextureEdge,&predecodeDownscaled);
+            if (mr) {
+                md.roughnessTexture=mr; md.metallicTexture=mr;
+                md.roughnessSampling=CgltfSampling(p.metallic_roughness_texture); md.roughnessSampling.channel=1;
+                md.metallicSampling=md.roughnessSampling; md.metallicSampling.channel=2;
+            }
+        }
+        if (mat->normal_texture.texture) {
+            md.normalTexture=LoadCgltfImage(mat->normal_texture,path,imgCache,nullptr,maxTextureEdge,&predecodeDownscaled);
+            md.normalScale=mat->normal_texture.scale!=0.0f?mat->normal_texture.scale:1.0f;
+            md.normalSampling=CgltfSampling(mat->normal_texture);
+        }
+        if (mat->occlusion_texture.texture) {
+            md.aoTexture=LoadCgltfImage(mat->occlusion_texture,path,imgCache,nullptr,maxTextureEdge,&predecodeDownscaled);
+            md.ao=mat->occlusion_texture.scale!=0.0f?std::clamp(mat->occlusion_texture.scale,0.0f,1.0f):1.0f;
+            md.aoSampling=CgltfSampling(mat->occlusion_texture); md.aoSampling.channel=0;
+        }
+        md.opacity = 1.0f;
+        if (!accountTexture(md.baseColorTexture) || !accountTexture(md.normalTexture) ||
+            !accountTexture(md.roughnessTexture) || !accountTexture(md.metallicTexture) ||
+            !accountTexture(md.aoTexture) || !accountTexture(md.heightTexture) ||
+            !accountTexture(md.opacityTexture)) { budgetExceeded = true; break; }
+        md.doubleSided = mat->double_sided != 0;
+        if (mat->alpha_mode == cgltf_alpha_mode_mask) { md.alphaMode=AlphaMode::Mask; md.alphaCutoff=mat->alpha_cutoff > 0.0f ? mat->alpha_cutoff : 0.5f; }
+        else if (mat->alpha_mode == cgltf_alpha_mode_blend) md.alphaMode=AlphaMode::Blend;
+        else md.alphaMode=AlphaMode::Opaque;
+        out.materials.push_back(std::move(md));
+    }
+
     cgltf_free(data);
+    if (outHadDownscaled && predecodeDownscaled) *outHadDownscaled = true;
     if (budgetExceeded) { out = {}; error=L"glTF 几何/材质/纹理超过预览安全预算。"; return false; }
     if (out.empty()) { error=L"glTF 中没有可显示的三角网格。"; return false; }
     FinalizeBounds(out); topology.Finish(out); return true;
+}
+
+bool ReloadGltfTextures(const std::wstring& path, std::vector<MaterialData>& outMaterials,
+                        unsigned maxTextureEdge) {
+    outMaterials.clear();
+    std::vector<uint8_t> bytes;
+    if (!ReadAll(path, bytes)) return false;
+    cgltf_options opts{}; opts.file.read = CgltfRead; opts.file.release = CgltfRelease;
+    cgltf_data* data = nullptr;
+    if (cgltf_parse(&opts, bytes.data(), bytes.size(), &data) != cgltf_result_success || !data) return false;
+    std::string utf8 = WideToUtf8(path);
+    if (cgltf_load_buffers(&opts, data, utf8.c_str()) != cgltf_result_success ||
+        data->materials_count > kMaxPreviewMaterials) {
+        cgltf_free(data);
+        return false;
+    }
+    std::unordered_map<const cgltf_image*, TextureImagePtr> imgCache;
+    PredecodeCgltfImagesParallel(data, imgCache, maxTextureEdge, nullptr);
+
+    std::unordered_set<const cgltf_material*> seen;
+    std::vector<const cgltf_material*> matOrder;
+    for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+        cgltf_node* node = &data->nodes[ni]; if (!node->mesh) continue;
+        for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
+            cgltf_primitive& prim = node->mesh->primitives[pi];
+            if (prim.type != cgltf_primitive_type_triangles && prim.type != cgltf_primitive_type_invalid) continue;
+            if (!prim.material) continue;
+            if (seen.insert(prim.material).second) matOrder.push_back(prim.material);
+        }
+    }
+    outMaterials.push_back({});
+    outMaterials.reserve(matOrder.size() + 1u);
+    for (const cgltf_material* mat : matOrder) {
+        MaterialData md{};
+        if (mat->has_pbr_metallic_roughness) {
+            const auto& p = mat->pbr_metallic_roughness;
+            md.baseColorTexture = LoadCgltfImage(p.base_color_texture, path, imgCache, nullptr, maxTextureEdge, nullptr);
+            auto mr = LoadCgltfImage(p.metallic_roughness_texture, path, imgCache, nullptr, maxTextureEdge, nullptr);
+            if (mr) { md.roughnessTexture = mr; md.metallicTexture = mr; }
+        }
+        if (mat->normal_texture.texture) {
+            md.normalTexture = LoadCgltfImage(mat->normal_texture, path, imgCache, nullptr, maxTextureEdge, nullptr);
+        }
+        if (mat->occlusion_texture.texture) {
+            md.aoTexture = LoadCgltfImage(mat->occlusion_texture, path, imgCache, nullptr, maxTextureEdge, nullptr);
+        }
+        outMaterials.push_back(std::move(md));
+    }
+    cgltf_free(data);
+    return outMaterials.size() > 1u;
 }
 
 // ---- STL -------------------------------------------------------------------
@@ -989,13 +1317,14 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
     if(out.empty()){error=L"STL 中没有有效三角形。";return false;} out.submeshes.push_back({0,(uint32_t)out.indices.size(),0}); FinalizeBounds(out); topology.Finish(out); return true;
 }
 
-bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error, bool collectShadingTopology) {
+bool LoadModelAssetWithOptions(const std::wstring& path, ModelData& out, std::wstring& error,
+                               const ModelLoadOptions& options) {
     const std::wstring ext=LowerExt(path);
     bool ok=false;
     const bool hasPolygonTopology = ext == L".fbx" || ext == L".obj";
-    if(hasPolygonTopology) ok=LoadUfbxModel(path,out,error,collectShadingTopology);
-    else if(ext==L".glb"||ext==L".gltf") ok=LoadGltfModel(path,out,error,collectShadingTopology);
-    else if(ext==L".stl") ok=LoadStlModel(path,out,error,collectShadingTopology);
+    if(hasPolygonTopology) ok=LoadUfbxModel(path,out,error,options.collectShadingTopology);
+    else if(ext==L".glb"||ext==L".gltf") ok=LoadGltfModel(path,out,error,options.collectShadingTopology,options.maxTextureEdge,options.deferHeavyTopology,options.outHadDownscaledTextures);
+    else if(ext==L".stl") ok=LoadStlModel(path,out,error,options.collectShadingTopology);
     else { error=L"不支持的 3D 格式。"; return false; }
     if (!ok) return false;
     if (out.vertices.size() > kMaxPreviewVertices || out.indices.size() > kMaxPreviewIndices ||
@@ -1004,6 +1333,12 @@ bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& erro
     }
     if (!hasPolygonTopology) out.sourceFaces.triangles = out.indices.size() / 3u;
     return true;
+}
+
+bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error, bool collectShadingTopology) {
+    ModelLoadOptions opts{};
+    opts.collectShadingTopology = collectShadingTopology;
+    return LoadModelAssetWithOptions(path, out, error, opts);
 }
 
 shading::Status BuildModelShadingGeometry(const ModelData& original, const shading::Cache& cache,

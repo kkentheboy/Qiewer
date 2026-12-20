@@ -1483,6 +1483,57 @@
             }
             return 0;
         }
+        constexpr wchar_t kSliderDragProp[] = L"QiewerSliderDragging";
+        auto trackbarPosFromX = [](HWND track, int x) noexcept -> int {
+            RECT channel{};
+            SendMessageW(track, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+            const int rangeMin = static_cast<int>(SendMessageW(track, TBM_GETRANGEMIN, 0, 0));
+            const int rangeMax = static_cast<int>(SendMessageW(track, TBM_GETRANGEMAX, 0, 0));
+            if (rangeMax <= rangeMin || channel.right <= channel.left) {
+                return static_cast<int>(SendMessageW(track, TBM_GETPOS, 0, 0));
+            }
+            const double ratio = std::clamp(
+                static_cast<double>(x - channel.left) / static_cast<double>(channel.right - channel.left),
+                0.0, 1.0);
+            return std::clamp(
+                rangeMin + static_cast<int>(std::llround(ratio * static_cast<double>(rangeMax - rangeMin))),
+                rangeMin, rangeMax);
+        };
+        auto finishDrag = [&](bool commit, bool releaseCapture, bool updateFromX, int x) {
+            RemovePropW(control, kSliderDragProp);
+            if (commit && updateFromX && app && app->EditorParameterInputAllowed() && IsWindowEnabled(control)) {
+                const int pos = trackbarPosFromX(control, x);
+                if (pos != static_cast<int>(SendMessageW(control, TBM_GETPOS, 0, 0))) {
+                    SendMessageW(control, TBM_SETPOS, TRUE, pos);
+                    app->HandleEditorParameterSlider(control, TB_THUMBTRACK);
+                }
+            }
+            if (app) {
+                if (commit) {
+                    app->HandleEditorParameterSlider(control, TB_ENDTRACK);
+                } else if (app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id)) {
+                    app->EndEditorParameterScrub(false);
+                }
+            }
+            if (releaseCapture && GetCapture() == control) ReleaseCapture();
+            InvalidateRect(control, nullptr, FALSE);
+        };
+        if (message == WM_LBUTTONDOWN) {
+            if (!app || !app->EditorParameterInputAllowed() || !IsWindowEnabled(control)) return 0;
+            SetFocus(control);
+            if (!IsWindow(control) || !IsWindowEnabled(control) || !app->EditorParameterInputAllowed()) return 0;
+            SetPropW(control, kSliderDragProp, reinterpret_cast<HANDLE>(1));
+            SetCapture(control);
+            if (GetCapture() != control) {
+                RemovePropW(control, kSliderDragProp);
+                return 0;
+            }
+            const int pos = trackbarPosFromX(control, GET_X_LPARAM(lParam));
+            SendMessageW(control, TBM_SETPOS, TRUE, pos);
+            app->HandleEditorParameterSlider(control, TB_THUMBTRACK);
+            InvalidateRect(control, nullptr, FALSE);
+            return 0;
+        }
         if (message == WM_MOUSEMOVE) {
             const bool hoverChanged = !GetPropW(control, L"QiewerSliderHover");
             if (hoverChanged) {
@@ -1493,18 +1544,51 @@
                 tracking.hwndTrack = control;
                 TrackMouseEvent(&tracking);
             }
+            if (GetPropW(control, kSliderDragProp) && GetCapture() == control) {
+                if (!app || !app->EditorParameterInputAllowed() || !IsWindowEnabled(control)) {
+                    finishDrag(false, true, false, 0);
+                    return 0;
+                }
+                const int pos = trackbarPosFromX(control, GET_X_LPARAM(lParam));
+                if (pos != static_cast<int>(SendMessageW(control, TBM_GETPOS, 0, 0))) {
+                    SendMessageW(control, TBM_SETPOS, TRUE, pos);
+                    app->HandleEditorParameterSlider(control, TB_THUMBTRACK);
+                }
+                InvalidateRect(control, nullptr, FALSE);
+                return 0;
+            }
             const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
             if (hoverChanged || GetCapture() == control) {
                 InvalidateRect(control, nullptr, FALSE);
             }
             return result;
+        } else if (message == WM_LBUTTONUP) {
+            if (GetPropW(control, kSliderDragProp)) {
+                finishDrag(true, true, GetCapture() == control, GET_X_LPARAM(lParam));
+                return 0;
+            }
+            const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
+            InvalidateRect(control, nullptr, FALSE);
+            return result;
+        } else if (message == WM_CANCELMODE) {
+            if (GetPropW(control, kSliderDragProp)) {
+                finishDrag(false, true, false, 0);
+                return 0;
+            }
+        } else if ((message == WM_ENABLE || message == WM_SHOWWINDOW) && !wParam) {
+            if (GetPropW(control, kSliderDragProp)) {
+                finishDrag(false, true, false, 0);
+            }
         } else if (message == WM_MOUSELEAVE) {
             RemovePropW(control, L"QiewerSliderHover");
             InvalidateRect(control, nullptr, FALSE);
-        } else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
-                   message == WM_KEYDOWN || message == WM_KEYUP ||
+        } else if (message == WM_KEYDOWN || message == WM_KEYUP ||
                    message == WM_ENABLE || message == WM_SIZE ||
                    message == TBM_SETPOS) {
+            if (message == WM_KEYDOWN && wParam == VK_ESCAPE && GetPropW(control, kSliderDragProp)) {
+                finishDrag(false, true, false, 0);
+                return 0;
+            }
             const LRESULT result = DefSubclassProc(control, message, wParam, lParam);
             InvalidateRect(control, nullptr, FALSE);
             return result;
@@ -1605,14 +1689,17 @@
             EndPaint(control, &paint);
             return 0;
         }
-        if ((message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) &&
-            app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id)) {
-            app->EndEditorParameterScrub(false);
-        }
-        if (message == WM_CAPTURECHANGED || message == WM_KILLFOCUS || message == WM_SETFOCUS) {
+        if (message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) {
+            RemovePropW(control, kSliderDragProp);
+            if (app && app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id)) {
+                app->EndEditorParameterScrub(false);
+            }
+            InvalidateRect(control, nullptr, FALSE);
+        } else if (message == WM_SETFOCUS) {
             InvalidateRect(control, nullptr, FALSE);
         }
         if (message == WM_NCDESTROY) {
+            RemovePropW(control, kSliderDragProp);
             RemovePropW(control, L"QiewerSliderHover");
             RemoveWindowSubclass(control, EditorParameterSliderSubclassProc, id);
         }

@@ -140,11 +140,17 @@ public:
     void StoreRetained2DForTest(const std::wstring& path, const FileIdentityRecord& identity,
                                 const qiewer::preview::Browse2DCpuPayload& payload);
 #endif
+    void SetInitialViewportSize(const RECT& viewport) noexcept {
+        const unsigned w = static_cast<unsigned>(std::max<LONG>(1, viewport.right - viewport.left));
+        const unsigned h = static_cast<unsigned>(std::max<LONG>(1, viewport.bottom - viewport.top));
+        bridge_.SetInitialViewportSize(w, h);
+    }
     bool RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                          qiewer::preview::AdvancedPreviewMode mode,
                          bool forceSelectedAsBaseColor = false,
                          qiewer::preview::PreviewShape pbrShape = qiewer::preview::PreviewShape::Sphere,
-                         bool stageOnly = false);
+                         bool stageOnly = false,
+                         bool allowDeferredSurface = false);
     bool HasStagedAdvanced(std::uint64_t currentGeneration, const std::wstring& currentPath) const;
     void RequestEnvironment(const std::wstring& path, std::uint64_t generation);
     void RequestEnvironmentFile(const std::wstring& sourcePath, const std::wstring& environmentPath,

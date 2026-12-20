@@ -1023,10 +1023,11 @@ bool AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_
                                            qiewer::preview::AdvancedPreviewMode mode,
                                            bool forceSelectedAsBaseColor,
                                            qiewer::preview::PreviewShape pbrShape,
-                                           bool stageOnly) try {
+                                           bool stageOnly,
+                                           bool allowDeferredSurface) try {
     if (mode == qiewer::preview::AdvancedPreviewMode::None) return false;
     if (stageOnly && mode != qiewer::preview::AdvancedPreviewMode::Model3D) return false;
-    if (!stageOnly && (!surfaceReady_ ||
+    if (!stageOnly && ((!surfaceReady_ && !allowDeferredSurface) ||
             ControlledPreviewFailure(L"QIEWER_TEST_FAIL_ADVANCED_ADMISSION"))) return false;
     if (path.empty() || !initialized_ || stop_.load(std::memory_order_acquire) || !EnsureWorker())
         return false;

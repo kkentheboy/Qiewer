@@ -154,6 +154,11 @@ public:
         if (schedule) schedule();
     }
 
+    void SetInitialViewportSize(unsigned width, unsigned height) noexcept {
+        width_.store(std::clamp(width, 1u, kMaxSurfaceEdge), std::memory_order_release);
+        height_.store(std::clamp(height, 1u, kMaxSurfaceEdge), std::memory_order_release);
+    }
+
     bool AttachSurface(qiewer::preview::NativeSurfaceHandle surface, std::wstring& error) {
         if (!legacy_.AttachSurface(surface, error)) return false;
         HWND hwnd = reinterpret_cast<HWND>(surface);

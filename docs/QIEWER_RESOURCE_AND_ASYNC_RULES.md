@@ -542,18 +542,66 @@ The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but 
 
 ### PSD QuickEdit unified preview operation
 
+The existing exact preview worker can also prepare an immutable RGB layer
+scene for supported text edits, integral layer translations and unrotated
+ordinary raster scale. It shares
+unedited pixel resources, independent pixel masks and Curves data by native
+document instance. The current and previous completed sampling levels share a
+128 MiB retained-source budget. A canceled candidate leaves both completed
+levels available. The worker can deliver a scene while the exact preview runs.
+The window admits both results using the same session, document, request,
+revision and operation checks. A viewport result cannot complete the exact
+request. Spatial refinements also carry the sampled region and step and a
+viewport request number. New viewport requests cancel older refinements
+without invalidating an in-flight exact raster. If the viewport changed while
+the exact raster was rendering, the window admits the raster and requests the
+current sampled scene. Canvas size and interpolation quality are resolved at
+draw time from the scene's document coordinates.
+
+Large viewports request a document-aligned region and sampling step on the
+same job. Supported raw and PackBits RGB8 and RGB16 layer channels and RGB8
+independent masks sample the requested rows without decoding the full layer.
+Fit uses a bounded source density. At 1:1 and above, the worker reads native pixels around the
+visible region and its filter margin. The canvas refuses a sampled scene
+whose region or density is insufficient for the current view.
+
+The PSD window's Direct2D context owns the derived textures and viewport effect
+graphs. The compositor clips output to the visible physical canvas, divides
+large viewports into tiles, and keeps unchanged tile graphs when a glyph's old
+and new footprints permit it. When a tile needs rebuilding, it can reuse a
+clipping-safe lower-layer prefix or an unchanged isolated group. Cached output
+surfaces reserve at most 64 MiB at RGBA32F size. Uploaded bitmaps use a separate
+192 MiB limit. Direct2D manages temporary execution surfaces. The worker warms
+the original scene for eligible documents after initial preview readiness. Ordinary independent image
+translation or scale can draw the same cached textures from the current gesture
+bounds, including layers above the transformed image. Scaling uses an affine
+placement and, for a fixed container, its clip. The union of the previous and
+new footprints determines which visible tiles need rebuilding. Drag and GPU
+scale coalesce pending input into the next paint. Releasing the pointer or
+scale thumb applies the final position before the existing history commit.
+
+Target recreation or detected device loss releases Direct2D resources and
+retries the canvas on the UI thread. The session preserves the document and
+history and pauses edits and writes during recovery until it presents a
+current frame. The existing raster presentation covers stacks the shader
+cannot render. Closing retires the worker's scene resources and the device
+cache. Browse mode continues to use the original merged composite.
+
 `PsdQuickEdit` remains the sole owner of the PSD document, edit history, preview generation and compositor cache. `PreviewOperation` is a value descriptor carried by the existing preview job; it is not a second document, Preview Manager or state owner. It classifies text edits, image replacement, image-content transform, image-container transform and mixed operations. Pure text translation uses the existing text operation kind and immutable snapshot, with a separate capability check from glyph raster changes. The existing thumbnail worker prepares bounded (maximum 1024-pixel edge) original background and glyph pixels only after proving the native original composite. The session admits the result by document/revision and selected target. Direct2D uses those two presentation bitmaps during the gesture and until the exact worker settles; GDI remains outline-only. A mismatch blocks translation before mutation, and exact save continues to fail closed. No new worker, document or history owner is introduced.
 
 - The exact-preview worker receives an immutable document snapshot plus the operation descriptor. It does not read or mutate the live UI document.
 - Image replacement, content transform, container transform and text edits enter the same latest-only exact-preview queue. Image edits are composed against the merged composite using the union of each layer's original and current bounds, so moving/resizing a layer restores its old footprint before drawing its new contribution.
 - UI delivery validates session generation, document generation, request generation, document revision and operation kind. A stale or mismatched result is discarded; it cannot replace the current preview.
-- Text draft scheduling retires the previous preview generation before the debounce; the exact worker derives overflow warning rectangles from its already-rendered text raster. The UI caches only the accepted warning bounds keyed by session/document/revision/generation. Paint and status refresh read that projection without copying a document or rasterizing text. History restoration preserves the accepted original composite and schedules edited text on the same worker.
+- Text draft scheduling retires the previous preview generation before queueing work. Pure text drafts queue immediately on the existing latest-only lane, and a supported text viewport can arrive before native image base preparation or exact fallback composition. Image and mixed drafts retain the settle interval. The exact worker derives overflow warning rectangles from its already-rendered text raster. The UI caches only the accepted warning bounds keyed by session/document/revision/generation. Paint and status refresh read that projection without copying a document or rasterizing text. History restoration preserves the accepted original composite and schedules edited text on the same worker.
+- A layer change finishes any active gesture and paints the new outline before populating the inspector. Inspector labels share one layout on selection. The text inspector coalesces font coverage feedback outside of typing notifications. Save validates changed text against the active font before writing.
 - A one-shot process-scope font catalog task enumerates DirectWrite faces in its own COM apartment, returns a private vector and captures no HWND or document. The workspace polls completion and publishes the immutable catalog/lookup indexes on the UI thread before admitting text-pixel mutations. Closing the workspace kills its polling timer; reopening reuses the pending or completed catalog; native execution shutdown waits for the task. Failure leaves text-pixel operations disabled with a reason, not a blocking selection dialog. Metadata-only rename remains available.
 - The existing layer-thumbnail worker may prepare a bounded (maximum 1024-pixel edge) original-layer proxy for interactive D2D feedback. This proxy is presentation-only: it is excluded from Dirty comparison, Undo/Redo state and PSD serialization. Full-resolution source decoding and exact composition remain on the preview worker.
 - Capability checks reject transform/replacement paths whose group membership, masks, effects, clipping, blend mode, adjustment structure or document color/depth cannot be represented safely by the merged-delta compositor. The same capability is rechecked by PSD save before writing any image replacement/content/container transform. Unsupported layers remain in the PSD and are exposed read-only with a reason; the preview must not silently approximate an unsupported edit.
 
 - Gesture drafts keep the last admitted frame when the bounded GPU overlay is unsafe; committing/canceling or reverting to baseline retires obsolete preview generations. Mixed text/image edits settle on the existing exact worker. A detected approximation or composition failure is not an admitted exact preview and must not be exported or flattened for image editing.
-- Queue publication requires the existing recovery timer to be armed; drag/scale frame timer failure applies the pending frame immediately. A canceled close request must retain preview and font recovery; only an accepted close invalidates them. A dirty degraded workspace may be explicitly discarded or retained, but cannot bypass the visual-write gate.
+- A current GPU scene can present a text draft while the native worker checks reconstructible damage against the saved merged composite. A provisional raster remains visible where available and leaves PSD save, raster export and flatten unavailable for that revision.
+- The workspace reports when the canvas may still show an earlier version during exact rendering. PSD saves serialize an independent document snapshot and validate the staged result against that snapshot. Save Copy and raster export recheck workspace identity and write eligibility after destination dialogs.
+- Queue publication requires the existing recovery timer to be armed. Scale frame timer failure applies the pending scale immediately. A canceled close request must retain preview and font recovery; only an accepted close invalidates them. A dirty degraded workspace may be explicitly discarded or retained, but cannot bypass the visual-write gate.
 
 Recipe disk saves serialize cancellation and acquisition of commit ownership
 inside `RecipeSaveRuntime`. Rendering and verified staging precede

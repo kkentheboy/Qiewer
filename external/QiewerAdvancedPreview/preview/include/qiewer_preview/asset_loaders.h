@@ -7,8 +7,19 @@
 
 namespace qiewer::preview {
 
+struct ModelLoadOptions {
+    bool collectShadingTopology = true;
+    unsigned maxTextureEdge = 0u; // 0 = kMaxPreviewTextureEdge (4096)
+    bool deferHeavyTopology = false;
+    bool* outHadDownscaledTextures = nullptr;
+};
+
 bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error,
                     bool collectShadingTopology = false);
+bool LoadModelAssetWithOptions(const std::wstring& path, ModelData& out, std::wstring& error,
+                               const ModelLoadOptions& options);
+bool ReloadGltfTextures(const std::wstring& path, std::vector<MaterialData>& outMaterials,
+                        unsigned maxTextureEdge = 0u);
 bool LoadHdrImage(const std::wstring& path, HdrImageData& out, std::wstring& formatLabel, std::wstring& error,
                   const pbr::CancelFn& cancelled = {});
 bool LoadHdrImageBounded(const std::wstring& path, std::uint32_t maximumEdge,

@@ -318,8 +318,7 @@ labels its identity sRGB display fallback rather than leaving unknown colour.
 Within the existing Session renderer, exposure uses linear-light EV; temperature
 and tint are bounded sRGB channel gains. Tone, saturation, vibrance and HSL are
 bounded display-referred adjustments. Negative vibrance never reverses chroma.
-Texture uses a fine alpha-weighted local luminance mean, while clarity uses a
-broader mean with midtone weighting. Both preserve uniform regions and bound
+Texture uses a compact two-pass alpha-weighted box mean (`radius = clamp(edge / 1536, 1, 3)`) with a smooth noise gate and rational edge roll-off for positive boosts and non-inverting attenuation for negative smoothing, while clarity uses a broader guided filter mean with midtone weighting. Both preserve uniform regions and bound
 their detail contribution. Dehaze estimates a local dark-channel transmission
 and visible airlight, with a transmission floor; negative amounts add the same
 estimated atmospheric veil. These are Qiewer algorithms, not a compatibility
@@ -488,10 +487,32 @@ Curves LUTs, text affine transforms, effects, and Smart Object source and
 instance placement are available as parsed metadata. The native serializer
 retains additional blocks and their padding for features it does not rewrite.
 
-The existing PSD compositor consumes the native document and its operation
-capabilities. These structural projections establish input for future render
-work. PSD 8/16/32-bit output support depends on the actual backed surface and
-the existing raster decode and merged-composite write paths.
+The PSD viewport shader composites supported RGB8 layer stacks in document
+color space. Premultiplied textures are sampled before their straight colors
+are used in the blend formula. A clipped stack retains the base layer's
+coverage, and Curves applies channel tables before the master table. The
+viewport renderer includes legacy and modern RGB Color Overlay on supported
+layer stacks. A modern style descriptor must have supported effect settings
+or disabled effects for the renderer to accept it. A solid vector shape can
+use its saved layer coverage. An opaque native RGB8 PSD or PSB embedded in an
+unscaled, axis-aligned Smart Object instance can supply a shared source bitmap.
+The renderer compares its premultiplied pixels with the saved instance pixels
+before sharing the resource. Other Smart Object instances use their saved RGBA.
+
+For untagged RGB8 text the viewport models Photoshop's 1.45 text blend gamma
+with the sRGB transfer function. The gamma affects color interpolation and
+preserves the composited Alpha. The completed graph uses Direct2D to convert a
+supported embedded RGB profile to sRGB for display. Supported RGB16 stacks
+sample native raw and PackBits channels and blend in premultiplied RGBA32F.
+An RGB16 stack that requires active pixel masks, Curves, layer effects or new
+text rasters uses raster presentation. RGB32, non-RGB and other unsupported
+stacks also use raster presentation.
+
+Native RGB8 text reconstruction composites the old and new layer stacks over
+the affected region on the CPU. It checks the original reconstruction against
+the saved merged pixels and requires coverage that its RGB output can preserve.
+An unverified glyph patch remains provisional. The session's write path
+requires a verified native composite independently of GPU preview availability.
 
 ## 10. AI
 

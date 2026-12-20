@@ -828,6 +828,7 @@ void BeginPsdExitAnimation(HWND hwnd) {
     CancelLayerThumbWork();
     StopPreviewWorker();
     KillTimer(hwnd, IDT_PSD_FONT_CATALOG);
+    KillTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS);
     StopImageScaleFrameTimer();
     KillImagePreviewSettleTimer(hwnd);
     g_entryAnimationStartedAt = 0u;
@@ -835,7 +836,6 @@ void BeginPsdExitAnimation(HWND hwnd) {
     g_historyDividerDragging = false;
     g_previewDragging = false;
     g_previewDragFramePending = false;
-    StopImageDragFrameTimer(g_imagePreview);
     if (GetCapture() == g_imagePreview) ReleaseCapture();
     EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
         if (child != g_imagePreview) ShowWindow(child, SW_HIDE);
@@ -1488,6 +1488,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SIZE:
             Layout(hwnd);
+            QueueViewportRefinement();
             return 0;
 #ifdef WM_DPICHANGED_AFTERPARENT
         case WM_DPICHANGED_AFTERPARENT:
@@ -1496,6 +1497,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // backing preview when DPI changes its panel geometry. Avoid a second
             // full workspace erase/repaint here.
             Layout(hwnd);
+            QueueViewportRefinement();
             return 0;
 #endif
 
@@ -1684,6 +1686,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ? PsdWorkspaceReadiness::PreviewReady
                 : PsdWorkspaceReadiness::PreviewDegraded;
             if (PsdCanMutate()) {
+                PrimeOriginalViewportAsync();
                 if (g_selectedLayer >= 0) LoadLayerIntoUi(g_selectedLayer);
                 else if (g_selectedImageLayer >= 0) LoadImageLayerIntoUi(g_selectedImageLayer);
                 if (g_workspaceTool == PsdWorkspaceTool::Batch) {
@@ -1816,22 +1819,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 result->requestGeneration,
                 result->layer,
                 result->revision);
-            const bool currentPreviewGeneration =
-                result->generation == g_previewGeneration.load(std::memory_order_relaxed);
-            if (currentPreviewGeneration) g_previewAsyncPending = false;
-            if (!currentPreviewGeneration ||
-                result->sessionGeneration != g_sessionGeneration ||
-                result->documentGeneration != g_documentGeneration ||
-                result->requestGeneration != g_previewGeneration.load(std::memory_order_relaxed) ||
+            const auto previewGeneration = g_previewGeneration.load(std::memory_order_relaxed);
+            const bool currentRequest = result->generation == previewGeneration &&
+                result->requestGeneration == previewGeneration &&
+                result->sessionGeneration == g_sessionGeneration &&
+                result->documentGeneration == g_documentGeneration;
+            const bool viewportOnly = !result->exactReady && result->viewportScene;
+            if (!currentRequest ||
+                (result->viewportRequest != 0 &&
+                 result->viewportRequest != g_previewViewportRequest.load(std::memory_order_relaxed)) ||
                 result->revision != g_currentRevision || !g_doc ||
                 result->operationKind != DescribePreviewOperation(*g_doc).kind) {
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
+                if (currentRequest && !viewportOnly && g_previewAsyncPending && PsdCanMutate())
+                    ScheduleExactPreviewAsync();
                 if (!g_readyNotificationPending && !g_psdOpenBusy && !PsdPreviewPending() &&
                     !g_previewAsyncPending)
                     KillTimer(hwnd, IDT_PSD_ASYNC_RECOVERY);
                 return 0;
             }
+            if (viewportOnly) {
+                if (result->viewportSampling && result->viewportSampling != CurrentViewportSampling())
+                    return 0;
+                if (result->operationKind == PreviewOperationKind::None) {
+                    g_originalViewportScene = std::move(result->viewportScene);
+                    return 0;
+                }
+                g_viewportDragPreview = {};
+                g_viewportScene = std::move(result->viewportScene);
+                g_viewportSceneGeneration = result->generation;
+                if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                return 0;
+            }
+            g_previewAsyncPending = false;
             if (!g_readyNotificationPending && !g_psdOpenBusy && !PsdPreviewPending())
                 KillTimer(hwnd, IDT_PSD_ASYNC_RECOVERY);
 
@@ -1841,9 +1862,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_imageNativeBasePreview = std::move(result->nativeBase);
             }
             if (result->exactReady) {
+                const bool viewportChanged = result->viewportSampling != CurrentViewportSampling();
+                g_viewportDragPreview = {};
+                g_viewportScene = viewportChanged ? nullptr : std::move(result->viewportScene);
+                g_viewportSceneGeneration = result->generation;
+                if (!g_viewportScene) g_viewportCompositor.Reset();
                 g_imageCompositedPreview = std::move(result->exactPreview);
                 g_imagePreviewBgra = std::move(result->exactBgra);
-                g_imageStackApproxNote = std::move(result->exactNote);
+                g_exactPreviewGeneration = result->generation;
+                const bool provisional = result->textFidelity == psdtext::TextCompositeFidelity::Provisional;
+                g_imageStackApproxNote = provisional
+                    ? L"文字合成未通过像素校验，已限制保存和导出。"
+                    : std::move(result->exactNote);
                 g_textOverflowWarnings = std::move(result->overflowWarnings);
                 g_textOverflowGeneration = result->generation;
                 g_textOverflowSession = result->sessionGeneration;
@@ -1854,16 +1884,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_previewD2dExactBitmap.Reset();
                 g_previewGpuLive = false;
                 UpdateImagePreviewHint();
+                if (provisional) {
+                    SetPsdOperationStatus(g_imageStackApproxNote);
+                } else if (g_infoLabel && GetWindowTextString(g_infoLabel) == kPsdExactPreviewRendering) {
+                    SetPsdOperationStatus(g_imageStackApproxNote.empty()
+                        ? L"精确预览已完成。"
+                        : L"预览已完成 · " + g_imageStackApproxNote);
+                }
+                if (viewportChanged) QueueViewportRefinement();
             }
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
             EmitPsdMetricsOutcome(
                 fasticc::PerformanceStage::PsdExactPreview,
                 metricsContext,
+                result->textFidelity == psdtext::TextCompositeFidelity::Provisional ? L"provisional" :
                 result->exactReady ? L"received" : L"failed");
             return 0;
         }
 
         case WM_TIMER:
+            if (wParam == IDT_PSD_TEXT_FONT_STATUS) {
+                KillTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS);
+                // Read the current Inspector layer: selection, Undo and Cancel
+                // can all replace the draft after the timer was armed.
+                if (g_fontCatalogReady && PsdCanMutate() && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                    UpdateFontStatusForLayer(g_doc->info(static_cast<size_t>(g_selectedLayer)));
+                }
+                return 0;
+            }
             if (wParam == IDT_PSD_FONT_CATALOG) {
                 const bool completed = PollFontCatalog();
                 if (completed || !g_fontCatalogTask.valid()) {
@@ -1969,16 +2018,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_doc->imageContentTransformCapability(imageIndex) ||
                     (imageOwnsContainer && g_doc->imageContainerTransformCapability(imageIndex))) {
                     const int scrollCode = LOWORD(wParam);
-                    BeginFastImageInteraction();
+                    const int scalePosition = static_cast<int>(SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
+                    BeginFastImageInteraction(true);
                     if (!g_imageInteractionBaseline || g_imageInteractionLayer != g_selectedImageLayer)
                         return 0;
-                    g_previewScaleLatestPos = static_cast<int>(
-                        SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
+                    g_previewScaleLatestPos = scalePosition;
+                    const bool scaleFramePending = g_previewScaleFramePending;
                     g_previewScaleFramePending = true;
 
                     const bool thumbGesture =
                         scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION;
-                    if (g_previewFastInteraction) {
+                    if (g_previewFastInteraction || g_viewportDragPreview.base) {
                         if (scrollCode == TB_ENDTRACK || !thumbGesture) {
                             // Flush the final thumb position before committing the
                             // single gesture. Line/page clicks are discrete operations.
@@ -1986,10 +2036,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             ApplyPendingImageScaleFrame();
                             CommitImageInteractionUiFeedback();
                             EndFastImageInteraction(true);
+                        } else if (g_viewportDragPreview.base) {
+                            if (!scaleFramePending && g_imagePreview)
+                                InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
                         } else {
-                            // Latest-only thumb tracking: a dense stream of HSCROLL
-                            // messages collapses to one transform/GPU invalidation per
-                            // 8ms frame instead of propagating every intermediate value.
                             if (!ScheduleImageScaleFrame()) ApplyPendingImageScaleFrame(true);
                         }
                     } else {
@@ -2261,12 +2311,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
                     li.editedText = EditControlToPsdText(GetWindowTextString(g_textEdit));
                     RecomputeTextLayerDirty(li);
+                    ScheduleExactPreviewAsync();
                     RefreshUnifiedLayerRow(
                         UnifiedLayerKind::Text, static_cast<size_t>(g_selectedLayer));
-                    UpdateFontStatusForLayer(li);
                     UpdateDirtyStatus();
-                    RefreshTextOverflowWarningUi();
-                    ScheduleExactPreviewAsync();
+                    // Font coverage is Inspector feedback; saving still checks
+                    // every changed text layer against the active font.
+                    if (!SetTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS, PSD_TEXT_FONT_STATUS_DEBOUNCE_MS, nullptr))
+                        UpdateFontStatusForLayer(li);
                 }
                 return 0;
             }
@@ -2618,6 +2670,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY: {
             SaveLayerViewPreferences();
             KillTimer(hwnd, IDT_PSD_FONT_CATALOG);
+            KillTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS);
             g_psdReadiness = PsdWorkspaceReadiness::Closing;
             CancelPsdImageInteraction();
             const std::uint64_t closingGeneration = g_sessionGeneration;
