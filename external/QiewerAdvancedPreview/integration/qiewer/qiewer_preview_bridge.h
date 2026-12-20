@@ -53,6 +53,12 @@ public:
     bool PrepareEnvironmentFileFor(const std::wstring& sourcePath, const std::wstring& environmentPath,
                                    std::uint64_t generation, qiewer::preview::PreparedPreview& out,
                                    std::wstring& error, const qiewer::preview::pbr::CancelFn& cancelled = {}) const;
+    bool PrepareProceduralEnvironmentFor(const std::wstring& sourcePath,
+                                         qiewer::preview::ModelEnvironmentPreset preset,
+                                         std::uint64_t generation,
+                                         qiewer::preview::PreparedPreview& out,
+                                         std::wstring& error) const;
+    void ClearEnvironment() noexcept { session_.ClearEnvironment(); }
     bool ApplyProbe(qiewer::preview::PreviewProbeResult probe, std::uint64_t currentGeneration,
                     const std::wstring& currentPath);
 
@@ -100,6 +106,8 @@ public:
     void ClearForNavigation();
     bool SurfaceShouldBeVisible() const { return session_.SurfaceShouldBeVisible(); }
     bool HasEnvironment() const { return session_.Renderer().HasEnvironment(); }
+    bool WireframeEnabled() const noexcept { return session_.Wireframe(); }
+    bool XRayEnabled() const noexcept { return session_.XRay(); }
     bool Browse2DActive() const { return session_.Browse2DActive(); }
     bool Browse2DImageBounds(RECT& bounds) const {
         return Browse2DActive() && session_.Renderer().Image2DBounds(bounds);

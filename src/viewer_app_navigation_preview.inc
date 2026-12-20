@@ -1494,6 +1494,18 @@
                 if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
             } else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
+            else if (!control && key == '1') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuDefault);
+            } else if (!control && key == '2') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuBlueSky);
+            } else if (!control && key == '3') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuSunset);
+            } else if (!control && key == '4') {
+                if (!navigationKeyAutoRepeat_ && !modelStaticPreviewActive_ &&
+                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    ChoosePreviewEnvironmentFile();
+                }
+            }
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
         }
@@ -6758,7 +6770,52 @@
         RECT button{};
         GetWindowRect(previewMaterialButton_, &button);
         ShowRoundedContextPopup(BuildModelMaterialMenuItems(), button.left, button.top, false, true);
-        if (contextPopupWindow_) contextPopupOwnerButton_ = previewMaterialButton_;
+        if (contextPopupWindow_) {
+            contextPopupOwnerButton_ = previewMaterialButton_;
+            InvalidateRect(previewMaterialButton_, nullptr, FALSE);
+        }
+    }
+
+    std::vector<ContextPopupItem> BuildModelEnvironmentMenuItems() const {
+        using Preset = qiewer::preview::ModelEnvironmentPreset;
+        const auto current = advancedPreviewHost_.CurrentModelEnvironmentPreset();
+        return {
+            {kModelEnvironmentMenuDefault, L"默认（黑白）  1", true, false, current == Preset::Default},
+            {kModelEnvironmentMenuBlueSky, L"蓝天（程序化天空）  2", true, false, current == Preset::BlueSky},
+            {kModelEnvironmentMenuSunset, L"夕阳（程序化天空）  3", true, false, current == Preset::Sunset},
+            {0u, L"", false, true, false},
+            {kPreviewEnvironmentChoose, L"选择环境贴图…  4", true, false, current == Preset::Custom},
+        };
+    }
+
+    void ShowModelEnvironmentMenu() {
+        if (!previewEnvironmentButton_ || modelStaticPreviewActive_ ||
+            advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+            contextPopupOwnerButton_ == previewEnvironmentButton_) {
+            CloseContextPopup();
+            return;
+        }
+        RECT button{};
+        GetWindowRect(previewEnvironmentButton_, &button);
+        ShowRoundedContextPopup(BuildModelEnvironmentMenuItems(), button.left, button.top, false, true);
+        if (contextPopupWindow_) contextPopupOwnerButton_ = previewEnvironmentButton_;
+    }
+
+    bool HandleModelEnvironmentCommand(UINT id) {
+        using Preset = qiewer::preview::ModelEnvironmentPreset;
+        Preset preset = Preset::Default;
+        if (id == kModelEnvironmentMenuDefault) preset = Preset::Default;
+        else if (id == kModelEnvironmentMenuBlueSky) preset = Preset::BlueSky;
+        else if (id == kModelEnvironmentMenuSunset) preset = Preset::Sunset;
+        else return false;
+        if (modelStaticPreviewActive_ ||
+            advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return true;
+        const std::wstring path = CurrentSourcePath();
+        if (!path.empty()) {
+            advancedPreviewHost_.RequestEnvironmentPreset(path, preset, imageLoad_.CurrentGeneration());
+        }
+        return true;
     }
 
     bool HandleModelMaterialCommand(UINT id) {
@@ -11078,7 +11135,8 @@
             using Command = qiewer::preview::PreviewCommand;
             if (command == Command::ShapeSphere || command == Command::ShapePlane ||
                 command == Command::ShapeCube || command == Command::ShapeCylinder ||
-                command == Command::ToggleHdr360) UpdateToolbarState();
+                command == Command::ToggleWireframe || command == Command::ToggleXRay ||
+                command == Command::ToggleEnvironment || command == Command::ToggleHdr360) UpdateToolbarState();
             InvalidateImageViewport();
         }
     }
@@ -11198,6 +11256,9 @@
         const UINT sourceHeight = completion->sourceHeight != 0u ? completion->sourceHeight :
             static_cast<UINT>(std::max(0, completion->prepared.image.height));
         const bool applied = advancedPreviewHost_.ApplyCompletion(*completion, generation, path, snapshotIdentity);
+        if (applied && kind == fasticc::AdvancedPreviewHost::CompletionKind::Environment) {
+            UpdateToolbarState();
+        }
         if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Probe) {
             // Probe only updates capability state. Folder browsing stays on the
             // static model preview; realtime activation is owned by first interaction.

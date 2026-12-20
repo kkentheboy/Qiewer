@@ -478,8 +478,12 @@ constexpr UINT kButtonPreviewCube = 1084;
 constexpr UINT kButtonPreviewCylinder = 1085;
 constexpr UINT kButtonPreviewPbrControls = 1086;
 constexpr UINT kButtonPreviewMaterial = 1088;
+constexpr UINT kButtonPreviewXRay = 1089;
 constexpr UINT kModelMaterialMenuFirst = 1580;
 constexpr UINT kModelMaterialMenuLast = 1586;
+constexpr UINT kModelEnvironmentMenuDefault = 1587;
+constexpr UINT kModelEnvironmentMenuBlueSky = 1588;
+constexpr UINT kModelEnvironmentMenuSunset = 1589;
 constexpr UINT kContextPbrUseCurrentAsBaseColor = 1300;
 constexpr UINT kPbrMenuPreset = 1301;
 constexpr UINT kPbrMenuSeamless = 1302;
@@ -9015,7 +9019,7 @@ public:
         }
         for (HWND control : {openButton_, thumbnailListButton_, saveButton_, autoOptimizeButton_,
              sequenceButton_, advancedPreviewButton_, previewExitButton_, previewOpenButton_,
-             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
+             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewXRayButton_, previewMaterialButton_,
              previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
              sequencePlayButton_, sequenceLoopButton_, settingsButton_, chromaExitButton_,
              chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_, chromaParametersButton_,
@@ -9586,7 +9590,8 @@ private:
 
     std::optional<qiewer::lucide::Icon> ContextPopupGlyph(UINT id) const noexcept {
         using qiewer::lucide::Icon;
-        if (id >= kModelMaterialMenuFirst && id <= kModelMaterialMenuLast) return Icon::Paintbrush;
+        if (id >= kModelMaterialMenuFirst && id <= kModelMaterialMenuLast) return Icon::MaterialBall;
+        if (id >= kModelEnvironmentMenuDefault && id <= kModelEnvironmentMenuSunset) return Icon::SunHorizon;
         if (id >= kPbrPresetDefault && id <= kPbrPresetSmooth) return Icon::SlidersHorizontal;
         switch (id) {
             case kContextEdit:
@@ -11205,10 +11210,7 @@ private:
             case WM_CONTEXTMENU: {
                 if (previewEnvironmentButton_ && reinterpret_cast<HWND>(wParam) == previewEnvironmentButton_ &&
                     advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
-                    RECT button{};
-                    GetWindowRect(previewEnvironmentButton_, &button);
-                    ShowRoundedContextPopup({{kPreviewEnvironmentChoose, L"选择环境贴图…", true, false}},
-                        button.left, button.top, false, true);
+                    ShowModelEnvironmentMenu();
                     return 0;
                 }
                 POINT panelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -12953,6 +12955,23 @@ private:
 
             case WM_SYSKEYDOWN: {
                 lastSysKeyDownHandled_ = false;
+                if (wParam == 'Z' &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    const auto routeOwner = fasticc::ResolveKeyRoute(
+                        BuildCurrentKeyRouteContext(), static_cast<unsigned int>(wParam), false);
+                    if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D ||
+                        (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel())) {
+                        const bool repeat =
+                            (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                        if (!repeat) {
+                            ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleXRay);
+                        }
+                        lastSysKeyDownHandled_ = true;
+                        return 0;
+                    }
+                }
                 if (wParam != VK_F4 &&
                     ShortcutMatches(settings_.shortcutModelResetRoll, wParam) &&
                     ModelViewRollViewportActive()) {
@@ -14206,7 +14225,7 @@ private:
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
         for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
-                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
+                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewXRayButton_, previewMaterialButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareCandidateStripButton_, compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
@@ -14627,8 +14646,9 @@ private:
         AddToolbarTooltip(previewOpenButton_, L"打开文件");
         AddToolbarTooltip(previewFitButton_, L"适应窗口");
         AddToolbarTooltip(previewResetButton_, L"复位视角（R）");
-        AddToolbarTooltip(previewEnvironmentButton_, L"单击加载或开关环境贴图；进入 3D 后可右键更换贴图");
-        AddToolbarTooltip(previewWireframeButton_, L"切换线框显示");
+        AddToolbarTooltip(previewEnvironmentButton_, L"环境与天空预设（1 默认黑白 / 2 蓝天 / 3 夕阳 / 4 自定义 HDRI）");
+        AddToolbarTooltip(previewWireframeButton_, L"切换线框叠加显示");
+        AddToolbarTooltip(previewXRayButton_, L"切换透视模式（Alt+Z）");
         AddToolbarTooltip(previewMaterialButton_, L"更换材质预览");
         AddToolbarTooltip(previewToggle360Button_, L"二维与 360° 环视切换");
         AddToolbarTooltip(previewSphereButton_, L"PBR 球体预览");
@@ -14950,6 +14970,7 @@ private:
         previewResetButton_ = CreateOwnerButton(L"复位视角", kButtonPreviewReset);
         previewEnvironmentButton_ = CreateOwnerButton(L"环境贴图", kButtonPreviewEnvironment);
         previewWireframeButton_ = CreateOwnerButton(L"切换线框显示", kButtonPreviewWireframe);
+        previewXRayButton_ = CreateOwnerButton(L"切换透视模式", kButtonPreviewXRay);
         previewMaterialButton_ = CreateOwnerButton(L"材质预览", kButtonPreviewMaterial);
         previewToggle360Button_ = CreateOwnerButton(L"切换二维与 360° 环视", kButtonPreviewToggle360);
         previewSphereButton_ = CreateOwnerButton(L"球体预览", kButtonPreviewSphere);
@@ -19599,6 +19620,7 @@ private:
     HWND previewResetButton_ = nullptr;
     HWND previewEnvironmentButton_ = nullptr;
     HWND previewWireframeButton_ = nullptr;
+    HWND previewXRayButton_ = nullptr;
     HWND previewMaterialButton_ = nullptr;
     HWND previewToggle360Button_ = nullptr;
     HWND previewSphereButton_ = nullptr;

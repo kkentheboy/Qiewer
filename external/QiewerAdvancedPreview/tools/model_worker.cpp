@@ -482,15 +482,32 @@ private:
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid environment request.");
         }
         std::wstring path;
-        if (!ReadPath(payload.pathChars, path)) return false;
+        if (payload.explicitPath < 2u && !ReadPath(payload.pathChars, path)) return false;
         if (currentPath_.empty() || header.generation.Value() != currentGeneration_) {
             return SendError(header, Status::Cancelled, L"3D worker: environment request is stale.");
         }
-        qiewer::preview::PreparedPreview prepared;
         std::wstring error;
-        const bool preparedOk = payload.explicitPath != 0u
-            ? session_.PrepareEnvironmentFile(currentPath_, path, currentGeneration_, prepared, error)
-            : session_.PrepareEnvironment(path, currentGeneration_, prepared, error);
+        if (payload.explicitPath == 2u) {
+            session_.ClearEnvironment();
+            hasEnvironment_ = false;
+            if (!RenderAndPublish(error)) return SendError(header, Status::RenderFailed, error);
+            return SendResult(header, Status::Ok, {});
+        }
+        qiewer::preview::PreparedPreview prepared;
+        bool preparedOk = false;
+        if (payload.explicitPath == 3u) {
+            preparedOk = session_.PrepareProceduralEnvironment(
+                currentPath_, qiewer::preview::ModelEnvironmentPreset::BlueSky,
+                currentGeneration_, prepared, error);
+        } else if (payload.explicitPath == 4u) {
+            preparedOk = session_.PrepareProceduralEnvironment(
+                currentPath_, qiewer::preview::ModelEnvironmentPreset::Sunset,
+                currentGeneration_, prepared, error);
+        } else {
+            preparedOk = payload.explicitPath != 0u
+                ? session_.PrepareEnvironmentFile(currentPath_, path, currentGeneration_, prepared, error)
+                : session_.PrepareEnvironment(path, currentGeneration_, prepared, error);
+        }
         if (!preparedOk || !session_.Commit(std::move(prepared), currentGeneration_, currentPath_)) {
             return SendError(header, Status::LoadFailed, error.empty() ? L"3D worker: environment load failed." : error);
         }
@@ -563,6 +580,9 @@ private:
             break;
         case ControlCommand::ToggleWireframe:
             session_.Execute(qiewer::preview::PreviewCommand::ToggleWireframe);
+            break;
+        case ControlCommand::ToggleXRay:
+            session_.Execute(qiewer::preview::PreviewCommand::ToggleXRay);
             break;
         case ControlCommand::Orbit:
             session_.Orbit(payload.x, payload.y);

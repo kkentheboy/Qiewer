@@ -130,6 +130,14 @@ bool QiewerPreviewBridge::PrepareEnvironmentFileFor(const std::wstring& sourcePa
     return session_.PrepareEnvironmentFile(sourcePath, environmentPath, generation, out, error, cancelled);
 }
 
+bool QiewerPreviewBridge::PrepareProceduralEnvironmentFor(const std::wstring& sourcePath,
+                                                           qiewer::preview::ModelEnvironmentPreset preset,
+                                                           std::uint64_t generation,
+                                                           qiewer::preview::PreparedPreview& out,
+                                                           std::wstring& error) const {
+    return session_.PrepareProceduralEnvironment(sourcePath, preset, generation, out, error);
+}
+
 bool QiewerPreviewBridge::ApplyProbe(qiewer::preview::PreviewProbeResult probe,
                                      std::uint64_t currentGeneration,
                                      const std::wstring& currentPath) {

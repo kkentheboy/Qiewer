@@ -284,6 +284,23 @@ bool PreviewSession::PrepareEnvironmentFile(const std::wstring& sourcePath,
     return true;
 }
 
+bool PreviewSession::PrepareProceduralEnvironment(const std::wstring& sourcePath,
+                                                  ModelEnvironmentPreset preset,
+                                                  std::uint64_t generation,
+                                                  PreparedPreview& out,
+                                                  std::wstring& error) const {
+    out = {};
+    HdrImageData image;
+    if (!BuildProceduralSkyEnvironment(preset, image, error)) return false;
+    if (!renderer_.PrepareHdr(image, true, out.image, error)) return false;
+    out.kind = PreparedPreviewKind::Environment;
+    out.generation = generation;
+    out.sourcePath = sourcePath;
+    out.resolvedPath = image.sourcePath;
+    out.formatLabel = preset == ModelEnvironmentPreset::BlueSky ? L"蓝天" : L"夕阳";
+    return true;
+}
+
 bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGeneration,
                             const std::wstring& currentPath) {
     if (prepared.generation != currentGeneration || !SamePath(prepared.sourcePath, currentPath)) return false;
@@ -513,6 +530,8 @@ PreviewCommandEffect PreviewSession::Execute(PreviewCommand command) {
             renderer_.SetEnvironmentEnabled(!renderer_.EnvironmentEnabled()); out.redraw = true; break;
         case PreviewCommand::ToggleWireframe:
             renderer_.SetWireframe(!renderer_.Wireframe()); out.redraw = true; break;
+        case PreviewCommand::ToggleXRay:
+            renderer_.SetXRay(!renderer_.XRay()); out.redraw = true; break;
         case PreviewCommand::ToggleHdr360: renderer_.ToggleHdr360(); out.redraw = true; break;
         case PreviewCommand::ShapeSphere:
         case PreviewCommand::ShapePlane:

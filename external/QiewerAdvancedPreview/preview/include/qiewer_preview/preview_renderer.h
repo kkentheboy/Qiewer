@@ -37,6 +37,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
         Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
         uint32_t wireEdgeIndexCount = 0u;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb;
+        uint32_t wireVertexIndexCount = 0u;
         bool empty() const { return !vb || !ib; }
     };
     struct PreparedModel {
@@ -44,6 +46,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
         Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
         uint32_t wireEdgeIndexCount = 0u;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb;
+        uint32_t wireVertexIndexCount = 0u;
         std::vector<SubmeshData> submeshes;
         std::vector<PreparedMaterial> materials;
         DirectX::XMFLOAT3 boundsMin{}, boundsMax{};
@@ -281,6 +285,8 @@ public:
 
     void SetWireframe(bool enabled) noexcept { wireframe_ = enabled; }
     bool Wireframe() const noexcept { return wireframe_; }
+    void SetXRay(bool enabled) noexcept { xray_ = enabled; }
+    bool XRay() const noexcept { return xray_; }
     ModelShadingMode ShadingMode() const noexcept { return modelShadingMode_; }
     std::uint16_t ShadingAngleDeg() const noexcept { return modelShadingAngleDeg_; }
     void SetEnvironmentEnabled(bool enabled) noexcept { environmentEnabled_ = enabled; }
@@ -325,6 +331,8 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D11Buffer>& ib,
                                     Microsoft::WRL::ComPtr<ID3D11Buffer>& wireEdgeIb,
                                     uint32_t& wireEdgeIndexCount,
+                                    Microsoft::WRL::ComPtr<ID3D11Buffer>& wireVertexIb,
+                                    uint32_t& wireVertexIndexCount,
                                     std::wstring& error) const;
     ID3D11SamplerState* MaterialSampler(const TextureSamplingData& s) const;
     float ModelVerticalFov() const noexcept;
@@ -382,6 +390,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> modelVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> modelPS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> wireLinePS_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> wireDotVS_;
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> wireDotGS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> wireDotPS_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> shadowVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> postPS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> depthResolvePS_;
@@ -390,6 +401,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> iblBrdfPS_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> modelLayout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> modelCB_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> wireDotCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> shadowCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> postCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> iblCB_;
@@ -406,10 +418,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> ib_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb_;
     uint32_t wireEdgeIndexCount_ = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb_;
+    uint32_t wireVertexIndexCount_ = 0u;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalVb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalIb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalWireEdgeIb_;
     uint32_t originalWireEdgeIndexCount_ = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> originalWireVertexIb_;
+    uint32_t originalWireVertexIndexCount_ = 0u;
     std::vector<SubmeshData> submeshes_;
     std::vector<PreparedMaterial> materials_;
     DirectX::XMFLOAT3 boundsMin_{}, boundsMax_{};
@@ -447,6 +463,7 @@ private:
     RECT image2DPresentationRect_{};
     float imagePanY_ = 0.0f;
     bool wireframe_ = false;
+    bool xray_ = false;
     ModelShadingMode modelShadingMode_ = ModelShadingMode::Original;
     std::uint16_t modelShadingAngleDeg_ = kDefaultModelShadingAngleDeg;
     ModelFaceCounts sourceModelFaces_{};

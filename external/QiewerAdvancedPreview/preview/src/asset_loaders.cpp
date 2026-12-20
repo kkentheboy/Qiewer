@@ -18,6 +18,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <type_traits>
@@ -1957,6 +1958,300 @@ bool LoadPbrMaterialPreview(const std::wstring& selectedTexture,PreviewShape sha
 ModelData BuildPreviewGeometry(PreviewShape shape) {
     MaterialData material{};
     return BuildMaterialPreviewModel(material, L"", L"", shape);
+}
+
+bool BuildProceduralSkyEnvironment(ModelEnvironmentPreset preset, HdrImageData& out, std::wstring& error) {
+    out = {};
+    error.clear();
+    if (preset != ModelEnvironmentPreset::BlueSky && preset != ModelEnvironmentPreset::Sunset) {
+        error = L"不支持的程序化天空预设。";
+        return false;
+    }
+
+    static std::mutex s_cacheMutex;
+    static HdrImageData s_blueCache;
+    static HdrImageData s_sunsetCache;
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        const HdrImageData& cached = preset == ModelEnvironmentPreset::BlueSky ? s_blueCache : s_sunsetCache;
+        if (!cached.empty()) {
+            out = cached;
+            return true;
+        }
+    }
+
+    constexpr int kWidth = 1536;
+    constexpr int kHeight = 768;
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kDegToRad = kPi / 180.0f;
+
+    struct Vec3 {
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        Vec3 operator+(const Vec3& o) const noexcept { return {x + o.x, y + o.y, z + o.z}; }
+        Vec3 operator-(const Vec3& o) const noexcept { return {x - o.x, y - o.y, z - o.z}; }
+        Vec3 operator*(float s) const noexcept { return {x * s, y * s, z * s}; }
+        Vec3& operator+=(const Vec3& o) noexcept { x += o.x; y += o.y; z += o.z; return *this; }
+    };
+    auto lerpV = [](const Vec3& a, const Vec3& b, float t) noexcept {
+        return Vec3{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+    };
+    auto smoothstep = [](float e0, float e1, float x) noexcept {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto boostChroma = [](const Vec3& c, float sat) noexcept {
+        const float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        return Vec3{
+            std::max(0.0f, lum + (c.x - lum) * sat),
+            std::max(0.0f, lum + (c.y - lum) * sat),
+            std::max(0.0f, lum + (c.z - lum) * sat)
+        };
+    };
+    auto hash2 = [](int32_t ix, int32_t iy) noexcept {
+        uint32_t n = static_cast<uint32_t>(ix) * 374761393u + static_cast<uint32_t>(iy) * 668265263u;
+        n = (n ^ (n >> 13u)) * 1274126177u;
+        n = n ^ (n >> 16u);
+        return static_cast<float>(n) * (1.0f / 4294967295.0f);
+    };
+    auto valueNoise = [&](float x, float y) noexcept {
+        const float fx0 = std::floor(x);
+        const float fy0 = std::floor(y);
+        const int32_t ix = static_cast<int32_t>(fx0);
+        const int32_t iy = static_cast<int32_t>(fy0);
+        const float fx = x - fx0;
+        const float fy = y - fy0;
+        const float ux = fx * fx * (3.0f - 2.0f * fx);
+        const float uy = fy * fy * (3.0f - 2.0f * fy);
+        const float a = hash2(ix, iy);
+        const float b = hash2(ix + 1, iy);
+        const float c = hash2(ix, iy + 1);
+        const float d = hash2(ix + 1, iy + 1);
+        return (a + (b - a) * ux) + ((c - a) + (a - b - c + d) * ux) * uy;
+    };
+    auto fbm = [&](float x, float y, int octaves) noexcept {
+        float val = 0.0f;
+        float amp = 0.5f;
+        float norm = 0.0f;
+        for (int o = 0; o < octaves; ++o) {
+            val += amp * valueNoise(x, y);
+            norm += amp;
+            const float nx = (x * 0.80f - y * 0.60f) * 2.03f + 17.3f;
+            const float ny = (x * 0.60f + y * 0.80f) * 2.03f + 31.7f;
+            x = nx;
+            y = ny;
+            amp *= 0.5f;
+        }
+        return val / norm;
+    };
+
+    const bool sunset = preset == ModelEnvironmentPreset::Sunset;
+    Vec3 sunDir = sunset ? Vec3{0.28f, 0.145f, 0.949f} : Vec3{0.34f, 0.50f, 0.796f};
+    const float sunLen = std::sqrt(sunDir.x * sunDir.x + sunDir.y * sunDir.y + sunDir.z * sunDir.z);
+    sunDir = sunDir * (1.0f / std::max(sunLen, 1e-6f));
+    const float sunHorizLen = std::max(std::sqrt(sunDir.x * sunDir.x + sunDir.z * sunDir.z), 1e-6f);
+    const float sunHx = sunDir.x / sunHorizLen;
+    const float sunHz = sunDir.z / sunHorizLen;
+
+    // AgX-compensated multi-stop atmospheric gradient (exposure = -0.5 EV in kImageShader)
+    auto skyGradient = [&](float dx, float up, float dz, float azDot) noexcept -> Vec3 {
+        const float sunDot = std::max(0.0f, dx * sunDir.x + up * sunDir.y + dz * sunDir.z);
+        if (!sunset) {
+            const Vec3 cHorizon{1.05f, 1.38f, 1.92f};
+            const Vec3 cLow{0.28f, 0.68f, 1.65f};
+            const Vec3 cMid{0.10f, 0.36f, 1.32f};
+            const Vec3 cZenith{0.035f, 0.145f, 0.78f};
+            Vec3 sky = lerpV(cHorizon, cLow, smoothstep(0.0f, 0.20f, up));
+            sky = lerpV(sky, cMid, smoothstep(0.14f, 0.52f, up));
+            sky = lerpV(sky, cZenith, smoothstep(0.45f, 1.00f, up));
+            const float aureole = std::pow(sunDot, 5.0f) * 0.26f + std::pow(sunDot, 24.0f) * 0.45f;
+            sky += Vec3{1.15f, 1.08f, 0.92f} * aureole;
+            const float haze = std::exp(-up * 11.0f) * (0.28f + 0.14f * azDot);
+            sky += Vec3{0.82f, 1.02f, 1.28f} * haze;
+            return boostChroma(sky, 1.18f);
+        }
+        const float azMix = std::pow(azDot, 1.25f);
+        const Vec3 c0 = lerpV({1.42f, 0.44f, 0.42f}, {2.55f, 0.56f, 0.22f}, azMix);
+        const Vec3 c1 = lerpV({0.98f, 0.36f, 0.48f}, {2.25f, 0.34f, 0.22f}, azMix);
+        const Vec3 c2 = lerpV({0.42f, 0.38f, 0.78f}, {1.28f, 0.36f, 0.46f}, azMix);
+        const Vec3 c3 = lerpV({0.22f, 0.36f, 0.78f}, {0.38f, 0.50f, 0.94f}, azMix);
+        const Vec3 c4 = lerpV({0.14f, 0.30f, 0.74f}, {0.16f, 0.34f, 0.82f}, azMix);
+        Vec3 sky = lerpV(c0, c1, smoothstep(0.0f, 0.16f, up));
+        sky = lerpV(sky, c2, smoothstep(0.11f, 0.35f, up));
+        sky = lerpV(sky, c3, smoothstep(0.26f, 0.58f, up));
+        sky = lerpV(sky, c4, smoothstep(0.50f, 1.00f, up));
+        sky += Vec3{1.75f, 0.36f, 0.16f} * (std::pow(sunDot, 3.4f) * 0.54f);
+        sky += Vec3{2.05f, 0.56f, 0.22f} * (std::pow(sunDot, 15.0f) * 1.18f);
+        sky += Vec3{2.25f, 0.96f, 0.44f} * (std::pow(sunDot, 84.0f) * 2.25f);
+        return boostChroma(sky, 1.30f);
+    };
+
+    HdrImageData generated;
+    generated.width = kWidth;
+    generated.height = kHeight;
+    generated.explicitEquirectangular = true;
+    generated.suggestedEquirectangular = true;
+    generated.sourcePath = sunset ? L"procedural://sky/sunset" : L"procedural://sky/blue";
+    generated.rgba16.resize(static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight) * 4u);
+
+    const float sunDiscInner = (sunset ? 1.35f : 1.25f) * kDegToRad;
+    const float sunDiscOuter = (sunset ? 1.95f : 1.85f) * kDegToRad;
+    const Vec3 blueCloudShadow{0.36f, 0.58f, 1.05f};
+    const Vec3 blueCloudLit{1.85f, 1.92f, 2.05f};
+    const Vec3 blueCirrusCol{1.50f, 1.68f, 1.95f};
+    const Vec3 blueWaterDeep{0.020f, 0.095f, 0.28f};
+    const Vec3 sunsetCloudDark{0.42f, 0.16f, 0.24f};
+    const Vec3 sunsetCloudRose{1.95f, 0.32f, 0.26f};
+    const Vec3 sunsetCloudOrange{2.75f, 0.62f, 0.22f};
+    const Vec3 sunsetCloudGold{3.10f, 1.25f, 0.44f};
+    const Vec3 sunsetWaterDeep{0.048f, 0.058f, 0.125f};
+
+    for (int y = 0; y < kHeight; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kHeight);
+        const float lat = (0.5f - v) * kPi;
+        const float cosLat = std::cos(lat);
+        const float dy = std::sin(lat);
+        const float up = std::max(0.0f, dy);
+        const float down = std::max(0.0f, -dy);
+        const float skyMask = smoothstep(-0.005f, 0.005f, dy);
+        const float mist = std::exp(-std::abs(dy) * 32.0f) * 0.28f;
+        const float tCloud = 1.35f / (up + 0.14f);
+        const float tWater = 1.0f / std::max(down, 0.035f);
+        const float horizFadeMain = smoothstep(0.015f, sunset ? 0.19f : 0.20f, dy);
+        const float horizFadeWisp = smoothstep(sunset ? 0.03f : 0.04f, sunset ? 0.24f : 0.28f, dy);
+        const float waterFade = smoothstep(0.0f, 0.025f, down);
+        const float fresnel = sunset
+            ? (0.22f + 0.78f * std::pow(1.0f - down, 3.2f))
+            : (0.12f + 0.88f * std::pow(1.0f - down, 3.8f));
+
+        for (int x = 0; x < kWidth; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kWidth);
+            const float lon = (u - 0.5f) * 2.0f * kPi;
+            const float dx = cosLat * std::sin(lon);
+            const float dz = cosLat * std::cos(lon);
+            const float dirHl = std::max(std::sqrt(dx * dx + dz * dz), 1e-6f);
+            const float azDot = std::max(0.0f, (dx * sunHx + dz * sunHz) / dirHl);
+            const float sunDot = std::max(0.0f, dx * sunDir.x + dy * sunDir.y + dz * sunDir.z);
+
+            Vec3 finalRgb{};
+            if (skyMask > 0.0001f) {
+                Vec3 sky = skyGradient(dx, up, dz, azDot);
+                float cloudOcc = 0.0f;
+
+                if (horizFadeMain > 0.0001f || horizFadeWisp > 0.0001f) {
+                    const float cx = dx * tCloud;
+                    const float cz = dz * tCloud;
+                    if (!sunset) {
+                        const float sx = cx * 0.56f + 3.1f;
+                        const float sz = cz * 0.48f + 1.9f;
+                        const float wx = fbm(sx + 1.3f, sz + 4.7f, 3) - 0.5f;
+                        const float wz = fbm(sx + 6.1f, sz + 2.3f, 3) - 0.5f;
+                        const float baseN = fbm(sx + wx * 0.48f, sz + wz * 0.48f, 5);
+                        const float lightN = fbm(sx + wx * 0.48f + sunDir.x * 0.14f,
+                                                 sz + wz * 0.48f + sunDir.z * 0.14f, 4);
+                        const float cirrus = fbm(cx * 0.72f + 9.2f + wx * 0.65f, cz * 0.28f + 3.4f, 4);
+
+                        const float covCum = smoothstep(0.47f, 0.70f, baseN);
+                        const float covCir = smoothstep(0.51f, 0.77f, cirrus) * 0.46f;
+                        const float alphaCum = covCum * horizFadeMain * 0.90f;
+                        const float alphaCir = covCir * horizFadeWisp * 0.55f;
+
+                        const float lit = std::clamp((baseN - lightN) * 4.5f + 0.58f, 0.0f, 1.0f);
+                        const float silver = std::pow(sunDot, 8.0f) * (1.0f - covCum * 0.35f);
+                        Vec3 cumCol = lerpV(blueCloudShadow, blueCloudLit, std::pow(lit, 0.85f));
+                        cumCol += Vec3{0.65f, 0.64f, 0.58f} * (silver * 0.45f);
+                        sky = lerpV(sky, blueCirrusCol, alphaCir);
+                        sky = lerpV(sky, cumCol, alphaCum);
+                        cloudOcc = std::clamp(alphaCum + alphaCir * 0.35f, 0.0f, 1.0f);
+                    } else {
+                        const float sx = cx * 0.46f + 4.3f;
+                        const float sz = cz * 0.88f + 2.1f;
+                        const float wx = fbm(sx + 2.7f, sz + 5.1f, 3) - 0.5f;
+                        const float wz = fbm(sx + 7.9f, sz + 1.9f, 3) - 0.5f;
+                        const float baseN = fbm(sx + wx * 0.52f, sz + wz * 0.42f, 5);
+                        const float lightN = fbm(sx + wx * 0.52f + sunDir.x * 0.16f,
+                                                 sz + wz * 0.42f + sunDir.z * 0.16f, 4);
+                        const float cov = smoothstep(0.45f, 0.71f, baseN);
+                        const float wisp = smoothstep(0.47f, 0.76f,
+                            fbm(cx * 0.55f + 4.0f + wz * 0.5f, cz * 0.24f + 8.3f, 4)) * 0.50f;
+                        const float alphaMain = cov * horizFadeMain * 0.88f;
+                        const float alphaWisp = wisp * horizFadeWisp * 0.58f;
+
+                        const float lit = std::clamp((baseN - lightN) * 4.8f + 0.50f, 0.0f, 1.0f);
+                        const float warmProx = std::pow(sunDot, 2.0f);
+                        const float silver = std::pow(sunDot, 7.0f) * (1.0f - cov * 0.45f);
+                        const Vec3 litTint = lerpV(sunsetCloudRose, sunsetCloudOrange, warmProx);
+                        Vec3 cloudCol = lerpV(sunsetCloudDark, litTint, std::pow(lit, 0.88f));
+                        const float rim = (1.0f - cov) * cov * 4.0f * std::pow(sunDot, 1.6f) + silver * 0.95f;
+                        cloudCol += sunsetCloudGold * (rim * 0.62f);
+
+                        const Vec3 wispCol = lerpV({1.22f, 0.32f, 0.38f}, {2.25f, 0.64f, 0.34f},
+                                                   std::pow(sunDot, 1.5f));
+                        sky = lerpV(sky, wispCol, alphaWisp);
+                        sky = lerpV(sky, cloudCol, alphaMain);
+                        cloudOcc = std::clamp(alphaMain + alphaWisp * 0.3f, 0.0f, 1.0f);
+                    }
+                }
+
+                // Crisp anti-aliased round sun disc (~13px wide at 1536x768, never squares!)
+                const float sunAng = std::acos(std::clamp(sunDot, -1.0f, 1.0f));
+                const float disc = 1.0f - smoothstep(sunDiscInner, sunDiscOuter, sunAng);
+                Vec3 sunRgb{};
+                if (!sunset) {
+                    const float corona = std::exp(-sunAng * 16.0f) * 1.65f + std::exp(-sunAng * 5.0f) * 0.25f;
+                    sunRgb = Vec3{8.5f, 8.2f, 7.2f} * disc + Vec3{1.9f, 1.85f, 1.72f} * corona;
+                } else {
+                    const float corona = std::exp(-sunAng * 14.0f) * 1.45f + std::exp(-sunAng * 4.5f) * 0.32f;
+                    sunRgb = Vec3{7.5f, 3.8f, 1.45f} * disc + Vec3{2.2f, 0.92f, 0.28f} * corona;
+                }
+                sky += sunRgb * (1.0f - cloudOcc * 0.72f);
+                finalRgb = sky;
+            }
+
+            if (skyMask < 0.9999f) {
+                const Vec3 reflSky = skyGradient(dx, down, dz, azDot);
+                const float ripple = fbm(dx * tWater * 1.4f, dz * tWater * 5.5f, 3) - 0.5f;
+                const float ripple2 = fbm(dx * tWater * 2.8f + 4.2f, dz * tWater * 9.5f + 1.1f, 2) - 0.5f;
+                const float wave = ripple * 0.038f + ripple2 * 0.018f;
+                const float reflY = std::max(down + wave, 0.001f);
+                const float rLen = std::sqrt(dx * dx + reflY * reflY + dz * dz);
+                const float rDot = std::max(0.0f, (dx * sunDir.x + reflY * sunDir.y + dz * sunDir.z) / rLen);
+                const float sparkle = smoothstep(0.08f, 0.30f, std::abs(wave) * 12.0f);
+
+                Vec3 ground{};
+                if (!sunset) {
+                    ground = lerpV(blueWaterDeep, reflSky * 0.78f, fresnel);
+                    const float glitter = std::pow(rDot, 40.0f) * 0.65f + std::pow(rDot, 220.0f) * 2.20f;
+                    ground += Vec3{1.50f, 1.65f, 1.80f} * (glitter * (0.40f + 0.70f * sparkle) * waterFade);
+                } else {
+                    ground = lerpV(sunsetWaterDeep, reflSky * 0.85f, fresnel);
+                    const float glitter = std::pow(rDot, 28.0f) * 1.15f + std::pow(rDot, 160.0f) * 3.40f;
+                    ground += Vec3{2.75f, 0.68f, 0.26f} * (glitter * (0.45f + 0.75f * sparkle) * waterFade);
+                }
+                finalRgb = lerpV(ground, finalRgb, skyMask);
+            }
+
+            if (mist > 0.001f) {
+                const Vec3 mistCol = !sunset
+                    ? Vec3{0.88f, 1.18f, 1.62f}
+                    : lerpV({1.28f, 0.38f, 0.38f}, {2.25f, 0.62f, 0.28f}, std::pow(sunDot, 1.5f));
+                finalRgb = lerpV(finalRgb, mistCol, mist);
+            }
+
+            const size_t offset = (static_cast<size_t>(y) * static_cast<size_t>(kWidth) + static_cast<size_t>(x)) * 4u;
+            generated.rgba16[offset + 0u] = XMConvertFloatToHalf(std::clamp(finalRgb.x, 0.0f, 10.0f));
+            generated.rgba16[offset + 1u] = XMConvertFloatToHalf(std::clamp(finalRgb.y, 0.0f, 10.0f));
+            generated.rgba16[offset + 2u] = XMConvertFloatToHalf(std::clamp(finalRgb.z, 0.0f, 10.0f));
+            generated.rgba16[offset + 3u] = XMConvertFloatToHalf(1.0f);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        HdrImageData& slot = preset == ModelEnvironmentPreset::BlueSky ? s_blueCache : s_sunsetCache;
+        if (slot.empty()) slot = generated;
+        out = slot;
+    }
+    return true;
 }
 
 

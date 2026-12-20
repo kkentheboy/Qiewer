@@ -298,6 +298,43 @@ public:
         return outcome == ResponseOutcome::Success;
     }
 
+    bool SetEnvironmentPreset(
+        std::uint64_t generation,
+        std::uint8_t mode,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (mode < 2u || mode > 4u) {
+            error = L"3D worker: invalid procedural environment mode.";
+            return false;
+        }
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: environment request cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
+        EnvironmentPayload payload{};
+        payload.pathChars = 0u;
+        payload.explicitPath = mode;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(
+                MessageType::Environment, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome =
+            ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
     bool SetModelMaterialPreset(std::uint64_t generation, std::uint8_t preset,
         SurfaceReply& surface, std::wstring& error, const std::function<bool()>& shouldCancel = {}) {
         std::lock_guard<std::mutex> lock(ioMutex_);

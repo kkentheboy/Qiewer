@@ -31,6 +31,8 @@ ModelData BuildPreviewGeometry(PreviewShape shape);
 bool LoadNearbyEnvironmentImage(const std::wstring& sourcePath, HdrImageData& out,
                                 std::wstring& resolvedPath, std::wstring& error,
                                 const pbr::CancelFn& cancelled = {});
+bool BuildProceduralSkyEnvironment(ModelEnvironmentPreset preset, HdrImageData& out,
+                                   std::wstring& error);
 
 struct LoaderMetrics {
     std::uint64_t hdrDecodeCount = 0;

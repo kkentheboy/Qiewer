@@ -3969,7 +3969,7 @@
 
         for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
                 previewExitButton_, previewOpenButton_, previewFitButton_, previewResetButton_,
-                previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_, previewToggle360Button_,
+                previewEnvironmentButton_, previewWireframeButton_, previewXRayButton_, previewMaterialButton_, previewToggle360Button_,
                 previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
                 operationsButton_, autoOptimizeButton_,
                 compareExitButton_, compareSyncButton_, compareFollowButton_, compareCandidateStripButton_,
@@ -4369,7 +4369,7 @@
                 row.insert(row.end(), {previewToggle360Button_, previewResetButton_});
             } else {
                 row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
-                    previewWireframeButton_, previewMaterialButton_});
+                    previewWireframeButton_, previewXRayButton_, previewMaterialButton_});
             }
             const auto startsGroup = [&](HWND control) {
                 return control == previewSphereButton_ || control == previewToggle360Button_ ||
@@ -5011,6 +5011,22 @@
         }
         if (mode == Mode::Hdr360 && id == kButtonPreviewToggle360)
             return advancedPreviewHost_.Hdr360ViewEnabled();
+        if (mode == Mode::Model3D) {
+            switch (id) {
+                case kButtonPreviewEnvironment:
+                    return advancedPreviewHost_.CurrentModelEnvironmentPreset() !=
+                        qiewer::preview::ModelEnvironmentPreset::Default;
+                case kButtonPreviewWireframe:
+                    return advancedPreviewHost_.WireframeEnabled();
+                case kButtonPreviewXRay:
+                    return advancedPreviewHost_.XRayEnabled();
+                case kButtonPreviewMaterial:
+                    return !modelStaticPreviewActive_ &&
+                        contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+                        contextPopupOwnerButton_ == previewMaterialButton_;
+                default: break;
+            }
+        }
         return false;
     }
 
@@ -5219,10 +5235,12 @@
                     add(kButtonPreviewFit);
                     add(kButtonPreviewReset);
                     add(kButtonPreviewEnvironment);
-                    add(kButtonPreviewWireframe);
+                    add(kButtonPreviewWireframe, true, AdvancedPreviewToolbarSelected(kButtonPreviewWireframe));
+                    add(kButtonPreviewXRay, true, AdvancedPreviewToolbarSelected(kButtonPreviewXRay));
                     add(kButtonPreviewMaterial,
                         advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
-                            !modelStaticPreviewActive_);
+                            !modelStaticPreviewActive_,
+                        AdvancedPreviewToolbarSelected(kButtonPreviewMaterial));
                 }
                 break;
             }
@@ -6836,13 +6854,22 @@
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
                 return true;
             case kButtonPreviewEnvironment:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
+                if (notification == BN_CLICKED) {
+                    if (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                        ShowModelEnvironmentMenu();
+                    } else {
+                        ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
+                    }
+                }
                 return true;
             case kPreviewEnvironmentChoose:
                 ChoosePreviewEnvironmentFile();
                 return true;
             case kButtonPreviewWireframe:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
+                return true;
+            case kButtonPreviewXRay:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleXRay);
                 return true;
             case kButtonPreviewMaterial:
                 if (notification == BN_CLICKED) ShowModelMaterialMenu();
@@ -7909,6 +7936,7 @@
             return;
         }
         if (HandleModelMaterialCommand(id)) return;
+        if (HandleModelEnvironmentCommand(id)) return;
         if (HandlePbrUiCommand(id, notification)) return;
         if (!HandlePdfCommand(id, notification) &&
             !HandleThumbnailCommand(id, notification) &&
@@ -10412,12 +10440,13 @@
             case kButtonPreviewOpen: icon = Icon::FolderOpen; break;
             case kButtonPreviewFit: icon = Icon::Maximize; break;
             case kButtonPreviewReset: icon = Icon::RotateCcw; break;
-            case kButtonPreviewEnvironment: icon = Icon::Earth; break;
-            case kButtonPreviewWireframe: icon = Icon::Grid3x3; break;
-            case kButtonPreviewMaterial: icon = Icon::Paintbrush; break;
+            case kButtonPreviewEnvironment: icon = Icon::SunHorizon; break;
+            case kButtonPreviewWireframe: icon = Icon::WireframeCube; break;
+            case kButtonPreviewXRay: icon = Icon::XrayBoxes; break;
+            case kButtonPreviewMaterial: icon = Icon::MaterialBall; break;
             case kButtonPreviewToggle360: icon = Icon::Orbit; break;
             case kButtonPreviewSphere: icon = Icon::Globe; break;
-            case kButtonPreviewPlane: icon = Icon::Diamond; break;
+            case kButtonPreviewPlane: icon = Icon::PlaneQuad; break;
             case kButtonPreviewCube: icon = Icon::Box; break;
             case kButtonPreviewCylinder: icon = Icon::Cylinder; break;
             case kButtonPreviewPbrControls: icon = Icon::SlidersHorizontal; break;
@@ -10580,7 +10609,7 @@
         const UINT id = item->CtlID;
         const bool known = id == kButtonModeGuidanceHelp || id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
             id == kButtonPreviewExit || id == kButtonPreviewOpen ||
-            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe || id == kButtonPreviewMaterial ||
+            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe || id == kButtonPreviewXRay || id == kButtonPreviewMaterial ||
             id == kButtonPreviewToggle360 || id == kButtonPreviewSphere || id == kButtonPreviewPlane || id == kButtonPreviewCube || id == kButtonPreviewCylinder || id == kButtonPreviewPbrControls ||
             id == kButtonAutoOptimize || id == kButtonPrevious || id == kButtonNext ||
             id == kButtonRotateLeft || id == kButtonRotateRight ||

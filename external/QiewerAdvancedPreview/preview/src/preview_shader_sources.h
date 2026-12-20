@@ -141,9 +141,14 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
         float h=texFlags1.y>0.5?scalarChannel(heightTex.Sample(heightSamp,uvHeight),uvRC[5].w):0.5;return float4(srgbToLinear(float3(h,h,h)),0.0);
     }
     float alpha=saturate(base.a*extraParams.y*(texFlags1.z>0.5?scalarChannel(opacityTex.Sample(opacitySamp,uvOpacity),uvRC[6].w):1.0));
-    if(extraParams.z>0.5 && extraParams.z<1.5 && alpha<extraParams.w) discard;
-    if(extraParams.z<1.5) alpha=1.0;
-    else if(alpha<0.003) discard;
+    bool xrayMode = shadingParams.x > 0.0;
+    if (!xrayMode) {
+        if(extraParams.z>0.5 && extraParams.z<1.5 && alpha<extraParams.w) discard;
+        if(extraParams.z<1.5) alpha=1.0;
+        else if(alpha<0.003) discard;
+    } else {
+        alpha = saturate(shadingParams.x);
+    }
 
     float3 N=normalize(i.normal);
     float3 tangent = i.tangent.xyz - N * dot(N, i.tangent.xyz);
@@ -210,7 +215,11 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
         // Material preview retains its independently controlled lighting.
         float ambient = environmentParams.w > 0.5
             ? 0.10+0.08*(1.0-rough) : 0.03+0.025*(1.0-rough);
+        if (xrayMode) ambient = max(ambient, 0.22);
         color+=base.rgb*ambient*ao;
+    }
+    if (xrayMode) {
+        color = lerp(color, float3(0.11, 0.12, 0.21), 0.18);
     }
     return float4(max(color,0.0),alpha);
 }
@@ -218,7 +227,47 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
 
 static const char* kWireLineShader = R"(
 float4 PSMain() : SV_TARGET {
-    return float4(0.06, 0.08, 0.11, 0.88);
+    return float4(0.0, 0.0, 0.0, 0.96);
+}
+)";
+
+static const char* kWireDotShader = R"(
+cbuffer WireDotCB : register(b0) {
+    float4x4 viewProj;
+    float4 dotParams; // xy: invViewport (1/w, 1/h), z: halfSizePx, w: alpha
+};
+struct VSIn {
+    float3 pos:POSITION;
+    float3 normal:NORMAL;
+    float2 uv0:TEXCOORD0;
+    float2 uv1:TEXCOORD1;
+    float4 tangent:TANGENT;
+};
+struct GSIn {
+    float4 pos:SV_POSITION;
+};
+struct PSIn {
+    float4 pos:SV_POSITION;
+};
+GSIn VSMain(VSIn i) {
+    GSIn o;
+    o.pos = mul(float4(i.pos, 1.0), viewProj);
+    return o;
+}
+[maxvertexcount(4)]
+void GSMain(point GSIn input[1], inout TriangleStream<PSIn> stream) {
+    float4 p = input[0].pos;
+    if (p.w <= 1e-4) return;
+    p.z = max(0.0, p.z - 0.00018 * p.w);
+    float2 offset = dotParams.xy * (dotParams.z * 2.0 * p.w);
+    PSIn o;
+    o.pos = float4(p.x - offset.x, p.y - offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x - offset.x, p.y + offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x + offset.x, p.y - offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x + offset.x, p.y + offset.y, p.z, p.w); stream.Append(o);
+}
+float4 PSMain(PSIn i) : SV_TARGET {
+    return float4(0.0, 0.0, 0.0, dotParams.w);
 }
 )";
 

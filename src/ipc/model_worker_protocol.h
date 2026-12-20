@@ -45,6 +45,7 @@ enum class ControlCommand : std::uint16_t {
     // 11 (ToggleSmoothShading) was retired in favor of SetModelShading.
     Roll = 12,
     ResetRoll = 13,
+    ToggleXRay = 14,
 };
 
 enum class Status : std::uint32_t {
@@ -117,7 +118,7 @@ struct LoadModelPayload final {
 
 struct EnvironmentPayload final {
     std::uint32_t pathChars = 0u;
-    std::uint8_t explicitPath = 0u;
+    std::uint8_t explicitPath = 0u; // 0=nearby, 1=file, 2=default neutral, 3=blue sky, 4=sunset
     std::uint8_t reserved[3]{};
 };
 
@@ -260,7 +261,11 @@ inline ErrorCode ValidateResizePayload(
 inline ErrorCode ValidateEnvironmentPayload(
     const EnvironmentPayload& payload,
     std::uint32_t payloadBytes) noexcept {
-    if (payload.explicitPath > 1u) return ErrorCode::InvalidHeader;
+    if (payload.explicitPath > 4u) return ErrorCode::InvalidHeader;
+    if (payload.explicitPath >= 2u) {
+        return (payload.pathChars == 0u && payloadBytes == sizeof(EnvironmentPayload))
+            ? ErrorCode::None : ErrorCode::InvalidCount;
+    }
     return ValidateUtf16Payload(sizeof(EnvironmentPayload), payload.pathChars, kMaxPathChars, payloadBytes);
 }
 
@@ -271,6 +276,7 @@ inline ErrorCode ValidateControlPayload(const ControlPayload& payload, std::uint
     case ControlCommand::Reset:
     case ControlCommand::ToggleEnvironment:
     case ControlCommand::ToggleWireframe:
+    case ControlCommand::ToggleXRay:
     case ControlCommand::Orbit:
     case ControlCommand::OrbitLight:
     case ControlCommand::Pan:

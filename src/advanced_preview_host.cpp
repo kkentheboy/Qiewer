@@ -1061,6 +1061,17 @@ void AdvancedPreviewHost::RequestEnvironmentFile(const std::wstring& sourcePath,
     if (!surfaceReady_ || !bridge_.AdvancedActive() || environmentPath.empty()) return;
     WorkRequest request{WorkKind::Environment, sourcePath, generation, bridge_.ActiveMode()};
     request.auxiliaryPath = environmentPath;
+    request.environmentPreset = qiewer::preview::ModelEnvironmentPreset::Custom;
+    Queue(std::move(request));
+}
+
+void AdvancedPreviewHost::RequestEnvironmentPreset(const std::wstring& sourcePath,
+                                                    qiewer::preview::ModelEnvironmentPreset preset,
+                                                    std::uint64_t generation) {
+    if (!surfaceReady_ || !bridge_.AdvancedActive()) return;
+    if (preset == qiewer::preview::ModelEnvironmentPreset::Custom) return;
+    WorkRequest request{WorkKind::Environment, sourcePath, generation, bridge_.ActiveMode()};
+    request.environmentPreset = preset;
     Queue(std::move(request));
 }
 
@@ -1610,13 +1621,22 @@ void AdvancedPreviewHost::WorkerMain() {
                     break;
                 case WorkKind::Environment:
                     completion->kind = CompletionKind::Environment;
-                    completion->nearbyEnvironment = request.auxiliaryPath.empty();
-                    completion->success = completion->nearbyEnvironment
-                        ? bridge_.PrepareEnvironmentFor(
-                            request.path, request.generation, completion->prepared, completion->error, cancelled)
-                        : bridge_.PrepareEnvironmentFileFor(
-                            request.path, request.auxiliaryPath, request.generation,
+                    completion->environmentPreset = request.environmentPreset;
+                    if (request.environmentPreset.has_value() &&
+                        *request.environmentPreset != qiewer::preview::ModelEnvironmentPreset::Custom) {
+                        completion->nearbyEnvironment = false;
+                        completion->success = bridge_.PrepareProceduralEnvironmentFor(
+                            request.path, *request.environmentPreset, request.generation,
                             completion->prepared, completion->error, cancelled);
+                    } else {
+                        completion->nearbyEnvironment = request.auxiliaryPath.empty();
+                        completion->success = completion->nearbyEnvironment
+                            ? bridge_.PrepareEnvironmentFor(
+                                request.path, request.generation, completion->prepared, completion->error, cancelled)
+                            : bridge_.PrepareEnvironmentFileFor(
+                                request.path, request.auxiliaryPath, request.generation,
+                                completion->prepared, completion->error, cancelled);
+                    }
                     break;
             }
         } catch (const std::bad_alloc&) {
@@ -1702,7 +1722,20 @@ bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t 
         return true;
     }
     if (completion.kind == CompletionKind::Advanced) stagedAdvanced_.reset();
+    if (completion.kind == CompletionKind::Environment &&
+        completion.environmentPreset.has_value() &&
+        *completion.environmentPreset == qiewer::preview::ModelEnvironmentPreset::Default) {
+        bridge_.ClearEnvironment();
+        preserveVisibleSurfaceUntilCommit_ = false;
+        RefreshSurfaceVisibility();
+        bridge_.Render();
+        return true;
+    }
     if (!bridge_.Commit(std::move(completion.prepared), currentGeneration, currentPath)) return false;
+    if (completion.kind == CompletionKind::Environment) {
+        bridge_.SetModelEnvironmentPresetState(
+            completion.environmentPreset.value_or(qiewer::preview::ModelEnvironmentPreset::Custom));
+    }
     // The target now owns source authority and has a complete prepared surface.
     // Only here may stale-while-revalidate release the previous swap-chain frame.
     preserveVisibleSurfaceUntilCommit_ = false;

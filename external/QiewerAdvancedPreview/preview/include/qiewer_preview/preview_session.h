@@ -101,6 +101,12 @@ public:
     bool PrepareEnvironmentFile(const std::wstring& sourcePath, const std::wstring& environmentPath,
                                 std::uint64_t generation, PreparedPreview& out,
                                 std::wstring& error, const pbr::CancelFn& cancelled = {}) const;
+    bool PrepareProceduralEnvironment(const std::wstring& sourcePath,
+                                      ModelEnvironmentPreset preset,
+                                      std::uint64_t generation,
+                                      PreparedPreview& out,
+                                      std::wstring& error) const;
+    void ClearEnvironment() noexcept { renderer_.ClearEnvironment(); renderer_.SetEnvironmentEnabled(true); }
 
     // PR12 host-side import of a worker-owned render intermediate. The returned
     // PreparedPreview contains a GPU view only; model/texture source data remains
@@ -214,6 +220,8 @@ public:
     bool SetBrowse2DPresentationRect(const RECT& rect) {
         return Browse2DActive() && renderer_.SetImage2DPresentationRect(rect);
     }
+    bool Wireframe() const noexcept { return renderer_.Wireframe(); }
+    bool XRay() const noexcept { return renderer_.XRay(); }
     void Render() { renderer_.Render(); }
     void DrawExternalFrame() { renderer_.Render(false); }
     void PresentExternalFrame() { renderer_.PresentExternalFrame(); }

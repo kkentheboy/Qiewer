@@ -126,6 +126,17 @@ constexpr bool IsValidModelShadingAngle(std::uint16_t deg) noexcept {
     return deg <= kMaxModelShadingAngleDeg;
 }
 
+enum class ModelEnvironmentPreset : std::uint8_t {
+    Default = 0, // Neutral monochrome studio background (no HDRI).
+    BlueSky = 1, // Procedural blue sky equirectangular HDRI.
+    Sunset = 2,  // Procedural sunset equirectangular HDRI.
+    Custom = 3,  // External or nearby HDR/EXR file.
+};
+
+constexpr bool IsValidModelEnvironmentPreset(ModelEnvironmentPreset preset) noexcept {
+    return static_cast<std::uint8_t>(preset) <= static_cast<std::uint8_t>(ModelEnvironmentPreset::Custom);
+}
+
 enum class PreviewToolbarProfile : std::uint8_t {
     None,
     Model,
@@ -140,6 +151,7 @@ enum class PreviewCommand : std::uint8_t {
     Reset,
     ToggleEnvironment,
     ToggleWireframe,
+    ToggleXRay,
     ToggleHdr360,
     ShapeSphere,
     ShapePlane,
