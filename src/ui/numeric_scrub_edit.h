@@ -130,6 +130,39 @@ struct NumericScrubCallbacks {
 
 namespace detail {
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+inline thread_local HWND numericScrubTestHost = nullptr;
+
+class ScopedNumericScrubTestHost {
+public:
+    explicit ScopedNumericScrubTestHost(HWND host) noexcept : previous_(numericScrubTestHost) {
+        numericScrubTestHost = host;
+    }
+    ~ScopedNumericScrubTestHost() { numericScrubTestHost = previous_; }
+    ScopedNumericScrubTestHost(const ScopedNumericScrubTestHost&) = delete;
+    ScopedNumericScrubTestHost& operator=(const ScopedNumericScrubTestHost&) = delete;
+
+private:
+    HWND previous_;
+};
+#endif
+
+inline bool IsNumericScrubWindowVisible(HWND hwnd) {
+    if (IsWindowVisible(hwnd)) return true;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    // On a noninteractive station the test host can have WS_VISIBLE while
+    // IsWindowVisible returns false. Require every window up to that host to
+    // be shown, excluding the station's desktop.
+    if (numericScrubTestHost) {
+        for (HWND current = hwnd; current; current = GetAncestor(current, GA_PARENT)) {
+            if (!(GetWindowLongPtrW(current, GWL_STYLE) & WS_VISIBLE)) return false;
+            if (current == numericScrubTestHost) return true;
+        }
+    }
+#endif
+    return false;
+}
+
 struct NumericScrubEditState {
     NumericScrubCallbacks callbacks{};
     NumericScrubAccumulator accumulator{};
@@ -146,7 +179,7 @@ struct NumericScrubEditState {
 };
 
 inline bool CanInteract(HWND hwnd, const NumericScrubEditState& state) {
-    if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd)) return false;
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd) || !IsNumericScrubWindowVisible(hwnd)) return false;
     const auto canInteract = state.callbacks.canInteract;
     return !canInteract || canInteract();
 }
@@ -165,7 +198,7 @@ inline void FinishDrag(HWND hwnd, NumericScrubEditState& state, bool commit, boo
         ReleaseCapture();
     }
     if (onEnd) {
-        const bool stillInteractive = IsWindow(hwnd) && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd);
+        const bool stillInteractive = IsWindow(hwnd) && IsWindowEnabled(hwnd) && IsNumericScrubWindowVisible(hwnd);
         onEnd(commit && stillInteractive, changed, startValue);
     }
     SetCursor(LoadCursor(nullptr, GetFocus() == hwnd ? IDC_IBEAM : IDC_ARROW));
@@ -206,7 +239,7 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
     const auto canInteractNow = [&] {
         if (!stillAttached()) return false;
         const bool allowed = CanInteract(hwnd, *state);
-        return allowed && stillAttached() && IsWindowEnabled(hwnd) && IsWindowVisible(hwnd);
+        return allowed && stillAttached() && IsWindowEnabled(hwnd) && IsNumericScrubWindowVisible(hwnd);
     };
 
     switch (message) {

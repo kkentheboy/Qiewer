@@ -11,6 +11,7 @@
 #include "image_replace_win.h"
 #include "../../../src/performance_metrics.h"
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/ui/numeric_scrub_edit.h"
 #include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -32,6 +33,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1869,6 +1871,42 @@ bool runPsdQuickEditImageTransactionRegression() {
     }
 }
 
+std::optional<bool> isTestWindowStationVisible() {
+    USEROBJECTFLAGS flags{};
+    DWORD bytesNeeded = 0;
+    if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags,
+                                   sizeof(flags), &bytesNeeded)) {
+        return std::nullopt;
+    }
+    return (flags.dwFlags & WSF_VISIBLE) != 0;
+}
+
+using fasticc::numeric_scrub::detail::IsNumericScrubWindowVisible;
+
+void showPart1TestWindow(HWND window, const char* role, int width, int height, UINT sizingFlags) {
+    const BOOL positioned = SetWindowPos(window, nullptr, 0, 0, width, height,
+        sizingFlags | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const DWORD positionError = positioned ? ERROR_SUCCESS : GetLastError();
+    if (positioned && IsNumericScrubWindowVisible(window)) return;
+
+    DWORD sessionId = 0;
+    const BOOL hasSession = ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+    const auto stationVisible = isTestWindowStationVisible();
+
+    std::string details = " (windowValid=" + std::to_string(IsWindow(window) != FALSE) +
+        ", windowVisibleStyle=" + std::to_string(hasVisibleStyle(window)) +
+        ", sessionId=" + (hasSession ? std::to_string(sessionId) : "unknown") +
+        ", stationVisible=" +
+        (stationVisible ? std::to_string(*stationVisible) : "unknown") + ")";
+    std::string failure = std::string("Part 1 test ") + role;
+    if (!positioned) {
+        failure += " SetWindowPos failed, Win32 error=" + std::to_string(positionError);
+    } else {
+        failure += " failed the visibility check after successful SetWindowPos";
+    }
+    throw std::runtime_error(failure + details);
+}
+
 bool runPsdQuickEditPart1UiRegression() {
     const std::filesystem::path fixture =
         std::filesystem::current_path() / "test_artifacts" /
@@ -1888,12 +1926,13 @@ bool runPsdQuickEditPart1UiRegression() {
         session.parent = CreateWindowExW(0, L"STATIC", L"Qiewer PSD Part 1 GUI self-test parent",
             WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
         if (!session.parent) throw std::runtime_error("Part 1 parent creation failed");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        const fasticc::numeric_scrub::detail::ScopedNumericScrubTestHost testHost(
+            isTestWindowStationVisible() == false ? session.parent : nullptr);
+#endif
         const int hostDpi = static_cast<int>(std::max(96u, GetDpiForWindow(session.parent)));
-        if (!SetWindowPos(session.parent, nullptr, 0, 0, MulDiv(1024, hostDpi, 96),
-                MulDiv(900, hostDpi, 96),
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-            !IsWindowVisible(session.parent))
-            throw std::runtime_error("Part 1 test host could not be shown");
+        showPart1TestWindow(session.parent, "host",
+            MulDiv(1024, hostDpi, 96), MulDiv(900, hostDpi, 96), 0);
         qiewer::psdedit::OpenOptions options;
         options.parent = session.parent;
         options.instance = instance;
@@ -1912,10 +1951,7 @@ bool runPsdQuickEditPart1UiRegression() {
                     SendMessageW(layerList,LB_GETCOUNT,0,0)>=2 && IsWindowEnabled(moreCommands);
             }, std::chrono::seconds(5)))
             throw std::runtime_error("Part 1 PSD did not reach PreviewReady");
-        if (!SetWindowPos(session.workspace, nullptr, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-            !IsWindowVisible(session.workspace))
-            throw std::runtime_error("Part 1 test workspace could not be shown");
+        showPart1TestWindow(session.workspace, "workspace", 0, 0, SWP_NOSIZE);
         const HWND viewFilter=GetDlgItem(session.workspace,kLayerViewFilterControlId);
         if (!viewFilter || SendMessageW(viewFilter,CB_GETCURSEL,0,0)!=1)
             throw std::runtime_error("PSD layer panel did not default to complete layers");
@@ -1975,11 +2011,11 @@ bool runPsdQuickEditPart1UiRegression() {
                 }, std::chrono::seconds(5))) {
                 throw std::runtime_error(std::string("numeric container field did not enable before ") + step);
             }
-            if (!IsWindowVisible(session.workspace))
+            if (!IsNumericScrubWindowVisible(session.workspace))
                 throw std::runtime_error("Part 1 workspace was hidden during the numeric test");
-            if (!IsWindowVisible(containerX)) {
+            if (!IsNumericScrubWindowVisible(containerX)) {
                 const HWND scroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
-                if (scroll && IsWindowVisible(scroll)) {
+                if (IsNumericScrubWindowVisible(scroll)) {
                     // Reveal the field through the same scrollbar commands
                     // used by the actual inspector at compact window sizes.
                     const auto scrollInspector = [&](WPARAM command) {
@@ -1987,13 +2023,13 @@ bool runPsdQuickEditPart1UiRegression() {
                             reinterpret_cast<LPARAM>(scroll));
                     };
                     scrollInspector(SB_TOP);
-                    while (!IsWindowVisible(containerX)) {
+                    while (!IsNumericScrubWindowVisible(containerX)) {
                         const int previous = GetScrollPos(scroll, SB_CTL);
                         scrollInspector(SB_LINEDOWN);
                         if (GetScrollPos(scroll, SB_CTL) <= previous) break;
                     }
                 }
-                if (!IsWindowVisible(containerX))
+                if (!IsNumericScrubWindowVisible(containerX))
                     throw std::runtime_error(std::string("inspector could not reveal the numeric field before ") + step);
             }
             SetFocus(preview);
