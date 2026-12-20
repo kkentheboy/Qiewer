@@ -11803,6 +11803,7 @@
 
         RECT viewport{};
         GetClientRect(hwnd_, &viewport);
+        viewport.top = std::min<LONG>(viewport.bottom, CustomTitleBarHeightPx());
         if (FullEditorVisible()) {
             const auto safe = CurrentEditorShellLayout().safeCanvas;
             if (safe.right > safe.left && safe.bottom > safe.top) {
@@ -11870,6 +11871,20 @@
             // the existing surface without any application paint work.
             EndPaint(hwnd_, &paint);
             return;
+        }
+
+        const int titleBarH = CustomTitleBarHeightPx();
+        const bool titleBarDirty = titleBarH > 0 &&
+            (fullPresentationPaint || IsRectEmpty(&paint.rcPaint) || paint.rcPaint.top < titleBarH);
+        bool titleBarPainted = false;
+        if (usingFlipModelPipeline_ && titleBarDirty) {
+            SyncD2dCanvasRegion();
+            PaintCustomTitleBar(paint.hdc);
+            titleBarPainted = true;
+            if (!fullPresentationPaint && !IsRectEmpty(&paint.rcPaint) && paint.rcPaint.bottom <= titleBarH) {
+                EndPaint(hwnd_, &paint);
+                return;
+            }
         }
 
         HRESULT hr = EnsureRenderTarget();
@@ -12448,6 +12463,10 @@
                 DiscardDeviceResources(false);
                 PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
             }
+        }
+
+        if (titleBarDirty && !titleBarPainted) {
+            PaintCustomTitleBar(paint.hdc);
         }
 
         if (!lightweightLiveResizePaint) RefreshUiFeedbackTicker();

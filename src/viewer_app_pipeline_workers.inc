@@ -7635,6 +7635,7 @@
         if (!AiElementEditActive()) return;
         RECT rc{};
         if (!GetClientRect(hwnd_, &rc)) return;
+        rc.top = std::min<LONG>(rc.bottom, CustomTitleBarHeightPx());
         qiewer::aiedit::Resize(aiElementEditWindow_, rc);
         RECT imageRect{};
         if (EmbeddedEditorImageRect(imageRect))
@@ -7828,6 +7829,7 @@
         if (!PsdQuickEditActive()) return;
         RECT rc{};
         if (!GetClientRect(hwnd_, &rc)) return;
+        rc.top = std::min<LONG>(rc.bottom, CustomTitleBarHeightPx());
         qiewer::psdedit::Resize(psdQuickEditWindow_, rc);
         RECT imageRect{};
         if (EmbeddedEditorImageRect(imageRect))
@@ -8347,9 +8349,14 @@
                 monitorInfo.rcMonitor.bottom - monitorInfo.rcMonitor.top,
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             fullscreen_ = true;
+            const MARGINS fsMargins{0, 0, 0, 0};
+            DwmExtendFrameIntoClientArea(hwnd_, &fsMargins);
         } else {
             SetWindowLongPtrW(hwnd_, GWL_STYLE, windowedStyle_);
             SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, windowedExStyle_);
+            fullscreen_ = false;
+            const MARGINS normalMargins{0, 0, 1, 0};
+            DwmExtendFrameIntoClientArea(hwnd_, &normalMargins);
             SetWindowPos(
                 hwnd_,
                 nullptr,
@@ -8358,8 +8365,9 @@
                 windowedRect_.right - windowedRect_.left,
                 windowedRect_.bottom - windowedRect_.top,
                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-            fullscreen_ = false;
         }
+        SyncCustomTitleBarMetrics();
+        if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
         LayoutToolbarButtons();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }

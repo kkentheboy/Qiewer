@@ -124,6 +124,7 @@
 #include "compression_runtime.h"
 #include "batch_conversion_ui.h"
 #include "tooltip_catalog.h"
+#include "ui/custom_title_bar.h"
 #include "ui_display_format.h"
 #include "runtime_tuning.h"
 #include "product_policy.h"
@@ -9086,6 +9087,7 @@ public:
         SafeRelease(temporaryGestureTrailGeometry_);
         SafeRelease(redactGestureTrailGeometry_);
         ReleaseOwnerButtonPresentationCaches();
+        customTitleBar_.ReleaseResources();
         ReleaseCompareHudFilenameLayouts();
         ReleaseCropRotateCursors();
         SafeRelease(imageInfoTextFormat_);
@@ -9287,6 +9289,14 @@ public:
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
+        // Extend 1px of DWM frame into the client area so Win11 retains native
+        // rounded corners, drop shadow, and thin frame border with a custom top bar.
+        const MARGINS titleBarMargins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &titleBarMargins);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SyncCustomTitleBarMetrics();
+
         ImmAssociateContext(hwnd_, nullptr);
 
         // Preserve the user's logical window size when the saved rectangle was
@@ -9426,9 +9436,7 @@ public:
         } else {
             // The hidden window was created at the persisted last normal rectangle.
             // Maximizing from that real normal geometry lets Windows own native Restore.
-            ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
-            RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            PresentStartupWindow();
             if (!startupHasInitialPath_) {
                 QueueDeferredStartupInitialization();
             }
@@ -9477,15 +9485,28 @@ public:
     }
 
 private:
+    void PresentStartupWindow() {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        // Cloak across ShowWindow + first synchronous paint so DWM never flashes
+        // a skeleton/native caption bar before the custom title bar is drawn.
+        const BOOL cloak = TRUE;
+        const bool cloaked = SUCCEEDED(DwmSetWindowAttribute(
+            hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+        ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+        RedrawWindow(hwnd_, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (cloaked) {
+            DwmFlush();
+            const BOOL uncloak = FALSE;
+            DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+        }
+    }
+
     void EnsureStartupWindowPresented() {
         if (!startupPresentationPending_) return;
         startupPresentationPending_ = false;
         KillTimer(hwnd_, kStartupPresentationFallbackTimerId);
-        if (hwnd_ && IsWindow(hwnd_)) {
-            ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
-            RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        }
+        PresentStartupWindow();
     }
     bool MaybeStartStartupAutoCompare(bool decodeOriginalInCompare = false) {
         if (startupCompareStarted_ || startupComparePaths_.size() < 2u ||
@@ -10576,11 +10597,16 @@ private:
             return 0;
         }
         switch (message) {
-            case WM_CREATE:
+            case WM_CREATE: {
+                // Extend the 1px DWM frame immediately so the initial window reveal
+                // never flashes the classic native title bar.
+                const MARGINS initialFrameMargins{0, 0, 1, 0};
+                DwmExtendFrameIntoClientArea(hwnd_, &initialFrameMargins);
                 if (ControlledGuiValidationMode() && GetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_IMAGE_PANEL", nullptr, 0u))
                     SetPropW(hwnd_, L"Qiewer.ControlledRunningPanel", reinterpret_cast<HANDLE>(1));
                 currentDpi_ = GetDpiForWindow(hwnd_);
                 if (currentDpi_ == 0) currentDpi_ = 96;
+                SyncCustomTitleBarMetrics();
                 RecreateTimelineTextFormat();
                 advancedPreviewHost_.Initialize(hwnd_, instance_, kMessageAdvancedPreviewReady);
                 advancedPreviewHost_.SetIdentityResolver([this](const std::wstring& path) {
@@ -10607,6 +10633,7 @@ private:
                 CreateToolbarTooltips();
                 PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
                 return 0;
+            }
 
             case WM_COPYDATA: {
                 const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
@@ -11400,6 +11427,154 @@ private:
                 }
                 break;
 
+            case WM_NCCALCSIZE: {
+                if (wParam == TRUE && !fullscreen_) {
+                    auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                    const LONG origTop = params->rgrc[0].top;
+                    DefWindowProcW(hwnd_, message, wParam, lParam);
+                    params->rgrc[0].top = origTop;
+                    if (IsZoomed(hwnd_)) {
+                        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+                        const int frameY = GetSystemMetricsForDpi(SM_CYFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                        params->rgrc[0].top += frameY;
+                    }
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCHITTEST: {
+                if (!fullscreen_) {
+                    SyncCustomTitleBarMetrics();
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd_, &pt);
+                    RECT client{};
+                    GetClientRect(hwnd_, &client);
+                    const int barH = CustomTitleBarHeightPx();
+                    if (pt.x >= 0 && pt.x < client.right && pt.y >= 0 && pt.y < barH) {
+                        const int resizeY = customTitleBar_.ResizeBorderTopPx();
+                        if (resizeY > 0 && pt.y < resizeY) {
+                            const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+                            const int resizeX = GetSystemMetricsForDpi(SM_CXFRAME, dpi) +
+                                GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            if (pt.x < resizeX) return HTTOPLEFT;
+                            if (pt.x >= client.right - resizeX) return HTTOPRIGHT;
+                        }
+                        const auto btn = customTitleBar_.HitTestButton(pt);
+                        if (btn == fasticc::CaptionButton::Close) return HTCLOSE;
+                        if (btn == fasticc::CaptionButton::Maximize) return HTMAXBUTTON;
+                        if (btn == fasticc::CaptionButton::Minimize) return HTMINBUTTON;
+                        if (resizeY > 0 && pt.y < resizeY) return HTTOP;
+                        return HTCAPTION;
+                    }
+                }
+                break;
+            }
+
+            case WM_NCMOUSEMOVE: {
+                if (!fullscreen_) {
+                    SyncCustomTitleBarMetrics();
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd_, &pt);
+                    const auto btn = customTitleBar_.HitTestButton(pt);
+                    if (customTitleBar_.SetHoveredButton(btn)) {
+                        InvalidateCustomTitleBar();
+                    }
+                    if (!titleBarNcTracking_) {
+                        TRACKMOUSEEVENT tme{};
+                        tme.cbSize = sizeof(tme);
+                        tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                        tme.hwndTrack = hwnd_;
+                        if (TrackMouseEvent(&tme)) {
+                            titleBarNcTracking_ = true;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case WM_NCMOUSELEAVE:
+                titleBarNcTracking_ = false;
+                if (customTitleBar_.ClearPointerState()) {
+                    InvalidateCustomTitleBar();
+                }
+                break;
+
+            case WM_NCLBUTTONDOWN: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    const auto btn = wParam == HTCLOSE ? fasticc::CaptionButton::Close
+                        : (wParam == HTMAXBUTTON ? fasticc::CaptionButton::Maximize
+                            : fasticc::CaptionButton::Minimize);
+                    customTitleBar_.SetHoveredButton(btn);
+                    if (customTitleBar_.SetPressedButton(btn)) {
+                        InvalidateCustomTitleBar();
+                    }
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCLBUTTONDBLCLK: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCLBUTTONUP: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    const auto btn = wParam == HTCLOSE ? fasticc::CaptionButton::Close
+                        : (wParam == HTMAXBUTTON ? fasticc::CaptionButton::Maximize
+                            : fasticc::CaptionButton::Minimize);
+                    const auto pressed = customTitleBar_.PressedButton();
+                    customTitleBar_.SetPressedButton(fasticc::CaptionButton::None);
+                    InvalidateCustomTitleBar();
+                    if (pressed == btn) {
+                        UINT command = SC_MINIMIZE;
+                        if (btn == fasticc::CaptionButton::Close) command = SC_CLOSE;
+                        else if (btn == fasticc::CaptionButton::Maximize)
+                            command = IsZoomed(hwnd_) ? SC_RESTORE : SC_MAXIMIZE;
+                        PostMessageW(hwnd_, WM_SYSCOMMAND, command, 0);
+                    }
+                    return 0;
+                }
+                if (customTitleBar_.PressedButton() != fasticc::CaptionButton::None) {
+                    customTitleBar_.SetPressedButton(fasticc::CaptionButton::None);
+                    InvalidateCustomTitleBar();
+                }
+                break;
+            }
+
+            case WM_NCACTIVATE: {
+                if (!fullscreen_) {
+                    customTitleBar_.SetActive(wParam != FALSE);
+                    InvalidateCustomTitleBar();
+                    // Suppress classic caption/button repaint on activation transitions.
+                    return DefWindowProcW(hwnd_, message, wParam, -1);
+                }
+                break;
+            }
+
+            case WM_SETTEXT: {
+                if (!fullscreen_) {
+                    const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+                    if (style & WS_VISIBLE) {
+                        SetWindowLongPtrW(hwnd_, GWL_STYLE, style & ~WS_VISIBLE);
+                        const LRESULT result = DefWindowProcW(hwnd_, message, wParam, lParam);
+                        SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+                        InvalidateCustomTitleBar();
+                        return result;
+                    }
+                }
+                const LRESULT result = DefWindowProcW(hwnd_, message, wParam, lParam);
+                InvalidateCustomTitleBar();
+                return result;
+            }
+
             case WM_ERASEBKGND:
                 return 1;
 
@@ -11446,6 +11621,9 @@ private:
                 }
                 RecreateToolbarFonts();
                 RecreateTimelineTextFormat();
+                customTitleBar_.SetDpi(currentDpi_);
+                SyncCustomTitleBarMetrics();
+                InvalidateCustomTitleBar();
                 ReleaseOwnerButtonPresentationCaches();
                 if (renderTarget_) renderTarget_->SetDpi(96.0f, 96.0f);
                 if (usingFlipModelPipeline_) {
@@ -11556,18 +11734,21 @@ private:
                     liveWindowResizeActive_ = true;
                     const UINT width = LOWORD(lParam);
                     const UINT height = HIWORD(lParam);
+                    SyncCustomTitleBarMetrics();
                     if (renderTarget_ && width > 0u && height > 0u) {
                         ResizeRenderTarget(width, height);
                     }
                     if (PsdQuickEditActive()) {
-                        RECT quickRc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+                        RECT quickRc{0, std::min<LONG>(static_cast<LONG>(height), CustomTitleBarHeightPx()),
+                            static_cast<LONG>(width), static_cast<LONG>(height)};
                         qiewer::psdedit::Resize(psdQuickEditWindow_, quickRc);
                         RECT imageRect{};
                         if (EmbeddedEditorImageRect(imageRect))
                             qiewer::psdedit::SetHostImageRect(psdQuickEditWindow_, imageRect);
                     }
                     if (AiElementEditActive()) {
-                        RECT aiRc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+                        RECT aiRc{0, std::min<LONG>(static_cast<LONG>(height), CustomTitleBarHeightPx()),
+                            static_cast<LONG>(width), static_cast<LONG>(height)};
                         qiewer::aiedit::Resize(aiElementEditWindow_, aiRc);
                         RECT imageRect{};
                         if (EmbeddedEditorImageRect(imageRect))
@@ -11623,6 +11804,7 @@ private:
                 }
                 const UINT width = LOWORD(lParam);
                 const UINT height = HIWORD(lParam);
+                SyncCustomTitleBarMetrics();
                 if (renderTarget_ && width > 0u && height > 0u) {
                     ResizeRenderTarget(width, height);
                 }
@@ -12026,7 +12208,13 @@ private:
                 }
                 break;
 
-            case WM_ACTIVATE:
+            case WM_ACTIVATE: {
+                const bool windowActive = LOWORD(wParam) != WA_INACTIVE;
+                const bool activeChanged = customTitleBar_.SetActive(windowActive);
+                const bool pointerCleared = !windowActive && customTitleBar_.ClearPointerState();
+                if (activeChanged || pointerCleared) {
+                    InvalidateCustomTitleBar();
+                }
                 if (LOWORD(wParam) == WA_INACTIVE) {
                     ClearColorSamplerCopyFeedback();
                     ClearSplitBoundaryFeedback();
@@ -12165,6 +12353,7 @@ private:
                 RefreshUiFeedbackTicker();
                 InvalidateUiFeedbackVisuals();
                 break;
+            }
 
             case WM_COMMAND:
                 if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
@@ -13706,6 +13895,9 @@ private:
                 toolbarTracking.dwFlags = TME_LEAVE;
                 toolbarTracking.hwndTrack = hwnd_;
                 TrackMouseEvent(&toolbarTracking);
+                if (customTitleBar_.ClearPointerState()) {
+                    InvalidateCustomTitleBar();
+                }
                 UpdateToolbarAutoHideFromCursor();
                 // A captured interaction owns Move before any hover/presentation path.
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
@@ -13971,6 +14163,42 @@ private:
 
     float UiF(float value) const noexcept {
         return value * static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
+    }
+
+    int CustomTitleBarHeightPx() const noexcept {
+        if (fullscreen_) return 0;
+        const UINT dpi = currentDpi_ == 0 ? 96u : currentDpi_;
+        return fasticc::CustomTitleBar::ScaleDip(fasticc::CustomTitleBarStyle::kHeightDip, dpi);
+    }
+
+    void SyncCustomTitleBarMetrics() noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const UINT dpi = currentDpi_ == 0 ? std::max<UINT>(96u, GetDpiForWindow(hwnd_)) : currentDpi_;
+        customTitleBar_.SetMetrics(
+            std::max<int>(0, static_cast<int>(client.right - client.left)),
+            dpi,
+            fullscreen_,
+            IsZoomed(hwnd_) != FALSE);
+    }
+
+    void InvalidateCustomTitleBar() const noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_) || fullscreen_) return;
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const int barH = CustomTitleBarHeightPx();
+        if (barH <= 0) return;
+        const RECT barRc{0, 0, client.right, std::min<LONG>(client.bottom, barH)};
+        if (barRc.right > barRc.left && barRc.bottom > barRc.top) {
+            InvalidateRect(hwnd_, &barRc, FALSE);
+        }
+    }
+
+    void PaintCustomTitleBar(HDC hdc) noexcept {
+        if (!hdc || !hwnd_ || fullscreen_) return;
+        SyncCustomTitleBarMetrics();
+        customTitleBar_.Paint(hdc, hwnd_);
     }
 
     void ApplyToolbarFonts() {
@@ -18069,6 +18297,7 @@ void RefreshUiFeedbackTicker() {
         if (editWorkspaceEnterVisualActive_) {
             RECT client{};
             GetClientRect(hwnd_, &client);
+            client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
             RECT railDirty{
                 client.left, client.top,
                 std::min<LONG>(client.right, client.left + Ui(130)),
@@ -18461,6 +18690,8 @@ private:
     ID2D1Effect* hdrColorManagementEffect_ = nullptr;
     ID2D1Effect* hdrWhiteLevelEffect_ = nullptr;
     bool usingFlipModelPipeline_ = false;
+    fasticc::CustomTitleBar customTitleBar_{};
+    bool titleBarNcTracking_ = false;
     bool swapChainIsHdr16F_ = false;
     bool hdr16FLatchedOnMonitor_ = false;
     bool inPaint_ = false;

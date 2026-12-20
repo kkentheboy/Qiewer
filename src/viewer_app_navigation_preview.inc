@@ -8147,6 +8147,7 @@
         if (!hwnd_ || !pdfScrollIndicatorActive_) return;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         RECT dirty{client.left, client.top, client.right,
             std::min<LONG>(client.bottom, client.top + Ui(100))};
         InvalidateRect(hwnd_, &dirty, FALSE);
@@ -8171,6 +8172,7 @@
         if (!renderTarget_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive()) return;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         if (pageCount == 0u) return;
@@ -8241,6 +8243,7 @@
         if (pageCount == 0u || (!hoverOnly && pageCount <= 1u)) return false;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const float position = std::clamp(PdfScrollIndicatorPosition(), 0.0f, 1.0f);
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
@@ -8276,6 +8279,7 @@
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const float position = std::clamp(PdfScrollIndicatorPosition(), 0.0f, 1.0f);
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
@@ -8309,6 +8313,7 @@
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
             static_cast<float>(client.left), static_cast<float>(client.top), clientWidth,
@@ -14435,11 +14440,13 @@
     }
 
     RECT ImageCanvasRect() const {
-        // The real image canvas is the complete client area. The floating bottom
-        // toolbar is an overlay: once the user zooms or pans, image pixels are
-        // allowed to continue underneath it all the way to the window edge.
+        // The real image canvas is the client area below the custom title bar.
+        // The floating bottom toolbar is an overlay: once the user zooms or pans,
+        // image pixels are allowed to continue underneath it all the way to the window edge.
         RECT client{};
         GetClientRect(hwnd_, &client);
+        const LONG topOffset = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
+        client.top = topOffset;
         return client;
     }
 

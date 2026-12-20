@@ -11730,6 +11730,10 @@
         const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
         const RECT bounds{0, 0, clientW, clientH};
         std::vector<RECT> cutouts;
+        const LONG titleBarH = std::min<LONG>(clientH, CustomTitleBarHeightPx());
+        if (titleBarH > 0) {
+            cutouts.push_back(RECT{0, 0, clientW, titleBarH});
+        }
         const bool gdiEditorChrome = EditorInspectorSurfaceVisible() && editWorkspacePresentationReady_ &&
             !toolbarSuppressedForLiveWindowResize_;
         RECT dockRects[3]{};

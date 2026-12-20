@@ -756,8 +756,9 @@
 
     fasticc::EditorShellLayout CurrentEditorShellLayout() const {
         RECT client{}; GetClientRect(hwnd_, &client);
+        const LONG topOffset = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         fasticc::EditorShellLayoutInput input{};
-        input.client = {static_cast<float>(client.left), static_cast<float>(client.top),
+        input.client = {static_cast<float>(client.left), static_cast<float>(client.top + topOffset),
             static_cast<float>(client.right), static_cast<float>(client.bottom)};
         input.uiScale = UiF(1.0f);
         input.railWidthDip = QuickResizeInspectorVisible() ? 0.0f : qiewer::editorshell::kRailWidth;
