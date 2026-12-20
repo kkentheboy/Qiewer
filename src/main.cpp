@@ -14946,7 +14946,9 @@ private:
         const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
         if (visible && ModeGuidancePopupAvailable() && help.bottom > help.top) {
             MoveControlIfChanged(modeHelpButton_, static_cast<int>(std::lround(help.left)),
-                static_cast<int>(std::lround(help.top)), Ui(40), Ui(22));
+                static_cast<int>(std::lround(help.top)),
+                static_cast<int>(std::lround(help.right - help.left)),
+                static_cast<int>(std::lround(help.bottom - help.top)));
             SetControlVisibleIfChanged(modeHelpButton_, true);
         } else {
             HideModeGuidanceHelpControl();

@@ -1341,9 +1341,6 @@
                 session.Checkpoint(L"恢复全部抠像");
                 InitializeEditorMaskTool();
                 break;
-            case EditorCardId::BrushSize:
-                SetRedactBrushDiameterPercent(editorAnnotationEraserMode_ ? 11 : 60);
-                break;
             default:
                 return false;
         }

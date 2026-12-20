@@ -4,13 +4,13 @@ import re
 import sys
 import subprocess
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_source_with_includes, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[1]
 main = read_viewer_app_main_body(ROOT)
 ocr_h = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
 ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
-batch_ui = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
+batch_ui = read_source_with_includes('src/batch_conversion_ui.cpp', ROOT)
 batch_h = (ROOT / 'src/batch_conversion_ui.h').read_text(encoding='utf-8')
 batch_inc = (ROOT / 'src/viewer_app_batch_conversion.inc').read_text(encoding='utf-8')
 edit_inc = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8')
@@ -1109,9 +1109,8 @@ toolbar_glyph = block(main, '    bool DrawToolbarGlyph(', '    void ReleaseOwner
 parameter_chevron = block(main, '        if (parameterChevron) {', '        } else if (id >= kEditorToolAutoOptimize')
 require('ResolveIconColor(color)' in toolbar_glyph and 'ResolveIconColor(text)' in parameter_chevron,
         'Viewer Lucide glyphs must project neutral text roles to the default-icon token')
-batch_glyphs = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
-require('enabled ? qiewer::editorshell::kNeutralIcon : kDisabledTextColor' in batch_glyphs and
-        'hovered ? kAccentPressedColor : qiewer::editorshell::kNeutralIcon' in batch_glyphs,
+require('enabled ? qiewer::editorshell::kNeutralIcon : kDisabledTextColor' in batch_ui and
+        'hovered ? kAccentPressedColor : qiewer::editorshell::kNeutralIcon' in batch_ui,
         'batch-conversion neutral glyphs must use the default-icon token, not secondary text ink')
 require('FW_SEMIBOLD' in thumbnail_badge and 'fasticc::UiTypography::family' not in thumbnail_badge,
         'Explorer baked badge pixels must not inherit an application UI font change without a Provider revision')

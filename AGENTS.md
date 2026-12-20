@@ -58,6 +58,16 @@
 
 - 完整逻辑源码由 `psd_quick_edit_window.cpp` 按原顺序 `#include` 同目录的 `.inc` 组成。静态契约使用 `tools/viewer_app_source.py` 的 `read_psd_quick_edit_source()` 原位展开。
 
+### 设置、批量转换与 AI 元素编辑源码导航
+
+| 入口 | 同目录切片与定位符号 |
+| --- | --- |
+| `src/settings.cpp` | `settings.search.inc` 处理搜索索引、结果与焦点，入口为 `BuildSettingsSearchIndex`、`UpdateSettingsSearchResults`、`FocusSettingsSearchResult`。 |
+| `src/batch_conversion_ui.cpp` | `batch_conversion_ui.layout.inc` 处理字体和窗口布局（`RecreateFont`、`LayoutControls`）。`batch_conversion_ui.list_paint.inc` 处理列表状态、行操作和自绘（`HandleBatchCustomDraw`）。 |
+| `external/AiElementEdit/src/ai_element_edit_window.cpp` | `ai_element_edit_window.layout.inc` 处理窗口布局（`Layout`）。`ai_element_edit_window.paint.inc` 处理加载标记和画布绘制（`Paint`）。`ai_element_edit_window.controls.inc` 创建和绘制控件（`CreateControls`、`DrawTreeRowActions`）。 |
+
+- 各入口 `.cpp` 按原顺序引入切片并持有窗口状态。日常定位直接读对应 `.inc`，需要检查完整翻译单元源码的静态契约使用 `tools/viewer_app_source.py` 的 `read_source_with_includes()` 原位展开。
+
 ## 后续分支、PR 与长任务续跑
 
 - 当前工作以工作分支 HEAD 为依据，不直接修改 `main`；串行 TASK 按序完成并合并后再进下一项。

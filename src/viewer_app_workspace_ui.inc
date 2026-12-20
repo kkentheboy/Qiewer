@@ -4089,7 +4089,9 @@
             const bool helpVisible = railVisible && ModeGuidancePopupAvailable() && help.bottom > help.top;
             if (helpVisible) {
                 place(modeHelpButton_, static_cast<int>(std::lround(help.left)),
-                    static_cast<int>(std::lround(help.top)), Ui(40), Ui(22));
+                    static_cast<int>(std::lround(help.top)),
+                    static_cast<int>(std::lround(help.right - help.left)),
+                    static_cast<int>(std::lround(help.bottom - help.top)));
             }
             show(modeHelpButton_, helpVisible);
             const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));

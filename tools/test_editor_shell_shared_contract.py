@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from viewer_app_source import read_psd_quick_edit_source
+from viewer_app_source import read_psd_quick_edit_source, read_source_with_includes
 
 ROOT = Path(__file__).resolve().parents[1]
 THEME = (ROOT / "src/editor_shell_theme.h").read_text(encoding="utf-8")
-AI = (ROOT / "external/AiElementEdit/src/ai_element_edit_window.cpp").read_text(encoding="utf-8")
+AI = read_source_with_includes("external/AiElementEdit/src/ai_element_edit_window.cpp", ROOT)
 PSD = read_psd_quick_edit_source(ROOT)
 
 ai_resize_start = AI.index("void Resize(HWND workspace")

@@ -5,7 +5,7 @@ import struct
 import sys
 from pathlib import Path
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_source_with_includes, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -2468,7 +2468,7 @@ def main() -> int:
     for token in ('kOperationCustomCompress', 'StartCustomCompression', 'customCompressionCrop_'):
         if token in main_cpp:
             failures.append(f"custom compression workflow returned: {token}")
-    batch_ui = (SRC / "batch_conversion_ui.cpp").read_text(encoding="utf-8")
+    batch_ui = read_source_with_includes(SRC / "batch_conversion_ui.cpp")
     batch_h = (SRC / "batch_conversion_ui.h").read_text(encoding="utf-8")
     batch_inc = (SRC / "viewer_app_batch_conversion.inc").read_text(encoding="utf-8")
     for token in ('maxOutputBytes', 'kSizeLimitEdit', 'kSizeLimitUnit', 'L"体积上限"'):

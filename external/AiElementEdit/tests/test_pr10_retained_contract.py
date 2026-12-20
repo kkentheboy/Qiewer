@@ -3,6 +3,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ROOT.parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'tools'))
+from viewer_app_source import read_source_with_includes
+
 errors = []
 
 def read(rel):
@@ -20,7 +23,7 @@ scene_h = read('src/ai_retained_scene.h')
 scene = read('src/ai_retained_scene.cpp')
 renderer = read('src/ai_retained_renderer.cpp')
 worker = read('src/ai_element_worker.cpp')
-ui = read('src/ai_element_edit_window.cpp')
+ui = read_source_with_includes('src/ai_element_edit_window.cpp', ROOT)
 
 check('class AiRetainedScene final' in scene_h and 'BuildBvh' in scene_h and 'QueryBvh' in scene_h,
       'retained scene/BVH index missing')

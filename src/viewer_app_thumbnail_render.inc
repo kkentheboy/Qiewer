@@ -13555,14 +13555,18 @@
     }
 
     D2D1_RECT_F EditorModeGuidanceControlRect(const D2D1_RECT_F& rail) const {
-        const float width = UiF(40.0f);
-        const float left = (rail.left + rail.right - width) * 0.5f;
-        const float toolButtonH = static_cast<float>(EditorRailButtonSize(rail));
-        const float gap = static_cast<float>(Ui(static_cast<int>(kButtonGap)));
-        const float top = std::round(rail.top + UiF(5.0f)) + 5.0f * (toolButtonH + gap);
-        const float actionTop = std::floor(rail.bottom) - UiF(8.0f) - 4.0f * toolButtonH - 3.0f * gap;
-        if (top + UiF(22.0f) + gap > actionTop) return D2D1::RectF();
-        return D2D1::RectF(left, top, left + width, top + UiF(22.0f));
+        const int toolButtonH = EditorRailButtonSize(rail);
+        const int gap = Ui(static_cast<int>(kButtonGap));
+        const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));
+        const int railWidth = std::max(Ui(24), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
+        const int top = static_cast<int>(std::lround(rail.top + UiF(5.0f))) + 5 * (toolButtonH + gap);
+        const int actionTop = static_cast<int>(rail.bottom) - Ui(8) - 4 * (toolButtonH + gap) + gap;
+        if (toolButtonH <= 0 || top + toolButtonH + gap > actionTop) return D2D1::RectF();
+        return D2D1::RectF(
+            static_cast<float>(railX),
+            static_cast<float>(top),
+            static_cast<float>(railX + railWidth),
+            static_cast<float>(top + toolButtonH));
     }
 
     struct ModeGuidanceEntry {
