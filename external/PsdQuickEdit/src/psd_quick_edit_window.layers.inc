@@ -1,4 +1,8 @@
 void ClearDocumentUi() {
+    g_viewportScene.reset();
+    g_originalViewportScene.reset();
+    g_viewportDragPreview = {};
+    g_viewportCompositor.Reset();
     CancelExactPreviewWork();
     g_canvasZoom = 1.0;
     g_clippingMoveMode = PsdClippingMoveMode::Independent;
@@ -236,6 +240,11 @@ void StoreCurrentLayerEdits() {
     RecomputeTextLayerDirty(li);
 }
 
+void StoreCurrentPsdInspectorEdits() {
+    if (g_editorMode == 0) StoreCurrentLayerEdits();
+    else if (g_editorMode == 1) StoreCurrentImageEdits();
+}
+
 void SetFontSearchButtonsEnabled(bool enabled) {
     EnableWindow(g_fontAdobeButton, enabled ? TRUE : FALSE);
     EnableWindow(g_fontGoogleButton, enabled ? TRUE : FALSE);
@@ -441,7 +450,7 @@ void LoadLayerIntoUi(int idx) {
         else
             featureSummary += L" · 可移动文字（拖动像素预览；松开后精确合成）";
     }
-    if (!PsdTextGeometryScaleEnabled()) {
+    if (!PsdTextGeometryScaleEnabled(*g_doc, static_cast<size_t>(idx))) {
         featureSummary += L" · 缩放/W/H：textGeometryScale 未开放，当前只读（缺少经验证的原生矢量几何写回）";
     }
     {
@@ -718,7 +727,7 @@ std::wstring PsdLayerActionDisabledReason(const UnifiedLayerRef& ref, PsdLayerRo
     if (action == PsdLayerRowAction::Scale) {
         if (ref.group) return L"分组整体缩放需同时保持蒙版/剪贴/效果语义，留交 Part 2；本阶段仅接通整体移动事务。";
         if (ref.kind == UnifiedLayerKind::Text) {
-            if (!PsdTextGeometryScaleEnabled())
+            if (!PsdTextGeometryScaleEnabled(*g_doc, ref.sourceIndex))
                 return L"textGeometryScale 未开放：文字矢量几何缩放需原生非破坏性写回验证；当前缩放按钮与 W/H 只读，请使用改内容或移动。";
             return L"当前阶段未实现文字几何缩放";
         }
@@ -907,15 +916,21 @@ void UpdatePsdWorkspaceReadinessUiState() {
     }
 }
 
+bool g_psdSelectionLayoutDeferred = false;
+
+void RefreshPsdInspectorLayout() {
+    if (!g_psdSelectionLayoutDeferred && g_hwnd && IsWindow(g_hwnd) && !g_closing &&
+        g_psdReadiness != PsdWorkspaceReadiness::Closing) {
+        Layout(g_hwnd);
+    }
+}
+
 void SetPsdDynamicLabelText(HWND control, const std::wstring& text) {
     if (!control) return;
     if (GetWindowTextString(control) == text) return;
     SetWindowTextW(control, text.c_str());
     InvalidateRect(control, nullptr, FALSE);
-    if (g_hwnd && IsWindow(g_hwnd) && !g_closing &&
-        g_psdReadiness != PsdWorkspaceReadiness::Closing) {
-        Layout(g_hwnd);
-    }
+    RefreshPsdInspectorLayout();
 }
 
 void SetPsdOperationStatus(const std::wstring& text) {
@@ -1290,16 +1305,14 @@ void RefreshUnifiedLayerRowsPreserveSelection() {
 std::vector<UnifiedLayerRef> BuildUnifiedLayerRefs(const ITextDocument& document) {
     std::vector<UnifiedLayerRef> refs;
     refs.reserve(document.rawLayerCount());
-    unsigned depth = 0;
+    std::vector<unsigned> depth(document.rawLayerCount());
     for (size_t rawIndex = document.rawLayerCount(); rawIndex-- > 0;) {
         const auto raw = document.rawLayerInfo(rawIndex);
-        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) {
-            if (depth > 0) --depth;
-            continue;
-        }
+        if (raw.section_type == psdtext::LayerSectionType::GroupEnd) continue;
+        if (raw.parent_index) depth[rawIndex] = depth[*raw.parent_index] + 1;
         UnifiedLayerRef ref;
         ref.stackIndex = raw.stack_index;
-        ref.depth = depth;
+        ref.depth = depth[rawIndex];
         const bool isGroup = raw.section_type == psdtext::LayerSectionType::GroupOpen ||
                              raw.section_type == psdtext::LayerSectionType::GroupClosed;
         ref.group = isGroup;
@@ -1318,7 +1331,6 @@ std::vector<UnifiedLayerRef> BuildUnifiedLayerRefs(const ITextDocument& document
             ref.sourceIndex = rawIndex;
         }
         refs.push_back(ref);
-        if (isGroup) ++depth;
     }
     return refs;
 }
@@ -1331,7 +1343,9 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
         [&](const UnifiedLayerRef& ref) { return SameUnifiedLayer(ref, requested); });
     if (actual == g_allUnifiedLayers.end()) return;
     const auto ref = *actual;
-    FinishPsdImageInteraction();
+    if (g_previewDragging || g_previewDragFramePending || g_previewScaleFramePending ||
+        g_previewFastInteraction || g_imageInteractionBaseline)
+        FinishPsdImageInteraction();
     auto findRow = [&]() {
         return std::find_if(g_unifiedLayers.begin(), g_unifiedLayers.end(),
             [&](const UnifiedLayerRef& row) { return SameUnifiedLayer(row, ref); });
@@ -1348,34 +1362,55 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
     }
     if (row == g_unifiedLayers.end()) return;
     const auto rowIndex = static_cast<WPARAM>(row - g_unifiedLayers.begin());
-    SendMessageW(g_layerList, LB_SETCURSEL, rowIndex, 0);
+    StoreCurrentPsdInspectorEdits();
+    const int sourceIndex = static_cast<int>(ref.sourceIndex);
+    const int selectedText = ref.kind == UnifiedLayerKind::Text ? sourceIndex : -1;
+    const int selectedImage = ref.kind == UnifiedLayerKind::Image ? sourceIndex : -1;
+    const bool outlineChanged = selectedText != g_selectedLayer || selectedImage != g_selectedImageLayer;
+    g_editorMode = selectedText >= 0 ? 0 : (selectedImage >= 0 ? 1 : 2);
+    g_selectedLayer = selectedText;
+    g_selectedImageLayer = selectedImage;
+    if (outlineChanged && g_imagePreview) {
+        // The list notification has already selected its native row. Present
+        // the new outline before any list scrolling or inspector work.
+        InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+        UpdateWindow(g_imagePreview);
+    }
+    if (SendMessageW(g_layerList, LB_GETCURSEL, 0, 0) != static_cast<LRESULT>(rowIndex))
+        SendMessageW(g_layerList, LB_SETCURSEL, rowIndex, 0);
     const int top = static_cast<int>(SendMessageW(g_layerList, LB_GETTOPINDEX, 0, 0));
     RECT item{}, client{};
     if (static_cast<int>(rowIndex) < top ||
         (SendMessageW(g_layerList, LB_GETITEMRECT, rowIndex, reinterpret_cast<LPARAM>(&item)) != LB_ERR &&
          GetClientRect(g_layerList, &client) && item.bottom > client.bottom))
         SendMessageW(g_layerList, LB_SETTOPINDEX, rowIndex, 0);
-    if (ref.kind == UnifiedLayerKind::Text) {
-        SetEditorMode(0);
-        LoadLayerIntoUi(static_cast<int>(ref.sourceIndex));
-    } else if (ref.kind == UnifiedLayerKind::Image) {
-        SetEditorMode(1);
-        LoadImageLayerIntoUi(static_cast<int>(ref.sourceIndex));
-    } else {
-        SetEditorMode(2);
-        const auto raw = g_doc->rawLayerInfo(ref.sourceIndex);
-        const std::wstring reason = ref.group ? L"分组结构：双击展开/折叠；选择组内图像/文字/形状层编辑，剪贴层与效果会联动跟随。" :
-            (raw.adjustment_or_fill ? L"调整/填充层：原样保留，请使用 Photoshop 修改。" :
-             L"当前图层不支持安全快速编辑，原样保留；请使用 Photoshop 修改。");
-        SetPsdDynamicLabelText(g_layerFeatureStatus, reason);
+
+    {
+        struct DeferInspectorLayout {
+            const bool previous = g_psdSelectionLayoutDeferred;
+            DeferInspectorLayout() { g_psdSelectionLayoutDeferred = true; }
+            ~DeferInspectorLayout() { g_psdSelectionLayoutDeferred = previous; }
+        } deferLayout;
+        if (selectedText >= 0) {
+            LoadLayerIntoUi(selectedText);
+        } else if (selectedImage >= 0) {
+            LoadImageLayerIntoUi(selectedImage);
+        } else {
+            const auto raw = g_doc->rawLayerInfo(ref.sourceIndex);
+            const std::wstring reason = ref.group ? L"分组结构：双击展开/折叠；选择组内图像/文字/形状层编辑，剪贴层与效果会联动跟随。" :
+                (raw.adjustment_or_fill ? L"调整/填充层：原样保留，请使用 Photoshop 修改。" :
+                 L"当前图层不支持安全快速编辑，原样保留；请使用 Photoshop 修改。");
+            SetPsdDynamicLabelText(g_layerFeatureStatus, reason);
+        }
+        if (g_layerAliasEdit) {
+            const bool wasLoading = g_loadingUi;
+            g_loadingUi = true;
+            const auto alias = g_layerAliases.find(ref.stackIndex);
+            SetWindowTextW(g_layerAliasEdit, alias == g_layerAliases.end() ? L"" : alias->second.c_str());
+            g_loadingUi = wasLoading;
+        }
     }
-    if (g_layerAliasEdit) {
-        const bool wasLoading = g_loadingUi;
-        g_loadingUi = true;
-        const auto alias = g_layerAliases.find(ref.stackIndex);
-        SetWindowTextW(g_layerAliasEdit, alias == g_layerAliases.end() ? L"" : alias->second.c_str());
-        g_loadingUi = wasLoading;
-    }
+    RefreshPsdInspectorLayout();
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
 }
 
@@ -2154,6 +2189,7 @@ void ConfirmBatchEdits() {
                 auto& ii = working->imageInfo(edit.sourceIndex);
                 if (!working->imageSourceReplacementCapability(edit.sourceIndex)) continue;
                 auto decoded = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(std::filesystem::path(edit.newContent)));
+                if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
                 ii.sourceImage = std::move(decoded); ii.replacementPath = edit.newContent;
                 ii.sourceWidth = ii.sourceImage->width; ii.sourceHeight = ii.sourceImage->height;
                 ii.fitMode = ImageFitMode::Cover; ii.userScale = 1.0; ii.offsetX = ii.offsetY = 0.0; ii.imageRotation = 0.0;

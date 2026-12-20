@@ -10,6 +10,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <dxgi1_6.h>
+#include <mutex>
 #include <wrl/client.h>
 #include <vector>
 
@@ -37,6 +38,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
         Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
         uint32_t wireEdgeIndexCount = 0u;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb;
+        uint32_t wireVertexIndexCount = 0u;
         bool empty() const { return !vb || !ib; }
     };
     struct PreparedModel {
@@ -44,6 +47,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
         Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
         uint32_t wireEdgeIndexCount = 0u;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb;
+        uint32_t wireVertexIndexCount = 0u;
         std::vector<SubmeshData> submeshes;
         std::vector<PreparedMaterial> materials;
         DirectX::XMFLOAT3 boundsMin{}, boundsMax{};
@@ -238,6 +243,11 @@ public:
     // UI-thread commit/presentation.
     void CommitModel(PreparedModel&& model);
     void CommitModelPreservingViewAndEnvironment(PreparedModel&& model);
+    // Updates only the PBR texture SRVs on the currently committed model, leaving
+    // geometry buffers, camera, material preset, and shading mode untouched.
+    // Intended for progressive texture upgrades (e.g. 2K first frame -> 4K refined).
+    bool UpdateCommittedModelTextures(const std::vector<MaterialData>& materials);
+    bool EnsureFullPipeline(std::wstring& error) const;
     void CommitShadingGeometry(PreparedShadingGeometry&& geometry,
                                ModelShadingMode mode,
                                std::uint16_t angleDeg) noexcept;
@@ -281,6 +291,8 @@ public:
 
     void SetWireframe(bool enabled) noexcept { wireframe_ = enabled; }
     bool Wireframe() const noexcept { return wireframe_; }
+    void SetXRay(bool enabled) noexcept { xray_ = enabled; }
+    bool XRay() const noexcept { return xray_; }
     ModelShadingMode ShadingMode() const noexcept { return modelShadingMode_; }
     std::uint16_t ShadingAngleDeg() const noexcept { return modelShadingAngleDeg_; }
     void SetEnvironmentEnabled(bool enabled) noexcept { environmentEnabled_ = enabled; }
@@ -300,6 +312,7 @@ public:
 private:
     enum class Mode { Empty, Model, Image };
 
+    bool InitializeBlitOnly(std::wstring& error);
     bool CreateDevice(void* hwnd, std::wstring& error);
     bool InitializeCommonStates(bool isWarp, std::wstring& error);
     bool ConfigureOutputColorSpace(bool advancedColorRequested);
@@ -325,6 +338,8 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D11Buffer>& ib,
                                     Microsoft::WRL::ComPtr<ID3D11Buffer>& wireEdgeIb,
                                     uint32_t& wireEdgeIndexCount,
+                                    Microsoft::WRL::ComPtr<ID3D11Buffer>& wireVertexIb,
+                                    uint32_t& wireVertexIndexCount,
                                     std::wstring& error) const;
     ID3D11SamplerState* MaterialSampler(const TextureSamplingData& s) const;
     float ModelVerticalFov() const noexcept;
@@ -348,6 +363,11 @@ private:
     DXGI_FORMAT swapFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
     bool advancedColorOutput_ = false;
     bool isWarp_ = false;
+    mutable std::mutex fullPipelineMutex_;
+    mutable bool fullPipelineReady_ = false;
+    mutable bool fullPipelineFailed_ = false;
+    mutable std::wstring fullPipelineError_;
+    mutable bool displayOnlyTargets_ = false;
     UINT msaaSamples_ = 1u;
     UINT shadowMapSize_ = 2048u;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
@@ -361,6 +381,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthResolveTex_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthResolveRtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthResolveSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> pickDepth_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterCull_;
@@ -382,6 +403,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> modelVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> modelPS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> wireLinePS_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> wireDotVS_;
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> wireDotGS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> wireDotPS_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> shadowVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> postPS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> depthResolvePS_;
@@ -390,6 +414,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> iblBrdfPS_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> modelLayout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> modelCB_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> wireDotCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> shadowCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> postCB_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> iblCB_;
@@ -406,10 +431,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> ib_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb_;
     uint32_t wireEdgeIndexCount_ = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> wireVertexIb_;
+    uint32_t wireVertexIndexCount_ = 0u;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalVb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalIb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> originalWireEdgeIb_;
     uint32_t originalWireEdgeIndexCount_ = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> originalWireVertexIb_;
+    uint32_t originalWireVertexIndexCount_ = 0u;
     std::vector<SubmeshData> submeshes_;
     std::vector<PreparedMaterial> materials_;
     DirectX::XMFLOAT3 boundsMin_{}, boundsMax_{};
@@ -447,6 +476,7 @@ private:
     RECT image2DPresentationRect_{};
     float imagePanY_ = 0.0f;
     bool wireframe_ = false;
+    bool xray_ = false;
     ModelShadingMode modelShadingMode_ = ModelShadingMode::Original;
     std::uint16_t modelShadingAngleDeg_ = kDefaultModelShadingAngleDeg;
     ModelFaceCounts sourceModelFaces_{};

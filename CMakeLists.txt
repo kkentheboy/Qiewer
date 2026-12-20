@@ -393,6 +393,7 @@ if(WIN32)
         src/atomic_file_writer.cpp
         src/context_popup_layout.cpp
         src/toolbar_layout.cpp
+        src/ui/custom_title_bar.cpp
         src/ui/editor_inspector_paint.cpp
         src/ui/hsl_color_picker_popup.cpp
         src/ui/save_copy_dialog.cpp

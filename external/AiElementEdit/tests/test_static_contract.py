@@ -3,6 +3,9 @@ import sys
 import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[1] / 'tools'))
+from viewer_app_source import read_source_with_includes
+
 errors = []
 
 def read(rel):
@@ -19,7 +22,7 @@ doc_h = read('src/ai_element_document.h')
 doc = read('src/ai_element_document.cpp')
 worker_h = read('src/ai_element_worker.h')
 worker = read('src/ai_element_worker.cpp')
-ui = read('src/ai_element_edit_window.cpp')
+ui = read_source_with_includes('src/ai_element_edit_window.cpp', ROOT)
 native = read('src/ai_native_pdf_bridge.cpp')
 core_selftest = read('tests/core_selftest.cpp')
 

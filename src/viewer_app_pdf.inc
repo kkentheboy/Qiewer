@@ -163,7 +163,8 @@
         const float available = std::max(1.0f, clientWidth-UiF(16.0f));
         const float width = std::min(UiF(310.0f), available);
         const float left = std::max(0.0f,(clientWidth-width)*0.5f);
-        return D2D1::RectF(left,UiF(14.0f),left+width,UiF(58.0f));
+        const float topOffset = static_cast<float>(std::min<LONG>(client.bottom, CustomTitleBarHeightPx()));
+        return D2D1::RectF(left,topOffset+UiF(14.0f),left+width,topOffset+UiF(58.0f));
     }
 
 // PR01_MOVED: PdfSearchPanelRect
@@ -173,7 +174,8 @@
         const float available=std::max(1.0f,clientWidth-UiF(16.0f));
         const float width=std::min(UiF(430.0f),available);
         const float left=std::max(0.0f,(clientWidth-width)*0.5f);
-        return D2D1::RectF(left,UiF(14.0f),left+width,UiF(58.0f));
+        const float topOffset = static_cast<float>(std::min<LONG>(client.bottom, CustomTitleBarHeightPx()));
+        return D2D1::RectF(left,topOffset+UiF(14.0f),left+width,topOffset+UiF(58.0f));
     }
 
 // PR01_MOVED: DrawPdfWorkspaceChrome

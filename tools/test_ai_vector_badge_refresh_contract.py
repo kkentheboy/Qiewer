@@ -2,7 +2,7 @@
 from pathlib import Path
 from contract_effective_sources import read_effective_installer
 
-from viewer_app_source import read_viewer_app_main_body
+from viewer_app_source import read_source_with_includes, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = read_viewer_app_main_body(ROOT)
@@ -17,7 +17,7 @@ AI_RUNTIME_CPP = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runti
 AI_DOC_H = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_document.h").read_text(encoding="utf-8", errors="replace")
 AI_DOC = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_document.cpp").read_text(encoding="utf-8", errors="replace")
 AI_WORKER = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_worker.cpp").read_text(encoding="utf-8", errors="replace")
-AI_UI = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_edit_window.cpp").read_text(encoding="utf-8", errors="replace")
+AI_UI = read_source_with_includes("external/AiElementEdit/src/ai_element_edit_window.cpp", ROOT)
 
 
 def need(condition: bool, message: str) -> None:

@@ -705,11 +705,21 @@
             routeOwner == fasticc::KeyRouteOwner::ContextPopup) {
             return false;
         }
-        if (settings_.showModeHelpButton &&
-            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
-            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
-            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
-            if (HandleModeGuidanceClick(hx, hy)) return true;
+        if (settings_.showModeHelpButton) {
+            if (modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left && modeHelpButton_) {
+                RECT helpRect{};
+                if (GetWindowRect(modeHelpButton_, &helpRect)) {
+                    MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+                    modeGuidanceTriggerRect_ = D2D1::RectF(
+                        static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                        static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
+                }
+            }
+            if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+                const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
+                const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
+                if (HandleModeGuidanceClick(hx, hy)) return true;
+            }
         }
         if (!(contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) &&
             !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) && !GetCapture()) {
@@ -1494,6 +1504,32 @@
                 if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
             } else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
+            else if (control && ((key >= '1' && key <= '7') || (key >= VK_NUMPAD1 && key <= VK_NUMPAD7))) {
+                if (!navigationKeyAutoRepeat_) {
+                    const UINT digit = (key >= '1' && key <= '7')
+                        ? static_cast<UINT>(key - '1')
+                        : static_cast<UINT>(key - VK_NUMPAD1);
+                    const UINT menuId = kModelMaterialMenuFirst + digit;
+                    if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) CloseContextPopup();
+                    if (menuId == kModelMaterialMenuFirst && !advancedPreviewHost_.HasOriginalModelMaterial()) {
+                        ShowToast(L"当前模型无原始材质", fasticc::UiToastKind::WarningOrError);
+                    } else {
+                        HandleModelMaterialCommand(menuId);
+                    }
+                }
+            }
+            else if (!control && key == '1') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuDefault);
+            } else if (!control && key == '2') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuBlueSky);
+            } else if (!control && key == '3') {
+                if (!navigationKeyAutoRepeat_) HandleModelEnvironmentCommand(kModelEnvironmentMenuSunset);
+            } else if (!control && key == '4') {
+                if (!navigationKeyAutoRepeat_ && !modelStaticPreviewActive_ &&
+                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    ChoosePreviewEnvironmentFile();
+                }
+            }
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
         }
@@ -6735,7 +6771,8 @@
 
     std::vector<ContextPopupItem> BuildModelMaterialMenuItems() const {
         static constexpr const wchar_t* labels[] = {
-            L"原始材质", L"灰模", L"白模", L"金色金属", L"银色金属", L"皮肤", L"粘土"};
+            L"原始材质  Ctrl+1", L"灰模  Ctrl+2", L"白模  Ctrl+3", L"金色金属  Ctrl+4",
+            L"银色金属  Ctrl+5", L"皮肤  Ctrl+6", L"粘土  Ctrl+7"};
         std::vector<ContextPopupItem> items;
         for (UINT id = kModelMaterialMenuFirst; id <= kModelMaterialMenuLast; ++id) {
             const auto preset = ModelMaterialPresetForMenuId(id);
@@ -6758,7 +6795,52 @@
         RECT button{};
         GetWindowRect(previewMaterialButton_, &button);
         ShowRoundedContextPopup(BuildModelMaterialMenuItems(), button.left, button.top, false, true);
-        if (contextPopupWindow_) contextPopupOwnerButton_ = previewMaterialButton_;
+        if (contextPopupWindow_) {
+            contextPopupOwnerButton_ = previewMaterialButton_;
+            InvalidateRect(previewMaterialButton_, nullptr, FALSE);
+        }
+    }
+
+    std::vector<ContextPopupItem> BuildModelEnvironmentMenuItems() const {
+        using Preset = qiewer::preview::ModelEnvironmentPreset;
+        const auto current = advancedPreviewHost_.CurrentModelEnvironmentPreset();
+        return {
+            {kModelEnvironmentMenuDefault, L"默认（黑白）  1", true, false, current == Preset::Default},
+            {kModelEnvironmentMenuBlueSky, L"蓝天（程序化天空）  2", true, false, current == Preset::BlueSky},
+            {kModelEnvironmentMenuSunset, L"夕阳（程序化天空）  3", true, false, current == Preset::Sunset},
+            {0u, L"", false, true, false},
+            {kPreviewEnvironmentChoose, L"选择环境贴图…  4", true, false, current == Preset::Custom},
+        };
+    }
+
+    void ShowModelEnvironmentMenu() {
+        if (!previewEnvironmentButton_ || modelStaticPreviewActive_ ||
+            advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+            contextPopupOwnerButton_ == previewEnvironmentButton_) {
+            CloseContextPopup();
+            return;
+        }
+        RECT button{};
+        GetWindowRect(previewEnvironmentButton_, &button);
+        ShowRoundedContextPopup(BuildModelEnvironmentMenuItems(), button.left, button.top, false, true);
+        if (contextPopupWindow_) contextPopupOwnerButton_ = previewEnvironmentButton_;
+    }
+
+    bool HandleModelEnvironmentCommand(UINT id) {
+        using Preset = qiewer::preview::ModelEnvironmentPreset;
+        Preset preset = Preset::Default;
+        if (id == kModelEnvironmentMenuDefault) preset = Preset::Default;
+        else if (id == kModelEnvironmentMenuBlueSky) preset = Preset::BlueSky;
+        else if (id == kModelEnvironmentMenuSunset) preset = Preset::Sunset;
+        else return false;
+        if (modelStaticPreviewActive_ ||
+            advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return true;
+        const std::wstring path = CurrentSourcePath();
+        if (!path.empty()) {
+            advancedPreviewHost_.RequestEnvironmentPreset(path, preset, imageLoad_.CurrentGeneration());
+        }
+        return true;
     }
 
     bool HandleModelMaterialCommand(UINT id) {
@@ -7272,7 +7354,8 @@
         // Its D3D child must not redefine the normal 2D canvas policy. Black is
         // reserved for an actual interactive 3D/environment presentation.
         return (advancedPreviewHost_.AdvancedActive() && !advancedPreviewHost_.Browse2DActive()) ||
-            modelStaticPreviewActive_ || modelRealtimeActivationPending_;
+            modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
+            startupDirectModelEntryPending_;
     }
 
     void SyncAdvancedPreviewToolbarOcclusion() {
@@ -7301,7 +7384,8 @@
             }
         };
 
-        if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_) {
+        if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_ &&
+            !ToolbarUsesLayeredAnimationOverlay()) {
             appendOcclusion(ToolbarPanelRect(), Ui(static_cast<int>(kToolbarPanelRadius)));
         }
 
@@ -7315,9 +7399,11 @@
         if (CurrentHdrBrowse2D() && runningImagePanelWindows_.size() >= 2u) {
             appendOcclusion(BuildRunningImagePanelLayout().panel, Ui(16));
         }
-        if (advancedPreviewHost_.Browse2DActive() && ModeGuidancePopupAvailable() &&
+        if ((advancedPreviewHost_.Browse2DActive() ||
+             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) &&
+            ModeGuidancePopupAvailable() &&
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) {
-            appendOcclusion(modeGuidancePopupRect_, Ui(6));
+            appendOcclusion(modeGuidancePopupRect_, Ui(8));
         }
 
         const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
@@ -7483,6 +7569,7 @@
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         modelStaticPreviewActive_ = false;
+        CancelDelayedLoadOverlay();
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         ArmDeferredFolderScanCommitFallback();
         LayoutToolbarButtons();
@@ -7545,8 +7632,27 @@
         const std::uint64_t generation = imageLoad_.CurrentGeneration();
         if (path.empty()) return false;
         const auto mode = qiewer::preview::AdvancedPreviewMode::Model3D;
+        const RECT targetViewport = ImageCanvasRect();
+        const bool overlapWorkerLaunch = !advancedPreviewHost_.SurfaceReady() &&
+            advancedPreviewHost_.ModelWorkerAvailable();
+        if (overlapWorkerLaunch && !modelRealtimeRequestIssued_) {
+            // Overlap QiewerModelWorker spawn/D3D11 init/model parse with the
+            // host D3D11CreateDeviceAndSwapChain call inside EnsureSurface().
+            advancedPreviewHost_.SetInitialViewportSize(targetViewport);
+            if (!ArmOwnerCompletionTimer() ||
+                !advancedPreviewHost_.RequestAdvanced(
+                    path, generation, mode, false, qiewer::preview::PreviewShape::Sphere, false, true)) {
+                FailAdvancedPreviewActivation(mode, path, L"无法启动实时 3D");
+                return false;
+            }
+            modelRealtimeRequestIssued_ = true;
+        }
         std::wstring error;
-        if (!advancedPreviewHost_.EnsureSurface(ImageCanvasRect(), error)) {
+        if (!advancedPreviewHost_.EnsureSurface(targetViewport, error)) {
+            if (overlapWorkerLaunch && modelRealtimeRequestIssued_) {
+                modelRealtimeRequestIssued_ = false;
+                advancedPreviewHost_.LeaveAdvanced();
+            }
             FailAdvancedPreviewActivation(mode, path, error.empty() ? L"无法启动实时 3D" : error);
             return false;
         }
@@ -7560,7 +7666,7 @@
             modelRealtimeRequestIssued_ = true;
         }
         modelRealtimeActivationPending_ = true;
-        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, generation, L"正在进入实时 3D…");
+        ArmDelayedLoadOverlay(generation, L"正在进入实时 3D…", 280u);
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
         if (advancedPreviewHost_.AdvancedActive() && hwnd_) {
@@ -8146,6 +8252,7 @@
         if (!hwnd_ || !pdfScrollIndicatorActive_) return;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         RECT dirty{client.left, client.top, client.right,
             std::min<LONG>(client.bottom, client.top + Ui(100))};
         InvalidateRect(hwnd_, &dirty, FALSE);
@@ -8170,6 +8277,7 @@
         if (!renderTarget_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive()) return;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         if (pageCount == 0u) return;
@@ -8240,6 +8348,7 @@
         if (pageCount == 0u || (!hoverOnly && pageCount <= 1u)) return false;
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const float position = std::clamp(PdfScrollIndicatorPosition(), 0.0f, 1.0f);
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
@@ -8275,6 +8384,7 @@
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const float position = std::clamp(PdfScrollIndicatorPosition(), 0.0f, 1.0f);
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
@@ -8308,6 +8418,7 @@
         const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
+        client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
             static_cast<float>(client.left), static_cast<float>(client.top), clientWidth,
@@ -11072,7 +11183,8 @@
             using Command = qiewer::preview::PreviewCommand;
             if (command == Command::ShapeSphere || command == Command::ShapePlane ||
                 command == Command::ShapeCube || command == Command::ShapeCylinder ||
-                command == Command::ToggleHdr360) UpdateToolbarState();
+                command == Command::ToggleWireframe || command == Command::ToggleXRay ||
+                command == Command::ToggleEnvironment || command == Command::ToggleHdr360) UpdateToolbarState();
             InvalidateImageViewport();
         }
     }
@@ -11192,6 +11304,9 @@
         const UINT sourceHeight = completion->sourceHeight != 0u ? completion->sourceHeight :
             static_cast<UINT>(std::max(0, completion->prepared.image.height));
         const bool applied = advancedPreviewHost_.ApplyCompletion(*completion, generation, path, snapshotIdentity);
+        if (applied && kind == fasticc::AdvancedPreviewHost::CompletionKind::Environment) {
+            UpdateToolbarState();
+        }
         if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Probe) {
             // Probe only updates capability state. Folder browsing stays on the
             // static model preview; realtime activation is owned by first interaction.
@@ -11823,7 +11938,8 @@
                     std::to_wstring(generation) + L" path=" + requestedPath);
         }
         if (!requestedPath.empty() &&
-            previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster) {
+            previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster &&
+            previewRoute.route != qiewer::integration::BrowseRoute::ModelPlaceholder) {
             advancedPreviewHost_.RequestProbe(requestedPath, generation);
         }
 
@@ -11877,6 +11993,7 @@
                 ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
                 ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false);
+                LayoutToolbarButtons();
                 UpdateTitle();
                 UpdateToolbarState();
                 InvalidateImageViewport();
@@ -11897,6 +12014,7 @@
                 ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
                 if (ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false)) {
+                    LayoutToolbarButtons();
                     UpdateTitle();
                     UpdateToolbarState();
                     InvalidateImageViewport();
@@ -11905,6 +12023,7 @@
             }
 
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+            LayoutToolbarButtons();
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -14434,11 +14553,13 @@
     }
 
     RECT ImageCanvasRect() const {
-        // The real image canvas is the complete client area. The floating bottom
-        // toolbar is an overlay: once the user zooms or pans, image pixels are
-        // allowed to continue underneath it all the way to the window edge.
+        // The real image canvas is the client area below the custom title bar.
+        // The floating bottom toolbar is an overlay: once the user zooms or pans,
+        // image pixels are allowed to continue underneath it all the way to the window edge.
         RECT client{};
         GetClientRect(hwnd_, &client);
+        const LONG topOffset = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
+        client.top = topOffset;
         return client;
     }
 

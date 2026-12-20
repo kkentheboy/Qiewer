@@ -1,6 +1,7 @@
 #include <Windows.h>
 
 #include <qiewer_preview/preview_session.h>
+#include <qiewer_preview/asset_loaders.h>
 
 #include "ipc/model_worker_protocol.h"
 #include "ipc/overlapped_pipe_win.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,8 +17,10 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -229,6 +233,8 @@ bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, 
         error = L"PreviewCore: failed to create offscreen worker render targets.";
         return false;
     }
+    displayOnlyTargets_ = false;
+    fullPipelineReady_ = true;
     return true;
 }
 
@@ -262,7 +268,12 @@ bool WriteExact(HANDLE pipe, const void* data, DWORD bytes, DWORD timeoutMs = kW
 class WorkerServer final {
 public:
     explicit WorkerServer(UniqueWinHandle pipe, bool browse2dOnly = false)
-        : pipe_(std::move(pipe)), browse2dOnly_(browse2dOnly) {}
+        : pipe_(std::move(pipe)), browse2dOnly_(browse2dOnly),
+          upgradeEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+    ~WorkerServer() {
+        CancelTextureUpgrade();
+    }
 
     bool Initialize(std::wstring& error) {
         if (browse2dOnly_) {
@@ -273,11 +284,11 @@ public:
 
     int Run() {
         for (;;) {
+            ApplyPendingTextureUpgradeIfReady();
             MessageHeader header{};
             const bool idle = currentPath_.empty() && !staged_.has_value() && !browse2dSurface_.IsValid();
             const DWORD headerTimeout = idle ? kWorkerIdleTimeoutMs : INFINITE;
-            fasticc::ipc::pipe::IoStatus readStatus = fasticc::ipc::pipe::IoStatus::Error;
-            if (!ReadExact(pipe_.Get(), &header, sizeof(header), headerTimeout, &readStatus)) {
+            if (!ReadHeaderOrServiceUpgrade(header, headerTimeout)) {
                 return 0;
             }
             const ErrorCode envelopeError = fasticc::ipc::model3d::ValidateHeader(header);
@@ -369,6 +380,7 @@ private:
         if (!ReadPath(payload.pathChars, path)) return false;
 
         const std::uint64_t generation = header.generation.Value();
+        CancelTextureUpgrade();
         if (sharedTexture_ &&
             (generation != currentGeneration_ || path != currentPath_ ||
              sharedDescriptor_.width != payload.width || sharedDescriptor_.height != payload.height)) {
@@ -380,9 +392,13 @@ private:
         session_.Resize(payload.width, payload.height);
         qiewer::preview::PreparedPreview prepared;
         std::wstring error;
+        bool hadDownscaledTextures = false;
+        constexpr unsigned kProgressiveFirstFrameMaxEdge = 2048u;
+        const unsigned firstFrameEdge = (payload.stageOnly == 0u) ? kProgressiveFirstFrameMaxEdge : 0u;
         if (!session_.PrepareAdvanced(
                 path, generation, qiewer::preview::AdvancedPreviewMode::Model3D,
-                prepared, error, {}, false, qiewer::preview::PreviewShape::Sphere, false)) {
+                prepared, error, {}, false, qiewer::preview::PreviewShape::Sphere, false,
+                firstFrameEdge, /*deferHeavyTopology=*/true, &hadDownscaledTextures)) {
             return SendError(header, Status::LoadFailed, error.empty() ? L"3D worker: model load failed." : error);
         }
         if (payload.stageOnly != 0u) {
@@ -403,13 +419,18 @@ private:
         if (!RenderAndPublish(error)) {
             return SendError(header, Status::RenderFailed, error);
         }
-        return SendSurface(header);
+        const bool sent = SendSurface(header);
+        if (sent && hadDownscaledTextures) {
+            StartTextureUpgrade(path, generation);
+        }
+        return sent;
     }
 
     bool HandleActivate(const MessageHeader& header) {
         if (header.payloadSize != 0u) {
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid activate payload.");
         }
+        CancelTextureUpgrade();
         const std::uint64_t generation = header.generation.Value();
         if (!staged_ || stagedGeneration_ != generation || stagedPath_.empty()) {
             return SendError(header, Status::NoStagedModel, L"3D worker: staged model is unavailable or stale.");
@@ -482,15 +503,32 @@ private:
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid environment request.");
         }
         std::wstring path;
-        if (!ReadPath(payload.pathChars, path)) return false;
+        if (payload.explicitPath < 2u && !ReadPath(payload.pathChars, path)) return false;
         if (currentPath_.empty() || header.generation.Value() != currentGeneration_) {
             return SendError(header, Status::Cancelled, L"3D worker: environment request is stale.");
         }
-        qiewer::preview::PreparedPreview prepared;
         std::wstring error;
-        const bool preparedOk = payload.explicitPath != 0u
-            ? session_.PrepareEnvironmentFile(currentPath_, path, currentGeneration_, prepared, error)
-            : session_.PrepareEnvironment(path, currentGeneration_, prepared, error);
+        if (payload.explicitPath == 2u) {
+            session_.ClearEnvironment();
+            hasEnvironment_ = false;
+            if (!RenderAndPublish(error)) return SendError(header, Status::RenderFailed, error);
+            return SendResult(header, Status::Ok, {});
+        }
+        qiewer::preview::PreparedPreview prepared;
+        bool preparedOk = false;
+        if (payload.explicitPath == 3u) {
+            preparedOk = session_.PrepareProceduralEnvironment(
+                currentPath_, qiewer::preview::ModelEnvironmentPreset::BlueSky,
+                currentGeneration_, prepared, error);
+        } else if (payload.explicitPath == 4u) {
+            preparedOk = session_.PrepareProceduralEnvironment(
+                currentPath_, qiewer::preview::ModelEnvironmentPreset::Sunset,
+                currentGeneration_, prepared, error);
+        } else {
+            preparedOk = payload.explicitPath != 0u
+                ? session_.PrepareEnvironmentFile(currentPath_, path, currentGeneration_, prepared, error)
+                : session_.PrepareEnvironment(path, currentGeneration_, prepared, error);
+        }
         if (!preparedOk || !session_.Commit(std::move(prepared), currentGeneration_, currentPath_)) {
             return SendError(header, Status::LoadFailed, error.empty() ? L"3D worker: environment load failed." : error);
         }
@@ -563,6 +601,9 @@ private:
             break;
         case ControlCommand::ToggleWireframe:
             session_.Execute(qiewer::preview::PreviewCommand::ToggleWireframe);
+            break;
+        case ControlCommand::ToggleXRay:
+            session_.Execute(qiewer::preview::PreviewCommand::ToggleXRay);
             break;
         case ControlCommand::Orbit:
             session_.Orbit(payload.x, payload.y);
@@ -741,6 +782,7 @@ private:
     }
 
     void ReleaseScene() noexcept {
+        CancelTextureUpgrade();
         staged_.reset();
         stagedPath_.clear();
         stagedGeneration_ = 0u;
@@ -887,8 +929,139 @@ private:
         return true;
     }
 
+    void StartTextureUpgrade(const std::wstring& path, std::uint64_t generation) {
+        CancelTextureUpgrade();
+        if (!upgradeEvent_ || path.empty()) return;
+        ResetEvent(upgradeEvent_.Get());
+        upgradeCancel_.store(false, std::memory_order_release);
+        upgradeReady_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(upgradeMutex_);
+            upgradeGeneration_ = generation;
+            upgradePath_ = path;
+            upgradedMaterials_.clear();
+        }
+        HANDLE wakeEvent = upgradeEvent_.Get();
+        upgradeThread_ = std::thread([this, path, generation, wakeEvent]() {
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            std::vector<qiewer::preview::MaterialData> fullMats;
+            const bool ok = !upgradeCancel_.load(std::memory_order_acquire) &&
+                qiewer::preview::ReloadGltfTextures(path, fullMats, 0u);
+            if (ok && !upgradeCancel_.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lock(upgradeMutex_);
+                    if (!upgradeCancel_.load(std::memory_order_acquire) &&
+                        upgradeGeneration_ == generation && upgradePath_ == path) {
+                        upgradedMaterials_ = std::move(fullMats);
+                        upgradeReady_.store(true, std::memory_order_release);
+                    }
+                }
+                SetEvent(wakeEvent);
+            }
+            if (SUCCEEDED(comHr)) CoUninitialize();
+        });
+    }
+
+    void CancelTextureUpgrade() noexcept {
+        upgradeCancel_.store(true, std::memory_order_release);
+        if (upgradeThread_.joinable()) {
+            upgradeThread_.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(upgradeMutex_);
+            upgradedMaterials_.clear();
+            upgradePath_.clear();
+            upgradeGeneration_ = 0u;
+        }
+        upgradeReady_.store(false, std::memory_order_release);
+        if (upgradeEvent_) ResetEvent(upgradeEvent_.Get());
+    }
+
+    void ApplyPendingTextureUpgradeIfReady() {
+        if (!upgradeReady_.load(std::memory_order_acquire)) return;
+        std::vector<qiewer::preview::MaterialData> mats;
+        std::uint64_t gen = 0u;
+        std::wstring path;
+        {
+            std::lock_guard<std::mutex> lock(upgradeMutex_);
+            mats = std::move(upgradedMaterials_);
+            upgradedMaterials_.clear();
+            gen = upgradeGeneration_;
+            path = upgradePath_;
+            upgradeReady_.store(false, std::memory_order_release);
+        }
+        if (upgradeEvent_) ResetEvent(upgradeEvent_.Get());
+        if (mats.empty() || gen != currentGeneration_ || path != currentPath_) return;
+        if (session_.UpdateCommittedModelTextures(mats)) {
+            std::wstring err;
+            (void)RenderAndPublish(err);
+        }
+    }
+
+    bool ReadHeaderOrServiceUpgrade(MessageHeader& header, DWORD timeoutMs) {
+        if (!upgradeEvent_) {
+            fasticc::ipc::pipe::IoStatus readStatus = fasticc::ipc::pipe::IoStatus::Error;
+            return ReadExact(pipe_.Get(), &header, sizeof(header), timeoutMs, &readStatus);
+        }
+        UniqueWinHandle pipeEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!pipeEvent) {
+            fasticc::ipc::pipe::IoStatus readStatus = fasticc::ipc::pipe::IoStatus::Error;
+            return ReadExact(pipe_.Get(), &header, sizeof(header), timeoutMs, &readStatus);
+        }
+        OVERLAPPED ov{};
+        ov.hEvent = pipeEvent.Get();
+        DWORD readBytes = 0u;
+        const BOOL ok = ReadFile(pipe_.Get(), &header, static_cast<DWORD>(sizeof(header)), &readBytes, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            const ULONGLONG deadline = timeoutMs == INFINITE ? 0ull : GetTickCount64() + timeoutMs;
+            HANDLE handles[2] = {pipeEvent.Get(), upgradeEvent_.Get()};
+            for (;;) {
+                DWORD waitMs = INFINITE;
+                if (timeoutMs != INFINITE) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now >= deadline) {
+                        CancelIoEx(pipe_.Get(), &ov);
+                        DWORD unused = 0u;
+                        GetOverlappedResult(pipe_.Get(), &ov, &unused, TRUE);
+                        return false;
+                    }
+                    waitMs = static_cast<DWORD>(deadline - now);
+                }
+                const DWORD res = WaitForMultipleObjects(2u, handles, FALSE, waitMs);
+                if (res == WAIT_OBJECT_0) {
+                    if (!GetOverlappedResult(pipe_.Get(), &ov, &readBytes, FALSE)) return false;
+                    break;
+                } else if (res == WAIT_OBJECT_0 + 1u) {
+                    ApplyPendingTextureUpgradeIfReady();
+                    continue;
+                } else {
+                    CancelIoEx(pipe_.Get(), &ov);
+                    DWORD unused = 0u;
+                    GetOverlappedResult(pipe_.Get(), &ov, &unused, TRUE);
+                    return false;
+                }
+            }
+        }
+        if (readBytes == 0u) return false;
+        if (readBytes < sizeof(header)) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(&header) + readBytes;
+            return ReadExact(pipe_.Get(), tail, static_cast<DWORD>(sizeof(header) - readBytes));
+        }
+        return true;
+    }
+
     UniqueWinHandle pipe_{};
     bool browse2dOnly_ = false;
+    UniqueWinHandle upgradeEvent_{};
+    std::mutex upgradeMutex_{};
+    std::atomic<bool> upgradeCancel_{false};
+    std::atomic<bool> upgradeReady_{false};
+    std::uint64_t upgradeGeneration_ = 0u;
+    std::wstring upgradePath_;
+    std::vector<qiewer::preview::MaterialData> upgradedMaterials_;
+    std::thread upgradeThread_{};
     qiewer::preview::PreviewSession session_{};
     std::optional<qiewer::preview::PreparedPreview> staged_{};
     std::wstring stagedPath_;

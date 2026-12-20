@@ -39,7 +39,7 @@ Model3D material previews use the same scene-linear shading and display pass.
 `ModelMaterialPreset` and `ModelMaterialParameters` in `preview_api.h` define
 the preset constants. Gold and Silver use distinct roughness values; Skin adds
 a local backscatter approximation rather than a volumetric SSS simulation.
-Clay uses a red-brown dielectric base with a broad, soft specular highlight.
+Clay uses a dark, low-saturation red dielectric base with a broad, soft specular highlight.
 Overrides bypass source texture sampling and leave imported materials intact.
 Original uses the loaded model's materials.
 Models with usable source textures default to Original; otherwise they default
@@ -318,8 +318,7 @@ labels its identity sRGB display fallback rather than leaving unknown colour.
 Within the existing Session renderer, exposure uses linear-light EV; temperature
 and tint are bounded sRGB channel gains. Tone, saturation, vibrance and HSL are
 bounded display-referred adjustments. Negative vibrance never reverses chroma.
-Texture uses a fine alpha-weighted local luminance mean, while clarity uses a
-broader mean with midtone weighting. Both preserve uniform regions and bound
+Texture uses a compact two-pass alpha-weighted box mean (`radius = clamp(edge / 1536, 1, 3)`) with a smooth noise gate and rational edge roll-off for positive boosts and non-inverting attenuation for negative smoothing, while clarity uses a broader guided filter mean with midtone weighting. Both preserve uniform regions and bound
 their detail contribution. Dehaze estimates a local dark-channel transmission
 and visible airlight, with a transmission floor; negative amounts add the same
 estimated atmospheric veil. These are Qiewer algorithms, not a compatibility
@@ -479,9 +478,41 @@ prompts so edits are neither silently discarded nor replaced by `displayPixels`/
   CMYK preview converts via standard ICC (`ConvertEmbeddedIccCmykToSrgb` / WIC fallback)
   rather than D50 paper-white proofing.
 
-`CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
+The PSD record projection preserves signed document-pixel bounds, including
+pixels outside the canvas. Original layer RGBA can be decoded lazily at those
+bounds for supported formats. The original Alpha is independent of the
+pixel mask. The projection carries group blend mode, opacity, fill opacity,
+and mask bounds, flags, default outside Alpha, and vector path coordinates.
+Curves LUTs, text affine transforms, effects, and Smart Object source and
+instance placement are available as parsed metadata. The native serializer
+retains additional blocks and their padding for features it does not rewrite.
 
-PSD 8/16/32-bit capability must never be inferred from this structural adapter alone; actual pixel backing must carry its real `ImageSurface` format/color descriptor when introduced.
+The PSD viewport shader composites supported RGB8 layer stacks in document
+color space. Premultiplied textures are sampled before their straight colors
+are used in the blend formula. A clipped stack retains the base layer's
+coverage, and Curves applies channel tables before the master table. The
+viewport renderer includes legacy and modern RGB Color Overlay on supported
+layer stacks. A modern style descriptor must have supported effect settings
+or disabled effects for the renderer to accept it. A solid vector shape can
+use its saved layer coverage. An opaque native RGB8 PSD or PSB embedded in an
+unscaled, axis-aligned Smart Object instance can supply a shared source bitmap.
+The renderer compares its premultiplied pixels with the saved instance pixels
+before sharing the resource. Other Smart Object instances use their saved RGBA.
+
+For untagged RGB8 text the viewport models Photoshop's 1.45 text blend gamma
+with the sRGB transfer function. The gamma affects color interpolation and
+preserves the composited Alpha. The completed graph uses Direct2D to convert a
+supported embedded RGB profile to sRGB for display. Supported RGB16 stacks
+sample native raw and PackBits channels and blend in premultiplied RGBA32F.
+An RGB16 stack that requires active pixel masks, Curves, layer effects or new
+text rasters uses raster presentation. RGB32, non-RGB and other unsupported
+stacks also use raster presentation.
+
+Native RGB8 text reconstruction composites the old and new layer stacks over
+the affected region on the CPU. It checks the original reconstruction against
+the saved merged pixels and requires coverage that its RGB output can preserve.
+An unverified glyph patch remains provisional. The session's write path
+requires a verified native composite independently of GPU preview availability.
 
 ## 10. AI
 

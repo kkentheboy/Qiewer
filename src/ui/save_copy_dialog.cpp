@@ -246,13 +246,23 @@ void LayoutSaveCopyControls(SaveCopyDialogState& state) {
     state.extPillRect = place(l.extPillX, l.fileNameRowY, l.extPillW, qiewer::editorshell::kInputHeight);
     state.colorCardRect = l.hasColorCard ? place(l.marginX, l.colorCardTop, l.cardW, l.colorCardH) : RECT{};
     state.dividerRect = place(l.marginX, l.dividerY, l.cardW, 1);
+    constexpr UINT positionFlags = SWP_NOZORDER | SWP_NOACTIVATE;
+    HDWP batch = BeginDeferWindowPos(static_cast<int>(state.placements.size()));
     for (const auto& placement : state.placements) {
+        if (!batch) break;
         const RECT r = place(placement.x, placement.y, placement.w, placement.h);
-        SetWindowPos(placement.child, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        batch = DeferWindowPos(batch, placement.child, nullptr, r.left, r.top,
+            r.right - r.left, r.bottom - r.top, positionFlags);
+    }
+    if (!batch || !EndDeferWindowPos(batch)) {
+        for (const auto& placement : state.placements) {
+            const RECT r = place(placement.x, placement.y, placement.w, placement.h);
+            SetWindowPos(placement.child, nullptr, r.left, r.top,
+                r.right - r.left, r.bottom - r.top, positionFlags);
+        }
     }
     state.layingOut = false;
-    RedrawWindow(state.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    RedrawWindow(state.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
 
 void ScrollSaveCopyDialog(SaveCopyDialogState& state, int axis, UINT code) {

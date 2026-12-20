@@ -92,7 +92,13 @@ public:
                          std::wstring& error, const pbr::CancelFn& cancelled = {},
                          bool forceSelectedAsBaseColor = false,
                          PreviewShape pbrShape = PreviewShape::Sphere,
-                         bool deferModelGpuUpload = false) const;
+                         bool deferModelGpuUpload = false,
+                         unsigned maxTextureEdge = 0u,
+                         bool deferHeavyTopology = false,
+                         bool* outHadDownscaledTextures = nullptr) const;
+    bool UpdateCommittedModelTextures(const std::vector<MaterialData>& materials) {
+        return renderer_.UpdateCommittedModelTextures(materials);
+    }
     bool RealizeDeferredModel(PreparedPreview& prepared, std::wstring& error,
                               const pbr::CancelFn& cancelled = {}) const;
     bool PrepareEnvironment(const std::wstring& sourcePath, std::uint64_t generation,
@@ -101,6 +107,12 @@ public:
     bool PrepareEnvironmentFile(const std::wstring& sourcePath, const std::wstring& environmentPath,
                                 std::uint64_t generation, PreparedPreview& out,
                                 std::wstring& error, const pbr::CancelFn& cancelled = {}) const;
+    bool PrepareProceduralEnvironment(const std::wstring& sourcePath,
+                                      ModelEnvironmentPreset preset,
+                                      std::uint64_t generation,
+                                      PreparedPreview& out,
+                                      std::wstring& error) const;
+    void ClearEnvironment() noexcept { renderer_.ClearEnvironment(); renderer_.SetEnvironmentEnabled(true); }
 
     // PR12 host-side import of a worker-owned render intermediate. The returned
     // PreparedPreview contains a GPU view only; model/texture source data remains
@@ -214,6 +226,8 @@ public:
     bool SetBrowse2DPresentationRect(const RECT& rect) {
         return Browse2DActive() && renderer_.SetImage2DPresentationRect(rect);
     }
+    bool Wireframe() const noexcept { return renderer_.Wireframe(); }
+    bool XRay() const noexcept { return renderer_.XRay(); }
     void Render() { renderer_.Render(); }
     void DrawExternalFrame() { renderer_.Render(false); }
     void PresentExternalFrame() { renderer_.PresentExternalFrame(); }

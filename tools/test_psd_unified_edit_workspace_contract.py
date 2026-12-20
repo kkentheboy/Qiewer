@@ -61,7 +61,7 @@ checks = {
         ui.index('PopulateLayerList();', ui.index('void ReloadWorkspaceAfterSnapshot(')),
     'text overflow red warning is derived on the exact worker and cached by identity':
         'textWouldOverflow' not in ui and 'MeasurePsdTextOverflow' not in ui and
-        'editedTextPreview(0, textNote, &overflowWarnings)' in ui and
+        'editedTextPreview(0, textNote, &overflowWarnings,' in ui and
         'g_textOverflowWarnings = std::move(result->overflowWarnings)' in ui and
         all(x in ui[ui.index('std::optional<RECT> CachedTextOverflowBounds'):ui.index('bool DocumentHasPendingImageReplacement')] for x in
             ('g_textOverflowGeneration', 'g_textOverflowSession', 'g_textOverflowDocument', 'g_textOverflowRevision')) and
@@ -78,11 +78,13 @@ checks = {
             'TextVisualEditCapability(*g_doc, static_cast<size_t>(idx))',
             'TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer))',
             'TextVisualEditCapability(*g_doc, i)')) and
-        'doc.colorMode() != 3 || doc.depth() != 8' in ui and
+        'LayerOperation::EditText' in ui and
+        'depth_ != 8 || color_mode_ != 3' in core[core.index('if (operation == LayerOperation::EditText)'):] and
         'IsWindowEnabled(g_fontSizeEdit)' in ui and 'invalid.editedFontSize = invalid.originalFontSize + 1.0;' in ui,
-    'text draft invalidates older exact result before the debounce':
+    'text draft invalidates the previous exact result before queueing':
         'CancelExactPreviewWork();' in ui[ui.index('void ScheduleExactPreviewAsync() {'):ui.index('void StopPreviewWorker() {')] and
         ui.index('CancelExactPreviewWork();', ui.index('void ScheduleExactPreviewAsync() {')) <
+        ui.index('QueueExactPreviewAsync();', ui.index('void ScheduleExactPreviewAsync() {')) <
         ui.index('SetTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE', ui.index('void ScheduleExactPreviewAsync() {')),
     'text color metadata persistence': 'setTextColor' in core_h and 'mutateTyShTextColor' in core,
     'text alignment metadata persistence': 'setTextJustification' in core_h and 'mutateTyShTextJustification' in core,

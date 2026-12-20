@@ -4,7 +4,9 @@ import re
 import subprocess
 import sys
 
-from viewer_app_source import read_main_cpp, read_psd_quick_edit_source, read_viewer_app_main_body
+from viewer_app_source import (
+    read_main_cpp, read_psd_quick_edit_source, read_source_with_includes, read_viewer_app_main_body,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_SUFFIXES = {'.h', '.hpp', '.cpp', '.cc', '.cxx', '.c', '.inc'}
@@ -62,7 +64,7 @@ PROCESS_CONTRACT = read('src/ipc/process_contract.h')
 AI_PDFIUM = read('external/AiElementEdit/src/ai_pdfium_runtime.cpp')
 PSD_ADAPTER = read('external/PsdQuickEdit/src/psd_document_adapter.cpp')
 PSD_UI = read_psd_quick_edit_source(ROOT)
-AI_UI = read('external/AiElementEdit/src/ai_element_edit_window.cpp')
+AI_UI = read_source_with_includes('external/AiElementEdit/src/ai_element_edit_window.cpp', ROOT)
 AI_DOC_H = read('external/AiElementEdit/src/ai_element_document.h')
 AI_WORKER_H = read('external/AiElementEdit/src/ai_element_worker.h')
 MODEL_PROTOCOL = read('src/ipc/model_worker_protocol.h')

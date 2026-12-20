@@ -3,6 +3,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT.parents[1]
+sys.path.insert(0, str(PROJECT / 'tools'))
+from viewer_app_source import read_source_with_includes
+
 errors = []
 
 def read(rel):
@@ -21,7 +24,7 @@ doc_h = read("src/ai_element_document.h")
 runtime_h = read("src/ai_pdfium_runtime.h")
 runtime_cpp = read("src/ai_pdfium_runtime.cpp")
 worker = read("src/ai_element_worker.cpp")
-ui = read("src/ai_element_edit_window.cpp")
+ui = read_source_with_includes("src/ai_element_edit_window.cpp", ROOT)
 
 for source in [
     "src/ai_neutral_normalizer.cpp",

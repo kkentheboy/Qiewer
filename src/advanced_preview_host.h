@@ -50,6 +50,7 @@ public:
         bool success = false;
         bool stageOnly = false;
         bool nearbyEnvironment = false;
+        std::optional<qiewer::preview::ModelEnvironmentPreset> environmentPreset;
         // Browse2D may publish a real low-resolution target frame first and
         // then atomically upgrade the same generation to viewport quality.
         bool browseViewportReady = true;
@@ -139,15 +140,24 @@ public:
     void StoreRetained2DForTest(const std::wstring& path, const FileIdentityRecord& identity,
                                 const qiewer::preview::Browse2DCpuPayload& payload);
 #endif
+    void SetInitialViewportSize(const RECT& viewport) noexcept {
+        const unsigned w = static_cast<unsigned>(std::max<LONG>(1, viewport.right - viewport.left));
+        const unsigned h = static_cast<unsigned>(std::max<LONG>(1, viewport.bottom - viewport.top));
+        bridge_.SetInitialViewportSize(w, h);
+    }
     bool RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                          qiewer::preview::AdvancedPreviewMode mode,
                          bool forceSelectedAsBaseColor = false,
                          qiewer::preview::PreviewShape pbrShape = qiewer::preview::PreviewShape::Sphere,
-                         bool stageOnly = false);
+                         bool stageOnly = false,
+                         bool allowDeferredSurface = false);
     bool HasStagedAdvanced(std::uint64_t currentGeneration, const std::wstring& currentPath) const;
     void RequestEnvironment(const std::wstring& path, std::uint64_t generation);
     void RequestEnvironmentFile(const std::wstring& sourcePath, const std::wstring& environmentPath,
                                 std::uint64_t generation);
+    void RequestEnvironmentPreset(const std::wstring& sourcePath,
+                                  qiewer::preview::ModelEnvironmentPreset preset,
+                                  std::uint64_t generation);
 
     bool ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
                          const std::wstring& currentPath,
@@ -185,6 +195,11 @@ public:
         return fasticc::ipc::model3d::ModelWorkerClient::WorkerExecutableAvailable();
     }
     bool HasEnvironment() const { return bridge_.HasEnvironment(); }
+    qiewer::preview::ModelEnvironmentPreset CurrentModelEnvironmentPreset() const noexcept {
+        return bridge_.CurrentModelEnvironmentPreset();
+    }
+    bool WireframeEnabled() const noexcept { return bridge_.WireframeEnabled(); }
+    bool XRayEnabled() const noexcept { return bridge_.XRayEnabled(); }
     qiewer::preview::PreviewShape CurrentPbrShape() const noexcept { return bridge_.Shape(); }
     bool Hdr360ViewEnabled() const noexcept { return bridge_.Hdr360ViewEnabled(); }
     bool SurfaceVisible() const noexcept;
@@ -272,6 +287,7 @@ private:
         bool forceSelectedAsBaseColor = false;
         std::wstring auxiliaryPath;
         qiewer::preview::PreviewShape pbrShape = qiewer::preview::PreviewShape::Sphere;
+        std::optional<qiewer::preview::ModelEnvironmentPreset> environmentPreset;
         bool stageOnly = false;
         std::optional<qiewer::preview::PreparedPreview> stagedPrepared;
         FileIdentityRecord identity{};

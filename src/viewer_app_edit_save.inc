@@ -6472,6 +6472,13 @@
             quickEditAction_ != QuickEditAction::None && tool == fasticc::EditTool::CropTransform;
         if (!keepQuickAction) quickEditAction_ = QuickEditAction::None;
         if (!keepQuickAction && !FullEditorVisible()) BeginToolbarContentTransition();
+        const fasticc::EditTool previousTool = editActiveTool_;
+        const bool hadTransientAction = HasEditorTransientAction();
+        const bool hadAnnotationOverlay = previousTool == fasticc::EditTool::Annotation &&
+            (editorAnnotationSelectedId_ != 0u || redactBrushPreviewValid_ ||
+             editorAnnotationMoveMode_ || editorAnnotationEraserMode_);
+        const bool cropIsIdentity = CurrentEditSessionState().crop.IsIdentity();
+        bool autoOptimizePlanChanged = false;
         const QuickEditAction quickAction = quickEditAction_;
         {
             // Snapshot the clean outgoing inspector BEFORE DeactivateEditorTool or
@@ -6490,7 +6497,9 @@
             SetHoveredButton(nullptr);
             if (tool == fasticc::EditTool::AutoOptimize) {
                 if (CurrentEditSessionState().autoOptimize.enabled) {
+                    const bool hadPlan = CurrentEditSessionState().autoOptimize.planValid;
                     EnsureEditorAutoOptimizePlan();
+                    autoOptimizePlanChanged = !hadPlan && CurrentEditSessionState().autoOptimize.planValid;
                 }
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             } else if (tool == fasticc::EditTool::CropTransform) {
@@ -6520,14 +6529,23 @@
             } else {
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             }
-            RefreshEditSessionPreview();
+            const bool cropModeChanged = (previousTool == fasticc::EditTool::CropTransform) !=
+                (tool == fasticc::EditTool::CropTransform);
+            const bool maskModeChanged = (previousTool == fasticc::EditTool::Mask) !=
+                (tool == fasticc::EditTool::Mask);
+            const bool needsPreviewRefresh = !FullEditorVisible() || hadTransientAction ||
+                maskModeChanged || autoOptimizePlanChanged || (cropModeChanged && !cropIsIdentity);
+            const bool needsViewportInvalidation = !FullEditorVisible() || needsPreviewRefresh ||
+                cropModeChanged || maskModeChanged || hadAnnotationOverlay ||
+                (previousTool == fasticc::EditTool::Annotation && normalRectVisualActive_);
+            if (needsPreviewRefresh) RefreshEditSessionPreview();
             UpdateEditorControlTexts();
             LayoutToolbarButtons();
             UpdateToolbarState();
             UpdateCropDimensionsDisplay();
             UpdateTitle();
             if (FullEditorVisible()) {
-                InvalidateImageViewport();
+                if (needsViewportInvalidation) InvalidateImageViewport();
             } else {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
@@ -6537,11 +6555,23 @@
             }
         }
         if (FullEditorVisible()) {
-            for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
-                    editorToolMaskButton_, editorToolAnnotationButton_}) {
-                if (control && IsWindowVisible(control)) {
-                    RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            const auto railButton = [this](fasticc::EditTool t) -> HWND {
+                switch (t) {
+                    case fasticc::EditTool::AutoOptimize: return editorToolAutoButton_;
+                    case fasticc::EditTool::ColorAdjustment: return editorToolColorButton_;
+                    case fasticc::EditTool::CropTransform: return editorToolCropButton_;
+                    case fasticc::EditTool::Mask: return editorToolMaskButton_;
+                    case fasticc::EditTool::Annotation: return editorToolAnnotationButton_;
+                    default: return nullptr;
                 }
+            };
+            HWND previousButton = railButton(previousTool);
+            HWND currentButton = railButton(tool);
+            if (previousButton && IsWindowVisible(previousButton)) {
+                RedrawWindow(previousButton, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+            if (currentButton && currentButton != previousButton && IsWindowVisible(currentButton)) {
+                RedrawWindow(currentButton, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             }
         }
     }

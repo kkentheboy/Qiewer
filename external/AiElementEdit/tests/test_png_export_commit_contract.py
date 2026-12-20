@@ -1,12 +1,16 @@
 from pathlib import Path
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[1] / 'tools'))
+from viewer_app_source import read_source_with_includes
+
 DOC = (ROOT / "src" / "ai_element_document.cpp").read_text(encoding="utf-8", errors="replace")
 DOC_H = (ROOT / "src" / "ai_element_document.h").read_text(encoding="utf-8", errors="replace")
 WORKER_H = (ROOT / "src" / "ai_element_worker.h").read_text(encoding="utf-8", errors="replace")
 WORKER = (ROOT / "src" / "ai_element_worker.cpp").read_text(encoding="utf-8", errors="replace")
-UI = (ROOT / "src" / "ai_element_edit_window.cpp").read_text(encoding="utf-8", errors="replace")
+UI = read_source_with_includes("src/ai_element_edit_window.cpp", ROOT)
 
 
 def require(condition, message):

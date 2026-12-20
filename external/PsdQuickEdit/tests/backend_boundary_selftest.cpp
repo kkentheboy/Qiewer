@@ -74,6 +74,8 @@ int main() {
     assert(current.colorMode == 3u);
     assert(current.width == 1u && current.height == 1u);
     assert(current.layers.empty());
+    const auto missing = current.LayerOperationCapability(0, psdtext::LayerOperation::Rename);
+    assert(!missing.canCommitEdit && !missing.commitReason.empty());
     std::filesystem::remove(tinyPath);
 
     qiewer::psdbackend::DocumentSnapshot snapshot;
@@ -93,6 +95,8 @@ int main() {
     qiewer::psdbackend::LayerRecord child;
     child.nameUtf8 = "Child raster";
     child.stackIndex = 1u;
+    child.parentIndex = 2u;
+    child.stableId = 42u;
     child.kind = qiewer::psdbackend::LayerKind::Raster;
     child.visible = false;
     child.pixelMask = true;
@@ -128,13 +132,13 @@ int main() {
     assert(document.Roots()[1].kind == fasticc::DocumentObjectKind::Group);
     assert(document.Roots()[1].children.size() == 1u);
     const auto& mappedChild = document.Roots()[1].children[0];
-    assert(mappedChild.id == fasticc::ObjectId{2u});
+    assert(mappedChild.id == fasticc::ObjectId{42u});
     assert(!mappedChild.visible);
     assert(mappedChild.blendMode == fasticc::DocumentBlendMode::Multiply);
     assert(mappedChild.mask.key == L"psd-current://mask/1");
     assert(mappedChild.resource.uri == L"psd-current://layer/1");
     assert(HasMetadata(mappedChild.metadata, L"psd.protection_flags", L"4"));
-    assert(document.Find(fasticc::ObjectId{2u}) != nullptr);
+    assert(document.Find(fasticc::ObjectId{42u}) != nullptr);
     assert(HasMetadata(document.Metadata(), L"source.backend", L"CurrentBackend"));
     assert(HasMetadata(document.Metadata(), L"psd.depth", L"16"));
     assert(HasMetadata(document.Metadata(), L"psd.save_authority", L"existing-current-path"));

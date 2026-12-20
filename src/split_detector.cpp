@@ -640,13 +640,16 @@ std::vector<float> LongBoundaryStrength(const AnalysisImage& image) {
         [&image](int x, int y) { return At(image, x, y); }, false);
 }
 
-std::pair<int, int> ResolveLongSeparatorBand(
+SplitBoundary ResolveLongBoundary(
     const SplitImageView& image,
     SplitOrientation orientation,
     int coarseCut) {
     const int extent = static_cast<int>(orientation == SplitOrientation::Horizontal ? image.height : image.width);
     const int cross = static_cast<int>(orientation == SplitOrientation::Horizontal ? image.width : image.height);
-    if (extent <= 4 || cross <= 4) return {coarseCut, coarseCut};
+    const int clampedCut = extent > 1 ? std::clamp(coarseCut, 1, extent - 1) : std::max(0, coarseCut);
+    if (extent <= 4 || cross <= 4) {
+        return SplitBoundary{orientation, SplitBoundaryType::DirectCut, clampedCut, clampedCut};
+    }
 
     const int searchRadius = std::clamp(cross / 12, 16, 48);
     const int startPos = std::max(0, coarseCut - searchRadius);
@@ -659,11 +662,9 @@ std::pair<int, int> ResolveLongSeparatorBand(
         float texture = 0.0f;
         float diff = 0.0f;
     };
-    std::vector<LineProfile> profiles(count);
     const int sampleSteps = std::clamp(cross, 16, 64);
-
-    for (int i = 0; i < count; ++i) {
-        const int pos = startPos + i;
+    const auto measureLine = [&](int pos) {
+        LineProfile profile;
         float rSum = 0.0f, gSum = 0.0f, bSum = 0.0f;
         for (int s = 0; s < sampleSteps; ++s) {
             const int crossPos = static_cast<int>((static_cast<std::int64_t>(s) * (cross - 1)) / std::max(1, sampleSteps - 1));
@@ -672,10 +673,10 @@ std::pair<int, int> ResolveLongSeparatorBand(
                 : ReadPixel(image, static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(crossPos));
             rSum += p.r; gSum += p.g; bSum += p.b;
         }
-        profiles[i].r = rSum / sampleSteps;
-        profiles[i].g = gSum / sampleSteps;
-        profiles[i].b = bSum / sampleSteps;
-        profiles[i].brightness = (profiles[i].r + profiles[i].g + profiles[i].b) / 3.0f;
+        profile.r = rSum / sampleSteps;
+        profile.g = gSum / sampleSteps;
+        profile.b = bSum / sampleSteps;
+        profile.brightness = (profile.r + profile.g + profile.b) / 3.0f;
         float textureSum = 0.0f;
         for (int s = 0; s < sampleSteps; ++s) {
             const int crossPos = static_cast<int>((static_cast<std::int64_t>(s) * (cross - 1)) /
@@ -684,9 +685,15 @@ std::pair<int, int> ResolveLongSeparatorBand(
                 ? ReadPixel(image, static_cast<std::uint32_t>(crossPos), static_cast<std::uint32_t>(pos))
                 : ReadPixel(image, static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(crossPos));
             const float sampleBrightness = (p.r + p.g + p.b) / 3.0f;
-            textureSum += std::abs(sampleBrightness - profiles[i].brightness);
+            textureSum += std::abs(sampleBrightness - profile.brightness);
         }
-        profiles[i].texture = textureSum / sampleSteps;
+        profile.texture = textureSum / sampleSteps;
+        return profile;
+    };
+
+    std::vector<LineProfile> profiles(count);
+    for (int i = 0; i < count; ++i) {
+        profiles[i] = measureLine(startPos + i);
     }
 
     float maxDiff = 0.0f;
@@ -705,8 +712,8 @@ std::pair<int, int> ResolveLongSeparatorBand(
     // A manually placed anchor is deliberately approximate.  When its local
     // window contains a continuous bright, low-texture separator, prefer that
     // evidence over a nearby high-contrast subject edge.  If no such band is
-    // present, retain the historical strongest-edge fallback for photographic
-    // seams and direct grid cuts.
+    // present, return a DirectCut at the strongest seam so object edges and
+    // highlights are never cropped out as a fake separator band.
     float bestSeparatorScore = 0.0f;
     int separatorIdx = -1;
     for (int i = 0; i < count; ++i) {
@@ -718,30 +725,49 @@ std::pair<int, int> ResolveLongSeparatorBand(
             separatorIdx = i;
         }
     }
-    if (separatorIdx >= 0) peakIdx = separatorIdx;
+    if (separatorIdx < 0) {
+        const int cut = std::clamp(startPos + peakIdx, 1, extent - 1);
+        return SplitBoundary{orientation, SplitBoundaryType::DirectCut, cut, cut};
+    }
 
-    const float diffThreshold = std::max(1.8f, maxDiff * 0.18f);
-    int leftIdx = peakIdx;
-    while (leftIdx > 0) {
-        if (profiles[leftIdx].diff > diffThreshold || profiles[leftIdx].brightness >= 232.0f) {
-            --leftIdx;
-        } else {
-            break;
+    // Expand strictly through bright, low-texture separator rows. Expanding on
+    // high row-to-row color diff pulled dark object edges/bevels into the
+    // discarded band even though they were real image content.
+    const auto isBandRow = [](const LineProfile& p) noexcept {
+        return p.brightness >= 228.0f && p.texture <= 16.0f;
+    };
+
+    int leftIdx = separatorIdx;
+    while (leftIdx > 0 && isBandRow(profiles[leftIdx - 1])) {
+        --leftIdx;
+    }
+
+    int rightIdx = separatorIdx;
+    while (rightIdx < count - 1 && isBandRow(profiles[rightIdx + 1])) {
+        ++rightIdx;
+    }
+
+    int seamStart = startPos + leftIdx;
+    if (leftIdx == 0) {
+        const int minStart = std::max(1, startPos - searchRadius);
+        while (seamStart > minStart && isBandRow(measureLine(seamStart - 1))) {
+            --seamStart;
+        }
+    }
+    int seamEnd = startPos + rightIdx + 1;
+    if (rightIdx == count - 1) {
+        const int maxEnd = std::min(extent - 1, endPos + 1 + searchRadius);
+        while (seamEnd < maxEnd && isBandRow(measureLine(seamEnd))) {
+            ++seamEnd;
         }
     }
 
-    int rightIdx = peakIdx;
-    while (rightIdx < count - 1) {
-        if (profiles[rightIdx + 1].diff > diffThreshold || profiles[rightIdx].brightness >= 232.0f) {
-            ++rightIdx;
-        } else {
-            break;
-        }
+    seamStart = std::clamp(seamStart, 1, extent - 1);
+    seamEnd = std::clamp(seamEnd, 1, extent - 1);
+    if (seamEnd <= seamStart) {
+        return SplitBoundary{orientation, SplitBoundaryType::DirectCut, seamStart, seamStart};
     }
-
-    const int seamStart = std::max(1, startPos + leftIdx - 1);
-    const int seamEnd = std::min(extent - 1, startPos + rightIdx + 1);
-    return {seamStart, seamEnd};
+    return SplitBoundary{orientation, SplitBoundaryType::SeparatorBand, seamStart, seamEnd};
 }
 
 SplitDetectionResult BuildLong(
@@ -793,8 +819,7 @@ SplitDetectionResult BuildLong(
             ? source.height : source.width);
         const int approximate = std::clamp(static_cast<int>(std::lround(y * longAnalysis.scaleY)),
             1, sourceExtent - 1);
-        const auto [start, end] = ResolveLongSeparatorBand(source, orientation, approximate);
-        result.boundaries.push_back({orientation, SplitBoundaryType::SeparatorBand, start, end});
+        result.boundaries.push_back(ResolveLongBoundary(source, orientation, approximate));
     }
     if (orientation == SplitOrientation::Horizontal) {
         result.rows = static_cast<int>(result.boundaries.size()) + 1;
@@ -974,11 +999,7 @@ std::vector<SplitBoundary> ResolveLongExportBoundaries(
                 boundary.orientation == SplitOrientation::Horizontal ? image.height : image.width)) {
             continue;
         }
-        const auto [start, end] = ResolveLongSeparatorBand(
-            image, boundary.orientation, boundary.Center());
-        boundary.type = SplitBoundaryType::SeparatorBand;
-        boundary.start = start;
-        boundary.end = end;
+        boundary = ResolveLongBoundary(image, boundary.orientation, boundary.Center());
     }
 
     const OuterMargins margins = DetectOuterMargins(image);

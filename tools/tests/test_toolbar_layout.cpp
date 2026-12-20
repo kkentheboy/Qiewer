@@ -735,10 +735,20 @@ void TestEditorInspectorGeometryAndStableIds() {
         annotationMoveTool->bounds.right - annotationMoveTool->bounds.left >
             annotationBrushTool->bounds.right - annotationBrushTool->bounds.left);
     CHECK(FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
+    CHECK(annotationBrush.fieldLabels.size() == 3u);
+    if (annotationBrush.fieldLabels.size() == 3u) {
+        CHECK(annotationBrush.fieldLabels[2].sectionHeading &&
+            std::wstring(annotationBrush.fieldLabels[2].text) == L"画笔大小");
+    }
     input.annotationBrushActive = false;
     input.annotationEraserActive = true;
     const auto annotationEraser = fasticc::BuildEditorInspectorLayout(input);
     CHECK(annotationEraser.cards.size() == 1u);
+    CHECK(annotationEraser.fieldLabels.size() == 2u);
+    if (annotationEraser.fieldLabels.size() == 2u) {
+        CHECK(annotationEraser.fieldLabels[1].sectionHeading &&
+            std::wstring(annotationEraser.fieldLabels[1].text) == L"橡皮擦大小");
+    }
     CHECK(FindInspectorCard(annotationEraser, fasticc::EditorCardId::RedactionStyle) == nullptr);
     const auto* eraserSlider = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationBrushSize);
     const auto* eraserValue = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);

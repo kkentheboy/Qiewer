@@ -89,6 +89,24 @@ double CanvasZoomScale(HWND workspace) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
+struct ControlledCanvasMeasurement {
+    RECT canvas{}, image{};
+    std::uint64_t gpuDragPaints = 0;
+    bool deviceContext = false;
+    bool originalViewportPrepared = false;
+    std::uint64_t gpuViewportGeneration = 0;
+    std::uint64_t previewGeneration = 0;
+    LONGLONG endDrawStart = 0;
+    LONGLONG endDrawComplete = 0;
+    std::uint64_t gpuScalePaints = 0;
+    std::uint64_t viewportUploads = 0;
+};
+bool ReadControlledCanvasMeasurement(HWND workspace, ControlledCanvasMeasurement& out) noexcept;
+// Exercises target and device loss on the controlled workspace's own resources.
+LRESULT RunControlledDeviceRecovery(HWND workspace);
+// Exercises native render export and Save Copy for an admitted text edit.
+LRESULT RunControlledTextOutput(HWND workspace);
+
 // Controlled GUI validation seam. Production callers must not invoke this
 // sequence; the implementation rechecks the controlled-test environment and
 // the workspace's project-local source path before touching editor state.

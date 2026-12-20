@@ -37,16 +37,21 @@ std::string SmartTransformText(const psdtext::ImageLayerInfo& image) {
     return stream.str();
 }
 
+LayerKind NormalizeKind(psdtext::LayerKind kind) noexcept {
+    switch (kind) {
+    case psdtext::LayerKind::Raster: return LayerKind::Raster;
+    case psdtext::LayerKind::Group: return LayerKind::Group;
+    case psdtext::LayerKind::Text: return LayerKind::Text;
+    case psdtext::LayerKind::SmartObject: return LayerKind::SmartObject;
+    case psdtext::LayerKind::Adjustment:
+    case psdtext::LayerKind::Fill: return LayerKind::AdjustmentOrFill;
+    case psdtext::LayerKind::Shape: return LayerKind::Shape;
+    case psdtext::LayerKind::Empty: return LayerKind::Empty;
+    default: return LayerKind::Unknown;
+    }
+}
+
 void ApplyTextInfo(LayerRecord& out, const psdtext::TextLayerInfo& text) {
-    out.kind = LayerKind::Text;
-    out.blendMode = text.blend_mode;
-    out.opacity = static_cast<float>(text.opacity) / 255.0f;
-    out.clipping = text.clipping;
-    out.protectionFlags = text.protection_flags;
-    out.pixelMask = text.has_pixel_mask;
-    out.vectorMask = text.has_vector_mask;
-    out.layerEffects = text.has_layer_effects;
-    if (text.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(text.protection_flags));
     AddMetadata(out, "psd.text.paragraph", BoolText(text.paragraph_text));
     AddMetadata(out, "psd.text.path", BoolText(text.path_text));
     AddMetadata(out, "psd.text.vertical", BoolText(text.vertical_text));
@@ -57,22 +62,6 @@ void ApplyTextInfo(LayerRecord& out, const psdtext::TextLayerInfo& text) {
 }
 
 void ApplyImageInfo(LayerRecord& out, const psdtext::ImageLayerInfo& image) {
-    out.kind = image.smart_object
-        ? LayerKind::SmartObject
-        : (image.adjustment_or_fill ? LayerKind::AdjustmentOrFill : LayerKind::Raster);
-    out.bounds.top = image.top;
-    out.bounds.left = image.left;
-    out.bounds.bottom = image.bottom;
-    out.bounds.right = image.right;
-    out.bounds.valid = image.right > image.left && image.bottom > image.top;
-    out.blendMode = image.blend_mode;
-    out.opacity = static_cast<float>(image.opacity) / 255.0f;
-    out.clipping = image.clipping;
-    out.protectionFlags = image.protection_flags;
-    out.pixelMask = image.has_pixel_mask;
-    out.vectorMask = image.has_vector_mask;
-    out.layerEffects = image.has_layer_effects;
-    if (image.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(image.protection_flags));
     out.smartObjectEmbedded = image.smart_object_embedded;
     out.smartObjectExternal = image.smart_object_external;
     out.imageReplaceSupported = image.replace_supported;
@@ -111,9 +100,9 @@ Capabilities CurrentBackend::GetCapabilities() const noexcept {
 }
 
 DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path) const {
-    const psdtext::Document document = psdtext::Document::load(path);
-
     DocumentSnapshot snapshot;
+    snapshot.native_ = std::make_shared<const psdtext::Document>(psdtext::Document::load(path));
+    const auto& document = *snapshot.native_;
     snapshot.sourcePath = path;
     snapshot.fileVersion = document.version();
     snapshot.depth = document.depth();
@@ -130,10 +119,25 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
         out.stackIndex = record.stack_index;
         out.visible = record.visible;
         out.section = NormalizeSection(record.section_type);
-        out.kind = (out.section == LayerSection::GroupOpen || out.section == LayerSection::GroupClosed)
-            ? LayerKind::Group : LayerKind::Unknown;
-        out.imageReplaceSupported = record.image_replace_supported;
+        out.kind = NormalizeKind(record.kind);
+        out.stableId = record.stable_id;
+        out.photoshopId = record.photoshop_id;
+        out.parentIndex = record.parent_index;
+        out.clippingBaseIndex = record.clipping_base_index;
+        out.relationshipsValid = record.relationships_valid;
+        out.hasAlpha = record.has_alpha;
+        out.bounds = {record.bounds.top, record.bounds.left, record.bounds.bottom, record.bounds.right,
+                      record.bounds.valid()};
+        out.blendMode = record.blend_mode;
+        out.opacity = static_cast<float>(record.opacity) / 255.0f;
+        out.fillOpacity = static_cast<float>(record.fill_opacity) / 255.0f;
         out.protectionFlags = record.protection_flags;
+        out.clipping = record.clipping;
+        out.pixelMask = record.has_pixel_mask;
+        out.vectorMask = record.has_vector_mask;
+        out.layerEffects = record.has_layer_effects;
+        out.imageReplaceSupported = record.image_replace_supported;
+        out.metadata = document.layerMetadata(i);
         AddMetadata(out, "psd.stack_index", std::to_string(record.stack_index));
         if (record.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(record.protection_flags));
 
@@ -144,9 +148,6 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
         if (record.image_index && *record.image_index < document.imageLayerCount()) {
             AddMetadata(out, "psd.image_index", std::to_string(*record.image_index));
             ApplyImageInfo(out, document.imageLayer(*record.image_index));
-        }
-        if (out.section == LayerSection::GroupOpen || out.section == LayerSection::GroupClosed) {
-            out.kind = LayerKind::Group;
         }
         if (out.section == LayerSection::GroupEnd) {
             AddMetadata(out, "psd.group_end", "1");
@@ -166,6 +167,31 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
     }
 
     return snapshot;
+}
+
+psdtext::OperationCapability DocumentSnapshot::LayerOperationCapability(
+    std::size_t index, psdtext::LayerOperation operation) const {
+    if (native_) return native_->operationCapability(index, operation);
+    psdtext::OperationCapability capability;
+    capability.previewReason = capability.commitReason = capability.saveReason =
+        capability.exportReason = "No native PSD layer data is available.";
+    return capability;
+}
+
+std::optional<psdtext::ImageRaster> DocumentSnapshot::OriginalLayerPixels(std::size_t index) const {
+    if (!native_ || index >= native_->layerRecordCount() || native_->colorMode() != 3 ||
+        (native_->depth() != 8 && native_->depth() != 16)) return std::nullopt;
+    const auto record = native_->layerRecordInfo(index);
+    if (record.image_index) return native_->imageLayerRawRaster(*record.image_index);
+    if (record.text_index) {
+        if (auto raster = native_->textLayerRaster(*record.text_index)) return std::move(raster->raster);
+    }
+    return std::nullopt;
+}
+
+const std::vector<psdtext::LayerAdditionalBlock>& DocumentSnapshot::AdditionalBlocks(std::size_t index) const {
+    static const std::vector<psdtext::LayerAdditionalBlock> empty;
+    return native_ && index < native_->layerRecordCount() ? native_->layerAdditionalBlocks(index) : empty;
 }
 
 }  // namespace qiewer::psdbackend

@@ -1,4 +1,5 @@
 #include "psd_text_core.h"
+#include "psd_viewport_compositor.h"
 
 #include "../../../src/performance_metrics.h"
 
@@ -15,8 +16,10 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <span>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <unordered_set>
 
@@ -1158,64 +1161,112 @@ std::vector<uint8_t> encodeRleChannel16From8(
 }
 
 
-std::vector<uint8_t> decode8BitChannel(
+bool decodePackBitsRow(std::span<const uint8_t> data, std::span<uint8_t> output) {
+    std::size_t input = 0;
+    std::size_t written = 0;
+    while (input < data.size() && written < output.size()) {
+        const int8_t control = static_cast<int8_t>(data[input++]);
+        if (control >= 0) {
+            const std::size_t count = static_cast<std::size_t>(control) + 1u;
+            if (count > data.size() - input || count > output.size() - written) return false;
+            std::copy_n(data.data() + input, count, output.data() + written);
+            input += count;
+            written += count;
+        } else if (control >= -127) {
+            const std::size_t count = static_cast<std::size_t>(1 - static_cast<int>(control));
+            if (input == data.size() || count > output.size() - written) return false;
+            std::fill_n(output.data() + written, count, data[input++]);
+            written += count;
+        }
+    }
+    return input == data.size() && written == output.size();
+}
+
+struct ChannelRegion {
+    std::size_t x, y, width, height, step;
+};
+
+std::vector<uint8_t> decodeChannelSamples(
     const std::vector<uint8_t>& channel,
     std::size_t width,
     std::size_t height,
-    bool psb) {
-    if (width == 0 || height == 0 || width > std::numeric_limits<std::size_t>::max() / height) {
+    bool psb,
+    const ChannelRegion* region,
+    std::size_t bytesPerSample) {
+    if (width == 0 || height == 0 || width > std::numeric_limits<std::size_t>::max() / bytesPerSample ||
+        height > std::numeric_limits<std::size_t>::max() / (width * bytesPerSample)) {
         return {};
     }
-    const std::size_t expected = width * height;
+    const std::size_t rowBytes = width * bytesPerSample;
+    const std::size_t expected = rowBytes * height;
     if (channel.size() < 2) return {};
     const uint16_t compression = be16(channel, 0);
+    const ChannelRegion full{0, 0, width, height, 1};
+    const auto& sample = region ? *region : full;
+    if (!sample.step || !sample.width || !sample.height || sample.x >= width || sample.y >= height ||
+        sample.width > width - sample.x || sample.height > height - sample.y) return {};
+    const std::size_t columns = 1 + (sample.width - 1) / sample.step;
+    const std::size_t rows = 1 + (sample.height - 1) / sample.step;
+    const auto sampleOffset = [&](std::size_t index, std::size_t extent) {
+        return std::min(index * sample.step + sample.step / 2u, extent - 1);
+    };
+    const auto copySamples = [&](std::span<uint8_t> output, const uint8_t* source) {
+        source += sample.x * bytesPerSample;
+        if (sample.step == 1) {
+            std::copy_n(source, columns * bytesPerSample, output.data());
+        } else {
+            for (std::size_t x = 0; x < columns; ++x)
+                std::copy_n(source + sampleOffset(x, sample.width) * bytesPerSample,
+                    bytesPerSample, output.data() + x * bytesPerSample);
+        }
+    };
+    const std::size_t sampleRowBytes = columns * bytesPerSample;
     if (compression == 0) {
-        if (channel.size() < 2 + expected) return {};
-        return slice(channel, 2, 2 + expected);
+        if (expected > channel.size() - 2) return {};
+        if (!region) return slice(channel, 2, 2 + expected);
+        std::vector<uint8_t> out(sampleRowBytes * rows);
+        for (std::size_t y = 0; y < rows; ++y) {
+            copySamples(std::span(out).subspan(y * sampleRowBytes, sampleRowBytes),
+                channel.data() + 2 + (sample.y + sampleOffset(y, sample.height)) * rowBytes);
+        }
+        return out;
     }
     if (compression != 1) return {}; // ZIP/ZIP-prediction not needed for current text-layer refresh path.
 
     const std::size_t lenBytes = psb ? 4u : 2u;
     if (height > (channel.size() - 2) / lenBytes) return {};
-    std::size_t table = 2;
-    std::vector<std::size_t> rowLen(height);
-    std::size_t total = 0;
+    const std::size_t tableEnd = 2 + height * lenBytes;
+    std::vector<std::size_t> rowOffsets(height + 1);
+    rowOffsets[0] = tableEnd;
     for (std::size_t y = 0; y < height; ++y) {
+        const std::size_t table = 2 + y * lenBytes;
         const std::size_t n = psb ? static_cast<std::size_t>(be32(channel, table))
                                   : static_cast<std::size_t>(be16(channel, table));
-        table += lenBytes;
-        if (n > channel.size() - table - total) return {};
-        rowLen[y] = n;
-        total += n;
+        if (n > channel.size() - rowOffsets[y]) return {};
+        rowOffsets[y + 1] = rowOffsets[y] + n;
     }
-    if (table + total > channel.size()) return {};
-
-    std::vector<uint8_t> out(expected, 0);
-    std::size_t src = table;
-    for (std::size_t y = 0; y < height; ++y) {
-        const std::size_t rowEnd = src + rowLen[y];
-        std::size_t x = 0;
-        while (src < rowEnd && x < width) {
-            const int8_t n = static_cast<int8_t>(channel[src++]);
-            if (n >= 0) {
-                const std::size_t count = static_cast<std::size_t>(n) + 1u;
-                if (count > rowEnd - src || count > width - x) return {};
-                std::copy_n(channel.begin() + static_cast<std::ptrdiff_t>(src), count,
-                            out.begin() + static_cast<std::ptrdiff_t>(y * width + x));
-                src += count;
-                x += count;
-            } else if (n >= -127) {
-                const std::size_t count = static_cast<std::size_t>(1 - static_cast<int>(n));
-                if (src >= rowEnd || count > width - x) return {};
-                std::fill_n(out.begin() + static_cast<std::ptrdiff_t>(y * width + x), count, channel[src++]);
-                x += count;
-            } // -128 is PackBits NOP.
-        }
-        if (src != rowEnd || x != width) return {};
+    std::vector<uint8_t> out(sampleRowBytes * rows);
+    const bool wholeRow = columns == width && sample.x == 0 && sample.step == 1;
+    std::vector<uint8_t> scratch(wholeRow ? 0 : rowBytes);
+    for (std::size_t y = 0; y < rows; ++y) {
+        const auto source = sample.y + sampleOffset(y, sample.height);
+        const auto packed = std::span(channel).subspan(rowOffsets[source],
+            rowOffsets[source + 1] - rowOffsets[source]);
+        auto output = std::span(out).subspan(y * sampleRowBytes, sampleRowBytes);
+        if (!decodePackBitsRow(packed, wholeRow ? output : std::span(scratch))) return {};
+        if (!wholeRow) copySamples(output, scratch.data());
     }
     return out;
 }
 
+std::vector<uint8_t> decode8BitChannel(
+    const std::vector<uint8_t>& channel,
+    std::size_t width,
+    std::size_t height,
+    bool psb,
+    const ChannelRegion* region = nullptr) {
+    return decodeChannelSamples(channel, width, height, psb, region, 1);
+}
 
 std::vector<uint8_t> decode16BitChannelTo8(
     const std::vector<uint8_t>& channel,
@@ -3293,6 +3344,115 @@ std::vector<std::string> layerEffectNames(const std::vector<uint8_t>& data) {
     return out;
 }
 
+struct MaskMetadata {
+    std::optional<LayerMaskInfo> user, real;
+    std::optional<uint8_t> vector_density;
+    std::optional<double> vector_feather;
+};
+
+MaskMetadata readMaskMetadata(const std::vector<uint8_t>& bytes) {
+    MaskMetadata result;
+    if (bytes.size() < 4) return result;
+    const uint32_t length = be32(bytes, 0);
+    if (length < 18 || !rangeWithin(bytes.size(), 4, length)) return result;
+    const std::size_t end = std::size_t{4} + length;
+    auto maskAt = [&](std::size_t p, bool real) {
+        LayerMaskInfo mask;
+        const std::size_t r = real ? p + 2 : p;
+        mask.bounds = {bei32(bytes, r), bei32(bytes, r + 4), bei32(bytes, r + 8), bei32(bytes, r + 12)};
+        mask.default_value = bytes[real ? p + 1 : p + 16];
+        mask.flags = bytes[real ? p : p + 17];
+        mask.relative_to_layer = (mask.flags & 1u) != 0;
+        mask.disabled = (mask.flags & 2u) != 0;
+        mask.inverted = (mask.flags & 4u) != 0;
+        mask.from_vector = (mask.flags & 8u) != 0;
+        return mask;
+    };
+    result.user = maskAt(4, false);
+    std::size_t p = 22;
+    if ((result.user->flags & 0x10u) && p < end) {
+        const uint8_t flags = bytes[p++];
+        if (flags & 1u) { if (p >= end) return result; result.user->density = bytes[p++]; }
+        if (flags & 2u) { if (!rangeWithin(end, p, 8)) return result; result.user->feather = beDouble(bytes, p); p += 8; }
+        if (flags & 4u) { if (p >= end) return result; result.vector_density = bytes[p++]; }
+        if (flags & 8u) { if (!rangeWithin(end, p, 8)) return result; result.vector_feather = beDouble(bytes, p); p += 8; }
+    }
+    // A 20-byte payload ends with padding. Longer payloads can carry a
+    // separate real-user-mask rectangle and flags after the parameters.
+    if (length > 20 && rangeWithin(end, p, 18)) result.real = maskAt(p, true);
+    return result;
+}
+
+VectorMaskInfo readVectorMask(const std::vector<uint8_t>& bytes) {
+    VectorMaskInfo out;
+    if (bytes.size() < 8) return out;
+    out.version = be32(bytes, 0);
+    out.flags = be32(bytes, 4);
+    out.inverted = (out.flags & 1u) != 0;
+    out.linked_to_layer = (out.flags & 2u) == 0;
+    out.disabled = (out.flags & 4u) != 0;
+    if (out.version != 3) return out;
+    const std::size_t padding = (bytes.size() - 8) % 26;
+    if (padding > 3 || std::ranges::any_of(
+        std::span(bytes).last(padding), [](uint8_t byte) { return byte != 0; })) return out;
+    const std::size_t end = bytes.size() - padding;
+    for (std::size_t p = 8; p < end;) {
+        const uint16_t selector = be16(bytes, p);
+        if (selector == 0 || selector == 3) {
+            const uint16_t count = be16(bytes, p + 2);
+            if (count > (end - p - 26) / 26) return out;
+            VectorMaskPath path;
+            path.closed = selector == 0;
+            for (uint16_t i = 0; i < count; ++i) {
+                p += 26;
+                const uint16_t knot = be16(bytes, p);
+                if ((path.closed && knot != 1 && knot != 2) ||
+                    (!path.closed && knot != 4 && knot != 5)) return out;
+                VectorMaskKnot point;
+                point.selector = knot;
+                for (std::size_t k = 0; k < 6; ++k)
+                    point.coordinates[k] = static_cast<double>(bei32(bytes, p + 2 + k * 4)) / 16777216.0;
+                path.knots.push_back(point);
+            }
+            out.paths.push_back(std::move(path));
+        } else if (selector == 8) {
+            out.initial_fill = be16(bytes, p + 2) != 0;
+        } else if (selector != 6 && selector != 7) {
+            return out;
+        }
+        p += 26;
+    }
+    out.valid = true;
+    return out;
+}
+
+bool isAdjustmentKey(const std::string& key) {
+    static const std::unordered_set<std::string> keys = {
+        "brit", "levl", "curv", "expA", "vibA", "hue2", "hue ", "blnc", "blwh",
+        "phfl", "selc", "mixr", "clrL", "nvrt", "post", "thrs", "grdm", "CgEd"
+    };
+    return keys.count(key) != 0;
+}
+
+bool isFillKey(const std::string& key) {
+    return key == "SoCo" || key == "GdFl" || key == "PtFl";
+}
+
+bool isSmartObjectKey(const std::string& key) {
+    return key == "SoLd" || key == "SoLE" || key == "PlLd" || key == "PlLr" || key == "plLd";
+}
+
+LayerSectionType sectionType(const std::vector<LayerAdditionalBlock>& blocks) {
+    for (const auto& block : blocks) {
+        if ((block.key != "lsct" && block.key != "lsdk") || block.data.size() < 4) continue;
+        const uint32_t type = be32(block.data, 0);
+        if (type == 1) return LayerSectionType::GroupOpen;
+        if (type == 2) return LayerSectionType::GroupClosed;
+        if (type == 3) return LayerSectionType::GroupEnd;
+    }
+    return LayerSectionType::Content;
+}
+
 Document Document::load(const std::filesystem::path& path) {
     return parseSerialized(readAll(path));
 }
@@ -3321,8 +3481,8 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
     uint64_t lmLen = doc.version_ == 2 ? be64(bytes, p) : be32(bytes, p);
     p += lmLenBytes;
     const std::size_t lmDataStart = p;
-    if (lmDataStart + lmLen > bytes.size()) fail("Invalid layer/mask section length.");
-    const std::size_t lmEnd = lmDataStart + static_cast<std::size_t>(lmLen);
+    const std::size_t lmEnd = checkedRangeEnd(bytes.size(), lmDataStart, lmLen,
+        "Invalid layer/mask section length.");
 
     doc.file_prefix_before_layer_mask_length_ = slice(bytes, 0, lmLenPos);
     doc.file_suffix_after_layer_mask_ = slice(bytes, lmEnd, bytes.size());
@@ -3337,89 +3497,91 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
     if (!rangeWithin(lmEnd, layerInfoStart, layerInfoLen)) fail("Invalid layer info length.");
     const std::size_t layerInfoEnd = checkedRangeEnd(lmEnd, layerInfoStart, layerInfoLen, "Invalid layer info length.");
 
-    if (layerInfoLen > 0) {
-        int16_t countSigned = bei16(bytes, p); p += 2;
+    const auto parseLayerInfo = [&](std::size_t layerCursor, std::size_t layerLimit) {
+        if (!rangeWithin(layerLimit, layerCursor, 2)) fail("Truncated PSD layer count.");
+        int16_t countSigned = bei16(bytes, layerCursor); layerCursor += 2;
         doc.negative_layer_count_ = countSigned < 0;
         std::size_t count = static_cast<std::size_t>(countSigned < 0 ? -static_cast<int32_t>(countSigned) : countSigned);
         doc.layers_.reserve(count);
 
         for (std::size_t li = 0; li < count; ++li) {
             LayerRecord rec;
-            const std::size_t recordStart = p;
-            if (!rangeWithin(layerInfoEnd, p, 18u)) fail("Truncated PSD layer record.");
-            p += 16;
-            uint16_t channels = be16(bytes, p); p += 2;
+            const std::size_t recordStart = layerCursor;
+            if (!rangeWithin(layerLimit, layerCursor, 18u)) fail("Truncated PSD layer record.");
+            layerCursor += 16;
+            uint16_t channels = be16(bytes, layerCursor); layerCursor += 2;
             for (uint16_t c = 0; c < channels; ++c) {
-                if (!rangeWithin(layerInfoEnd, p, static_cast<std::uint64_t>(2 + (doc.version_ == 2 ? 8 : 4)))) fail("Truncated PSD channel record.");
-                const int16_t channelId = bei16(bytes, p);
-                p += 2;
-                uint64_t len = doc.version_ == 2 ? be64(bytes, p) : be32(bytes, p);
-                p += doc.version_ == 2 ? 8 : 4;
+                if (!rangeWithin(layerLimit, layerCursor, static_cast<std::uint64_t>(2 + (doc.version_ == 2 ? 8 : 4)))) fail("Truncated PSD channel record.");
+                const int16_t channelId = bei16(bytes, layerCursor);
+                layerCursor += 2;
+                uint64_t len = doc.version_ == 2 ? be64(bytes, layerCursor) : be32(bytes, layerCursor);
+                layerCursor += doc.version_ == 2 ? 8 : 4;
                 rec.channel_ids.push_back(channelId);
                 rec.channel_lengths.push_back(len);
             }
-            if (!rangeWithin(layerInfoEnd, p, 16u)) fail("Truncated PSD layer blend record.");
-            if (!asciiAt(bytes, p, "8BIM")) fail("Invalid PSD layer blend signature.");
-            rec.blend_mode.assign(reinterpret_cast<const char*>(&bytes[p + 4]), 4);
-            rec.opacity = bytes[p + 8];
-            rec.clipping = bytes[p + 9];
-            rec.flags = bytes[p + 10];
-            p += 12;
-            const std::size_t extraLenPos = p;
-            uint32_t extraLen = be32(bytes, p); p += 4;
+            if (!rangeWithin(layerLimit, layerCursor, 16u)) fail("Truncated PSD layer blend record.");
+            if (!asciiAt(bytes, layerCursor, "8BIM")) fail("Invalid PSD layer blend signature.");
+            rec.blend_mode.assign(reinterpret_cast<const char*>(&bytes[layerCursor + 4]), 4);
+            rec.opacity = bytes[layerCursor + 8];
+            rec.clipping = bytes[layerCursor + 9];
+            rec.flags = bytes[layerCursor + 10];
+            layerCursor += 12;
+            const std::size_t extraLenPos = layerCursor;
+            uint32_t extraLen = be32(bytes, layerCursor); layerCursor += 4;
             rec.fixed_prefix = slice(bytes, recordStart, extraLenPos);
-            const std::size_t extraStart = p;
-            const std::size_t extraEnd = checkedRangeEnd(layerInfoEnd, extraStart, extraLen, "Invalid PSD layer extra data length.");
+            const std::size_t extraStart = layerCursor;
+            const std::size_t extraEnd = checkedRangeEnd(layerLimit, extraStart, extraLen, "Invalid PSD layer extra data length.");
 
             // mask data
-            if (!rangeWithin(extraEnd, p, 4u)) fail("Truncated layer mask data length.");
-            uint32_t maskLen = be32(bytes, p); p += 4;
-            if (!rangeWithin(extraEnd, p, maskLen)) fail("Invalid layer mask data length.");
-            p += maskLen;
+            if (!rangeWithin(extraEnd, layerCursor, 4u)) fail("Truncated layer mask data length.");
+            uint32_t maskLen = be32(bytes, layerCursor); layerCursor += 4;
+            if (!rangeWithin(extraEnd, layerCursor, maskLen)) fail("Invalid layer mask data length.");
+            layerCursor += maskLen;
             // blending ranges
-            if (!rangeWithin(extraEnd, p, 4u)) fail("Truncated blending range length.");
-            uint32_t blendLen = be32(bytes, p); p += 4;
-            if (!rangeWithin(extraEnd, p, blendLen)) fail("Invalid blending range length.");
-            p += blendLen;
+            if (!rangeWithin(extraEnd, layerCursor, 4u)) fail("Truncated blending range length.");
+            uint32_t blendLen = be32(bytes, layerCursor); layerCursor += 4;
+            if (!rangeWithin(extraEnd, layerCursor, blendLen)) fail("Invalid blending range length.");
+            layerCursor += blendLen;
             // Pascal name padded to 4 bytes
-            if (p >= extraEnd) fail("Missing layer name.");
-            std::size_t nameStart = p;
+            if (layerCursor >= extraEnd) fail("Missing layer name.");
+            std::size_t nameStart = layerCursor;
             rec.pascal_prefix_size = nameStart - extraStart;
-            uint8_t nameLen = bytes[p++];
-            if (!rangeWithin(extraEnd, p, nameLen)) fail("Invalid Pascal layer name length.");
-            rec.pascal_name.assign(reinterpret_cast<const char*>(&bytes[p]), nameLen);
-            p += nameLen;
+            uint8_t nameLen = bytes[layerCursor++];
+            if (!rangeWithin(extraEnd, layerCursor, nameLen)) fail("Invalid Pascal layer name length.");
+            rec.pascal_name.assign(reinterpret_cast<const char*>(&bytes[layerCursor]), nameLen);
+            layerCursor += nameLen;
             std::size_t consumed = 1 + nameLen;
             std::size_t padded = (consumed + 3) & ~std::size_t(3);
             if (nameStart + padded > extraEnd) fail("Invalid Pascal layer name padding.");
-            p = nameStart + padded;
-            rec.extra_prefix = slice(bytes, extraStart, p);
+            layerCursor = nameStart + padded;
+            rec.extra_prefix = slice(bytes, extraStart, layerCursor);
 
-            while (p + 12 <= extraEnd && (asciiAt(bytes, p, "8BIM") || asciiAt(bytes, p, "8B64"))) {
+            while (layerCursor + 12 <= extraEnd && (asciiAt(bytes, layerCursor, "8BIM") || asciiAt(bytes, layerCursor, "8B64"))) {
                 AdditionalBlock b;
-                b.signature.assign(reinterpret_cast<const char*>(&bytes[p]), 4); p += 4;
-                b.key.assign(reinterpret_cast<const char*>(&bytes[p]), 4); p += 4;
+                b.signature.assign(reinterpret_cast<const char*>(&bytes[layerCursor]), 4); layerCursor += 4;
+                b.key.assign(reinterpret_cast<const char*>(&bytes[layerCursor]), 4); layerCursor += 4;
                 b.length_bytes = (doc.version_ == 2 && psbEightByteLengthKey(b.key)) ? 8 : 4;
-                if (p + b.length_bytes > extraEnd) fail("Truncated additional layer info length.");
-                uint64_t n = b.length_bytes == 8 ? be64(bytes, p) : be32(bytes, p);
-                p += b.length_bytes;
-                if (n > static_cast<uint64_t>(extraEnd - p)) fail("Invalid additional layer info length.");
-                b.data = slice(bytes, p, p + static_cast<std::size_t>(n));
-                p += static_cast<std::size_t>(n);
+                if (layerCursor + b.length_bytes > extraEnd) fail("Truncated additional layer info length.");
+                uint64_t n = b.length_bytes == 8 ? be64(bytes, layerCursor) : be32(bytes, layerCursor);
+                layerCursor += b.length_bytes;
+                if (n > static_cast<uint64_t>(extraEnd - layerCursor)) fail("Invalid additional layer info length.");
+                b.data = slice(bytes, layerCursor, layerCursor + static_cast<std::size_t>(n));
+                layerCursor += static_cast<std::size_t>(n);
                 if (n & 1u) {
-                    if (p >= extraEnd) fail("Missing additional layer info padding.");
-                    b.padding.push_back(bytes[p++]);
+                    if (layerCursor >= extraEnd) fail("Missing additional layer info padding.");
+                    b.padding.push_back(bytes[layerCursor++]);
                 }
                 if (b.key == "luni") rec.unicode_name_utf8 = decodeLuni(b.data);
                 if (b.key == "TySh") rec.text_block_index = rec.blocks.size();
+                if (b.key == "lyid" && b.data.size() >= 4) rec.photoshop_id = be32(b.data, 0);
                 if (b.key == "lspf" && b.data.size() >= 4) rec.protection_flags = be32(b.data, 0);
                 rec.blocks.push_back(std::move(b));
             }
             if (rec.flags & 0x01u) {
                 rec.protection_flags |= 0x01u;
             }
-            rec.extra_tail = slice(bytes, p, extraEnd);
-            p = extraEnd;
+            rec.extra_tail = slice(bytes, layerCursor, extraEnd);
+            layerCursor = extraEnd;
             doc.layers_.push_back(std::move(rec));
         }
 
@@ -3430,25 +3592,21 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
                 channelTotal += static_cast<std::size_t>(n);
             }
         }
-        if (!rangeWithin(layerInfoEnd, p, channelTotal)) fail("PSD channel image data exceeds layer info section.");
+        if (!rangeWithin(layerLimit, layerCursor, channelTotal)) fail("PSD channel image data exceeds layer info section.");
 
-        const std::size_t channelStart = p;
-        std::size_t cp = channelStart;
+        std::size_t cp = layerCursor;
         for (auto& layer : doc.layers_) {
             layer.channel_data.clear();
             layer.channel_data.reserve(layer.channel_lengths.size());
             for (uint64_t n64 : layer.channel_lengths) {
                 const std::size_t n = static_cast<std::size_t>(n64);
-                if (!rangeWithin(layerInfoEnd, cp, n)) fail("PSD channel image data exceeds layer info section.");
+                if (!rangeWithin(layerLimit, cp, n)) fail("PSD channel image data exceeds layer info section.");
                 layer.channel_data.push_back(slice(bytes, cp, cp + n));
                 cp += n;
             }
         }
-        doc.channel_image_data_ = slice(bytes, channelStart, channelStart + channelTotal);
-        p = layerInfoEnd; // ignore old layer-info rounding padding; rebuilt deterministically
-    } else {
-        p = layerInfoEnd;
-    }
+    };
+    p = layerInfoEnd;
 
     // Global layer mask info: 4-byte length + payload.
     if (p + 4 <= lmEnd) {
@@ -3489,7 +3647,9 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         uint64_t n = b.length_bytes == 8 ? be64(bytes, p) : be32(bytes, p);
         p += b.length_bytes;
         if (n > static_cast<uint64_t>(lmEnd - p)) break;
-        b.data = slice(bytes, p, p + static_cast<std::size_t>(n));
+        const std::size_t tagDataStart = p;
+        const bool layerInfoTag = doc.depth_ == 16 && b.key == "Lr16";
+        if (!layerInfoTag) b.data = slice(bytes, p, p + static_cast<std::size_t>(n));
         p += static_cast<std::size_t>(n);
 
         const std::size_t pad = paddingFor(static_cast<std::size_t>(n), 4);
@@ -3497,12 +3657,22 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         b.padding = slice(bytes, p, p + pad);
         p += pad;
 
+        // Photoshop stores 16-bit layer records in the document's Lr16 tag.
+        // Keep the primary bytes for serialization and choose a single authority.
+        if (layerInfoTag) {
+            if (doc.layer_info_block_index_) fail("Duplicate PSD Lr16 layer info.");
+            doc.layer_info_block_index_ = doc.document_blocks_.size();
+            doc.primary_layer_info_ = slice(bytes, layerInfoStart, layerInfoEnd);
+            if (n) parseLayerInfo(tagDataStart, tagDataStart + static_cast<std::size_t>(n));
+        }
+
         // Preserve Txt2. v21 synchronizes the selected TextObject instead of
         // invalidating the entire document text cache, avoiding Photoshop's
         // interactive "Update text layers" recovery path.
         doc.document_blocks_.push_back(std::move(b));
     }
     doc.document_extra_tail_ = slice(bytes, p, lmEnd);
+    if (!doc.layer_info_block_index_ && layerInfoLen) parseLayerInfo(layerInfoStart, layerInfoEnd);
 
     // Public text-layer list.
     for (std::size_t i = 0; i < doc.layers_.size(); ++i) {
@@ -3559,12 +3729,6 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
     // only enable replacement when the layer is a normal raster layer. Smart
     // objects, adjustment/fill/shape layers and group dividers remain visible
     // as diagnostics so they are not mistaken for missing layers.
-    const std::unordered_set<std::string> adjustmentKeys = {
-        "brit", "levl", "curv", "expA", "vibA",
-        "hue2", "hue ", "blnc", "blwh", "phfl", "selc", "mixr", "clrL",
-        "nvrt", "post", "thrs", "grdm", "CgEd"
-    };
-    const std::unordered_set<std::string> fillKeys = {"SoCo", "GdFl", "PtFl"};
     for (std::size_t i = 0; i < doc.layers_.size(); ++i) {
         auto& layer = doc.layers_[i];
         if (layer.public_text_index) continue;
@@ -3579,9 +3743,15 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
             else if (id == -1) hasAlpha = true;
             else if (id == -2 || id == -3) hasPixelMask = true;
         }
-        // A layer with no actual RGB pixel planes is not an image-replacement
-        // candidate (group divider, pure metadata/adjustment record, etc.).
-        if (!(hasR && hasG && hasB)) continue;
+        const bool special = std::any_of(layer.blocks.begin(), layer.blocks.end(), [](const auto& block) {
+            return block.key == "TySh" || block.key == "lsct" || block.key == "lsdk" ||
+                isSmartObjectKey(block.key) || isAdjustmentKey(block.key) || isFillKey(block.key);
+        });
+        const bool emptyBounds = bei32(layer.fixed_prefix, 0) == bei32(layer.fixed_prefix, 8) &&
+                                 bei32(layer.fixed_prefix, 4) == bei32(layer.fixed_prefix, 12);
+        const bool emptyLayer = !special && emptyBounds;
+        // Empty ordinary layers remain addressable for rename and import.
+        if (!(hasR && hasG && hasB) && !emptyLayer) continue;
 
         ImageEditState st;
         st.layer_record_index = i;
@@ -3592,6 +3762,7 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         st.info.bottom = bei32(layer.fixed_prefix, 8);
         st.info.right = bei32(layer.fixed_prefix, 12);
         st.info.has_alpha = hasAlpha;
+        st.info.empty_layer = emptyLayer;
         st.info.has_pixel_mask = hasPixelMask;
         st.info.blend_mode = layer.blend_mode;
         st.info.opacity = layer.opacity;
@@ -3605,8 +3776,7 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         bool hasFillKey = false;
         bool hasVectorOrigination = false;
         for (const auto& block : layer.blocks) {
-            if (block.key == "SoLd" || block.key == "SoLE" ||
-                block.key == "PlLd" || block.key == "PlLr") {
+            if (isSmartObjectKey(block.key)) {
                 st.info.smart_object = true;
             }
             if (block.key == "SoLd" || block.key == "SoLE") {
@@ -3655,7 +3825,7 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
                     }
                 }
             }
-            if (block.key == "PlLd" || block.key == "PlLr") {
+            if (block.key == "PlLd" || block.key == "PlLr" || block.key == "plLd") {
                 if (st.info.smart_object_id.empty()) {
                     if (auto id = smartObjectIdFromPlacedLayer(block.data)) {
                         st.info.smart_object_id = *id;
@@ -3668,10 +3838,10 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
                     }
                 }
             }
-            if (adjustmentKeys.count(block.key)) {
+            if (isAdjustmentKey(block.key)) {
                 hasAdjustmentKey = true;
             }
-            if (fillKeys.count(block.key)) {
+            if (isFillKey(block.key)) {
                 hasFillKey = true;
             }
             if (block.key == "curv") {
@@ -3713,6 +3883,7 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         const bool validBounds = st.info.right > st.info.left && st.info.bottom > st.info.top;
         const bool rgbDoc =
             (doc.depth_ == 8 || doc.depth_ == 16) && doc.color_mode_ == 3;
+        st.info.import_supported = emptyLayer && rgbDoc;
         const bool ordinaryPixel =
             !st.info.smart_object && !st.info.adjustment_or_fill &&
             !st.info.shape_layer;
@@ -3747,6 +3918,7 @@ Document Document::parseSerialized(const std::vector<uint8_t>& bytes) {
         doc.image_layers_.push_back(std::move(st));
     }
 
+    doc.buildLayerRelationships();
     return doc;
 }
 
@@ -3760,6 +3932,220 @@ const ImageLayerInfo& Document::imageLayer(std::size_t index) const { return ima
 
 std::size_t Document::layerRecordCount() const noexcept { return layers_.size(); }
 
+void Document::buildLayerRelationships() {
+    std::unordered_map<uint32_t, std::size_t> idCounts;
+    for (const auto& layer : layers_) if (layer.photoshop_id) ++idCounts[*layer.photoshop_id];
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        auto& layer = layers_[i];
+        layer.stable_id = layer.photoshop_id && idCounts[*layer.photoshop_id] == 1
+            ? static_cast<uint64_t>(*layer.photoshop_id) + 1u
+            : 0x100000001ull + static_cast<uint64_t>(i);
+    }
+
+    // Layer records are stored bottom to top. The group opener is encountered
+    // first when traversing the visible layer tree from top to bottom.
+    std::vector<std::size_t> groups;
+    bool malformed = false;
+    for (std::size_t i = layers_.size(); i-- > 0;) {
+        auto& layer = layers_[i];
+        const auto section = sectionType(layer.blocks);
+        if (section == LayerSectionType::GroupEnd) {
+            if (groups.empty()) malformed = true;
+            else groups.pop_back();
+            continue;
+        }
+        if (!groups.empty()) layer.parent_index = groups.back();
+        if (section == LayerSectionType::GroupOpen || section == LayerSectionType::GroupClosed)
+            groups.push_back(i);
+    }
+    if (!groups.empty()) malformed = true;
+
+    // Clipping chains stay within their parent group and refer to the nearest
+    // lower non-clipped sibling. Group end records are structural only.
+    std::unordered_map<std::size_t, std::size_t> lowerSibling;
+    constexpr std::size_t root = std::numeric_limits<std::size_t>::max();
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        auto& layer = layers_[i];
+        if (sectionType(layer.blocks) == LayerSectionType::GroupEnd) continue;
+        const std::size_t parent = layer.parent_index.value_or(root);
+        const auto lower = lowerSibling.find(parent);
+        if (layer.clipping != 0) {
+            if (lower == lowerSibling.end()) layer.relationships_valid = false;
+            else {
+                const auto& sibling = layers_[lower->second];
+                layer.clipping_base_index = sibling.clipping == 0
+                    ? std::optional<std::size_t>(lower->second) : sibling.clipping_base_index;
+                if (!layer.clipping_base_index) layer.relationships_valid = false;
+                else layers_[*layer.clipping_base_index].clipping_children.push_back(i);
+            }
+        }
+        lowerSibling[parent] = i;
+    }
+    if (malformed) for (auto& layer : layers_) layer.relationships_valid = false;
+}
+
+const std::vector<LayerAdditionalBlock>& Document::layerAdditionalBlocks(std::size_t index) const {
+    return layers_.at(index).blocks;
+}
+
+std::vector<std::size_t> Document::operationTargets(std::size_t index, LayerOperation operation) const {
+    if (index >= layers_.size()) return {};
+    std::vector<std::size_t> result{index};
+    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+        const auto imageIndex = layers_[index].public_image_index;
+        if (!imageIndex) return result;
+        const auto& image = image_layers_[*imageIndex].info;
+        if (!image.smart_object_embedded || image.smart_object_id.empty()) return result;
+        for (const auto& candidate : image_layers_) {
+            if (candidate.layer_record_index != index && candidate.info.smart_object_embedded &&
+                candidate.info.smart_object_id == image.smart_object_id)
+                result.push_back(candidate.layer_record_index);
+        }
+    } else if (operation == LayerOperation::MoveLinked) {
+        const auto& children = layers_[index].clipping_children;
+        result.insert(result.end(), children.begin(), children.end());
+    } else if (operation == LayerOperation::MoveGroup) {
+        for (std::size_t i = 0; i < layers_.size(); ++i) {
+            if (sectionType(layers_[i].blocks) == LayerSectionType::GroupEnd) continue;
+            auto parent = layers_[i].parent_index;
+            while (parent && *parent != index) parent = layers_[*parent].parent_index;
+            if (parent == index && i != index) result.push_back(i);
+        }
+    }
+    return result;
+}
+
+OperationCapability Document::operationCapability(std::size_t index, LayerOperation operation,
+    const std::vector<std::size_t>& affected, bool importedContent) const {
+    OperationCapability result;
+    const auto reject = [&](const std::string& why) {
+        result.previewReason = result.commitReason = result.saveReason = result.exportReason = why;
+        return result;
+    };
+    if (index >= layers_.size()) return reject("Layer record does not exist.");
+    const auto info = layerRecordInfo(index);
+    if (info.section_type == LayerSectionType::GroupEnd) return reject("Structural group marker cannot be edited.");
+    const bool refresh = supportsCompositeRefresh();
+    if (!refresh) result.exportReason = "The merged image cannot be refreshed safely in this format.";
+    auto denyEdit = [&](const std::string& why) {
+        result.previewReason = result.commitReason = result.saveReason = result.exportReason = why;
+        return result;
+    };
+    auto allowEdit = [&](bool save) {
+        result.canPreview = result.canCommitEdit = true;
+        result.canSavePSD = save;
+        result.canExportFlattened = refresh;
+        if (!save) result.saveReason = "The merged image cannot be refreshed safely in this format.";
+        return result;
+    };
+    if (operation == LayerOperation::Rename) {
+        if (!info.text_index && !info.image_index) return denyEdit("Layer has no writable name entry.");
+        return allowEdit(true);
+    }
+    if (operation == LayerOperation::TextGeometryScale)
+        return denyEdit("Native text geometry scaling has not been verified.");
+    if (!info.relationships_valid) return denyEdit("Layer grouping or clipping relationships are malformed.");
+    if (!refresh) return denyEdit("The merged image cannot be refreshed safely in this format.");
+
+    if (info.protection_flags & 0x80000000u) return denyEdit("Layer is fully locked.");
+    if (operation == LayerOperation::MoveGroup && (info.protection_flags & 4u))
+        return denyEdit("Group position is locked.");
+    if (operation == LayerOperation::MoveGroup && info.kind != LayerKind::Group)
+        return denyEdit("The selected layer is not a group.");
+    if (operation == LayerOperation::MoveGroup || operation == LayerOperation::MoveLinked) {
+        const auto targets = operationTargets(index, operation);
+        if (targets.size() <= 1) return denyEdit("The layer has no dependent layers to move.");
+        if (!affected.empty()) {
+            for (const auto target : targets)
+                if (std::find(affected.begin(), affected.end(), target) == affected.end())
+                    return denyEdit("The captured target set does not cover the layer dependencies.");
+        }
+        for (const auto target : targets) {
+            const auto child = layerRecordInfo(target);
+            if (operation == LayerOperation::MoveGroup && child.kind == LayerKind::Group) continue;
+            const auto capability = operationCapability(target, LayerOperation::MoveContainer, {}, importedContent);
+            if (!capability.canCommitEdit)
+                return denyEdit("A dependent layer cannot move. " + capability.commitReason);
+        }
+        return allowEdit(true);
+    }
+    if (operation == LayerOperation::ImportContent) {
+        if (info.kind != LayerKind::Empty || !info.image_index ||
+            !image_layers_[*info.image_index].info.import_supported)
+            return denyEdit("This layer cannot accept imported pixels.");
+        if (!info.visible || (info.protection_flags & 7u))
+            return denyEdit("Import requires a visible, unlocked layer.");
+        if (info.clipping || info.has_pixel_mask || info.has_vector_mask || info.has_layer_effects ||
+            info.parent_index || info.blend_mode != "norm" || info.fill_opacity != 255)
+            return denyEdit("Import requires an unmasked normal layer outside groups.");
+        // The existing merged-image compositor can safely place an empty layer
+        // over the saved composite only when no visible layers are above it.
+        for (std::size_t i = index + 1; i < layers_.size(); ++i) {
+            const auto above = layerRecordInfo(i);
+            if (above.visible && above.section_type != LayerSectionType::GroupEnd)
+                return denyEdit("Import below visible layers requires full layer recomposition.");
+        }
+        return allowEdit(true);
+    }
+    if (operation == LayerOperation::EditText) {
+        if (!info.text_index) return denyEdit("The selected layer is not editable text.");
+        const auto& text = text_layers_[*info.text_index].info;
+        if (depth_ != 8 || color_mode_ != 3 || !text.visible || (text.protection_flags & 3u) || text.path_text || text.vertical_text ||
+            text.warped_text || text.rotated_or_skewed || text.advanced_text_style)
+            return denyEdit("This text layout requires Photoshop.");
+        return allowEdit(true);
+    }
+    if (operation == LayerOperation::MoveContainer && info.text_index) {
+        if (!supportsTextTranslation(*info.text_index)) return denyEdit("Text cannot be moved safely.");
+        return allowEdit(true);
+    }
+    if (!info.image_index) return denyEdit("This operation requires an editable image layer.");
+    const auto& image = image_layers_[*info.image_index].info;
+    if (!image.visible && !(operation == LayerOperation::ReplaceSource && image.smart_object_embedded))
+        return denyEdit("Hidden layers cannot be visually edited.");
+    if (image.empty_layer && !importedContent) return denyEdit("Import content before transforming this layer.");
+    if (operation == LayerOperation::MoveContainer && (info.protection_flags & 4u))
+        return denyEdit("Layer position is locked.");
+    if ((operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) &&
+        (info.protection_flags & 2u)) return denyEdit("Layer content is locked.");
+    if (image.shape_layer || image.adjustment_or_fill || image.smart_object_external)
+        return denyEdit("This layer requires native structure editing.");
+    if (image.empty_layer && importedContent) {
+        const auto import = operationCapability(index, LayerOperation::ImportContent);
+        if (!import.canCommitEdit) return import;
+        if (operation == LayerOperation::MoveContainer || operation == LayerOperation::TransformContent ||
+            operation == LayerOperation::ReplaceSource) return allowEdit(true);
+    }
+    if (!image.replace_supported) return denyEdit(image.unsupported_reason.empty()
+        ? "The layer cannot be safely rewritten." : image.unsupported_reason);
+    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+        for (const auto target : operationTargets(index, operation)) {
+            if (target == index) continue;
+            const auto& dependent = image_layers_[*layers_[target].public_image_index].info;
+            if (!dependent.replace_supported || (dependent.protection_flags & 0x80000002u))
+                return denyEdit("A shared Smart Object instance cannot accept the source update.");
+        }
+    }
+    if (operation == LayerOperation::TransformContent && image.smart_object && !importedContent)
+        return denyEdit("Replace the Smart Object source before transforming its content.");
+    if (operation != LayerOperation::MoveContainer && operation != LayerOperation::ReplaceSource &&
+        operation != LayerOperation::TransformContent) return denyEdit("Unsupported layer operation.");
+    return allowEdit(true);
+}
+
+bool Document::operationCovers(std::size_t index, LayerOperation operation,
+    const std::vector<std::size_t>& affected, const std::vector<std::size_t>& requested,
+    std::string& reason, bool stagedContent) const {
+    const auto capability = operationCapability(index, operation, affected, stagedContent);
+    if (!capability.canCommitEdit) { reason = capability.commitReason; return false; }
+    if (!std::is_permutation(affected.begin(), affected.end(), requested.begin(), requested.end())) {
+        reason = "The operation moved beyond the target set captured at Begin.";
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
 LayerRecordInfo Document::layerRecordInfo(std::size_t index) const {
     const auto& layer = layers_.at(index);
     LayerRecordInfo out;
@@ -3771,32 +4157,487 @@ LayerRecordInfo Document::layerRecordInfo(std::size_t index) const {
     out.image_index = layer.public_image_index;
     out.protection_flags = layer.protection_flags;
     out.clipping = layer.clipping;
+    out.photoshop_id = layer.photoshop_id;
+    out.stable_id = layer.stable_id;
+    out.parent_index = layer.parent_index;
+    out.clipping_base_index = layer.clipping_base_index;
+    out.relationships_valid = layer.relationships_valid;
+    out.section_type = sectionType(layer.blocks);
+    out.blend_mode = layer.blend_mode;
+    out.opacity = layer.opacity;
+    if (layer.fixed_prefix.size() >= 16) {
+        out.bounds = {bei32(layer.fixed_prefix, 0), bei32(layer.fixed_prefix, 4),
+                      bei32(layer.fixed_prefix, 8), bei32(layer.fixed_prefix, 12)};
+    }
+    bool rgb = false;
+    unsigned rgbChannels = 0;
     for (int16_t channelId : layer.channel_ids) {
         if (channelId == -2 || channelId == -3) out.has_pixel_mask = true;
+        if (channelId == -1) out.has_alpha = true;
+        if (channelId >= 0 && channelId <= 2) rgbChannels |= 1u << channelId;
     }
-
+    rgb = rgbChannels == 7u;
+    bool smart = false, adjustment = false, fill = false, vectorOrigin = false;
     for (const auto& block : layer.blocks) {
         if (block.key == "vmsk" || block.key == "vsms") out.has_vector_mask = true;
         if (block.key == "lrFX" || block.key == "lfx2") out.has_layer_effects = true;
-        if ((block.key == "lsct" || block.key == "lsdk") && block.data.size() >= 4) {
-            const uint32_t section = be32(block.data, 0);
-            if (section == 1) out.section_type = LayerSectionType::GroupOpen;
-            else if (section == 2) out.section_type = LayerSectionType::GroupClosed;
-            else if (section == 3) out.section_type = LayerSectionType::GroupEnd;
+        if (block.key == "iOpa" && !block.data.empty()) out.fill_opacity = block.data[0];
+        smart = smart || isSmartObjectKey(block.key);
+        adjustment = adjustment || isAdjustmentKey(block.key);
+        fill = fill || isFillKey(block.key);
+        vectorOrigin = vectorOrigin || block.key == "vogk";
+        if ((block.key == "lsct" || block.key == "lsdk") && block.data.size() >= 12 &&
+            asciiAt(block.data, 4, "8BIM"))
+            out.blend_mode.assign(reinterpret_cast<const char*>(block.data.data() + 8), 4);
+    }
+    out.smart_object = smart;
+    out.shape_layer = fill && (out.has_vector_mask || vectorOrigin);
+    out.adjustment_or_fill = (adjustment || fill) && !out.shape_layer;
+    if (out.section_type != LayerSectionType::Content) out.kind = LayerKind::Group;
+    else if (layer.text_block_index) out.kind = LayerKind::Text;
+    else if (smart) out.kind = LayerKind::SmartObject;
+    else if (out.shape_layer) out.kind = LayerKind::Shape;
+    else if (adjustment) out.kind = LayerKind::Adjustment;
+    else if (fill) out.kind = LayerKind::Fill;
+    else if (rgb && out.bounds.valid()) out.kind = LayerKind::Raster;
+    else if (out.image_index && image_layers_[*out.image_index].info.empty_layer) out.kind = LayerKind::Empty;
+    if (out.image_index && *out.image_index < image_layers_.size())
+        out.image_replace_supported = image_layers_[*out.image_index].info.replace_supported;
+    return out;
+}
+
+LayerMetadata Document::layerMetadata(std::size_t index) const {
+    const auto& layer = layers_.at(index);
+    LayerMetadata out;
+    const auto masks = readMaskMetadata(layer.extra_prefix);
+    out.user_mask = masks.user;
+    out.real_mask = masks.real;
+    for (const auto& block : layer.blocks) {
+        if (block.key == "vmsk" || block.key == "vsms") {
+            out.vector_mask = readVectorMask(block.data);
+            out.vector_mask->density = masks.vector_density;
+            out.vector_mask->feather = masks.vector_feather;
+        }
+        if (block.key == "curv") (void)parseCurvesAdjustment(block.data, out.curves);
+        if (block.key == "lrFX" || block.key == "lfx2") {
+            for (auto& name : layerEffectNames(block.data))
+                if (std::find(out.effect_names.begin(), out.effect_names.end(), name) == out.effect_names.end())
+                    out.effect_names.push_back(std::move(name));
+        }
+        if (block.key == "TySh" && block.data.size() >= 50) {
+            for (std::size_t j = 0; j < 6; ++j) out.transform[j] = beDouble(block.data, 2 + j * 8);
+            out.has_transform = true;
         }
     }
-
-    if (out.image_index && *out.image_index < image_layers_.size()) {
-        const auto& image = image_layers_[*out.image_index].info;
-        out.adjustment_or_fill = image.adjustment_or_fill;
-        out.shape_layer = image.shape_layer;
-        out.smart_object = image.smart_object;
-        out.image_replace_supported = image.replace_supported;
+    if (layer.public_image_index && *layer.public_image_index < image_layers_.size()) {
+        const auto& image = image_layers_[*layer.public_image_index].info;
+        out.smart_object_id = image.smart_object_id;
+        out.smart_object_filename = image.smart_object_filename;
+        out.smart_object_filetype = image.smart_object_filetype;
+        out.smart_object_embedded = image.smart_object_embedded;
+        out.smart_object_external = image.smart_object_external;
+        out.has_smart_object_transform = image.has_smart_object_transform;
+        out.smart_object_transform = image.smart_object_transform;
+        out.smart_object_source_width = image.smart_object_source_width;
+        out.smart_object_source_height = image.smart_object_source_height;
     }
     return out;
 }
 
+namespace {
+
+struct EffectDescriptorField {
+    std::string_view key;
+    std::string_view type;
+    std::string_view classId, unit, enumType, enumValue;
+    bool boolean = false;
+    double number = 0;
+    std::vector<EffectDescriptorField> children;
+};
+
+// Read only the Action Descriptor grammar used by effect metadata. Retain
+// boolean values and structure so a disabled style is proven by its own enab
+// field, without matching the same bytes inside an unrelated nested value.
+class EffectDescriptorReader {
+public:
+    explicit EffectDescriptorReader(const std::vector<uint8_t>& bytes) : bytes_(bytes) {}
+
+    std::vector<EffectDescriptorField> Read() {
+        if (U32() != 0 || U32() != 16) fail("Unsupported layer effect descriptor version.");
+        EffectDescriptorField root;
+        ReadObject(root, 0);
+        if (bytes_.size() - position_ > 3 ||
+            std::ranges::any_of(std::span(bytes_).subspan(position_), [](uint8_t byte) { return byte != 0; }))
+            fail("Invalid layer effect descriptor padding.");
+        return std::move(root.children);
+    }
+
+private:
+    std::string_view Take(std::size_t length) {
+        if (!rangeWithin(bytes_.size(), position_, length)) fail("Truncated layer effect descriptor.");
+        const std::string_view value(reinterpret_cast<const char*>(bytes_.data() + position_), length);
+        position_ += length;
+        return value;
+    }
+
+    uint32_t U32() {
+        const auto offset = position_;
+        Take(4);
+        return be32(bytes_, offset);
+    }
+
+    std::string_view ReadId() {
+        const uint32_t length = U32();
+        return Take(length ? length : 4u);
+    }
+
+    void SkipUnicode() {
+        const uint32_t length = U32();
+        if (length > (bytes_.size() - position_) / 2u) fail("Invalid layer effect descriptor name.");
+        Take(static_cast<std::size_t>(length) * 2u);
+    }
+
+    void ReadObject(EffectDescriptorField& field, unsigned depth) {
+        SkipUnicode();
+        field.classId = ReadId();
+        ReadFields(field, depth, true);
+    }
+
+    void ReadFields(EffectDescriptorField& field, unsigned depth, bool named) {
+        if (depth > 16) fail("Layer effect descriptor is nested too deeply.");
+        const uint32_t count = U32();
+        if (count > remainingFields_) fail("Too many layer effect descriptor fields.");
+        remainingFields_ -= count;
+        field.children.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& child = field.children.emplace_back();
+            if (named) child.key = ReadId();
+            child.type = Take(4);
+            ReadValue(child, depth + 1);
+        }
+    }
+
+    void ReadValue(EffectDescriptorField& field, unsigned depth) {
+        const auto type = field.type;
+        if (type == "Objc" || type == "GlbO") ReadObject(field, depth);
+        else if (type == "VlLs") ReadFields(field, depth, false);
+        else if (type == "bool") {
+            const char value = Take(1).front();
+            if (value != 0 && value != 1) fail("Invalid layer effect descriptor boolean.");
+            field.boolean = value != 0;
+        } else if (type == "doub") {
+            const auto offset = position_;
+            Take(8);
+            field.number = beDouble(bytes_, offset);
+        } else if (type == "comp") Take(8);
+        else if (type == "UntF") {
+            field.unit = Take(4);
+            const auto offset = position_;
+            Take(8);
+            field.number = beDouble(bytes_, offset);
+        }
+        else if (type == "long") Take(4);
+        else if (type == "TEXT") SkipUnicode();
+        else if (type == "enum") {
+            field.enumType = ReadId();
+            field.enumValue = ReadId();
+        } else if (type == "type" || type == "GlbC") {
+            SkipUnicode();
+            ReadId();
+        } else if (type == "tdta" || type == "alis" || type == "Pth ") Take(U32());
+        else fail("Unsupported layer effect descriptor field type.");
+    }
+
+    const std::vector<uint8_t>& bytes_;
+    std::size_t position_ = 0;
+    uint32_t remainingFields_ = 4096;
+};
+
+bool IsDisabledEffect(const EffectDescriptorField& effect) {
+    if (effect.type != "Objc" && effect.type != "GlbO") return false;
+    const auto matchesEnabled = [](const EffectDescriptorField& field) { return field.key == "enab"; };
+    const auto enabled = std::ranges::find_if(effect.children, matchesEnabled);
+    return enabled != effect.children.end() && enabled->type == "bool" && !enabled->boolean &&
+        std::count_if(effect.children.begin(), effect.children.end(), matchesEnabled) == 1;
+}
+
+const EffectDescriptorField* UniqueEffectField(const std::vector<EffectDescriptorField>& fields,
+    std::string_view key) {
+    const auto matches = [key](const auto& field) { return field.key == key; };
+    const auto found = std::ranges::find_if(fields, matches);
+    if (found == fields.end() || std::count_if(fields.begin(), fields.end(), matches) != 1) return nullptr;
+    return &*found;
+}
+
+std::optional<LayerColorOverlay> ReadDescriptorColorOverlay(const EffectDescriptorField& effect) {
+    if ((effect.type != "Objc" && effect.type != "GlbO") || effect.classId != "SoFi") return std::nullopt;
+    const auto& fields = effect.children;
+    for (const auto& field : fields) {
+        if (field.key != "enab" && field.key != "present" && field.key != "showInDialog" &&
+            field.key != "Md  " && field.key != "Clr " && field.key != "Opct") return std::nullopt;
+    }
+    const auto* enabled = UniqueEffectField(fields, "enab");
+    const auto* mode = UniqueEffectField(fields, "Md  ");
+    const auto* color = UniqueEffectField(fields, "Clr ");
+    const auto* opacity = UniqueEffectField(fields, "Opct");
+    if (!enabled || enabled->type != "bool" || !enabled->boolean || !mode || mode->type != "enum" ||
+        mode->enumType != "BlnM" || !color || (color->type != "Objc" && color->type != "GlbO") ||
+        color->classId != "RGBC" || !opacity || opacity->type != "UntF" || opacity->unit != "#Prc" ||
+        !std::isfinite(opacity->number) || opacity->number < 0 || opacity->number > 100) return std::nullopt;
+    for (const auto key : {"present", "showInDialog"}) {
+        const auto count = std::count_if(fields.begin(), fields.end(), [key](const auto& f) { return f.key == key; });
+        const auto* flag = UniqueEffectField(fields, key);
+        if (count && (!flag || flag->type != "bool" || (key == std::string_view("present") && !flag->boolean)))
+            return std::nullopt;
+    }
+    LayerColorOverlay result;
+    if (mode->enumValue == "Nrml") result.blend_mode = "norm";
+    else if (mode->enumValue == "Mltp") result.blend_mode = "mul ";
+    else if (mode->enumValue == "Scrn") result.blend_mode = "scrn";
+    else if (mode->enumValue == "Ovrl") result.blend_mode = "over";
+    else return std::nullopt;
+    const std::array<std::string_view, 3> channels{"Rd  ", "Grn ", "Bl  "};
+    if (color->children.size() != channels.size()) return std::nullopt;
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+        const auto* value = UniqueEffectField(color->children, channels[i]);
+        if (!value || value->type != "doub" || !std::isfinite(value->number) ||
+            value->number < 0 || value->number > 255) return std::nullopt;
+        result.rgb[i] = static_cast<float>(value->number / 255.0);
+    }
+    result.opacity = static_cast<float>(opacity->number / 100.0);
+    return result;
+}
+
+std::optional<LayerColorOverlay> DescriptorColorOverlay(const std::vector<uint8_t>& data, bool& supported) {
+    supported = false;
+    try {
+        const auto fields = EffectDescriptorReader(data).Read();
+        const auto matchesMaster = [](const EffectDescriptorField& field) {
+            return field.key == "masterFXSwitch";
+        };
+        const auto master = std::ranges::find_if(fields, matchesMaster);
+        if (master != fields.end()) {
+            if (master->type != "bool" || std::count_if(fields.begin(), fields.end(), matchesMaster) != 1)
+                return std::nullopt;
+            if (!master->boolean) { supported = true; return std::nullopt; }
+        }
+        std::optional<LayerColorOverlay> overlay;
+        bool scaleSeen = false;
+        for (const auto& field : fields) {
+            if (field.key == "masterFXSwitch") continue;
+            if (field.key == "Scl ") {
+                if (scaleSeen || field.type != "UntF" || field.unit != "#Prc" ||
+                    !std::isfinite(field.number) || field.number <= 0) return std::nullopt;
+                scaleSeen = true;
+                continue;
+            }
+            if (IsDisabledEffect(field)) continue;
+            if (field.type == "VlLs") {
+                if (!std::ranges::all_of(field.children, IsDisabledEffect)) return std::nullopt;
+                continue;
+            }
+            if (overlay || (field.key != "SoFi" && field.key != "solidFill")) return std::nullopt;
+            overlay = ReadDescriptorColorOverlay(field);
+            if (!overlay) return std::nullopt;
+        }
+        supported = true;
+        return overlay;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
+} // namespace
+
+std::optional<LayerColorOverlay> Document::previewColorOverlay(std::size_t index, bool& supported) const {
+    supported = false;
+    const auto& blocks = layers_.at(index).blocks;
+    const AdditionalBlock* legacy = nullptr;
+    const AdditionalBlock* modern = nullptr;
+    for (const auto& block : blocks) {
+        if (block.key == "lmfx" || block.key == "lfxs") return std::nullopt;
+        if (block.key == "lfx2") {
+            if (modern) return std::nullopt;
+            modern = &block;
+        }
+        if (block.key == "lrFX") {
+            if (legacy) return std::nullopt;
+            legacy = &block;
+        }
+    }
+    if (modern) {
+        // Photoshop's modern descriptor takes precedence over legacy lrFX.
+        return DescriptorColorOverlay(modern->data, supported);
+    }
+    if (!legacy) {
+        supported = true;
+        return std::nullopt;
+    }
+    const auto& bytes = legacy->data;
+    if (bytes.size() < 4 || be16(bytes, 0) != 0) return std::nullopt;
+    std::optional<LayerColorOverlay> overlay;
+    bool commonState = false;
+    std::size_t p = 4;
+    const auto count = be16(bytes, 2);
+    for (uint16_t i = 0; i < count; ++i) {
+        if (!rangeWithin(bytes.size(), p, 12) || !asciiAt(bytes, p, "8BIM")) return std::nullopt;
+        const std::string_view key(reinterpret_cast<const char*>(bytes.data() + p + 4), 4);
+        const uint32_t size = be32(bytes, p + 8);
+        p += 12;
+        if (!rangeWithin(bytes.size(), p, size)) return std::nullopt;
+        if (key == "cmnS") {
+            if (commonState || size != 7 || be32(bytes, p) != 0 || bytes[p + 4] != 1) return std::nullopt;
+            commonState = true;
+        } else if (key == "sofi") {
+            if (overlay || size != 34 || be32(bytes, p) != 2 || !asciiAt(bytes, p + 4, "8BIM"))
+                return std::nullopt;
+            if (bytes[p + 23]) {
+                if (be16(bytes, p + 12) != 0 || be16(bytes, p + 24) != 0) return std::nullopt;
+                LayerColorOverlay color;
+                color.blend_mode.assign(reinterpret_cast<const char*>(bytes.data() + p + 8), 4);
+                for (std::size_t channel = 0; channel < color.rgb.size(); ++channel)
+                    color.rgb[channel] = be16(bytes, p + 26 + channel * 2) / 65535.0f;
+                color.opacity = bytes[p + 22] / 255.0f;
+                overlay = std::move(color);
+            }
+        } else {
+            const auto enabledAt = [key, size]() -> std::optional<std::size_t> {
+                if ((key == "dsdw" || key == "isdw") && (size == 41 || size == 51)) return 38;
+                if (key == "oglw" && (size == 32 || size == 42)) return 30;
+                if (key == "iglw" && (size == 32 || size == 33 || size == 43)) return 30;
+                if (key == "bevl" && (size == 58 || size == 78)) return 55;
+                return std::nullopt;
+            }();
+            if (!enabledAt || bytes[p + *enabledAt]) return std::nullopt;
+        }
+        p += size;
+    }
+    supported = commonState && p == bytes.size();
+    return supported ? overlay : std::nullopt;
+}
+
+bool Document::previewLayerHasDefaultBlending(std::size_t index) const {
+    const auto& layer = layers_.at(index);
+    const auto& extra = layer.extra_prefix;
+    if (extra.size() < 8) return false;
+    const uint64_t offset = 4ull + be32(extra, 0);
+    if (!rangeWithin(extra.size(), offset, 4)) return false;
+    const auto start = static_cast<std::size_t>(offset) + 4;
+    const uint32_t size = be32(extra, start - 4);
+    if (size % 8 != 0 || !rangeWithin(extra.size(), start, size)) return false;
+    for (std::size_t cursor = start; cursor < start + size; cursor += 4) {
+        if (be32(extra, cursor) != 0x0000ffffu) return false;
+    }
+    for (const auto& block : layer.blocks) {
+        if (block.key == "knko" && (block.data.empty() || block.data[0] != 0)) return false;
+        if ((block.key == "clbl" || block.key == "tsly") &&
+            (block.data.empty() || block.data[0] != 1)) return false;
+        if (block.key == "lmfx" || block.key == "lfxs") return false;
+    }
+    return true;
+}
+
 std::optional<ImageRaster> Document::imageLayerRaster(std::size_t index) const {
+    return decodeImageLayer(index, true);
+}
+
+std::optional<ImageRaster> Document::imageLayerRawRaster(std::size_t index) const {
+    return decodeImageLayer(index, false);
+}
+
+namespace {
+
+LayerBounds IntersectLayerArea(LayerBounds bounds, LayerBounds area) {
+    return {std::max(bounds.top, area.top), std::max(bounds.left, area.left),
+        std::min(bounds.bottom, area.bottom), std::min(bounds.right, area.right)};
+}
+
+ChannelRegion MakeChannelRegion(LayerBounds bounds, LayerBounds area, uint32_t step) {
+    return {static_cast<std::size_t>(static_cast<int64_t>(area.left) - bounds.left),
+        static_cast<std::size_t>(static_cast<int64_t>(area.top) - bounds.top),
+        static_cast<std::size_t>(static_cast<int64_t>(area.right) - area.left),
+        static_cast<std::size_t>(static_cast<int64_t>(area.bottom) - area.top), step};
+}
+
+} // namespace
+
+std::optional<PositionedImageRaster> Document::previewImageLayerRaster(std::size_t index,
+    const LayerRasterRequest& request, std::size_t maxPixels) const {
+    if (depth_ != 8 || !request.step || !request.area.valid()) return std::nullopt;
+    const auto& edit = image_layers_.at(index);
+    const auto& layer = layers_.at(edit.layer_record_index);
+    const LayerBounds bounds{edit.info.top, edit.info.left, edit.info.bottom, edit.info.right};
+    if (!bounds.valid()) return std::nullopt;
+    const auto area = IntersectLayerArea(bounds, request.area);
+    if (!area.valid()) return PositionedImageRaster{};
+    const auto region = MakeChannelRegion(bounds, area, request.step);
+    const auto width = static_cast<std::size_t>(static_cast<int64_t>(bounds.right) - bounds.left);
+    const auto height = static_cast<std::size_t>(static_cast<int64_t>(bounds.bottom) - bounds.top);
+    const auto columns = 1 + (region.width - 1) / region.step;
+    const auto rows = 1 + (region.height - 1) / region.step;
+    if (width > 300000 || height > 300000 || columns > 16384 || rows > 16384 || columns > maxPixels / rows)
+        return std::nullopt;
+    PositionedImageRaster result{area.top, area.left, area.bottom, area.right,
+        {static_cast<uint32_t>(columns), static_cast<uint32_t>(rows), std::vector<uint8_t>(columns * rows * 4, 255)}};
+    unsigned seen = 0;
+    for (std::size_t i = 0; i < layer.channel_ids.size(); ++i) {
+        const int id = layer.channel_ids[i];
+        if (id < -1 || id > 2) continue;
+        const unsigned component = id == -1 ? 3u : static_cast<unsigned>(id);
+        if (seen & (1u << component)) return std::nullopt;
+        seen |= 1u << component;
+        const auto plane = decode8BitChannel(layer.channel_data[i], width, height, version_ == 2, &region);
+        if (plane.size() != columns * rows) return std::nullopt;
+        for (std::size_t pixel = 0; pixel < plane.size(); ++pixel)
+            result.raster.rgba[4 * pixel + component] = plane[pixel];
+    }
+    if ((seen & 7u) != 7u) return std::nullopt;
+    return result;
+}
+
+std::optional<PositionedFloatRaster> Document::previewLayerRaster16(std::size_t recordIndex,
+    const LayerRasterRequest* request, std::size_t maxPixels) const {
+    if (depth_ != 16 || color_mode_ != 3 || (request && (!request->step || !request->area.valid())))
+        return std::nullopt;
+    const auto& layer = layers_.at(recordIndex);
+    const auto& prefix = layer.fixed_prefix;
+    const LayerBounds bounds{bei32(prefix, 0), bei32(prefix, 4), bei32(prefix, 8), bei32(prefix, 12)};
+    if (!bounds.valid()) return std::nullopt;
+    const auto area = request ? IntersectLayerArea(bounds, request->area) : bounds;
+    if (!area.valid()) return PositionedFloatRaster{};
+    const auto region = MakeChannelRegion(bounds, area, request ? request->step : 1);
+    const auto width = static_cast<std::size_t>(static_cast<int64_t>(bounds.right) - bounds.left);
+    const auto height = static_cast<std::size_t>(static_cast<int64_t>(bounds.bottom) - bounds.top);
+    const auto columns = 1 + (region.width - 1) / region.step;
+    const auto rows = 1 + (region.height - 1) / region.step;
+    if (width > 300000 || height > 300000 || columns > 16384 || rows > 16384 || columns > maxPixels / rows)
+        return std::nullopt;
+    const auto count = columns * rows;
+    PositionedFloatRaster result{area, static_cast<uint32_t>(columns), static_cast<uint32_t>(rows),
+        std::vector<float>(count * 4u, 1.0f)};
+    unsigned seen = 0;
+    for (std::size_t i = 0; i < layer.channel_ids.size(); ++i) {
+        const int id = layer.channel_ids[i];
+        if (id < -1 || id > 2) continue;
+        const unsigned component = id == -1 ? 3u : static_cast<unsigned>(id);
+        if (seen & (1u << component)) return std::nullopt;
+        seen |= 1u << component;
+        const auto plane = decodeChannelSamples(layer.channel_data[i], width, height, version_ == 2, &region, 2);
+        if (plane.size() != count * 2u) return std::nullopt;
+        for (std::size_t pixel = 0; pixel < count; ++pixel)
+            result.rgba[4u * pixel + component] = be16(plane, 2u * pixel) / 65535.0f;
+    }
+    if ((seen & 7u) != 7u) return std::nullopt;
+    for (std::size_t pixel = 0; pixel < count; ++pixel) {
+        auto* rgba = result.rgba.data() + pixel * 4u;
+        rgba[0] *= rgba[3];
+        rgba[1] *= rgba[3];
+        rgba[2] *= rgba[3];
+    }
+    return result;
+}
+
+std::optional<ImageRaster> Document::decodeImageLayer(std::size_t index, bool applyMask) const {
     const auto& edit = image_layers_.at(index);
     const auto& layer = layers_.at(edit.layer_record_index);
     const int32_t top = edit.info.top;
@@ -3805,8 +4646,8 @@ std::optional<ImageRaster> Document::imageLayerRaster(std::size_t index) const {
     const int32_t right = edit.info.right;
     if (right <= left || bottom <= top) return std::nullopt;
 
-    const uint32_t w = static_cast<uint32_t>(right - left);
-    const uint32_t h = static_cast<uint32_t>(bottom - top);
+    const uint32_t w = static_cast<uint32_t>(static_cast<int64_t>(right) - left);
+    const uint32_t h = static_cast<uint32_t>(static_cast<int64_t>(bottom) - top);
     const uint64_t pixels64 = static_cast<uint64_t>(w) * h;
     if (pixels64 > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max() / 4u)) {
         return std::nullopt;
@@ -3814,18 +4655,8 @@ std::optional<ImageRaster> Document::imageLayerRaster(std::size_t index) const {
     const std::size_t pixels = static_cast<std::size_t>(pixels64);
 
     std::vector<uint8_t> r, g, b, a;
-    const std::vector<uint8_t>* userMaskChannel = nullptr;
-    const std::vector<uint8_t>* realUserMaskChannel = nullptr;
     for (std::size_t ci = 0; ci < layer.channel_ids.size(); ++ci) {
         const int16_t id = layer.channel_ids[ci];
-        if (id == -2) {
-            userMaskChannel = &layer.channel_data[ci];
-            continue;
-        }
-        if (id == -3) {
-            realUserMaskChannel = &layer.channel_data[ci];
-            continue;
-        }
         if (id != -1 && id != 0 && id != 1 && id != 2) continue;
         std::vector<uint8_t> decoded =
             depth_ == 16
@@ -3841,48 +4672,23 @@ std::optional<ImageRaster> Document::imageLayerRaster(std::size_t index) const {
     if (a.empty()) a.assign(pixels, 255);
     if (a.size() != pixels) return std::nullopt;
 
-    // Apply the ordinary user/real-user pixel mask to the preview/export alpha.
-    // Layer pixel channels themselves do not bake this mask, so treating them as
-    // already-final RGBA makes an opaque Smart Object cover every lower layer.
-    // The first mask rectangle/default/flags are standardized in Layer Mask Data.
-    const std::vector<uint8_t>* maskChannel =
-        userMaskChannel ? userMaskChannel : realUserMaskChannel;
-    if (maskChannel && layer.extra_prefix.size() >= 4) {
-        const uint32_t maskLen = be32(layer.extra_prefix, 0);
-        if (maskLen >= 18 && 4ull + maskLen <= layer.extra_prefix.size()) {
-            const int32_t maskTop = bei32(layer.extra_prefix, 4);
-            const int32_t maskLeft = bei32(layer.extra_prefix, 8);
-            const int32_t maskBottom = bei32(layer.extra_prefix, 12);
-            const int32_t maskRight = bei32(layer.extra_prefix, 16);
-            const uint8_t defaultColor = layer.extra_prefix[20];
-            const uint8_t flags = layer.extra_prefix[21];
-            const bool disabled = (flags & 0x02u) != 0;
-            const bool invertWhenBlending = (flags & 0x04u) != 0;
-            if (!disabled && maskRight > maskLeft && maskBottom > maskTop) {
-                const uint32_t mw = static_cast<uint32_t>(maskRight - maskLeft);
-                const uint32_t mh = static_cast<uint32_t>(maskBottom - maskTop);
-                std::vector<uint8_t> mask =
-                    depth_ == 16
-                        ? decode16BitChannelTo8(*maskChannel, mw, mh, version_ == 2)
-                        : decode8BitChannel(*maskChannel, mw, mh, version_ == 2);
-                if (mask.size() == static_cast<std::size_t>(mw) * mh) {
-                    for (uint32_t y = 0; y < h; ++y) {
-                        const int32_t docY = top + static_cast<int32_t>(y);
-                        for (uint32_t x = 0; x < w; ++x) {
-                            const int32_t docX = left + static_cast<int32_t>(x);
-                            uint8_t mv = defaultColor;
-                            if (docX >= maskLeft && docX < maskRight &&
-                                docY >= maskTop && docY < maskBottom) {
-                                const uint32_t mx = static_cast<uint32_t>(docX - maskLeft);
-                                const uint32_t my = static_cast<uint32_t>(docY - maskTop);
-                                mv = mask[static_cast<std::size_t>(my) * mw + mx];
-                            }
-                            if (invertWhenBlending) mv = static_cast<uint8_t>(255u - mv);
-                            const std::size_t k = static_cast<std::size_t>(y) * w + x;
-                            a[k] = static_cast<uint8_t>(
-                                (static_cast<uint32_t>(a[k]) * mv + 127u) / 255u);
-                        }
+    // Legacy callers receive a mask-composited raster. Render Graph consumers
+    // request the unmasked source and sample the independent mask once.
+    if (applyMask) {
+        const auto mask = imageLayerMask(index);
+        if (mask) {
+            const auto mw = static_cast<std::size_t>(static_cast<int64_t>(mask->right) - mask->left);
+            for (uint32_t y = 0; y < h; ++y) {
+                const int64_t docY = static_cast<int64_t>(top) + y;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const int64_t docX = static_cast<int64_t>(left) + x;
+                    uint8_t value = mask->default_value;
+                    if (docX >= mask->left && docX < mask->right && docY >= mask->top && docY < mask->bottom) {
+                        value = mask->alpha[static_cast<std::size_t>(docY - mask->top) * mw +
+                                            static_cast<std::size_t>(docX - mask->left)];
                     }
+                    const auto k = static_cast<std::size_t>(y) * w + x;
+                    a[k] = static_cast<uint8_t>((static_cast<uint32_t>(a[k]) * value + 127u) / 255u);
                 }
             }
         }
@@ -3903,45 +4709,97 @@ std::optional<ImageRaster> Document::imageLayerRaster(std::size_t index) const {
 
 std::optional<AlphaMaskRaster> Document::imageLayerMask(std::size_t index) const {
     const auto& edit = image_layers_.at(index);
-    const auto& layer = layers_.at(edit.layer_record_index);
-    const std::vector<uint8_t>* userMaskChannel = nullptr;
-    const std::vector<uint8_t>* realUserMaskChannel = nullptr;
+    return decodeLayerMask(layers_.at(edit.layer_record_index), edit.info.left, edit.info.top,
+        134217728, nullptr);
+}
+
+std::optional<AlphaMaskRaster> Document::previewLayerMask(
+    std::size_t recordIndex, std::size_t maxPixels, bool& supported, const LayerRasterRequest* request) const {
+    const auto& layer = layers_.at(recordIndex);
+    supported = false;
+    if (layer.fixed_prefix.size() < 16) return std::nullopt;
+    return decodeLayerMask(layer, bei32(layer.fixed_prefix, 4), bei32(layer.fixed_prefix, 0),
+        maxPixels, &supported, request);
+}
+
+std::optional<AlphaMaskRaster> Document::decodeLayerMask(const LayerRecord& layer,
+    int32_t layerLeft, int32_t layerTop, std::size_t maxPixels, bool* supported,
+    const LayerRasterRequest* request) const {
+    const std::vector<uint8_t>* user = nullptr;
+    const std::vector<uint8_t>* real = nullptr;
     for (std::size_t ci = 0; ci < layer.channel_ids.size(); ++ci) {
-        if (layer.channel_ids[ci] == -2) userMaskChannel = &layer.channel_data[ci];
-        else if (layer.channel_ids[ci] == -3) realUserMaskChannel = &layer.channel_data[ci];
+        if (layer.channel_ids[ci] == -2) user = &layer.channel_data[ci];
+        else if (layer.channel_ids[ci] == -3) real = &layer.channel_data[ci];
     }
-    const std::vector<uint8_t>* maskChannel = userMaskChannel ? userMaskChannel : realUserMaskChannel;
-    if (!maskChannel || layer.extra_prefix.size() < 22) return std::nullopt;
-
-    const uint32_t maskLen = be32(layer.extra_prefix, 0);
-    if (maskLen < 18 || 4ull + maskLen > layer.extra_prefix.size()) return std::nullopt;
+    const auto metadata = readMaskMetadata(layer.extra_prefix);
+    const auto* channel = user ? user : real;
+    const auto& mask = user ? metadata.user : metadata.real;
+    if (!channel || (mask && mask->disabled)) {
+        if (supported) *supported = true;
+        return std::nullopt;
+    }
+    if (!mask || !mask->bounds.valid() ||
+        (supported && mask->feather && *mask->feather != 0)) return std::nullopt;
+    const auto& b = mask->bounds;
+    const int64_t width = static_cast<int64_t>(b.right) - b.left;
+    const int64_t height = static_cast<int64_t>(b.bottom) - b.top;
+    if (width <= 0 || height <= 0 || width > 300000 || height > 300000) return std::nullopt;
+    const int64_t x = mask->relative_to_layer ? layerLeft : 0;
+    const int64_t y = mask->relative_to_layer ? layerTop : 0;
+    const auto coord = [](int64_t value) { return value >= INT32_MIN && value <= INT32_MAX; };
+    if (!coord(b.left + x) || !coord(b.right + x) || !coord(b.top + y) || !coord(b.bottom + y))
+        return std::nullopt;
     AlphaMaskRaster out;
-    out.top = bei32(layer.extra_prefix, 4);
-    out.left = bei32(layer.extra_prefix, 8);
-    out.bottom = bei32(layer.extra_prefix, 12);
-    out.right = bei32(layer.extra_prefix, 16);
-    out.default_value = layer.extra_prefix[20];
-    const uint8_t flags = layer.extra_prefix[21];
-    if ((flags & 0x02u) != 0 || out.right <= out.left || out.bottom <= out.top) return std::nullopt;
-
-    const uint32_t w = static_cast<uint32_t>(out.right - out.left);
-    const uint32_t h = static_cast<uint32_t>(out.bottom - out.top);
-    out.alpha = depth_ == 16
-        ? decode16BitChannelTo8(*maskChannel, w, h, version_ == 2)
-        : decode8BitChannel(*maskChannel, w, h, version_ == 2);
-    if (out.alpha.size() != static_cast<std::size_t>(w) * h) return std::nullopt;
-    if ((flags & 0x04u) != 0) {
-        for (auto& v : out.alpha) v = static_cast<uint8_t>(255u - v);
-        out.default_value = static_cast<uint8_t>(255u - out.default_value);
+    out.left = static_cast<int32_t>(b.left + x);
+    out.right = static_cast<int32_t>(b.right + x);
+    out.top = static_cast<int32_t>(b.top + y);
+    out.bottom = static_cast<int32_t>(b.bottom + y);
+    const auto sample = [&](uint8_t value) {
+        if (mask->inverted) value = static_cast<uint8_t>(255u - value);
+        if (mask->density) value = static_cast<uint8_t>(255u -
+            ((255u - value) * *mask->density + 127u) / 255u);
+        return value;
+    };
+    out.default_value = sample(mask->default_value);
+    const auto w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
+    std::size_t pixels = static_cast<std::size_t>(width * height);
+    if (request) {
+        if (depth_ != 8 || !request->step || !request->area.valid()) return std::nullopt;
+        const LayerBounds bounds{out.top, out.left, out.bottom, out.right};
+        const auto area = IntersectLayerArea(bounds, request->area);
+        if (!area.valid()) {
+            out.top = out.left = out.bottom = out.right = 0;
+            if (supported) *supported = true;
+            return out;
+        }
+        const auto region = MakeChannelRegion(bounds, area, request->step);
+        const std::size_t columns = 1 + (region.width - 1) / region.step;
+        const std::size_t rows = 1 + (region.height - 1) / region.step;
+        if (columns > 16384 || rows > 16384 || columns > maxPixels / rows) return std::nullopt;
+        out.top = area.top;
+        out.left = area.left;
+        out.bottom = area.bottom;
+        out.right = area.right;
+        out.sample_width = static_cast<uint32_t>(columns);
+        out.sample_height = static_cast<uint32_t>(rows);
+        pixels = columns * rows;
+        out.alpha = decode8BitChannel(*channel, w, h, version_ == 2, &region);
+    } else {
+        if (pixels > std::min<std::size_t>(134217728, maxPixels)) return std::nullopt;
+        out.alpha = depth_ == 16 ? decode16BitChannelTo8(*channel, w, h, version_ == 2)
+                                : decode8BitChannel(*channel, w, h, version_ == 2);
     }
+    if (out.alpha.size() != pixels) return std::nullopt;
+    for (auto& value : out.alpha) value = sample(value);
+    if (supported) *supported = true;
     return out;
 }
 
-std::optional<PositionedImageRaster> Document::textLayerRaster(std::size_t index) const {
+std::optional<PositionedImageRaster> Document::textLayerRaster(std::size_t index, bool originalOnly) const {
     const auto& edit = text_layers_.at(index);
     PositionedImageRaster out;
 
-    if (edit.rasterized) {
+    if (edit.rasterized && !originalOnly) {
         const auto& rr = *edit.rasterized;
         if (rr.right <= rr.left || rr.bottom <= rr.top) return std::nullopt;
         const uint64_t pixels64 =
@@ -4006,6 +4864,61 @@ std::optional<PositionedImageRaster> Document::textLayerRaster(std::size_t index
         out.raster.rgba[px * 4u + 3u] = a[px];
     }
     return out;
+}
+
+std::optional<ImageRaster> Document::previewEmbeddedSmartObjectRaster(
+    std::size_t index, std::size_t maxPixels) const {
+    const auto& image = image_layers_.at(index).info;
+    if (depth_ != 8 || color_mode_ != 3 || !image.smart_object_embedded ||
+        image.smart_object_id.empty() || !image.has_smart_object_transform ||
+        image.smart_object_source_width == 0 || image.smart_object_source_height == 0)
+        return std::nullopt;
+    const auto width = static_cast<int64_t>(image.right) - image.left;
+    const auto height = static_cast<int64_t>(image.bottom) - image.top;
+    if (width != image.smart_object_source_width || height != image.smart_object_source_height ||
+        static_cast<uint64_t>(width) * height > maxPixels) return std::nullopt;
+    const std::array<double, 8> expected{static_cast<double>(image.left), static_cast<double>(image.top),
+        static_cast<double>(image.right), static_cast<double>(image.top),
+        static_cast<double>(image.right), static_cast<double>(image.bottom),
+        static_cast<double>(image.left), static_cast<double>(image.bottom)};
+    if (image.smart_object_transform != expected) return std::nullopt;
+
+    // This preview lane has an opaque RGB8 merged decoder. Each instance still
+    // needs an exact premultiplied-pixel comparison with its saved layer cache
+    // before the caller may substitute the source raster.
+    constexpr std::size_t kEmbeddedPreviewBytes = 16u * 1024u * 1024u;
+    for (const auto& block : document_blocks_) {
+        if (block.key != "lnk2" && block.key != "lnk3" && block.key != "lnkE") continue;
+        const auto linked = findLinkedLayerRecord(block.data, image.smart_object_id);
+        if (!linked || !linked->embedded()) continue;
+        if (linked->data_size < 26 || linked->data_size > kEmbeddedPreviewBytes ||
+            !asciiAt(block.data, linked->data_start, "8BPS")) return std::nullopt;
+        const auto header = linked->data_start;
+        if (be16(block.data, header + 12) != 3 ||
+            be32(block.data, header + 14) != image.smart_object_source_height ||
+            be32(block.data, header + 18) != image.smart_object_source_width ||
+            be16(block.data, header + 22) != 8 || be16(block.data, header + 24) != 3)
+            return std::nullopt;
+        try {
+            const auto source = parseSerialized(slice(block.data, linked->data_start, linked->data_end));
+            std::string note;
+            auto raster = source.mergedCompositePreview(0, note);
+            if (!raster) return std::nullopt;
+            ImageRaster rgba{raster->width, raster->height, {}};
+            const auto pixels = raster->rgb.size() / 3u;
+            rgba.rgba.resize(pixels * 4u);
+            for (std::size_t i = 0; i < pixels; ++i) {
+                rgba.rgba[i * 4u] = raster->rgb[i * 3u];
+                rgba.rgba[i * 4u + 1u] = raster->rgb[i * 3u + 1u];
+                rgba.rgba[i * 4u + 2u] = raster->rgb[i * 3u + 2u];
+                rgba.rgba[i * 4u + 3u] = 255;
+            }
+            return rgba;
+        } catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
 }
 
 void Document::replaceEmbeddedSmartObject(
@@ -4280,7 +5193,8 @@ std::optional<TextTranslationProxy> Document::verifiedTextTranslationSource(
     for (const auto& image : image_layers_) if (image.raster_replaced)
         return reject("Text translation cannot be combined with image changes.");
     std::optional<ImageRaster> background;
-    for (size_t i = edit.layer_record_index + 1; i < layers_.size(); ++i) {
+    // Layer records follow paint order, with the lower backdrop first.
+    for (size_t i = 0; i < edit.layer_record_index; ++i) {
         const auto& layer = layers_[i];
         if (!(layer.flags & 2u) && layer.public_image_index) background = imageLayerRaster(*layer.public_image_index);
     }
@@ -4384,14 +5298,12 @@ void Document::setImageLayerName(std::size_t index, const std::string& utf8) {
 void Document::setImageLayerBounds(
     std::size_t index, int32_t top, int32_t left, int32_t bottom, int32_t right) {
     auto& edit = image_layers_.at(index);
-    if (!edit.info.replace_supported) {
+    if (!edit.info.replace_supported && !(edit.info.empty_layer && edit.info.import_supported)) {
         fail("Selected image layer cannot be safely resized: " + edit.info.unsupported_reason);
     }
     if (right <= left || bottom <= top) fail("Image layer bounds must have positive dimensions.");
-    if (edit.info.top != top || edit.info.left != left ||
-        edit.info.bottom != bottom || edit.info.right != right) {
-        edit.bounds_replaced = true;
-    }
+    if (edit.info.empty_layer && !operationCapability(edit.layer_record_index, LayerOperation::ImportContent).canCommitEdit)
+        fail("Empty layer does not support safe import.");
     const uint64_t width = static_cast<uint64_t>(static_cast<int64_t>(right) - left);
     const uint64_t height = static_cast<uint64_t>(static_cast<int64_t>(bottom) - top);
     if (width > 32768u || height > 32768u || width * height > 134217728ull) {
@@ -4399,6 +5311,8 @@ void Document::setImageLayerBounds(
     }
     auto& layer = layers_.at(edit.layer_record_index);
     if (layer.fixed_prefix.size() < 16u) fail("PSD layer record is too short for bounds update.");
+    if (edit.info.top != top || edit.info.left != left || edit.info.bottom != bottom || edit.info.right != right)
+        edit.bounds_replaced = true;
     patch32(layer.fixed_prefix, 0, static_cast<uint32_t>(top));
     patch32(layer.fixed_prefix, 4, static_cast<uint32_t>(left));
     patch32(layer.fixed_prefix, 8, static_cast<uint32_t>(bottom));
@@ -4411,11 +5325,11 @@ void Document::setImageLayerBounds(
 
 void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
     auto& edit = image_layers_.at(index);
-    if (!edit.info.replace_supported) {
+    if (!edit.info.replace_supported && !(edit.info.empty_layer && edit.info.import_supported)) {
         fail("Selected image layer cannot be safely replaced: " + edit.info.unsupported_reason);
     }
-    const uint32_t expectedW = static_cast<uint32_t>(edit.info.right - edit.info.left);
-    const uint32_t expectedH = static_cast<uint32_t>(edit.info.bottom - edit.info.top);
+    const uint32_t expectedW = static_cast<uint32_t>(static_cast<int64_t>(edit.info.right) - edit.info.left);
+    const uint32_t expectedH = static_cast<uint32_t>(static_cast<int64_t>(edit.info.bottom) - edit.info.top);
     if (raster.width != expectedW || raster.height != expectedH) {
         fail("Prepared replacement raster must exactly match the original layer bounds.");
     }
@@ -4429,6 +5343,40 @@ void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
     if (layer.channel_ids.size() != layer.channel_data.size() ||
         layer.channel_ids.size() != layer.channel_lengths.size()) {
         fail("PSD image layer channel table is inconsistent.");
+    }
+
+    if (edit.info.empty_layer) {
+        if (!edit.bounds_replaced || !edit.info.import_supported)
+            fail("Empty layer import requires valid new bounds.");
+        const std::size_t lengthBytes = version_ == 2 ? 8u : 4u;
+        const std::size_t tail = 18u + layer.channel_ids.size() * (2u + lengthBytes);
+        if (tail > layer.fixed_prefix.size()) fail("Empty layer channel record is truncated.");
+        std::vector<int16_t> ids{0, 1, 2, -1};
+        std::vector<uint64_t> lengths(4, 0);
+        std::vector<std::vector<uint8_t>> data(4);
+        for (std::size_t ci = 0; ci < layer.channel_ids.size(); ++ci) {
+            const int16_t id = layer.channel_ids[ci];
+            if (id == -1 || (id >= 0 && id <= 2)) continue;
+            ids.push_back(id);
+            lengths.push_back(layer.channel_lengths[ci]);
+            data.push_back(layer.channel_data[ci]);
+        }
+        if (ids.size() > UINT16_MAX) fail("Too many layer channels.");
+        std::vector<uint8_t> prefix(layer.fixed_prefix.begin(), layer.fixed_prefix.begin() + 16);
+        append16(prefix, static_cast<uint16_t>(ids.size()));
+        for (std::size_t ci = 0; ci < ids.size(); ++ci) {
+            append16(prefix, static_cast<uint16_t>(ids[ci]));
+            if (version_ == 2) append64(prefix, lengths[ci]);
+            else {
+                if (lengths[ci] > UINT32_MAX) fail("PSD channel exceeds uint32 length.");
+                append32(prefix, static_cast<uint32_t>(lengths[ci]));
+            }
+        }
+        prefix.insert(prefix.end(), layer.fixed_prefix.begin() + static_cast<std::ptrdiff_t>(tail), layer.fixed_prefix.end());
+        layer.fixed_prefix = std::move(prefix);
+        layer.channel_ids = std::move(ids);
+        layer.channel_lengths = std::move(lengths);
+        layer.channel_data = std::move(data);
     }
 
     bool hasR = false, hasG = false, hasB = false, hasAlpha = false;
@@ -4495,6 +5443,11 @@ void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
     }
 
     edit.raster_replaced = true;
+    if (edit.info.empty_layer) {
+        edit.info.empty_layer = false;
+        edit.info.has_alpha = true;
+        edit.info.replace_supported = true;
+    }
 }
 
 
@@ -4873,32 +5826,294 @@ std::optional<RgbRaster> Document::mergedCompositePreview(
     return out;
 }
 
+namespace {
+
+using qiewer::psdedit::ViewportBlend;
+using qiewer::psdedit::ViewportLayer;
+
+struct CompositePixel {
+    std::array<float, 3> rgb{};
+    float alpha = 0;
+};
+
+enum class CompositeOperation { Over, Clip, Adjust };
+
+float evaluateBlend(float base, float source, ViewportBlend blend) {
+    switch (blend) {
+    case ViewportBlend::Multiply: return base * source;
+    case ViewportBlend::Screen: return base + source - base * source;
+    case ViewportBlend::Overlay:
+        return base < 0.5f ? 2 * base * source : 1 - 2 * (1 - base) * (1 - source);
+    default: return source;
+    }
+}
+
+float toTextGamma(float srgb) {
+    const float linear = srgb < 0.04045f ? srgb / 12.92f : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+    return std::pow(linear, 1.0f / 1.45f);
+}
+
+float fromTextGamma(float value) {
+    const float linear = std::pow(std::clamp(value, 0.0f, 1.0f), 1.45f);
+    return linear < 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+}
+
+CompositePixel blendPixel(CompositePixel dst, CompositePixel src, ViewportBlend mode,
+    float amount, CompositeOperation operation = CompositeOperation::Over, bool textGamma = false) {
+    const float effective = src.alpha * amount;
+    const bool over = operation == CompositeOperation::Over;
+    if (operation == CompositeOperation::Adjust ? amount == 0 : effective == 0) return dst;
+    if (over && dst.alpha == 0) {
+        for (auto& value : src.rgb) value *= amount;
+        src.alpha = effective;
+        return src;
+    }
+    if (dst.alpha == 0) return dst;
+    const bool gamma = over && textGamma && effective < 1;
+    CompositePixel out;
+    out.alpha = over ? effective + dst.alpha * (1 - effective) : dst.alpha;
+    for (size_t i = 0; i < dst.rgb.size(); ++i) {
+        float base = std::clamp(dst.rgb[i] / dst.alpha, 0.0f, 1.0f);
+        float source = src.alpha > 0 ? std::clamp(src.rgb[i] / src.alpha, 0.0f, 1.0f) : 0;
+        if (gamma) {
+            base = toTextGamma(base);
+            source = toTextGamma(source);
+        }
+        const float mixed = evaluateBlend(base, source, mode);
+        if (!over) {
+            out.rgb[i] = std::lerp(dst.rgb[i], mixed * dst.alpha,
+                operation == CompositeOperation::Adjust ? amount : effective);
+        } else {
+            const float premultiplied = (1 - effective) * dst.alpha * base +
+                (1 - dst.alpha) * effective * source + effective * dst.alpha * mixed;
+            out.rgb[i] = gamma ? fromTextGamma(premultiplied / out.alpha) * out.alpha : premultiplied;
+        }
+    }
+    return out;
+}
+
+bool containsPixel(const LayerBounds& bounds, int32_t x, int32_t y) {
+    return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
+}
+
+float maskAt(const ViewportLayer& layer, int32_t x, int32_t y) {
+    if (!layer.mask) return 1;
+    const auto& mask = *layer.mask;
+    if (!containsPixel({mask.top, mask.left, mask.bottom, mask.right}, x, y))
+        return mask.default_value / 255.0f;
+    const auto width = static_cast<size_t>(static_cast<int64_t>(mask.right) - mask.left);
+    return mask.alpha[static_cast<size_t>(y - mask.top) * width + static_cast<size_t>(x - mask.left)] / 255.0f;
+}
+
+CompositePixel compositeStackAt(const std::vector<ViewportLayer>& layers, CompositePixel result,
+    int32_t x, int32_t y);
+
+CompositePixel layerSourceAt(const ViewportLayer& layer, int32_t x, int32_t y) {
+    if (layer.kind == ViewportLayer::Kind::IsolatedGroup) return compositeStackAt(layer.children, {}, x, y);
+    if (!layer.pixels || !containsPixel(layer.bounds, x, y)) return {};
+    const auto& pixels = *layer.pixels;
+    const size_t p = (static_cast<size_t>(y - layer.bounds.top) * pixels.width +
+        static_cast<size_t>(x - layer.bounds.left)) * 4u;
+    CompositePixel src{{pixels.bgra[p + 2] / 255.0f, pixels.bgra[p + 1] / 255.0f,
+        pixels.bgra[p] / 255.0f}, pixels.bgra[p + 3] / 255.0f};
+    if (layer.overlay) {
+        const auto& overlay = *layer.overlay;
+        const auto mode = overlay.blend_mode == "mul " ? ViewportBlend::Multiply
+            : overlay.blend_mode == "scrn" ? ViewportBlend::Screen
+            : overlay.blend_mode == "over" ? ViewportBlend::Overlay : ViewportBlend::Normal;
+        src = blendPixel(src, {overlay.rgb, 1}, mode,
+            overlay.opacity * maskAt(layer, x, y), CompositeOperation::Adjust);
+    }
+    return src;
+}
+
+CompositePixel applyCurvesAt(const ViewportLayer& layer, CompositePixel pixel, int32_t x, int32_t y) {
+    if (pixel.alpha == 0) return pixel;
+    const auto& curves = *layer.curves;
+    auto adjusted = pixel;
+    for (size_t i = 0; i < pixel.rgb.size(); ++i) {
+        const float index = std::clamp(pixel.rgb[i] / pixel.alpha, 0.0f, 1.0f) * 255;
+        const auto lo = static_cast<size_t>(index);
+        const auto lookup = [&](size_t entry) {
+            const size_t value = curves.has_lut[i + 1] ? curves.lut[i + 1][entry] : entry;
+            return (curves.has_lut[0] ? curves.lut[0][value] : value) / 255.0f;
+        };
+        adjusted.rgb[i] = std::lerp(lookup(lo), lookup(std::min<size_t>(lo + 1, 255)),
+            index - static_cast<float>(lo)) * pixel.alpha;
+    }
+    return blendPixel(pixel, adjusted, layer.blend, layer.opacity * layer.fillOpacity * maskAt(layer, x, y),
+        CompositeOperation::Adjust);
+}
+
+CompositePixel compositeStackAt(const std::vector<ViewportLayer>& layers, CompositePixel result,
+    int32_t x, int32_t y) {
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
+        if (layer.kind == ViewportLayer::Kind::PassThroughGroup) {
+            result = compositeStackAt(layer.children, result, x, y);
+        } else if (layer.kind == ViewportLayer::Kind::Curves) {
+            result = applyCurvesAt(layer, result, x, y);
+        } else {
+            auto src = layerSourceAt(layer, x, y);
+            const float coverage = layer.fillOpacity * maskAt(layer, x, y);
+            if (i + 1 < layers.size() && layers[i + 1].clipped) {
+                src = blendPixel({}, src, ViewportBlend::Normal, coverage);
+                while (i + 1 < layers.size() && layers[i + 1].clipped) {
+                    const auto& child = layers[++i];
+                    if (child.kind == ViewportLayer::Kind::Curves) {
+                        src = applyCurvesAt(child, src, x, y);
+                    } else {
+                        src = blendPixel(src, layerSourceAt(child, x, y), child.blend,
+                            child.opacity * child.fillOpacity * maskAt(child, x, y), CompositeOperation::Clip);
+                    }
+                }
+                result = blendPixel(result, src, layer.blend, layer.opacity,
+                    CompositeOperation::Over, layer.textGamma);
+            } else {
+                result = blendPixel(result, src, layer.blend, layer.opacity * coverage,
+                    CompositeOperation::Over, layer.textGamma);
+            }
+        }
+    }
+    return result;
+}
+
+RgbRaster shrinkComposite(RgbRaster full, uint32_t maxEdge) {
+    const uint32_t edge = std::max(full.width, full.height);
+    if (!maxEdge || edge <= maxEdge) return full;
+    const double scale = static_cast<double>(maxEdge) / edge;
+    RgbRaster out;
+    out.width = std::max(1u, static_cast<uint32_t>(std::lround(full.width * scale)));
+    out.height = std::max(1u, static_cast<uint32_t>(std::lround(full.height * scale)));
+    out.rgb.resize(static_cast<size_t>(out.width) * out.height * 3u);
+    for (uint32_t y = 0; y < out.height; ++y) {
+        const auto sy = (static_cast<uint64_t>(y) * full.height) / out.height;
+        for (uint32_t x = 0; x < out.width; ++x) {
+            const auto sx = (static_cast<uint64_t>(x) * full.width) / out.width;
+            std::memcpy(out.rgb.data() + (static_cast<size_t>(y) * out.width + x) * 3u,
+                full.rgb.data() + (sy * full.width + sx) * 3u, 3);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 std::optional<RgbRaster> Document::editedTextCompositePreview(
-    uint32_t maxEdge,
-    std::string& note) const {
+    uint32_t maxEdge, std::string& note, TextCompositeFidelity* fidelity,
+    const std::function<bool()>& canceled) const {
+    if (fidelity) *fidelity = TextCompositeFidelity::Provisional;
     size_t translatedCount = 0;
     size_t translatedIndex = 0;
-    bool hasPreparedTextEdit = false;
+    std::vector<size_t> changedText;
+    std::vector<qiewer::psdedit::ViewportTranslation> translations;
+    std::unordered_set<size_t> changedRecords;
     for (size_t i = 0; i < text_layers_.size(); ++i) {
         const auto& edit = text_layers_[i];
         if (edit.translation != std::array<int32_t, 2>{0, 0}) {
             ++translatedCount;
             translatedIndex = i;
+            translations.push_back({edit.layer_record_index, edit.translation[0], edit.translation[1]});
+            changedRecords.insert(edit.layer_record_index);
         }
-        if (edit.rasterized && edit.original_raster) hasPreparedTextEdit = true;
+        if (edit.rasterized && edit.original_raster) {
+            changedText.push_back(i);
+            changedRecords.insert(edit.layer_record_index);
+        }
     }
-    if (translatedCount == 1 && !hasPreparedTextEdit) {
+    if (translatedCount == 1 && changedText.empty() && supportsCompositeRefresh()) {
         std::string exactNote;
         if (auto exact = translatedTextComposite(translatedIndex, maxEdge, exactNote)) {
+            if (fidelity) *fidelity = TextCompositeFidelity::Reconstructed;
             note = std::move(exactNote);
             return exact;
         }
     }
-    if (!hasPreparedTextEdit && translatedCount == 0) {
+    if (changedRecords.empty()) {
+        if (fidelity) *fidelity = TextCompositeFidelity::Native;
         return mergedCompositePreview(maxEdge, note);
     }
 
+    const auto reconstruct = [&]() -> std::optional<RgbRaster> {
+        // Both scenes and their cache are local to this synchronous operation.
+        // Borrow the document without copying its immutable layer channel data.
+        if (!supportsCompositeRefresh()) {
+            note = "native merged transparency, depth or compression is unsupported";
+            return std::nullopt;
+        }
+        auto owner = std::shared_ptr<const Document>(this, [](const Document*) {});
+        qiewer::psdedit::ViewportResources resources;
+        const auto original = resources.Prepare(owner, {}, {}, {}, canceled, note, std::nullopt, false);
+        if (!original) return std::nullopt;
+        const auto changed = resources.Prepare(owner, changedText, translations,
+            [&](size_t index) { return textLayerRaster(index); }, canceled, note, std::nullopt, false);
+        if (!changed) return std::nullopt;
+        // Union the old and new extents so the proof includes newly covered
+        // pixels, vacated pixels, masks, clipping and ordered adjustments.
+        LayerBounds damage{static_cast<int32_t>(height_), static_cast<int32_t>(width_), 0, 0};
+        const auto collect = [&](auto&& walk, const std::vector<ViewportLayer>& stack) -> void {
+            for (const auto& layer : stack) {
+                if (layer.bounds.valid() && changedRecords.contains(layer.recordIndex)) {
+                    damage.top = std::min(damage.top, std::max(0, layer.bounds.top));
+                    damage.left = std::min(damage.left, std::max(0, layer.bounds.left));
+                    damage.bottom = std::max(damage.bottom, std::min(static_cast<int32_t>(height_), layer.bounds.bottom));
+                    damage.right = std::max(damage.right, std::min(static_cast<int32_t>(width_), layer.bounds.right));
+                }
+                walk(walk, layer.children);
+            }
+        };
+        collect(collect, original->layers);
+        collect(collect, changed->layers);
+        constexpr uint64_t kCompositePixelBudget = 32ull * 1024 * 1024;
+        constexpr uint64_t kDamagePixelBudget = 16ull * 1024 * 1024;
+        if (static_cast<uint64_t>(width_) * height_ > kCompositePixelBudget ||
+            (damage.valid() && static_cast<uint64_t>(damage.right - damage.left) *
+                (damage.bottom - damage.top) > kDamagePixelBudget)) {
+            note = "native text reconstruction exceeds its CPU budget";
+            return std::nullopt;
+        }
+        if (!damage.valid()) return mergedCompositePreview(maxEdge, note);
+        auto merged = mergedCompositePreview(0, note);
+        if (!merged) return std::nullopt;
+        for (int32_t y = damage.top; y < damage.bottom; ++y) {
+            if (canceled && canceled()) return std::nullopt;
+            for (int32_t x = damage.left; x < damage.right; ++x) {
+                const auto before = compositeStackAt(original->layers, {}, x, y);
+                const auto after = compositeStackAt(changed->layers, {}, x, y);
+                if (before.alpha < 1.0f - 0.5f / 255 || after.alpha < 1.0f - 0.5f / 255) {
+                    note = "native text reconstruction cannot preserve merged transparency";
+                    return std::nullopt;
+                }
+                const auto byte = [](float premultiplied, float alpha) {
+                    return static_cast<uint8_t>(std::lround(std::clamp(premultiplied / alpha, 0.0f, 1.0f) * 255));
+                };
+                const size_t p = (static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 3u;
+                for (size_t c = 0; c < before.rgb.size(); ++c) {
+                    const auto expected = byte(before.rgb[c], before.alpha);
+                    // Photoshop's RGB8 blend and raster rounding allow two
+                    // channel levels. Preserve unchanged saved pixels exactly.
+                    if (std::abs(static_cast<int>(expected) - merged->rgb[p + c]) > 2) {
+                        note = "native layer reconstruction differs from the saved Photoshop merge at (" +
+                            std::to_string(x) + ", " + std::to_string(y) + ")";
+                        return std::nullopt;
+                    }
+                    const auto edited = byte(after.rgb[c], after.alpha);
+                    if (edited != expected) merged->rgb[p + c] = edited;
+                }
+            }
+        }
+        return shrinkComposite(std::move(*merged), maxEdge);
+    };
+    if (auto exact = reconstruct()) {
+        if (fidelity) *fidelity = TextCompositeFidelity::Reconstructed;
+        note = "verified native text composite";
+        return exact;
+    }
+
+    if (canceled && canceled()) return std::nullopt;
+    const std::string exactReason = note;
     auto rendered = renderSimpleThumbnail(maxEdge, note);
+    note = "provisional text preview: " + (exactReason.empty() ? note : exactReason);
     if (!rendered) return std::nullopt;
 
     RgbRaster out;
@@ -5708,6 +6923,11 @@ std::vector<uint8_t> Document::buildFile() {
     }
     if (layerInfo.size() & 1u) layerInfo.push_back(0);
 
+    if (layer_info_block_index_) {
+        document_blocks_.at(*layer_info_block_index_).data = std::move(layerInfo);
+        layerInfo = primary_layer_info_;
+    }
+
     std::vector<uint8_t> documentTail;
     documentTail.insert(documentTail.end(), global_layer_mask_bytes_.begin(), global_layer_mask_bytes_.end());
     for (const auto& b : document_blocks_) appendBlock(documentTail, b, 4);
@@ -5806,16 +7026,52 @@ std::vector<uint8_t> Document::encodeRefreshedComposite(const RgbRaster& raster)
 void Document::validateTextCompositeForSave(
     const RgbRaster& refreshedComposite, std::string& note) const {
     std::string expectedNote;
-    const auto expected = editedTextCompositePreview(0, expectedNote);
-    if (!expected) {
+    TextCompositeFidelity fidelity{};
+    const auto expected = editedTextCompositePreview(0, expectedNote, &fidelity);
+    if (!expected || fidelity == TextCompositeFidelity::Provisional) {
         fail("Cannot recompute the text-edited composite for save verification: " + expectedNote);
     }
     if (expected->width != refreshedComposite.width ||
         expected->height != refreshedComposite.height ||
-        expected->rgb != refreshedComposite.rgb) {
+        expected->rgb != refreshedComposite.rgb || expected->alpha != refreshedComposite.alpha) {
         fail("Refreshed composite does not match the full text-edited composite: " + expectedNote);
     }
     note = expectedNote;
+}
+
+bool CompositeImportedTopLayer(RgbRaster& canvas, const ImageRaster& raster, const LayerBounds& bounds,
+                               uint8_t opacity, double scaleX, double scaleY,
+                               const std::function<bool()>& cancelled) {
+    if (!bounds.valid() || !(scaleX > 0) || !(scaleY > 0) || raster.width == 0 || raster.height == 0 ||
+        canvas.rgb.size() / 3u != static_cast<uint64_t>(canvas.width) * canvas.height ||
+        raster.rgba.size() / 4u != static_cast<uint64_t>(raster.width) * raster.height) return false;
+    const auto clip = [](double edge, uint32_t limit) {
+        return static_cast<uint32_t>(std::clamp(edge, 0.0, static_cast<double>(limit)));
+    };
+    const uint32_t x0 = clip(bounds.left * scaleX, canvas.width);
+    const uint32_t y0 = clip(bounds.top * scaleY, canvas.height);
+    const uint32_t x1 = clip(std::ceil(bounds.right * scaleX), canvas.width);
+    const uint32_t y1 = clip(std::ceil(bounds.bottom * scaleY), canvas.height);
+    const double width = static_cast<double>(bounds.right) - bounds.left;
+    const double height = static_cast<double>(bounds.bottom) - bounds.top;
+    for (uint32_t y = y0; y < y1; ++y) {
+        if (cancelled && cancelled()) return false;
+        const double v = ((y + 0.5) / scaleY - bounds.top) / height;
+        if (v < 0 || v >= 1) continue;
+        const auto row = static_cast<std::size_t>(v * raster.height) * raster.width;
+        for (uint32_t x = x0; x < x1; ++x) {
+            const double u = ((x + 0.5) / scaleX - bounds.left) / width;
+            if (u < 0 || u >= 1) continue;
+            const auto src = (row + static_cast<std::size_t>(u * raster.width)) * 4u;
+            const auto dst = (static_cast<std::size_t>(y) * canvas.width + x) * 3u;
+            const unsigned alpha = (raster.rgba[src + 3u] * opacity + 127u) / 255u;
+            for (std::size_t c = 0; c < 3u; ++c) {
+                canvas.rgb[dst + c] = static_cast<uint8_t>((raster.rgba[src + c] * alpha +
+                    canvas.rgb[dst + c] * (255u - alpha) + 127u) / 255u);
+            }
+        }
+    }
+    return true;
 }
 
 SaveReport Document::saveAs(
@@ -5851,6 +7107,9 @@ SaveReport Document::saveAs(
             break;
         }
     }
+    if (!refreshedComposite && std::any_of(image_layers_.begin(), image_layers_.end(), [](const auto& image) {
+            return image.info.import_supported && (image.bounds_replaced || image.raster_replaced);
+        })) fail("Empty layer import requires a refreshed merged composite.");
     if (translationRequested && !refreshedComposite)
         fail("Text translation requires a refreshed merged composite.");
     if (refreshedComposite && hasTextCompositeEdit) {

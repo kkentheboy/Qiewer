@@ -69,6 +69,7 @@ bool ZoomPsdCanvasByWheel(HWND preview, WPARAM wParam, LPARAM lParam) {
         kPsdCanvasZoomMinimum, kPsdCanvasZoomMaximum);
     if (std::fabs(next - g_canvasZoom) < 1e-9) return true;
     g_canvasZoom = next;
+    QueueViewportRefinement();
     if (preview) {
         RECT damage = g_canvasRect;
         InvalidateRect(preview, &damage, FALSE);
@@ -870,6 +871,12 @@ bool CompositeImageEditsIntoDocument(
             usedApproximation = true;
             continue;
         }
+        if (target.emptyLayer) {
+            const psdtext::LayerBounds bounds{target.top, target.left, target.bottom, target.right};
+            if (!targetSuppressed && !psdtext::CompositeImportedTopLayer(
+                    canvas, *newRaster, bounds, target.opacity, sxDoc, syDoc, cancelled)) return false;
+            continue;
+        }
         std::shared_ptr<psdtext::ImageRaster> fetchedOriginalRaster;
         const psdtext::ImageRaster* oldRasterPtr = target.originalRaster.get();
         if (!oldRasterPtr && useInteractionSourcePreview && target.interactionSourcePreview) {
@@ -1469,20 +1476,42 @@ void PreviewWorkerMain() {
     std::shared_ptr<const psdtext::RgbRaster> scratchBaseOwner;
     std::vector<RECT> scratchDirtyRois;
     PreviewCompositorCache compositorCache;
+    qiewer::psdedit::ViewportResources viewportResources;
     for (;;) {
         PreviewAsyncJob job;
         {
             std::unique_lock<std::mutex> lock(g_previewWorkerMutex);
             g_previewWorkerCv.wait(lock, [] {
-                return g_previewWorkerStop || g_previewPendingJob.has_value();
+                return g_previewWorkerStop || g_previewRetireViewportResources || g_previewPendingJob.has_value();
             });
             if (g_previewWorkerStop) return;
+            if (g_previewRetireViewportResources) {
+                g_previewRetireViewportResources = false;
+                lock.unlock();
+                viewportResources.Reset();
+                continue;
+            }
             job = std::move(*g_previewPendingJob);
             g_previewPendingJob.reset();
         }
 
         auto stale = [&]() {
-            return g_previewGeneration.load(std::memory_order_relaxed) != job.generation;
+            return g_previewGeneration.load(std::memory_order_relaxed) != job.generation ||
+                (job.viewportOnly &&
+                 g_previewViewportRequest.load(std::memory_order_relaxed) != job.viewportRequest);
+        };
+        auto makeResult = [&]() {
+            auto result = std::make_unique<PreviewAsyncResult>();
+            result->generation = job.generation;
+            result->operationKind = job.operation.kind;
+            result->sessionGeneration = job.sessionGeneration;
+            result->documentGeneration = job.documentGeneration;
+            result->requestGeneration = job.requestGeneration;
+            result->revision = job.revision;
+            result->layer = job.layer;
+            result->viewportRequest = job.viewportRequest;
+            result->viewportSampling = job.viewportSampling;
+            return result;
         };
         const auto metricsContext = PsdMetricsContext(
             job.sessionGeneration,
@@ -1505,6 +1534,51 @@ void PreviewWorkerMain() {
         fasticc::ScopedPerformanceStage timing(
             fasticc::PerformanceStage::PsdExactPreview, metricsContext);
         try {
+        ITextDocument::ViewportPreparation viewport{viewportResources, stale,
+            [&](const std::shared_ptr<const qiewer::psdedit::ViewportScene>& scene) {
+                auto result = makeResult();
+                result->viewportScene = scene;
+                std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+                if (!stale()) PostPreviewAsyncResult(job.notifyWindow, std::move(result));
+            }, {}, job.viewportSampling, job.viewportOnly};
+        if (job.viewportOnly) {
+            if (job.operation.hasTextEdit) {
+                std::string note;
+                job.document->editedTextPreview(0, note, nullptr, &viewport);
+            } else {
+                job.document->prepareViewport(viewport);
+            }
+            continue;
+        }
+        std::shared_ptr<psdtext::RgbRaster> textEditedBase;
+        std::wstring exactNote;
+        TextOverflowWarnings overflowWarnings;
+        auto textFidelity = psdtext::TextCompositeFidelity::Native;
+        if (job.operation.hasTextEdit) {
+            // Publish the edited viewport after rasterizing the glyphs, before
+            // any native merged-base hydration needed by the exact fallback.
+            std::string textNote;
+            auto textPreview = job.document->editedTextPreview(0, textNote, &overflowWarnings, &viewport,
+                &textFidelity);
+            if (!textPreview || stale()) {
+                if (!textPreview && !stale())
+                    RecordPreviewDeliveryFailure(job,
+                        (L"PSD 文字精确预览失败：" + Utf8ToWide(textNote)).c_str());
+                if (!textPreview && fasticc::PerformanceMetrics::Global().EventSinkEnabled()) {
+                    try {
+                        EmitPsdMetricsOutcome(fasticc::PerformanceStage::PsdExactPreview,
+                            metricsContext + L" phase=text reason=" + Utf8ToWide(textNote), L"failed");
+                    } catch (...) {}
+                }
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview,
+                    metricsContext,
+                    stale() ? L"stale" : L"failed");
+                continue;
+            }
+            textEditedBase = std::make_shared<psdtext::RgbRaster>(std::move(*textPreview));
+            if (!textNote.empty()) exactNote = Utf8ToWide(textNote);
+        }
         std::shared_ptr<const psdtext::RgbRaster> hydratedNativeBase = job.nativeBase;
         if (!hydratedNativeBase) {
             std::string baseNote;
@@ -1533,32 +1607,11 @@ void PreviewWorkerMain() {
             hydratedNativeBase = std::make_shared<const psdtext::RgbRaster>(std::move(*native));
         }
 
-        std::shared_ptr<const psdtext::RgbRaster> effectiveBase = hydratedNativeBase;
-        std::shared_ptr<psdtext::RgbRaster> textEditedBase;
-        std::wstring exactNote;
-        TextOverflowWarnings overflowWarnings;
-        if (job.operation.hasTextEdit) {
-            std::string textNote;
-            auto textPreview = job.document->editedTextPreview(0, textNote, &overflowWarnings);
-            if (!textPreview || stale()) {
-                if (!textPreview && !stale())
-                    RecordPreviewDeliveryFailure(job,
-                        (L"PSD 文字精确预览失败：" + Utf8ToWide(textNote)).c_str());
-                if (!textPreview && fasticc::PerformanceMetrics::Global().EventSinkEnabled()) {
-                    try {
-                        EmitPsdMetricsOutcome(fasticc::PerformanceStage::PsdExactPreview,
-                            metricsContext + L" phase=text reason=" + Utf8ToWide(textNote), L"failed");
-                    } catch (...) {}
-                }
-                EmitPsdMetricsOutcome(
-                    fasticc::PerformanceStage::PsdExactPreview,
-                    metricsContext,
-                    stale() ? L"stale" : L"failed");
-                continue;
-            }
-            textEditedBase = std::make_shared<psdtext::RgbRaster>(std::move(*textPreview));
-            effectiveBase = textEditedBase;
-            if (!textNote.empty()) exactNote = Utf8ToWide(textNote);
+        const std::shared_ptr<const psdtext::RgbRaster> effectiveBase =
+            textEditedBase ? std::shared_ptr<const psdtext::RgbRaster>(std::move(textEditedBase)) : hydratedNativeBase;
+        if (!job.operation.hasTextEdit) {
+            job.document->prepareViewport(viewport);
+            if (stale()) continue;
         }
 
         // Keep one native scratch alive without memcpying the complete merged
@@ -1605,19 +1658,14 @@ void PreviewWorkerMain() {
             scratchDirtyRois.clear();
         }
 
-        auto exactResult = std::make_unique<PreviewAsyncResult>();
-        exactResult->generation = job.generation;
-        exactResult->operationKind = job.operation.kind;
-        exactResult->sessionGeneration = job.sessionGeneration;
-        exactResult->documentGeneration = job.documentGeneration;
-        exactResult->requestGeneration = job.requestGeneration;
-        exactResult->revision = job.revision;
-        exactResult->layer = job.layer;
+        auto exactResult = makeResult();
         exactResult->exactReady = true;
+        exactResult->textFidelity = textFidelity;
         exactResult->exactPreview = ResizeRasterForPreview(exactScratch, job.previewMaxEdge);
         ConvertRasterToBgra(exactResult->exactPreview, exactResult->exactBgra);
         exactResult->exactNote = std::move(exactNote);
         exactResult->overflowWarnings = std::move(overflowWarnings);
+        exactResult->viewportScene = std::move(viewport.scene);
         if (!job.nativeBase) exactResult->nativeBase = std::move(hydratedNativeBase);
         if (!stale() &&
             g_controlledPreviewPostPause.load(std::memory_order_acquire) &&
@@ -1652,14 +1700,14 @@ void PreviewWorkerMain() {
         // main reason the UI still felt heavy while the worker was running.
         // Interactive backdrop generation stays bounded to preview resolution.
         } catch (const std::exception& error) {
-            if (!stale()) {
+            if (!job.viewportOnly && !stale()) {
                 const std::wstring reason = L"PSD 精确预览工作线程异常：" + Utf8ToWide(error.what());
                 RecordPreviewDeliveryFailure(job, reason.c_str());
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
             }
         } catch (...) {
-            if (!stale()) {
+            if (!job.viewportOnly && !stale()) {
                 RecordPreviewDeliveryFailure(job, L"PSD 精确预览工作线程发生未知异常。");
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
@@ -1681,6 +1729,7 @@ bool EnsurePreviewWorkerStarted() {
 }
 
 void CancelExactPreviewWork() {
+    g_viewportDragPreview = {};
     g_textMoveProxyLive = false;
     if (g_hwnd) {
         KillTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
@@ -1691,6 +1740,78 @@ void CancelExactPreviewWork() {
     g_previewPendingJob.reset();
     g_previewDeliveryFailure.reset();
     g_previewAsyncPending = false;
+}
+
+std::optional<psdtext::LayerRasterRequest> CurrentViewportSampling() {
+    if (!g_doc || !g_imagePreview ||
+        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() <= 8'388'608)
+        return std::nullopt;
+    const RECT draw = ImagePreviewDrawRect(g_imagePreview);
+    RECT client{}, visible{};
+    GetClientRect(g_imagePreview, &client);
+    if (draw.right <= draw.left || draw.bottom <= draw.top ||
+        !IntersectRect(&visible, &client, &g_canvasRect)) return std::nullopt;
+    const auto request = qiewer::psdedit::SelectLayerRasterRequest(
+        g_doc->documentWidth(), g_doc->documentHeight(), PreviewRectF(draw), PreviewRectF(visible));
+    return request.area.valid() ? std::optional(request) : std::nullopt;
+}
+
+void QueueViewportPreparation(PreviewOperation operation,
+    std::optional<psdtext::LayerRasterRequest> sampling) {
+    if (!PsdCanMutate() || g_previewAsyncPending) return;
+    if (!EnsurePreviewWorkerStarted()) return;
+    try {
+        PreviewAsyncJob job;
+        job.document = g_doc->snapshot();
+        if (!job.document) return;
+        job.operation = std::move(operation);
+        job.generation = g_previewGeneration.load(std::memory_order_relaxed);
+        job.sessionGeneration = g_sessionGeneration;
+        job.documentGeneration = g_documentGeneration;
+        job.requestGeneration = job.generation;
+        job.revision = g_currentRevision;
+        job.notifyWindow = g_hwnd;
+        job.viewportOnly = true;
+        job.viewportSampling = sampling;
+        {
+            std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+            if ((g_previewPendingJob && !g_previewPendingJob->viewportOnly) || g_previewWorkerStop) return;
+            job.viewportRequest = g_previewViewportRequest.fetch_add(1, std::memory_order_relaxed) + 1;
+            g_previewPendingJob = std::move(job);
+        }
+        g_previewWorkerCv.notify_one();
+    } catch (const std::exception&) {
+        // The merged preview is ready independently of this background warmup.
+    }
+}
+
+void PrimeOriginalViewportAsync() {
+    if (!PsdCanMutate() || g_originalViewportScene ||
+        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() > 8'388'608) return;
+    QueueViewportPreparation({}, std::nullopt);
+}
+
+void QueueViewportRefinement() {
+    if (!PsdCanMutate()) return;
+    const auto sampling = CurrentViewportSampling();
+    if (!sampling) return;
+    if (g_viewportScene && g_viewportScene->sampling == sampling) {
+        std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+        g_previewViewportRequest.fetch_add(1, std::memory_order_relaxed);
+        if (g_previewPendingJob && g_previewPendingJob->viewportOnly)
+            g_previewPendingJob.reset();
+        return;
+    }
+    const auto operation = DescribePreviewOperation(*g_doc);
+    if (operation.hasVisualEdits() && operation.supported)
+        QueueViewportPreparation(operation, sampling);
+}
+
+constexpr wchar_t kPsdExactPreviewRendering[] =
+    L"正在渲染精确预览，画布可能显示上一版本。";
+
+void SetExactPreviewRenderingStatus() {
+    SetPsdOperationStatus(kPsdExactPreviewRendering);
 }
 
 void QueueExactPreviewAsync() {
@@ -1742,6 +1863,7 @@ void QueueExactPreviewAsync() {
     job.path = g_openPath;
     job.compositeDecoder = g_compositePreviewDecoder;
     job.previewMaxEdge = CurrentPreviewBudgetEdge();
+    job.viewportSampling = CurrentViewportSampling();
 
 
     if (!g_hwnd || !SetTimer(g_hwnd, IDT_PSD_ASYNC_RECOVERY, 100, nullptr)) {
@@ -1760,14 +1882,22 @@ void QueueExactPreviewAsync() {
         g_previewAsyncPending = true;
     }
     g_previewWorkerCv.notify_one();
+    SetExactPreviewRenderingStatus();
 }
 
 void ScheduleExactPreviewAsync() {
     // A running job for the previous draft is stale immediately, not after the
     // debounce. This also invalidates cached overflow bounds.
     CancelExactPreviewWork();
+    const bool hasTextEdit = g_doc && g_doc->hasVisualTextEdit();
+    const bool hasImageEdit = HasPendingImagePreviewEdit();
+    if (hasTextEdit && !hasImageEdit) {
+        QueueExactPreviewAsync();
+        RefreshTextOverflowWarningUi();
+        return;
+    }
     RefreshTextOverflowWarningUi();
-    if (g_doc && !g_doc->hasVisualTextEdit() && !HasPendingImagePreviewEdit()) {
+    if (g_doc && !hasTextEdit && !hasImageEdit) {
         g_imageStackApproxNote.clear();
         RebuildImagePreviewCache();
         UpdateImagePreviewHint();
@@ -1798,6 +1928,7 @@ void StopPreviewWorker() {
         g_previewPendingJob.reset();
         g_previewDeliveryFailure.reset();
         g_previewAsyncPending = false;
+        g_previewRetireViewportResources = true;
     }
     EmitPsdMetricsOutcome(
         fasticc::PerformanceStage::PsdExactPreview,
@@ -1848,7 +1979,12 @@ std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
 
     // Text mutations require the document's edited composite. A retained
     // original/native base must never hide unsupported or changed text.
-    if (g_doc->hasVisualTextEdit()) return g_doc->editedTextPreview(0, note);
+    if (g_doc->hasVisualTextEdit()) {
+        psdtext::TextCompositeFidelity fidelity{};
+        auto base = g_doc->editedTextPreview(0, note, nullptr, nullptr, &fidelity);
+        if (fidelity == psdtext::TextCompositeFidelity::Provisional) return std::nullopt;
+        return base;
+    }
 
     // RefreshImageBasePreview keeps the native Photoshop composite cached.
     // Copying that raster for a settled delta is far cheaper than decoding the
@@ -1877,6 +2013,7 @@ std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
 
 
 void ReleasePreviewD2DTarget() {
+    g_viewportCompositor.Reset();
     g_previewHistoryTextFormat.Reset();
     g_previewHistorySelectedBrush.Reset();
     g_previewHistoryEdgeBrush.Reset();
@@ -1897,6 +2034,31 @@ void ReleasePreviewD2DTarget() {
     g_previewSourceBitmapDirty = true;
 }
 
+constexpr UINT_PTR kPreviewDeviceRecoveryTimer = 0x55e1u;
+
+bool IsPreviewDeviceLoss(HRESULT hr) noexcept {
+    return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED ||
+        hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+void HandlePreviewDeviceLoss(HWND hwnd) {
+    ReleasePreviewD2DTarget();
+    if (!g_previewDeviceRecovering) {
+        g_previewDeviceRecovering = true;
+        g_previewDeviceRecoveryAttempts = 0;
+        UpdatePsdWorkspaceReadinessUiState();
+    }
+    // Retry after WM_PAINT has validated the update region.
+    if (g_previewDeviceRecoveryAttempts < 3 && hwnd && !g_closing) {
+        ++g_previewDeviceRecoveryAttempts;
+        SetTimer(hwnd, kPreviewDeviceRecoveryTimer, 50, nullptr);
+        SetPsdOperationStatus(L"图形资源丢失，正在恢复。编辑和保存已暂停。");
+    } else {
+        SetPsdOperationStatus(L"图形资源恢复失败。编辑和保存已暂停。");
+    }
+}
+
 bool EnsurePreviewD2DTarget(HWND hwnd) {
     if (!hwnd) return false;
     if (!g_previewD2dFactory) {
@@ -1912,8 +2074,10 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
     const UINT height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
 
     if (!g_previewD2dTarget) {
+        // WM_PAINT already coalesces drag updates. Submit the result without
+        // waiting for another refresh at the HWND render target.
         const auto hwndProps = D2D1::HwndRenderTargetProperties(
-            hwnd, D2D1::SizeU(width, height), D2D1_PRESENT_OPTIONS_NONE);
+            hwnd, D2D1::SizeU(width, height), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
         HRESULT hr = g_previewD2dFactory->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE),
             hwndProps, g_previewD2dTarget.ReleaseAndGetAddressOf());
@@ -1924,7 +2088,10 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
                 hwndProps, g_previewD2dTarget.ReleaseAndGetAddressOf());
             g_previewD2dHardware = false;
         }
-        if (FAILED(hr) || !g_previewD2dTarget) return false;
+        if (FAILED(hr) || !g_previewD2dTarget) {
+            if (IsPreviewDeviceLoss(hr) || g_previewDeviceRecovering) HandlePreviewDeviceLoss(hwnd);
+            return false;
+        }
         // Layout and bitmap destinations are expressed in device pixels. Keep
         // Direct2D on the same coordinate system at every monitor DPI.
         g_previewD2dTarget->SetDpi(96.0f, 96.0f);
@@ -1962,6 +2129,10 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
         if (current.width != width || current.height != height) {
             const HRESULT hr = g_previewD2dTarget->Resize(D2D1::SizeU(width, height));
             if (FAILED(hr)) {
+                if (IsPreviewDeviceLoss(hr)) {
+                    HandlePreviewDeviceLoss(hwnd);
+                    return false;
+                }
                 ReleasePreviewD2DTarget();
                 return EnsurePreviewD2DTarget(hwnd);
             }

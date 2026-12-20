@@ -56,8 +56,12 @@
                 operationReasonToolControl_ = nullptr;
             }
         }
+        HWND previousOwner = contextPopupOwnerButton_;
         contextPopupWindow_ = nullptr;
         contextPopupOwnerButton_ = nullptr;
+        if (previousOwner && previousOwner == previewMaterialButton_ && IsWindow(previousOwner)) {
+            InvalidateRect(previousOwner, nullptr, FALSE);
+        }
         if (popup && GetCapture() == popup) {
             ReleaseCapture();
         }

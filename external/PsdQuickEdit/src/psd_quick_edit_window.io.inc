@@ -30,6 +30,15 @@ void ExportImageModulePreview() {
     FinishPsdImageInteraction();
     StoreCurrentLayerEdits();
     StoreCurrentImageEdits();
+    const auto session = g_sessionGeneration;
+    const auto document = g_documentGeneration;
+    const auto revision = g_currentRevision;
+    const auto preview = g_previewGeneration.load(std::memory_order_relaxed);
+    const auto stillCurrent = [&] {
+        return PsdCanMutate() && session == g_sessionGeneration &&
+            document == g_documentGeneration && revision == g_currentRevision &&
+            preview == g_previewGeneration.load(std::memory_order_relaxed);
+    };
     bool any = false;
     bool complex = false;
     for (size_t i = 0; i < g_doc->layerCount(); ++i) {
@@ -58,6 +67,7 @@ void ExportImageModulePreview() {
             L"预览渲染说明", MB_YESNO | MB_ICONWARNING);
         if (result != IDYES) return;
     }
+    if (!stillCurrent()) return;
 
     std::string note;
     auto full = NativeImagePreviewBase(note);
@@ -109,7 +119,7 @@ void ExportImageModulePreview() {
             fileBuf, exportFilterIndex);
     }
     fasticc::FileIdentityRecord targetIdentity{};
-    if (!ConfirmPsdOutputTarget(exportPath, targetIdentity)) return;
+    if (!stillCurrent() || !ConfirmPsdOutputTarget(exportPath, targetIdentity) || !stillCurrent()) return;
     try {
         qiewer::psdedit::detail::PsdOutputStage stage(exportPath);
         if (full->alpha.size() == static_cast<size_t>(full->width) * full->height) {
@@ -180,7 +190,9 @@ std::wstring BuildImageStatus(const ImageLayerUiInfo& ii) {
         if (!contentCapability.supported) contentTransformReason = contentCapability.reason;
         if (!containerCapability.supported) containerTransformReason = containerCapability.reason;
     }
-    if (ii.smartObject && ii.smartObjectEmbedded && canReplace) {
+    if (ii.emptyLayer && !ii.sourceImage) {
+        out = canReplace ? L"空图层 · 可改名、导入图片" : L"空图层 · 可改名";
+    } else if (ii.smartObject && ii.smartObjectEmbedded && canReplace) {
         out = L"嵌入智能对象 · 真替换源内容（保留原置入变换）";
         const size_t sharedCount = SharedEmbeddedSmartObjectInstanceCount(ii);
         if (sharedCount > 1) {
@@ -443,6 +455,7 @@ void RestoreCurrentContainer() {
     const LayerContainerState prevContainer = ii.currentContainer;
     ii.currentContainer = ii.originalContainer;
     ii.containerMode = ContainerMode::Original;
+    if (ii.emptyLayer && ii.sourceImage) PrepareEmptyLayerImport(ii, *ii.sourceImage);
     ii.removedBaseValid = false;
     ii.removedScale = 1.0;
     ii.fitMode = ImageFitMode::Contain;
@@ -556,6 +569,14 @@ double PsdNumericFieldValue(PsdNumericField field) {
     }
 }
 
+psdtext::LayerOperation PsdImageNumericOperation(PsdNumericField field, const ImageLayerUiInfo& image) {
+    const bool movesContainer = image.containerMode == ContainerMode::Removed ||
+        field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation;
+    return movesContainer ? PsdMoveOperation(*g_doc, image.stackIndex) : psdtext::LayerOperation::TransformContent;
+}
+
 void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
     if (!std::isfinite(value) || !PsdNumericFieldCanInteract(field) || !g_doc) return;
     if (field == PsdNumericField::FontSize) {
@@ -582,6 +603,7 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
     const size_t index = static_cast<size_t>(g_selectedImageLayer);
     auto& ii = g_doc->imageInfo(index);
     const bool ownsContainer = ii.containerMode == ContainerMode::Removed;
+    if (g_imageInteractionBaseline && !CheckPsdInteractionCoverage(ii.stackIndex, PsdImageNumericOperation(field, ii))) return;
     const LayerContainerState prevContainer = ii.currentContainer;
     switch (field) {
         case PsdNumericField::ImageOffsetX:
@@ -651,7 +673,8 @@ void BeginPsdNumericFieldScrub(PsdNumericField field) {
         g_numericScrubState = PsdNumericScrubState{field, true, false};
         return;
     }
-    if (!BeginPsdImageInteractionTransaction()) return;
+    const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    if (!BeginPsdImageInteractionTransaction(PsdImageNumericOperation(field, image))) return;
     g_numericScrubState = PsdNumericScrubState{field, true, true};
 }
 
@@ -758,6 +781,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
             auto original = g_doc->originalImageRaster(static_cast<size_t>(g_selectedImageLayer));
             if (original) ii.originalRaster = std::make_shared<psdtext::ImageRaster>(std::move(*original));
         }
+        if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
         ii.sourceImage = decoded;
         ii.pendingRaster.reset();
         InvalidateFastInteractionBackdrop();
@@ -801,7 +825,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         UpdateImageTransformUi();
         const std::wstring status = BuildImageStatus(ii);
         SetPsdDynamicLabelText(g_imageStatus, status);
-        CommitOperationFromBaseline(std::move(operationBaseline), L"替换图片");
+        CommitOperationFromBaseline(std::move(operationBaseline), ii.emptyLayer ? L"导入图片" : L"替换图片");
         RebuildImagePreviewCache();
         RefreshUnifiedLayerRowsPreserveSelection();
         UpdateDirtyStatus();
@@ -830,8 +854,7 @@ void ChooseReplacementImage() {
 void SetEditorMode(int mode) {
     mode = mode == 1 ? 1 : (mode == 2 ? 2 : 0);
     FinishPsdImageInteraction();
-    if (g_editorMode == 0) StoreCurrentLayerEdits();
-    else if (g_editorMode == 1) StoreCurrentImageEdits();
+    StoreCurrentPsdInspectorEdits();
     g_editorMode = mode;
     if (mode == 2) {
         g_selectedLayer = -1;
@@ -1012,20 +1035,23 @@ void HandlePsdAsyncDeliveryRecovery() {
         UpdatePsdWorkspaceReadinessUiState();
     }
 
-    if (previewFailure &&
-        previewFailure->generation == g_previewGeneration.load(std::memory_order_relaxed))
-        g_previewAsyncPending = false;
-
-    if (previewFailure && !g_closing && g_doc &&
+    const bool currentPreviewRequest = previewFailure && !g_closing && g_doc &&
         previewFailure->generation == g_previewGeneration.load(std::memory_order_relaxed) &&
         previewFailure->sessionGeneration == g_sessionGeneration &&
         previewFailure->documentGeneration == g_documentGeneration &&
-        previewFailure->requestGeneration == previewFailure->generation &&
-        previewFailure->revision == g_currentRevision) {
+        previewFailure->requestGeneration == previewFailure->generation;
+    if (currentPreviewRequest && previewFailure->revision != g_currentRevision &&
+        g_previewAsyncPending && PsdCanMutate()) {
+        ScheduleExactPreviewAsync();
+    }
+    if (currentPreviewRequest && previewFailure->revision == g_currentRevision) {
         handled = true;
         g_previewAsyncPending = false;
         g_psdReadiness = PsdWorkspaceReadiness::PreviewDegraded;
         g_psdDocumentViewportReady = false;
+        g_viewportScene.reset();
+        g_viewportDragPreview = {};
+        g_viewportCompositor.Reset();
         g_previewGpuLive = false;
         g_previewFastInteraction = false;
         g_imagePreviewSourceNote = previewFailure->reason.empty()
@@ -1714,6 +1740,10 @@ void SaveDocument() {
     StoreCurrentImageEdits();
     StoreCurrentLayerEdits();
     if (!g_doc || !ValidateFontsBeforeSave()) return;
+    const auto session = g_sessionGeneration;
+    const auto document = g_documentGeneration;
+    const auto revision = g_currentRevision;
+    const auto preview = g_previewGeneration.load(std::memory_order_relaxed);
 
     wchar_t fileBuf[32768]{};
     std::wstring controlledTarget;
@@ -1741,6 +1771,9 @@ void SaveDocument() {
         ofn.lpstrDefExt = L"psd";
         if (!GetSaveFileNameW(&ofn)) return;
     }
+    if (!PsdCanMutate() || session != g_sessionGeneration ||
+        document != g_documentGeneration || revision != g_currentRevision ||
+        preview != g_previewGeneration.load(std::memory_order_relaxed)) return;
 
     const std::filesystem::path target(fileBuf);
     const DWORD targetAttributes = GetFileAttributesW(target.c_str());
@@ -1761,10 +1794,12 @@ void SaveDocument() {
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     PsdFileVersion ownedStageVersion{};
     try {
+        const auto snapshot = SnapshotPsdDocument();
+        if (!snapshot) throw std::runtime_error("Cannot capture the current PSD edits.");
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
-            const auto saved = g_doc->saveAs(temp.wstring());
+            const auto saved = snapshot->saveAs(temp.wstring());
             ownedStageVersion = PsdVersionFromCommittedIdentity(saved.stagedIdentity);
         }
         if (!ownedStageVersion.valid || !PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion))
@@ -1780,9 +1815,9 @@ void SaveDocument() {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveVerify, verifyContext);
             auto verify = psdtext::Document::load(temp);
-            if (verify.width() != g_doc->documentWidth() ||
-                verify.height() != g_doc->documentHeight() ||
-                verify.layerRecordCount() != g_doc->rawLayerCount()) {
+            if (verify.width() != snapshot->documentWidth() ||
+                verify.height() != snapshot->documentHeight() ||
+                verify.layerRecordCount() != snapshot->rawLayerCount()) {
                 // Preserve uncertain staging objects; never delete a path that may have been reclaimed.
                 throw std::runtime_error("Saved PSD copy structure verification failed.");
             }
@@ -1855,10 +1890,12 @@ void SaveOriginalDocument() {
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     PsdFileVersion ownedStageVersion{};
     try {
+        const auto snapshot = SnapshotPsdDocument();
+        if (!snapshot) throw std::runtime_error("Cannot capture the current PSD edits.");
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
-            const auto saved = g_doc->saveAs(temp.wstring());
+            const auto saved = snapshot->saveAs(temp.wstring());
             ownedStageVersion = PsdVersionFromCommittedIdentity(saved.stagedIdentity);
         }
         if (!ownedStageVersion.valid || !PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion))
@@ -1876,9 +1913,9 @@ void SaveOriginalDocument() {
             // Re-open before replacement so a serialization failure never touches
             // the original Qiewer file.
             auto verify = psdtext::Document::load(temp);
-            if (verify.width() != g_doc->documentWidth() ||
-                verify.height() != g_doc->documentHeight() ||
-                verify.layerRecordCount() != g_doc->rawLayerCount()) {
+            if (verify.width() != snapshot->documentWidth() ||
+                verify.height() != snapshot->documentHeight() ||
+                verify.layerRecordCount() != snapshot->rawLayerCount()) {
                 throw std::runtime_error("Saved PSD structure verification failed.");
             }
         }
@@ -1929,17 +1966,16 @@ void SaveOriginalDocument() {
             g_layerViewPreferencesDirty = true;
             SaveLayerViewPreferences();
         }
+        // Save is a checkpoint. Record the committed revision before any modal warning.
+        // History and the immutable source still let Undo/Redo cross the save point.
+        g_savedRevision = g_currentRevision;
+        UpdateDirtyStatus();
         if (!published.error.empty()) {
             fasticc::AppendDiagnosticLog(L"PSD_RECOVERY", published.error);
             PsdSaveMessageBox(g_hwnd, published.error.c_str(),
                 L"PSD 恢复件需要检查", MB_OK | MB_ICONWARNING);
         }
         NotifyQuickEditSaved(true);
-        // Save is a checkpoint, not the end of the edit session. History and
-        // the immutable source baseline remain alive so Undo/Redo can cross the
-        // save point without re-applying edits to already-flattened pixels.
-        g_savedRevision = g_currentRevision;
-        UpdateDirtyStatus();
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
         // Only an actual, verified staging object may be deleted.

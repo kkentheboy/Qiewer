@@ -94,12 +94,14 @@ float geometrySmith(float3 N,float3 V,float3 L,float rough){return geometrySchli
 
 float sampleShadowPcf(float4 shadowPos, float3 N, float3 L) {
     if (shadowParams.x < 0.5) return 1.0;
+    float ndotl = dot(N, L);
+    if (ndotl <= 0.0) return 0.18;
     float3 proj = shadowPos.xyz / max(shadowPos.w, 1e-6);
     float2 uv = float2(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
     if (any(uv < 0.001) || any(uv > 0.999) || proj.z <= 0.0 || proj.z >= 1.0) return 1.0;
-    float ndotl = max(dot(N, L), 0.0);
-    float bias = shadowParams.z * (1.0 + 2.0 * (1.0 - ndotl));
-    float depth = proj.z - bias;
+    float sinTheta = sqrt(saturate(1.0 - ndotl * ndotl));
+    float bias = shadowParams.z * (0.8 + 2.2 * sinTheta / max(ndotl, 0.20));
+    float depth = proj.z - min(bias, 0.015);
     float texel = shadowParams.y;
     float vis = 0.0;
     [unroll]
@@ -141,9 +143,14 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
         float h=texFlags1.y>0.5?scalarChannel(heightTex.Sample(heightSamp,uvHeight),uvRC[5].w):0.5;return float4(srgbToLinear(float3(h,h,h)),0.0);
     }
     float alpha=saturate(base.a*extraParams.y*(texFlags1.z>0.5?scalarChannel(opacityTex.Sample(opacitySamp,uvOpacity),uvRC[6].w):1.0));
-    if(extraParams.z>0.5 && extraParams.z<1.5 && alpha<extraParams.w) discard;
-    if(extraParams.z<1.5) alpha=1.0;
-    else if(alpha<0.003) discard;
+    bool xrayMode = shadingParams.x > 0.0;
+    if (!xrayMode) {
+        if(extraParams.z>0.5 && extraParams.z<1.5 && alpha<extraParams.w) discard;
+        if(extraParams.z<1.5) alpha=1.0;
+        else if(alpha<0.003) discard;
+    } else {
+        alpha = saturate(shadingParams.x);
+    }
 
     float3 N=normalize(i.normal);
     float3 tangent = i.tangent.xyz - N * dot(N, i.tangent.xyz);
@@ -174,43 +181,68 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
         color+=directLight(N,V,sideLight.xyz,NdotV,base.rgb,F0,metallic,rough)*sideLight.w;
         color+=directLight(N,V,backLight.xyz,NdotV,base.rgb,F0,metallic,rough)*backLight.w;
     }
-    // Warm wrapped diffuse softens the Skin preset's direct-light terminator.
-    // These angular terms are a real-time thin-surface approximation, not volumetric SSS.
-    if(shadingParams.y>0.0){
-        float skinStrength=saturate(shadingParams.y);
-        float nDotL=dot(N,Lkey);
-        float wrappedDiffuse=saturate((nDotL+0.62)/1.62);
-        float terminatorBand=smoothstep(-0.72,-0.08,nDotL)*(1.0-smoothstep(0.14,0.72,nDotL));
-        float3 warmTint=base.rgb*float3(1.28,0.74,0.48);
-        color+=warmTint*(0.26*wrappedDiffuse+0.95*terminatorBand)*skinStrength
-            *max(viewParams.w,0.0)*lerp(0.62,1.0,keyShadow);
-        float backscatter=pow(saturate(-nDotL),0.75)*pow(saturate(dot(N,V)),0.45);
-        float3 scatterTint=base.rgb*float3(1.42,0.72,0.50);
-        color+=scatterTint*backscatter*skinStrength*2.2*max(viewParams.w,0.0);
-    }
-
+    // Compute IBL/ambient before Skin subsurface scattering so dermal absorption
+    // also tempers sky fill on the terminator and shadow side.
     if(texFlags1.w>0.5){
         float3 Fenv=fresnelSchlickRoughness(NdotV,F0,rough);
         float3 kD=(1.0-Fenv)*(1.0-metallic);
         float3 R=reflect(-V,N);
+        float envScale=max(environmentParams.y,0.0);
+        // Model3D sky HDRIs are brighter than the 3-light rig; attenuate diffuse IBL
+        // so key-to-shadow form and SSS contrast are preserved while keeping reflections.
+        float diffScale=environmentParams.w>0.5?envScale:envScale*0.22;
+        float specScale=environmentParams.w>0.5?envScale:envScale*0.55;
         if(shadowParams.w>0.5){
             float3 rotN=rotateEnvDir(N);
             float3 rotR=rotateEnvDir(R);
             float3 irradiance=irradianceCube.Sample(iblSamp,rotN).rgb;
             float3 prefiltered=prefilterCube.SampleLevel(iblSamp,rotR,rough*4.0).rgb;
             float2 brdf=brdfLut.SampleLevel(brdfSamp,float2(NdotV,rough),0.0).rg;
-            color+=(kD*irradiance*base.rgb + prefiltered*(Fenv*brdf.x+brdf.y))*ao*max(environmentParams.y,0.0);
+            color+=(kD*irradiance*base.rgb*diffScale + prefiltered*(Fenv*brdf.x+brdf.y)*specScale)*ao;
         } else {
             float3 diffEnv=envTex.SampleLevel(envSamp,envUv(N),min(7.0,rough*6.0)).rgb;
             float3 specEnv=envTex.SampleLevel(envSamp,envUv(R),rough*7.0).rgb;
-            color+=(kD*base.rgb*diffEnv*0.42 + specEnv*Fenv*0.65)*ao*max(environmentParams.y,0.0);
+            color+=(kD*base.rgb*diffEnv*0.42*diffScale + specEnv*Fenv*0.65*specScale)*ao;
         }
     } else {
         // Keep the unlit side readable without filling in model cavities.
         // Material preview retains its independently controlled lighting.
         float ambient = environmentParams.w > 0.5
             ? 0.10+0.08*(1.0-rough) : 0.03+0.025*(1.0-rough);
+        if (xrayMode) ambient = max(ambient, 0.22);
         color+=base.rgb*ambient*ao;
+    }
+    // Warm wrapped diffuse softens the Skin preset's direct-light terminator.
+    // These angular terms are a real-time thin-surface approximation, not volumetric SSS.
+    if(shadingParams.y>0.0){
+        float skinStrength=saturate(shadingParams.y);
+        float keyIntensity=max(viewParams.w,0.0);
+        float nDotL=dot(N,Lkey);
+        float lambertKey=max(nDotL,0.0);
+        float wrappedDiffuse=saturate((nDotL+0.42)/1.42);
+        float extraWrap=max(wrappedDiffuse-lambertKey,0.0);
+        float terminatorBand=smoothstep(-0.36,-0.02,nDotL)*(1.0-smoothstep(0.05,0.36,nDotL));
+        float3 scatterTint=float3(0.95,0.09,0.035);
+        float smoothKeyShadow=lerp(1.0,keyShadow,smoothstep(0.0,0.25,nDotL));
+        float shadowAtten=lerp(0.65,1.0,smoothKeyShadow);
+        // Keep the shadow body grounded so AgX preserves warm translucent red
+        // at the terminator and SSS bleed edges without turning neon or flat.
+        float shadowDrop=smoothstep(-0.22,0.22,0.12-nDotL)*skinStrength;
+        color*=lerp(1.0,0.38,shadowDrop);
+        float bandMask=saturate(terminatorBand*1.05*skinStrength);
+        color.g*=lerp(1.0,0.40,bandMask);
+        color.b*=lerp(1.0,0.34,bandMask);
+        color+=scatterTint*(0.16*extraWrap+0.40*terminatorBand)*skinStrength*keyIntensity*shadowAtten;
+        float3 keyTransDir=normalize(-Lkey+N*0.25);
+        float backscatter=pow(saturate(dot(V,keyTransDir)),3.5)*pow(saturate(1.0-NdotV),1.8)*keyIntensity;
+        if(environmentParams.w<0.5 && backLight.w>0.0){
+            float3 backTransDir=normalize(-backLight.xyz+N*0.25);
+            backscatter+=pow(saturate(dot(V,backTransDir)),3.5)*pow(saturate(1.0-NdotV),1.8)*backLight.w*0.85;
+        }
+        color+=scatterTint*0.38*backscatter*skinStrength;
+    }
+    if (xrayMode) {
+        color = lerp(color, float3(0.11, 0.12, 0.21), 0.18);
     }
     return float4(max(color,0.0),alpha);
 }
@@ -218,7 +250,47 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
 
 static const char* kWireLineShader = R"(
 float4 PSMain() : SV_TARGET {
-    return float4(0.06, 0.08, 0.11, 0.88);
+    return float4(0.0, 0.0, 0.0, 0.58);
+}
+)";
+
+static const char* kWireDotShader = R"(
+cbuffer WireDotCB : register(b0) {
+    float4x4 viewProj;
+    float4 dotParams; // xy: invViewport (1/w, 1/h), z: halfSizePx, w: alpha
+};
+struct VSIn {
+    float3 pos:POSITION;
+    float3 normal:NORMAL;
+    float2 uv0:TEXCOORD0;
+    float2 uv1:TEXCOORD1;
+    float4 tangent:TANGENT;
+};
+struct GSIn {
+    float4 pos:SV_POSITION;
+};
+struct PSIn {
+    float4 pos:SV_POSITION;
+};
+GSIn VSMain(VSIn i) {
+    GSIn o;
+    o.pos = mul(float4(i.pos, 1.0), viewProj);
+    return o;
+}
+[maxvertexcount(4)]
+void GSMain(point GSIn input[1], inout TriangleStream<PSIn> stream) {
+    float4 p = input[0].pos;
+    if (p.w <= 1e-4) return;
+    p.z = max(0.0, p.z - 0.00018 * p.w);
+    float2 offset = dotParams.xy * (dotParams.z * 2.0 * p.w);
+    PSIn o;
+    o.pos = float4(p.x - offset.x, p.y - offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x - offset.x, p.y + offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x + offset.x, p.y - offset.y, p.z, p.w); stream.Append(o);
+    o.pos = float4(p.x + offset.x, p.y + offset.y, p.z, p.w); stream.Append(o);
+}
+float4 PSMain(PSIn i) : SV_TARGET {
+    return float4(0.0, 0.0, 0.0, dotParams.w);
 }
 )";
 
@@ -234,9 +306,10 @@ float4 VSMain(VSIn i) : SV_POSITION {
 
 static const char* kPostShader = R"(
 cbuffer PostCB : register(b0) {
-    float4 postParams; // x: scRGB HDR active
+    float4 postParams; // x: scRGB HDR active, y: skin SSS strength, zw: 1/w, 1/h
 };
 Texture2D<float4> hdrTex : register(t0);
+Texture2D<float> depthTex : register(t1);
 SamplerState postSamp : register(s0);
 struct VSOut { float4 pos:SV_POSITION; float2 uv:TEXCOORD0; };
 float3 linearToSrgb(float3 c) {
@@ -270,6 +343,47 @@ float3 agxTonemapLinear(float3 val) {
 float4 PSMain(VSOut i) : SV_TARGET {
     float4 hdr = hdrTex.Sample(postSamp, i.uv);
     float3 lin = max(hdr.rgb, 0.0);
+    if (postParams.y > 0.0) {
+        float centerDepth = depthTex.SampleLevel(postSamp, i.uv, 0.0);
+        if (centerDepth < 0.9999) {
+            float strength = saturate(postParams.y);
+            float2 texel = postParams.zw;
+            float maxRadPx = 34.0 * max(0.75, (1.0 / max(texel.y, 1e-6)) / 900.0);
+            float centerInvZ = max(1.0 - centerDepth, 1e-4);
+            // Per-pixel rotated 16-tap Vogel spiral with Gaussian falloff removes the
+            // discrete ring/echo lines that fixed multi-ring kernels leave on flat faces.
+            float jitter = frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) * 6.2831853;
+            const float kGoldenAngle = 2.39996323;
+            float3 sssSum = 0.0;
+            float wSum = 0.0;
+            [unroll]
+            for (int ti = 0; ti < 16; ++ti) {
+                float u = (float(ti) + 0.5) / 16.0;
+                float rNorm = sqrt(u);
+                float theta = float(ti) * kGoldenAngle + jitter;
+                float2 suv = i.uv + float2(cos(theta), sin(theta)) * texel * (rNorm * maxRadPx);
+                float sDepth = depthTex.SampleLevel(postSamp, suv, 0.0);
+                float sInvZ = max(1.0 - sDepth, 1e-4);
+                float relDiff = abs(sInvZ - centerInvZ) / centerInvZ;
+                float geomMask = (sDepth < 0.9999) ? (1.0 - smoothstep(0.22, 0.65, relDiff)) : 0.0;
+                float w = exp(-rNorm * rNorm * 3.2) * geomMask;
+                sssSum += min(max(hdrTex.SampleLevel(postSamp, suv, 0.0).rgb, 0.0), 4.0) * w;
+                wSum += w;
+            }
+            if (wSum > 1e-4) {
+                float3 scattered = sssSum / wSum;
+                float curLum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+                float scatLum = dot(scattered, float3(0.2126, 0.7152, 0.0722));
+                float bleed = max(scatLum - curLum, 0.0);
+                // Soft warm subdermal bleed so AgX preserves organic translucent
+                // red along lit corners and shadow edges instead of turning neon.
+                float bleedMask = saturate(bleed * 2.2 * strength);
+                lin.g *= lerp(1.0, 0.42, bleedMask);
+                lin.b *= lerp(1.0, 0.35, bleedMask);
+                lin += float3(0.95, 0.09, 0.04) * (bleed * 1.15 * strength);
+            }
+        }
+    }
     if (postParams.x > 0.5) {
         return float4(min(lin, 12.5), 1.0);
     }

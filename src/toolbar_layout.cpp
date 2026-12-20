@@ -486,6 +486,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         auto result = annotation;
         auto& rows = result[0].rows;
         rows.erase(rows.begin() + 3, rows.begin() + 5); // no fill setting in eraser mode
+        rows[3] = HeadingRow(L"橡皮擦大小");
         return result;
     }();
 
@@ -539,32 +540,11 @@ const std::vector<InspectorRowDefinition>& InspectorTrailingRows(EditTool tool) 
     }
 }
 
-// Keep both native size controls usable at the standard 320-DIP inspector.
-// The title/reset column reserves space for the longer eraser label; narrower
-// inspectors or short control rows retain the original two-row layout.
-constexpr float kBrushSizeInlineTitleWidthDip = 114.0f;
-constexpr float kBrushSizeInlineMinimumRowHeightDip = 34.0f;
-// The existing RedactBrushTrackRect insets the control by 10 DIP on each side.
-constexpr float kBrushSizeInlineMinimumControlWidthDip = 84.0f;
-
-bool BrushSizeUsesInlineRow(const InspectorCardDefinition& card,
-                            const InspectorVerticalMetrics& metrics,
-                            float innerWidthDip) noexcept {
-    return card.id == EditorCardId::BrushSize && card.canReset && card.rows.size() == 1u &&
-        card.rows.front().actionShape == InspectorActionRowShape::ParameterValuePair &&
-        card.rows.front().actionCount == 2u &&
-        metrics.rowHeightDip >= kBrushSizeInlineMinimumRowHeightDip &&
-        innerWidthDip >= kBrushSizeInlineTitleWidthDip + kBrushSizeInlineMinimumControlWidthDip +
-            kInspectorValueWidthDip + 2.0f * kInspectorValueGapDip;
-}
-
 float InspectorCardHeightDip(const InspectorCardDefinition& card,
                              const EditorInspectorLayoutInput& input,
                              const InspectorVerticalMetrics& metrics,
                              float innerWidthDip) noexcept {
     const float rowHeight = metrics.rowHeightDip;
-    if (BrushSizeUsesInlineRow(card, metrics, innerWidthDip))
-        return metrics.cardPaddingDip * 2.0f + rowHeight;
     float expandedHeight = 0.0f;
     float rowsHeight = 0.0f;
     for (const auto& row : card.rows) {
@@ -878,23 +858,6 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
         const float cardHeight = Scale(cardHeightDip, uiScale);
         const float cardWidth = std::max(0.0f, layout.content.right - layout.content.left);
         const float titleInset = std::min(Scale(kInspectorHeaderTextInsetDip, uiScale), cardWidth * 0.5f);
-        if (BrushSizeUsesInlineRow(card, metrics, innerWidthDip)) {
-            const float rowY = cardTop + cardPadding;
-            const float titleRight = innerLeft + Scale(kBrushSizeInlineTitleWidthDip, uiScale);
-            const float controlsLeft = titleRight + Scale(kInspectorValueGapDip, uiScale);
-            layout.cards.push_back(EditorInspectorCardLayout{
-                card.id, card.title,
-                ToolbarRectF{layout.content.left, cardTop, layout.content.right, cardTop + cardHeight},
-                ToolbarRectF{innerLeft, rowY, titleRight, rowY + rowHeight},
-                ToolbarRectF{layout.content.left, cardTop, titleRight, cardTop + cardHeight},
-                ToolbarRectF{}, card.canReset, true});
-            const auto& row = card.rows.front();
-            AppendActionSlots(layout, card.id, row.actions, row.actionCount, row.fieldLabels,
-                row.actionShape, controlsLeft, innerRight - controlsLeft, rowY, rowHeight,
-                columnGap, uiScale, layout.controlClip);
-            cardTop += cardHeight + cardGap;
-            continue;
-        }
         const float headerBottom = cardTop + cardPadding + headerHeight + headerGap;
         const float dividerY = cardTop + cardPadding + headerHeight + headerGap * 0.5f;
         layout.cards.push_back(EditorInspectorCardLayout{

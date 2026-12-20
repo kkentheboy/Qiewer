@@ -154,6 +154,11 @@ public:
         if (schedule) schedule();
     }
 
+    void SetInitialViewportSize(unsigned width, unsigned height) noexcept {
+        width_.store(std::clamp(width, 1u, kMaxSurfaceEdge), std::memory_order_release);
+        height_.store(std::clamp(height, 1u, kMaxSurfaceEdge), std::memory_order_release);
+    }
+
     bool AttachSurface(qiewer::preview::NativeSurfaceHandle surface, std::wstring& error) {
         if (!legacy_.AttachSurface(surface, error)) return false;
         HWND hwnd = reinterpret_cast<HWND>(surface);
@@ -488,7 +493,6 @@ public:
         out.sourcePath = path;
         out.resolvedPath = path;
         out.formatLabel = kEnvironmentMarker;
-        hasWorkerEnvironment_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -511,8 +515,83 @@ public:
         out.sourcePath = sourcePath;
         out.resolvedPath = environmentPath;
         out.formatLabel = kEnvironmentMarker;
-        hasWorkerEnvironment_.store(true, std::memory_order_release);
         return true;
+    }
+
+    bool PrepareProceduralEnvironmentFor(
+        const std::wstring& sourcePath,
+        qiewer::preview::ModelEnvironmentPreset preset,
+        std::uint64_t generation,
+        qiewer::preview::PreparedPreview& out,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        if (preset == qiewer::preview::ModelEnvironmentPreset::Default) {
+            if (!externalActive_.load(std::memory_order_acquire)) {
+                out = {};
+                out.kind = qiewer::preview::PreparedPreviewKind::Environment;
+                out.generation = generation;
+                out.sourcePath = sourcePath;
+                return true;
+            }
+            if (cancelled && cancelled()) return false;
+            if (!client_.SetEnvironmentPreset(generation, 2u, error, cancelled)) return false;
+            out = {};
+            out.kind = qiewer::preview::PreparedPreviewKind::Environment;
+            out.generation = generation;
+            out.sourcePath = sourcePath;
+            return true;
+        }
+        if (preset != qiewer::preview::ModelEnvironmentPreset::BlueSky &&
+            preset != qiewer::preview::ModelEnvironmentPreset::Sunset) {
+            error = L"Unsupported procedural sky environment preset.";
+            return false;
+        }
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            return legacy_.PrepareProceduralEnvironmentFor(sourcePath, preset, generation, out, error);
+        }
+        if (cancelled && cancelled()) return false;
+        const std::uint8_t mode = preset == qiewer::preview::ModelEnvironmentPreset::BlueSky ? 3u : 4u;
+        if (!client_.SetEnvironmentPreset(generation, mode, error, cancelled)) return false;
+        out = {};
+        out.kind = qiewer::preview::PreparedPreviewKind::Environment;
+        out.generation = generation;
+        out.sourcePath = sourcePath;
+        out.formatLabel = kEnvironmentMarker;
+        return true;
+    }
+
+    void ClearEnvironment() noexcept {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            legacy_.ClearEnvironment();
+        }
+        hasWorkerEnvironment_.store(false, std::memory_order_release);
+        modelEnvironmentPreset_.store(
+            static_cast<std::uint8_t>(qiewer::preview::ModelEnvironmentPreset::Default),
+            std::memory_order_release);
+    }
+
+    void SetModelEnvironmentPresetState(qiewer::preview::ModelEnvironmentPreset preset) noexcept {
+        hasWorkerEnvironment_.store(
+            preset != qiewer::preview::ModelEnvironmentPreset::Default,
+            std::memory_order_release);
+        modelEnvironmentPreset_.store(static_cast<std::uint8_t>(preset), std::memory_order_release);
+    }
+
+    qiewer::preview::ModelEnvironmentPreset CurrentModelEnvironmentPreset() const noexcept {
+        return static_cast<qiewer::preview::ModelEnvironmentPreset>(
+            modelEnvironmentPreset_.load(std::memory_order_acquire));
+    }
+
+    bool WireframeEnabled() const noexcept {
+        return externalActive_.load(std::memory_order_acquire)
+            ? modelWireframeEnabled_.load(std::memory_order_acquire)
+            : legacy_.WireframeEnabled();
+    }
+
+    bool XRayEnabled() const noexcept {
+        return externalActive_.load(std::memory_order_acquire)
+            ? modelXRayEnabled_.load(std::memory_order_acquire)
+            : legacy_.XRayEnabled();
     }
 
     void CancelActiveModelIo() const noexcept {
@@ -610,7 +689,19 @@ public:
             if (effect.redraw) NoteExternalFrameRequested(false);
             return effect;
         case qiewer::preview::PreviewCommand::ToggleWireframe:
-            if (client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration())) NoteExternalFrameRequested(false);
+            if (client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration())) {
+                modelWireframeEnabled_.store(!modelWireframeEnabled_.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                NoteExternalFrameRequested(false);
+            }
+            effect.redraw = true;
+            return effect;
+        case qiewer::preview::PreviewCommand::ToggleXRay:
+            if (client_.TryControl(ControlCommand::ToggleXRay, CurrentGeneration())) {
+                modelXRayEnabled_.store(!modelXRayEnabled_.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                NoteExternalFrameRequested(false);
+            }
             effect.redraw = true;
             return effect;
         default:
@@ -876,6 +967,11 @@ private:
         pendingExternalFrames_.store(0u, std::memory_order_release);
         externalActive_.store(false, std::memory_order_release);
         hasWorkerEnvironment_.store(false, std::memory_order_release);
+        modelEnvironmentPreset_.store(
+            static_cast<std::uint8_t>(qiewer::preview::ModelEnvironmentPreset::Default),
+            std::memory_order_release);
+        modelWireframeEnabled_.store(false, std::memory_order_release);
+        modelXRayEnabled_.store(false, std::memory_order_release);
         externalSurfaceBytes_.store(0u, std::memory_order_release);
         currentSurfaceWidth_.store(0u, std::memory_order_release);
         currentSurfaceHeight_.store(0u, std::memory_order_release);
@@ -1047,6 +1143,10 @@ private:
     mutable ModelInfo currentModelInfo_{};
     mutable std::atomic<bool> externalActive_{false};
     mutable std::atomic<bool> hasWorkerEnvironment_{false};
+    mutable std::atomic<std::uint8_t> modelEnvironmentPreset_{
+        static_cast<std::uint8_t>(qiewer::preview::ModelEnvironmentPreset::Default)};
+    mutable std::atomic<bool> modelWireframeEnabled_{false};
+    mutable std::atomic<bool> modelXRayEnabled_{false};
     mutable std::atomic<std::size_t> externalSurfaceBytes_{0u};
     mutable std::atomic<unsigned> currentSurfaceWidth_{0u};
     mutable std::atomic<unsigned> currentSurfaceHeight_{0u};

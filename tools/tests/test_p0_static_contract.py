@@ -3,7 +3,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_source_with_includes, read_viewer_app_main_body
 
 ROOT = Path(__file__).resolve().parents[2]
 errors = []
@@ -21,7 +21,7 @@ edit = read('src/edit_session.cpp')
 split_ui = read('src/split_ui.inc')
 split_session = read('src/split_session.cpp')
 theme = read('src/editor_shell_theme.h')
-ai_ui = read('external/AiElementEdit/src/ai_element_edit_window.cpp')
+ai_ui = read_source_with_includes('external/AiElementEdit/src/ai_element_edit_window.cpp', ROOT)
 psd_ui = read_psd_quick_edit_source(ROOT)
 probe = read('external/QiewerAdvancedPreview/preview/src/preview_probe.cpp')
 session = read('external/QiewerAdvancedPreview/preview/src/preview_session.cpp')

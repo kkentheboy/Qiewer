@@ -162,7 +162,10 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
                                      std::wstring& error, const pbr::CancelFn& cancelled,
                                      bool forceSelectedAsBaseColor,
                                      PreviewShape pbrShape,
-                                     bool deferModelGpuUpload) const {
+                                     bool deferModelGpuUpload,
+                                     unsigned maxTextureEdge,
+                                     bool deferHeavyTopology,
+                                     bool* outHadDownscaledTextures) const {
     out = {};
     out.generation = generation;
     out.sourcePath = path;
@@ -171,7 +174,12 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
     if (mode == AdvancedPreviewMode::Model3D) {
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         ModelData model;
-        if (!LoadModelAsset(path, model, error, true)) return false;
+        ModelLoadOptions loadOpts{};
+        loadOpts.collectShadingTopology = true;
+        loadOpts.maxTextureEdge = maxTextureEdge;
+        loadOpts.deferHeavyTopology = deferHeavyTopology;
+        loadOpts.outHadDownscaledTextures = outHadDownscaledTextures;
+        if (!LoadModelAssetWithOptions(path, model, error, loadOpts)) return false;
         if (cancelled && cancelled()) { error = L"模型加载已取消。"; return false; }
         out.kind = PreparedPreviewKind::AdvancedModel;
         out.formatLabel = model.formatLabel;
@@ -281,6 +289,23 @@ bool PreviewSession::PrepareEnvironmentFile(const std::wstring& sourcePath,
     out.sourcePath = sourcePath;
     out.resolvedPath = environmentPath;
     out.formatLabel = formatLabel;
+    return true;
+}
+
+bool PreviewSession::PrepareProceduralEnvironment(const std::wstring& sourcePath,
+                                                  ModelEnvironmentPreset preset,
+                                                  std::uint64_t generation,
+                                                  PreparedPreview& out,
+                                                  std::wstring& error) const {
+    out = {};
+    HdrImageData image;
+    if (!BuildProceduralSkyEnvironment(preset, image, error)) return false;
+    if (!renderer_.PrepareHdr(image, true, out.image, error)) return false;
+    out.kind = PreparedPreviewKind::Environment;
+    out.generation = generation;
+    out.sourcePath = sourcePath;
+    out.resolvedPath = image.sourcePath;
+    out.formatLabel = preset == ModelEnvironmentPreset::BlueSky ? L"蓝天" : L"夕阳";
     return true;
 }
 
@@ -513,6 +538,8 @@ PreviewCommandEffect PreviewSession::Execute(PreviewCommand command) {
             renderer_.SetEnvironmentEnabled(!renderer_.EnvironmentEnabled()); out.redraw = true; break;
         case PreviewCommand::ToggleWireframe:
             renderer_.SetWireframe(!renderer_.Wireframe()); out.redraw = true; break;
+        case PreviewCommand::ToggleXRay:
+            renderer_.SetXRay(!renderer_.XRay()); out.redraw = true; break;
         case PreviewCommand::ToggleHdr360: renderer_.ToggleHdr360(); out.redraw = true; break;
         case PreviewCommand::ShapeSphere:
         case PreviewCommand::ShapePlane:

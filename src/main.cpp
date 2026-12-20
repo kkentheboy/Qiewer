@@ -124,6 +124,7 @@
 #include "compression_runtime.h"
 #include "batch_conversion_ui.h"
 #include "tooltip_catalog.h"
+#include "ui/custom_title_bar.h"
 #include "ui_display_format.h"
 #include "runtime_tuning.h"
 #include "product_policy.h"
@@ -477,8 +478,12 @@ constexpr UINT kButtonPreviewCube = 1084;
 constexpr UINT kButtonPreviewCylinder = 1085;
 constexpr UINT kButtonPreviewPbrControls = 1086;
 constexpr UINT kButtonPreviewMaterial = 1088;
+constexpr UINT kButtonPreviewXRay = 1089;
 constexpr UINT kModelMaterialMenuFirst = 1580;
 constexpr UINT kModelMaterialMenuLast = 1586;
+constexpr UINT kModelEnvironmentMenuDefault = 1587;
+constexpr UINT kModelEnvironmentMenuBlueSky = 1588;
+constexpr UINT kModelEnvironmentMenuSunset = 1589;
 constexpr UINT kContextPbrUseCurrentAsBaseColor = 1300;
 constexpr UINT kPbrMenuPreset = 1301;
 constexpr UINT kPbrMenuSeamless = 1302;
@@ -9014,7 +9019,7 @@ public:
         }
         for (HWND control : {openButton_, thumbnailListButton_, saveButton_, autoOptimizeButton_,
              sequenceButton_, advancedPreviewButton_, previewExitButton_, previewOpenButton_,
-             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
+             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewXRayButton_, previewMaterialButton_,
              previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
              sequencePlayButton_, sequenceLoopButton_, settingsButton_, chromaExitButton_,
              chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_, chromaParametersButton_,
@@ -9086,6 +9091,7 @@ public:
         SafeRelease(temporaryGestureTrailGeometry_);
         SafeRelease(redactGestureTrailGeometry_);
         ReleaseOwnerButtonPresentationCaches();
+        customTitleBar_.ReleaseResources();
         ReleaseCompareHudFilenameLayouts();
         ReleaseCropRotateCursors();
         SafeRelease(imageInfoTextFormat_);
@@ -9287,6 +9293,14 @@ public:
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
+        // Extend 1px of DWM frame into the client area so Win11 retains native
+        // rounded corners, drop shadow, and thin frame border with a custom top bar.
+        const MARGINS titleBarMargins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &titleBarMargins);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SyncCustomTitleBarMetrics();
+
         ImmAssociateContext(hwnd_, nullptr);
 
         // Preserve the user's logical window size when the saved rectangle was
@@ -9401,7 +9415,10 @@ public:
         // Start filesystem/path resolution before the window is shown. The worker
         // can probe the requested file and, for direct 2D cold launch, resolve the
         // monitor profile in parallel with the UI becoming message-pump ready.
-        if (startupHasInitialPath_) {
+        // Direct 3D launches skip the WIC/path-resolve hop and dispatch straight
+        // into the model worker right after PresentStartupWindow() fixes the final
+        // canvas geometry.
+        if (startupHasInitialPath_ && !startupDirectModelEntryPending_) {
             StartInitialPathResolve(startupPath);
         }
 
@@ -9426,11 +9443,26 @@ public:
         } else {
             // The hidden window was created at the persisted last normal rectangle.
             // Maximizing from that real normal geometry lets Windows own native Restore.
-            ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
-            RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-            if (!startupHasInitialPath_) {
-                QueueDeferredStartupInitialization();
+            if (startupDirectModelEntryPending_) {
+                const std::wstring fullModelPath = FullPath(startupPath);
+                const DWORD attrs = GetFileAttributesW(fullModelPath.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    // Present the black 3D backdrop immediately before the
+                    // synchronous EnsureSurface() D3D11 device creation so the
+                    // user gets instant visual feedback on launch.
+                    PresentStartupWindow();
+                    OpenResolvedPath(fullModelPath);
+                } else {
+                    PresentStartupWindow();
+                    startupDirectModelEntryPending_ = false;
+                    startupDirectModelPath_.clear();
+                    StartInitialPathResolve(startupPath);
+                }
+            } else {
+                PresentStartupWindow();
+                if (!startupHasInitialPath_) {
+                    QueueDeferredStartupInitialization();
+                }
             }
         }
 
@@ -9440,6 +9472,20 @@ public:
         }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            // Model3D material/environment shortcuts remain active even when a
+            // native toolbar button holds keyboard focus.
+            if (message.message == WM_KEYDOWN && message.hwnd != hwnd_ &&
+                IsChild(hwnd_, message.hwnd) && !EditImeComposing(message.hwnd) &&
+                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+                (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                ((message.wParam >= '1' && message.wParam <= '7') ||
+                 (message.wParam >= VK_NUMPAD1 && message.wParam <= VK_NUMPAD7))) {
+                navigationKeyAutoRepeat_ =
+                    (static_cast<std::uintptr_t>(message.lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                HandleAdvancedPreview3DKeyRoute(message.wParam, true);
+                navigationKeyAutoRepeat_ = false;
+                continue;
+            }
             // The main workspace owns original/result inspection, even with a
             // native inspector child focused. Do not consume IME composition.
             if (editWorkspaceRuntime_.Active() && message.hwnd != hwnd_ &&
@@ -9477,15 +9523,28 @@ public:
     }
 
 private:
+    void PresentStartupWindow() {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        // Cloak across ShowWindow + first synchronous paint so DWM never flashes
+        // a skeleton/native caption bar before the custom title bar is drawn.
+        const BOOL cloak = TRUE;
+        const bool cloaked = SUCCEEDED(DwmSetWindowAttribute(
+            hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+        ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+        RedrawWindow(hwnd_, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (cloaked) {
+            DwmFlush();
+            const BOOL uncloak = FALSE;
+            DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+        }
+    }
+
     void EnsureStartupWindowPresented() {
         if (!startupPresentationPending_) return;
         startupPresentationPending_ = false;
         KillTimer(hwnd_, kStartupPresentationFallbackTimerId);
-        if (hwnd_ && IsWindow(hwnd_)) {
-            ShowWindow(hwnd_, settings_.startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
-            RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        }
+        PresentStartupWindow();
     }
     bool MaybeStartStartupAutoCompare(bool decodeOriginalInCompare = false) {
         if (startupCompareStarted_ || startupComparePaths_.size() < 2u ||
@@ -9565,7 +9624,8 @@ private:
 
     std::optional<qiewer::lucide::Icon> ContextPopupGlyph(UINT id) const noexcept {
         using qiewer::lucide::Icon;
-        if (id >= kModelMaterialMenuFirst && id <= kModelMaterialMenuLast) return Icon::Paintbrush;
+        if (id >= kModelMaterialMenuFirst && id <= kModelMaterialMenuLast) return Icon::MaterialBall;
+        if (id >= kModelEnvironmentMenuDefault && id <= kModelEnvironmentMenuSunset) return Icon::SunHorizon;
         if (id >= kPbrPresetDefault && id <= kPbrPresetSmooth) return Icon::SlidersHorizontal;
         switch (id) {
             case kContextEdit:
@@ -10576,11 +10636,16 @@ private:
             return 0;
         }
         switch (message) {
-            case WM_CREATE:
+            case WM_CREATE: {
+                // Extend the 1px DWM frame immediately so the initial window reveal
+                // never flashes the classic native title bar.
+                const MARGINS initialFrameMargins{0, 0, 1, 0};
+                DwmExtendFrameIntoClientArea(hwnd_, &initialFrameMargins);
                 if (ControlledGuiValidationMode() && GetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_IMAGE_PANEL", nullptr, 0u))
                     SetPropW(hwnd_, L"Qiewer.ControlledRunningPanel", reinterpret_cast<HANDLE>(1));
                 currentDpi_ = GetDpiForWindow(hwnd_);
                 if (currentDpi_ == 0) currentDpi_ = 96;
+                SyncCustomTitleBarMetrics();
                 RecreateTimelineTextFormat();
                 advancedPreviewHost_.Initialize(hwnd_, instance_, kMessageAdvancedPreviewReady);
                 advancedPreviewHost_.SetIdentityResolver([this](const std::wstring& path) {
@@ -10607,6 +10672,7 @@ private:
                 CreateToolbarTooltips();
                 PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
                 return 0;
+            }
 
             case WM_COPYDATA: {
                 const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
@@ -11178,10 +11244,7 @@ private:
             case WM_CONTEXTMENU: {
                 if (previewEnvironmentButton_ && reinterpret_cast<HWND>(wParam) == previewEnvironmentButton_ &&
                     advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
-                    RECT button{};
-                    GetWindowRect(previewEnvironmentButton_, &button);
-                    ShowRoundedContextPopup({{kPreviewEnvironmentChoose, L"选择环境贴图…", true, false}},
-                        button.left, button.top, false, true);
+                    ShowModelEnvironmentMenu();
                     return 0;
                 }
                 POINT panelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -11400,6 +11463,154 @@ private:
                 }
                 break;
 
+            case WM_NCCALCSIZE: {
+                if (wParam == TRUE && !fullscreen_) {
+                    auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                    const LONG origTop = params->rgrc[0].top;
+                    DefWindowProcW(hwnd_, message, wParam, lParam);
+                    params->rgrc[0].top = origTop;
+                    if (IsZoomed(hwnd_)) {
+                        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+                        const int frameY = GetSystemMetricsForDpi(SM_CYFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                        params->rgrc[0].top += frameY;
+                    }
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCHITTEST: {
+                if (!fullscreen_) {
+                    SyncCustomTitleBarMetrics();
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd_, &pt);
+                    RECT client{};
+                    GetClientRect(hwnd_, &client);
+                    const int barH = CustomTitleBarHeightPx();
+                    if (pt.x >= 0 && pt.x < client.right && pt.y >= 0 && pt.y < barH) {
+                        const int resizeY = customTitleBar_.ResizeBorderTopPx();
+                        if (resizeY > 0 && pt.y < resizeY) {
+                            const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+                            const int resizeX = GetSystemMetricsForDpi(SM_CXFRAME, dpi) +
+                                GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            if (pt.x < resizeX) return HTTOPLEFT;
+                            if (pt.x >= client.right - resizeX) return HTTOPRIGHT;
+                        }
+                        const auto btn = customTitleBar_.HitTestButton(pt);
+                        if (btn == fasticc::CaptionButton::Close) return HTCLOSE;
+                        if (btn == fasticc::CaptionButton::Maximize) return HTMAXBUTTON;
+                        if (btn == fasticc::CaptionButton::Minimize) return HTMINBUTTON;
+                        if (resizeY > 0 && pt.y < resizeY) return HTTOP;
+                        return HTCAPTION;
+                    }
+                }
+                break;
+            }
+
+            case WM_NCMOUSEMOVE: {
+                if (!fullscreen_) {
+                    SyncCustomTitleBarMetrics();
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd_, &pt);
+                    const auto btn = customTitleBar_.HitTestButton(pt);
+                    if (customTitleBar_.SetHoveredButton(btn)) {
+                        InvalidateCustomTitleBar();
+                    }
+                    if (!titleBarNcTracking_) {
+                        TRACKMOUSEEVENT tme{};
+                        tme.cbSize = sizeof(tme);
+                        tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                        tme.hwndTrack = hwnd_;
+                        if (TrackMouseEvent(&tme)) {
+                            titleBarNcTracking_ = true;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case WM_NCMOUSELEAVE:
+                titleBarNcTracking_ = false;
+                if (customTitleBar_.ClearPointerState()) {
+                    InvalidateCustomTitleBar();
+                }
+                break;
+
+            case WM_NCLBUTTONDOWN: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    const auto btn = wParam == HTCLOSE ? fasticc::CaptionButton::Close
+                        : (wParam == HTMAXBUTTON ? fasticc::CaptionButton::Maximize
+                            : fasticc::CaptionButton::Minimize);
+                    customTitleBar_.SetHoveredButton(btn);
+                    if (customTitleBar_.SetPressedButton(btn)) {
+                        InvalidateCustomTitleBar();
+                    }
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCLBUTTONDBLCLK: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_NCLBUTTONUP: {
+                if (!fullscreen_ &&
+                    (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE)) {
+                    const auto btn = wParam == HTCLOSE ? fasticc::CaptionButton::Close
+                        : (wParam == HTMAXBUTTON ? fasticc::CaptionButton::Maximize
+                            : fasticc::CaptionButton::Minimize);
+                    const auto pressed = customTitleBar_.PressedButton();
+                    customTitleBar_.SetPressedButton(fasticc::CaptionButton::None);
+                    InvalidateCustomTitleBar();
+                    if (pressed == btn) {
+                        UINT command = SC_MINIMIZE;
+                        if (btn == fasticc::CaptionButton::Close) command = SC_CLOSE;
+                        else if (btn == fasticc::CaptionButton::Maximize)
+                            command = IsZoomed(hwnd_) ? SC_RESTORE : SC_MAXIMIZE;
+                        PostMessageW(hwnd_, WM_SYSCOMMAND, command, 0);
+                    }
+                    return 0;
+                }
+                if (customTitleBar_.PressedButton() != fasticc::CaptionButton::None) {
+                    customTitleBar_.SetPressedButton(fasticc::CaptionButton::None);
+                    InvalidateCustomTitleBar();
+                }
+                break;
+            }
+
+            case WM_NCACTIVATE: {
+                if (!fullscreen_) {
+                    customTitleBar_.SetActive(wParam != FALSE);
+                    InvalidateCustomTitleBar();
+                    // Suppress classic caption/button repaint on activation transitions.
+                    return DefWindowProcW(hwnd_, message, wParam, -1);
+                }
+                break;
+            }
+
+            case WM_SETTEXT: {
+                if (!fullscreen_) {
+                    const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+                    if (style & WS_VISIBLE) {
+                        SetWindowLongPtrW(hwnd_, GWL_STYLE, style & ~WS_VISIBLE);
+                        const LRESULT result = DefWindowProcW(hwnd_, message, wParam, lParam);
+                        SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+                        InvalidateCustomTitleBar();
+                        return result;
+                    }
+                }
+                const LRESULT result = DefWindowProcW(hwnd_, message, wParam, lParam);
+                InvalidateCustomTitleBar();
+                return result;
+            }
+
             case WM_ERASEBKGND:
                 return 1;
 
@@ -11446,6 +11657,9 @@ private:
                 }
                 RecreateToolbarFonts();
                 RecreateTimelineTextFormat();
+                customTitleBar_.SetDpi(currentDpi_);
+                SyncCustomTitleBarMetrics();
+                InvalidateCustomTitleBar();
                 ReleaseOwnerButtonPresentationCaches();
                 if (renderTarget_) renderTarget_->SetDpi(96.0f, 96.0f);
                 if (usingFlipModelPipeline_) {
@@ -11556,18 +11770,21 @@ private:
                     liveWindowResizeActive_ = true;
                     const UINT width = LOWORD(lParam);
                     const UINT height = HIWORD(lParam);
+                    SyncCustomTitleBarMetrics();
                     if (renderTarget_ && width > 0u && height > 0u) {
                         ResizeRenderTarget(width, height);
                     }
                     if (PsdQuickEditActive()) {
-                        RECT quickRc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+                        RECT quickRc{0, std::min<LONG>(static_cast<LONG>(height), CustomTitleBarHeightPx()),
+                            static_cast<LONG>(width), static_cast<LONG>(height)};
                         qiewer::psdedit::Resize(psdQuickEditWindow_, quickRc);
                         RECT imageRect{};
                         if (EmbeddedEditorImageRect(imageRect))
                             qiewer::psdedit::SetHostImageRect(psdQuickEditWindow_, imageRect);
                     }
                     if (AiElementEditActive()) {
-                        RECT aiRc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+                        RECT aiRc{0, std::min<LONG>(static_cast<LONG>(height), CustomTitleBarHeightPx()),
+                            static_cast<LONG>(width), static_cast<LONG>(height)};
                         qiewer::aiedit::Resize(aiElementEditWindow_, aiRc);
                         RECT imageRect{};
                         if (EmbeddedEditorImageRect(imageRect))
@@ -11623,6 +11840,7 @@ private:
                 }
                 const UINT width = LOWORD(lParam);
                 const UINT height = HIWORD(lParam);
+                SyncCustomTitleBarMetrics();
                 if (renderTarget_ && width > 0u && height > 0u) {
                     ResizeRenderTarget(width, height);
                 }
@@ -11685,6 +11903,7 @@ private:
                 // Keep it attached logically and snap it once the move/size gesture ends.
                 if (!windowMoveSizeActive_) {
                     ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
+                    if (ToolbarUsesLayeredAnimationOverlay()) UpdateToolbarAnimationOverlay();
                 }
                 break;
 
@@ -12025,7 +12244,13 @@ private:
                 }
                 break;
 
-            case WM_ACTIVATE:
+            case WM_ACTIVATE: {
+                const bool windowActive = LOWORD(wParam) != WA_INACTIVE;
+                const bool activeChanged = customTitleBar_.SetActive(windowActive);
+                const bool pointerCleared = !windowActive && customTitleBar_.ClearPointerState();
+                if (activeChanged || pointerCleared) {
+                    InvalidateCustomTitleBar();
+                }
                 if (LOWORD(wParam) == WA_INACTIVE) {
                     ClearColorSamplerCopyFeedback();
                     ClearSplitBoundaryFeedback();
@@ -12164,11 +12389,21 @@ private:
                 RefreshUiFeedbackTicker();
                 InvalidateUiFeedbackVisuals();
                 break;
+            }
 
             case WM_COMMAND:
                 if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
                     reinterpret_cast<HWND>(lParam) == modeHelpButton_ &&
                     HIWORD(wParam) == BN_CLICKED) {
+                    if (modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left && modeHelpButton_) {
+                        RECT helpRect{};
+                        if (GetWindowRect(modeHelpButton_, &helpRect)) {
+                            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+                            modeGuidanceTriggerRect_ = D2D1::RectF(
+                                static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                                static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
+                        }
+                    }
                     if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
                         const int hx = static_cast<int>((modeGuidanceTriggerRect_.left +
                             modeGuidanceTriggerRect_.right) / 2.0f);
@@ -12412,7 +12647,8 @@ private:
                     KillTimer(hwnd_, kForegroundLoadOverlayTimerId);
                     delayedLoadOverlayTimerArmed_ = false;
                     if (delayedLoadOverlayGeneration_ == imageLoad_.CurrentGeneration() &&
-                        imageLoad_.IsForegroundActive() && !delayedLoadOverlayText_.empty()) {
+                        (imageLoad_.IsForegroundActive() || modelRealtimeActivationPending_) &&
+                        !delayedLoadOverlayText_.empty()) {
                         delayedLoadOverlayVisible_ = true;
                         BeginOverlayLease(fasticc::OverlayLeaseKind::DelayedForegroundLoad, delayedLoadOverlayGeneration_, delayedLoadOverlayText_);
                     }
@@ -12763,6 +12999,23 @@ private:
 
             case WM_SYSKEYDOWN: {
                 lastSysKeyDownHandled_ = false;
+                if (wParam == 'Z' &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    const auto routeOwner = fasticc::ResolveKeyRoute(
+                        BuildCurrentKeyRouteContext(), static_cast<unsigned int>(wParam), false);
+                    if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D ||
+                        (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel())) {
+                        const bool repeat =
+                            (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                        if (!repeat) {
+                            ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleXRay);
+                        }
+                        lastSysKeyDownHandled_ = true;
+                        return 0;
+                    }
+                }
                 if (wParam != VK_F4 &&
                     ShortcutMatches(settings_.shortcutModelResetRoll, wParam) &&
                     ModelViewRollViewportActive()) {
@@ -13705,6 +13958,9 @@ private:
                 toolbarTracking.dwFlags = TME_LEAVE;
                 toolbarTracking.hwndTrack = hwnd_;
                 TrackMouseEvent(&toolbarTracking);
+                if (customTitleBar_.ClearPointerState()) {
+                    InvalidateCustomTitleBar();
+                }
                 UpdateToolbarAutoHideFromCursor();
                 // A captured interaction owns Move before any hover/presentation path.
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
@@ -13952,6 +14208,7 @@ private:
                 appliedToolbarCheckedState_.clear();
                 lastFloatingToolbarValid_ = false;
                 FlushPendingSettingsSave();
+                DestroyToolbarAnimationOverlay();
                 ocrOverlay_.Close();
                 PostQuitMessage(0);
                 return 0;
@@ -13971,12 +14228,48 @@ private:
         return value * static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
     }
 
+    int CustomTitleBarHeightPx() const noexcept {
+        if (fullscreen_) return 0;
+        const UINT dpi = currentDpi_ == 0 ? 96u : currentDpi_;
+        return fasticc::CustomTitleBar::ScaleDip(fasticc::CustomTitleBarStyle::kHeightDip, dpi);
+    }
+
+    void SyncCustomTitleBarMetrics() noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const UINT dpi = currentDpi_ == 0 ? std::max<UINT>(96u, GetDpiForWindow(hwnd_)) : currentDpi_;
+        customTitleBar_.SetMetrics(
+            std::max<int>(0, static_cast<int>(client.right - client.left)),
+            dpi,
+            fullscreen_,
+            IsZoomed(hwnd_) != FALSE);
+    }
+
+    void InvalidateCustomTitleBar() const noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_) || fullscreen_) return;
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const int barH = CustomTitleBarHeightPx();
+        if (barH <= 0) return;
+        const RECT barRc{0, 0, client.right, std::min<LONG>(client.bottom, barH)};
+        if (barRc.right > barRc.left && barRc.bottom > barRc.top) {
+            InvalidateRect(hwnd_, &barRc, FALSE);
+        }
+    }
+
+    void PaintCustomTitleBar(HDC hdc) noexcept {
+        if (!hdc || !hwnd_ || fullscreen_) return;
+        SyncCustomTitleBarMetrics();
+        customTitleBar_.Paint(hdc, hwnd_);
+    }
+
     void ApplyToolbarFonts() {
         for (HWND button : buttons_) {
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
         for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
-                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewMaterialButton_,
+                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewXRayButton_, previewMaterialButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareCandidateStripButton_, compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
@@ -14397,8 +14690,9 @@ private:
         AddToolbarTooltip(previewOpenButton_, L"打开文件");
         AddToolbarTooltip(previewFitButton_, L"适应窗口");
         AddToolbarTooltip(previewResetButton_, L"复位视角（R）");
-        AddToolbarTooltip(previewEnvironmentButton_, L"单击加载或开关环境贴图；进入 3D 后可右键更换贴图");
-        AddToolbarTooltip(previewWireframeButton_, L"切换线框显示");
+        AddToolbarTooltip(previewEnvironmentButton_, L"环境与天空预设（1 默认黑白 / 2 蓝天 / 3 夕阳 / 4 自定义 HDRI）");
+        AddToolbarTooltip(previewWireframeButton_, L"切换线框叠加显示");
+        AddToolbarTooltip(previewXRayButton_, L"切换透视模式（Alt+Z）");
         AddToolbarTooltip(previewMaterialButton_, L"更换材质预览");
         AddToolbarTooltip(previewToggle360Button_, L"二维与 360° 环视切换");
         AddToolbarTooltip(previewSphereButton_, L"PBR 球体预览");
@@ -14673,10 +14967,33 @@ private:
         const D2D1_RECT_F help = EditorModeGuidanceControlRect(rail);
         if (visible && ModeGuidancePopupAvailable() && help.bottom > help.top) {
             MoveControlIfChanged(modeHelpButton_, static_cast<int>(std::lround(help.left)),
-                static_cast<int>(std::lround(help.top)), Ui(40), Ui(22));
+                static_cast<int>(std::lround(help.top)),
+                static_cast<int>(std::lround(help.right - help.left)),
+                static_cast<int>(std::lround(help.bottom - help.top)));
             SetControlVisibleIfChanged(modeHelpButton_, true);
         } else {
             HideModeGuidanceHelpControl();
+        }
+        const std::array<HWND, 4> actions = {
+            editorSaveButton_, editorSaveCopyButton_, editorFitButton_, editorExitButton_};
+        int actionY = static_cast<int>(rail.bottom) - Ui(8) -
+            static_cast<int>(actions.size()) * (buttonSize + gap) + gap;
+        std::array<RECT, 4> actionTargets{};
+        std::array<bool, 4> actionFits{};
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            actionTargets[i] = RECT{railX, actionY, railX + railWidth, actionY + buttonSize};
+            actionFits[i] = visible && buttonSize > 0 && railWidth > 0 && actionY >= railY - gap;
+            actionY += buttonSize + gap;
+        }
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            if (!actionFits[i]) SetControlVisibleIfChanged(actions[i], false);
+        }
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            if (!actionFits[i]) continue;
+            const RECT& target = actionTargets[i];
+            MoveControlIfChanged(actions[i], target.left, target.top,
+                target.right - target.left, target.bottom - target.top);
+            SetControlVisibleIfChanged(actions[i], true);
         }
     }
 
@@ -14720,6 +15037,7 @@ private:
         previewResetButton_ = CreateOwnerButton(L"复位视角", kButtonPreviewReset);
         previewEnvironmentButton_ = CreateOwnerButton(L"环境贴图", kButtonPreviewEnvironment);
         previewWireframeButton_ = CreateOwnerButton(L"切换线框显示", kButtonPreviewWireframe);
+        previewXRayButton_ = CreateOwnerButton(L"切换透视模式", kButtonPreviewXRay);
         previewMaterialButton_ = CreateOwnerButton(L"材质预览", kButtonPreviewMaterial);
         previewToggle360Button_ = CreateOwnerButton(L"切换二维与 360° 环视", kButtonPreviewToggle360);
         previewSphereButton_ = CreateOwnerButton(L"球体预览", kButtonPreviewSphere);
@@ -15003,8 +15321,138 @@ private:
         SetToolbarAutoHideTarget(true, true);
     }
 
+    bool ToolbarUsesLayeredAnimationOverlay() const noexcept {
+        return toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr &&
+            toolbarAnimationOverlay_.window != nullptr &&
+            IsWindow(toolbarAnimationOverlay_.window);
+    }
+
+    void DestroyToolbarAnimationOverlay() noexcept {
+        if (toolbarAnimationOverlay_.window) {
+            if (IsWindow(toolbarAnimationOverlay_.window)) DestroyWindow(toolbarAnimationOverlay_.window);
+            toolbarAnimationOverlay_.window = nullptr;
+        }
+        if (toolbarAnimationOverlay_.memory) {
+            if (toolbarAnimationOverlay_.previous && toolbarAnimationOverlay_.previous != HGDI_ERROR) {
+                SelectObject(toolbarAnimationOverlay_.memory, toolbarAnimationOverlay_.previous);
+            }
+            DeleteDC(toolbarAnimationOverlay_.memory);
+            toolbarAnimationOverlay_.memory = nullptr;
+        }
+        toolbarAnimationOverlay_.previous = nullptr;
+        if (toolbarAnimationOverlay_.dib) {
+            DeleteObject(toolbarAnimationOverlay_.dib);
+            toolbarAnimationOverlay_.dib = nullptr;
+        }
+        toolbarAnimationOverlay_.size = {};
+        toolbarAnimationOverlay_.lastPos = {};
+        toolbarAnimationOverlay_.lastSrcY = 0;
+        toolbarAnimationOverlay_.lastHeight = 0;
+        toolbarAnimationOverlay_.hasPosition = false;
+        toolbarAnimationOverlay_.visible = false;
+    }
+
+    bool PrepareToolbarAnimationOverlay(const D2D1_RECT_F& panel, const std::vector<HWND>& controls) {
+        DestroyToolbarAnimationOverlay();
+        if (!hwnd_ || !IsWindowVisible(hwnd_) || windowMinimized_ || controls.empty() ||
+            panel.right <= panel.left || panel.bottom <= panel.top) {
+            return false;
+        }
+        HBITMAP dib = nullptr;
+        CreateToolbarSnapshotBitmap(panel, controls, &dib);
+        if (!dib) return false;
+
+        BITMAP info{};
+        const int infoSize = static_cast<int>(sizeof(info));
+        if (GetObjectW(dib, infoSize, &info) != infoSize || info.bmWidth <= 0 || info.bmHeight <= 0) {
+            DeleteObject(dib);
+            return false;
+        }
+        HDC memory = CreateCompatibleDC(nullptr);
+        if (!memory) {
+            DeleteObject(dib);
+            return false;
+        }
+        HGDIOBJ previous = SelectObject(memory, dib);
+        if (!previous || previous == HGDI_ERROR) {
+            DeleteDC(memory);
+            DeleteObject(dib);
+            return false;
+        }
+        HWND overlay = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            L"STATIC", nullptr, WS_POPUP, 0, 0, info.bmWidth, info.bmHeight,
+            hwnd_, nullptr, instance_, nullptr);
+        if (!overlay) {
+            SelectObject(memory, previous);
+            DeleteDC(memory);
+            DeleteObject(dib);
+            return false;
+        }
+        toolbarAnimationOverlay_.window = overlay;
+        toolbarAnimationOverlay_.memory = memory;
+        toolbarAnimationOverlay_.dib = dib;
+        toolbarAnimationOverlay_.previous = previous;
+        toolbarAnimationOverlay_.size = SIZE{info.bmWidth, info.bmHeight};
+        toolbarAnimationOverlay_.hasPosition = false;
+        toolbarAnimationOverlay_.visible = false;
+        return true;
+    }
+
+    void UpdateToolbarAnimationOverlay() {
+        auto& overlay = toolbarAnimationOverlay_;
+        if (!overlay.window || !IsWindow(overlay.window) || !overlay.memory) return;
+        if (!hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) || windowMinimized_ || IsIconic(hwnd_)) {
+            if (overlay.visible) {
+                ShowWindow(overlay.window, SW_HIDE);
+                overlay.visible = false;
+            }
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const D2D1_RECT_F panel = ToolbarPanelRect();
+        const LONG panelLeft = static_cast<LONG>(std::lround(panel.left));
+        const LONG panelTop = static_cast<LONG>(std::lround(panel.top));
+        const LONG visibleTop = std::max<LONG>(client.top, panelTop);
+        const LONG visibleBottom = std::min<LONG>(client.bottom, panelTop + overlay.size.cy);
+        if (visibleBottom <= visibleTop || overlay.size.cx <= 0 || overlay.size.cy <= 0) {
+            if (overlay.visible) {
+                ShowWindow(overlay.window, SW_HIDE);
+                overlay.visible = false;
+            }
+            return;
+        }
+        const int visibleHeight = static_cast<int>(visibleBottom - visibleTop);
+        const int srcY = static_cast<int>(visibleTop - panelTop);
+        POINT position{panelLeft, visibleTop};
+        if (!ClientToScreen(hwnd_, &position)) return;
+        if (overlay.visible && overlay.hasPosition &&
+            overlay.lastPos.x == position.x && overlay.lastPos.y == position.y &&
+            overlay.lastSrcY == srcY && overlay.lastHeight == visibleHeight) {
+            return;
+        }
+        POINT source{0, srcY};
+        SIZE size{overlay.size.cx, visibleHeight};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (!UpdateLayeredWindow(overlay.window, nullptr, &position, &size, overlay.memory,
+                &source, 0, &blend, ULW_ALPHA)) {
+            DestroyToolbarAnimationOverlay();
+            return;
+        }
+        if (!overlay.visible) {
+            ShowWindow(overlay.window, SW_SHOWNOACTIVATE);
+            overlay.visible = true;
+        }
+        overlay.lastPos = position;
+        overlay.lastSrcY = srcY;
+        overlay.lastHeight = visibleHeight;
+        overlay.hasPosition = true;
+    }
+
     void ReleaseToolbarAnimationSnapshot() {
         SafeRelease(toolbarAnimationBitmap_);
+        DestroyToolbarAnimationOverlay();
     }
 
     void ReleaseToolbarLiveResizeSnapshot() {
@@ -15237,6 +15685,13 @@ private:
             IsWindowVisible(hwnd_) && !windowMinimized_) {
             *nativeHandoff = ShowToolbarHandoffFrame(base, controls);
         }
+        // In 3D / AdvancedPreview mode, animating the toolbar through a moving
+        // SetWindowRgn cutout exposes the black parent backdrop ahead of the
+        // swap-chain frame. Animate a premultiplied layered overlay over the
+        // intact preview surface instead.
+        if (PreviewSurfacePresentationActiveOrPending()) {
+            PrepareToolbarAnimationOverlay(base, controls);
+        }
         // Layout projects final positions without exposing HWNDs to the screen.
         CaptureToolbarControlsForAnimation(controls);
         toolbarAutoHideProgress_ = savedProgress;
@@ -15329,6 +15784,12 @@ private:
         // Snapshot capture and the native handoff can take a compositor frame.
         // Start motion after that preparation so the first visible step is smooth.
         toolbarAutoHideStartedAt_ = UiMotionNowMs();
+        if (ToolbarUsesLayeredAnimationOverlay()) {
+            // Place the layered toolbar above the preview before removing the
+            // stationary SetWindowRgn cutout so the 3D scene fills behind it cleanly.
+            UpdateToolbarAnimationOverlay();
+            SyncAdvancedPreviewToolbarOcclusion();
+        }
         InvalidateToolbarPanel();
         if (nativeToSnapshot) {
             RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_NOCHILDREN);
@@ -15573,8 +16034,13 @@ private:
         toolbarAutoHideProgress_ = toolbarAutoHideStartProgress_ +
             (toolbarAutoHideTarget_ - toolbarAutoHideStartProgress_) * eased;
         MoveToolbarControlsForAnimation(previousProgress);
-        SyncAdvancedPreviewToolbarOcclusion();
-        InvalidateToolbarPanel();
+        const bool useLayeredOverlay = ToolbarUsesLayeredAnimationOverlay();
+        if (useLayeredOverlay) {
+            UpdateToolbarAnimationOverlay();
+        } else {
+            SyncAdvancedPreviewToolbarOcclusion();
+            InvalidateToolbarPanel();
+        }
         // Do not force a synchronous WM_PAINT at the animation ticker rate.
         // Let Windows/DWM coalesce invalidations so input and async image-ready
         // messages are not starved while the toolbar is moving.
@@ -15584,16 +16050,25 @@ private:
             const bool contentExpandComplete =
                 toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::Expanding;
             toolbarAutoHideProgress_ = toolbarAutoHideTarget_;
-            // When finishing an upward reveal, land the animated snapshot at
-            // progress=0 on the Flip-Model swapchain BEFORE the native handoff
-            // popup appears so the previous frame never peeks out beneath it.
-            if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+            const bool preserveOverlayForReveal = useLayeredOverlay &&
+                !contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+                toolbarAnimationOverlay_.window != nullptr &&
+                IsWindow(toolbarAnimationOverlay_.window);
+            if (preserveOverlayForReveal) {
+                // Land the layered overlay at progress=0 while LayoutToolbarButtons
+                // covers the reveal with its native handoff and cuts the settled hole.
+                UpdateToolbarAnimationOverlay();
+            } else if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
                 toolbarAnimationBitmap_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
+                // When finishing an upward reveal, land the animated snapshot at
+                // progress=0 on the Flip-Model swapchain BEFORE the native handoff
+                // popup appears so the previous frame never peeks out beneath it.
                 InvalidateToolbarPanel();
                 RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW);
             }
             toolbarAutoHideAnimating_ = false;
-            ReleaseToolbarAnimationSnapshot();
+            if (preserveOverlayForReveal) SafeRelease(toolbarAnimationBitmap_);
+            else ReleaseToolbarAnimationSnapshot();
 
             if (contentCollapseComplete) {
                 // The old toolbar is now fully below the viewport. Release its
@@ -15626,6 +16101,13 @@ private:
             // cover did not already present the settled frame.
             if (!toolbarLastLayoutUsedHandoff_) {
                 InvalidateImagePresentation();
+            }
+            if (preserveOverlayForReveal) {
+                if (!toolbarLastLayoutUsedHandoff_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
+                    RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    DwmFlush();
+                }
+                DestroyToolbarAnimationOverlay();
             }
         }
     }
@@ -17903,6 +18385,7 @@ void RefreshUiFeedbackTicker() {
         if (editWorkspaceEnterVisualActive_) {
             RECT client{};
             GetClientRect(hwnd_, &client);
+            client.top = std::min<LONG>(client.bottom, CustomTitleBarHeightPx());
             RECT railDirty{
                 client.left, client.top,
                 std::min<LONG>(client.right, client.left + Ui(130)),
@@ -18183,7 +18666,9 @@ void RefreshUiFeedbackTicker() {
         if (modeGuidancePopupAnimating_) {
             if (feedbackNow - modeGuidancePopupAnimationStartedAt_ >= kModeGuidancePopupDurationMs) {
                 modeGuidancePopupAnimating_ = false;
+                if (!modeGuidancePopupOpen_) modeGuidancePopupRect_ = D2D1::RectF();
                 SyncModeGuidanceTooltipActivation();
+                SyncAdvancedPreviewToolbarOcclusion();
                 modeGuidancePopupAnimationStartedAt_ = 0u;
                 modeGuidancePopupAnimationFrom_ = modeGuidancePopupOpen_ ? 1.0f : 0.0f;
             }
@@ -18295,6 +18780,8 @@ private:
     ID2D1Effect* hdrColorManagementEffect_ = nullptr;
     ID2D1Effect* hdrWhiteLevelEffect_ = nullptr;
     bool usingFlipModelPipeline_ = false;
+    fasticc::CustomTitleBar customTitleBar_{};
+    bool titleBarNcTracking_ = false;
     bool swapChainIsHdr16F_ = false;
     bool hdr16FLatchedOnMonitor_ = false;
     bool inPaint_ = false;
@@ -18920,6 +19407,19 @@ private:
     int toolbarRevealMovementTolerancePx_ = 1;
     bool toolbarCursorWasInRevealZone_ = false;
     POINT toolbarIdleHideCursor_{};
+    struct ToolbarAnimationOverlay {
+        HWND window = nullptr;
+        HDC memory = nullptr;
+        HBITMAP dib = nullptr;
+        HGDIOBJ previous = nullptr;
+        SIZE size{};
+        POINT lastPos{};
+        int lastSrcY = 0;
+        int lastHeight = 0;
+        bool hasPosition = false;
+        bool visible = false;
+    };
+    ToolbarAnimationOverlay toolbarAnimationOverlay_{};
     ID2D1Bitmap* toolbarAnimationBitmap_ = nullptr;
     ID2D1Bitmap* toolbarLiveResizeSnapshot_ = nullptr;
     float toolbarLiveResizeSnapshotProgress_ = 1.0f;
@@ -19189,6 +19689,7 @@ private:
     HWND previewResetButton_ = nullptr;
     HWND previewEnvironmentButton_ = nullptr;
     HWND previewWireframeButton_ = nullptr;
+    HWND previewXRayButton_ = nullptr;
     HWND previewMaterialButton_ = nullptr;
     HWND previewToggle360Button_ = nullptr;
     HWND previewSphereButton_ = nullptr;

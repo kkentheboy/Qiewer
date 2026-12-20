@@ -3352,6 +3352,71 @@ void TestSplitRuntime() {
         CHECK(manyResult.boundaries[i].start >= static_cast<int>(seamStarts[i]) - 8);
         CHECK(manyResult.boundaries[i].end <= static_cast<int>(seamStarts[i] + 10u) + 8);
     }
+
+    // Regression: a dark object with white side margins and a high-contrast bevel
+    // edge has no full-width flat separator band. Automatic long-image detection
+    // must emit a single DirectCut rather than discarding bevel rows as a fake
+    // SeparatorBand.
+    constexpr std::uint32_t bevelWidth = 240u;
+    constexpr std::uint32_t bevelHeight = 600u;
+    std::vector<BYTE> bevelPixels(static_cast<std::size_t>(bevelWidth) * bevelHeight * 4u, 255u);
+    for (std::uint32_t y = 0u; y < bevelHeight; ++y) {
+        for (std::uint32_t x = 0u; x < bevelWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * bevelWidth + x) * 4u;
+            const bool insideBody = x >= 40u && x < 200u;
+            BYTE value = 255u;
+            if (insideBody) {
+                if (y < 296u) value = 48u;
+                else if (y == 296u) value = 95u;
+                else if (y == 297u) value = 160u;
+                else if (y == 298u) value = 195u;
+                else if (y == 299u) value = 85u;
+                else if (y == 300u) value = 30u;
+                else value = 175u;
+            }
+            bevelPixels[offset + 0u] = value;
+            bevelPixels[offset + 1u] = value;
+            bevelPixels[offset + 2u] = value;
+            bevelPixels[offset + 3u] = 255u;
+        }
+    }
+    const SplitImageView bevelView{bevelWidth, bevelHeight, bevelWidth * 4u, bevelPixels.data()};
+    const SplitDetectionResult bevelResult = DetectSplitLayout(bevelView);
+    CHECK(bevelResult.kind == SplitLayoutKind::LongImage);
+    CHECK(!bevelResult.boundaries.empty());
+    CHECK(std::all_of(bevelResult.boundaries.begin(), bevelResult.boundaries.end(), [](const SplitBoundary& b) {
+        return b.orientation == SplitOrientation::Horizontal &&
+            b.type == SplitBoundaryType::DirectCut &&
+            b.start == b.end;
+    }));
+    const auto bevelPreview = BuildSplitRects(bevelWidth, bevelHeight, bevelResult.boundaries, 0);
+    CHECK(bevelPreview.size() == bevelResult.boundaries.size() + 1u);
+    for (std::size_t i = 0; i + 1u < bevelPreview.size(); ++i) {
+        CHECK(bevelPreview[i].bottom == bevelPreview[i + 1u].top);
+    }
+
+    // Regression: even when a real flat white separator exists next to a high-diff
+    // object bevel, the SeparatorBand must stay tight to the bright flat rows and
+    // must not expand into the neighboring object transition rows.
+    std::vector<BYTE> tightBandPixels = bevelPixels;
+    for (std::uint32_t y = 301u; y < 309u; ++y) {
+        for (std::uint32_t x = 0u; x < bevelWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * bevelWidth + x) * 4u;
+            tightBandPixels[offset + 0u] = 244u;
+            tightBandPixels[offset + 1u] = 244u;
+            tightBandPixels[offset + 2u] = 244u;
+            tightBandPixels[offset + 3u] = 255u;
+        }
+    }
+    const SplitImageView tightBandView{bevelWidth, bevelHeight, bevelWidth * 4u, tightBandPixels.data()};
+    const auto tightBandExport = ResolveLongExportBoundaries(
+        tightBandView, {SplitBoundary{SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 300, 300}});
+    const auto itTight = std::find_if(tightBandExport.begin(), tightBandExport.end(), [](const SplitBoundary& b) {
+        return b.orientation == SplitOrientation::Horizontal && b.start > 0 && b.end < static_cast<int>(bevelHeight);
+    });
+    CHECK(itTight != tightBandExport.end());
+    CHECK(itTight->type == SplitBoundaryType::SeparatorBand);
+    CHECK(itTight->start == 301 && itTight->end == 309);
 }
 
 

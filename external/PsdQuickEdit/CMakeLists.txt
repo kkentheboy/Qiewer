@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerPsdQuickEdit STATIC
+    ../../src/icc_color.cpp
     ../../src/performance_metrics.cpp
     ../../src/file_commit_transaction.cpp
     ../../src/file_identity.cpp
@@ -9,6 +10,7 @@ add_library(QiewerPsdQuickEdit STATIC
     src/psd_text_core.cpp
     src/psd_backend.cpp
     src/psd_document_adapter.cpp
+    src/psd_viewport_compositor.cpp
     src/text_rasterizer_win.cpp
     src/thumbnail_encoder_win.cpp
     src/image_replace_win.cpp
@@ -38,6 +40,8 @@ endif()
 
 target_link_libraries(QiewerPsdQuickEdit PUBLIC
     d2d1
+    d3dcompiler
+    dxguid
     dwrite
     windowscodecs
     shlwapi
@@ -50,7 +54,7 @@ target_link_libraries(QiewerPsdQuickEdit PUBLIC
 )
 
 add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp ../../src/diagnostics.cpp)
-target_link_libraries(QiewerPsdQuickEditTests PRIVATE QiewerPsdQuickEdit)
+target_link_libraries(QiewerPsdQuickEditTests PRIVATE QiewerPsdQuickEdit d3d11 dxgi dwmapi)
 target_compile_features(QiewerPsdQuickEditTests PRIVATE cxx_std_20)
 if(MSVC)
     set_property(TARGET QiewerPsdQuickEditTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -66,6 +70,7 @@ set_tests_properties(QiewerPsdQuickEditGuiTests PROPERTIES
 add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdBackendBoundaryTests PRIVATE cxx_std_20)
+target_compile_definitions(QiewerPsdBackendBoundaryTests PRIVATE NOMINMAX)
 if(MSVC)
     set_property(TARGET QiewerPsdBackendBoundaryTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerPsdBackendBoundaryTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)

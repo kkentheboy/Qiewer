@@ -859,12 +859,30 @@ bool ApplySpatialColorEffects(
     for (unsigned effect = 0u; effect < 2u; ++effect) {
         const float amount = effect == 0u ? texture : clarity;
         if (amount == 0.0f) continue;
-        const unsigned radius = effect == 0u ? std::max(1u, edge / 512u) : std::max(2u, edge / 64u);
-        const float eps = effect == 0u ? 0.015f : 0.035f;
-        if (!LocalGuidedFilter(
-                field.data(), field.data(), alphaPlane.data(), w, h,
-                radius, eps, filtered, cancel)) {
-            return false;
+        if (effect == 0u) {
+            // Texture targets fine-to-medium surface structure (fabric weave,
+            // pores, hair, foliage) with a compact 2-pass alpha-weighted box
+            // mean (smooth tent kernel scaled with edge, capped so it stays
+            // distinct from Clarity). Avoid self-guided filtering with a small
+            // eps, which attenuates detail in high-variance textured patches.
+            const unsigned radius = std::clamp(edge / 1536u, 1u, 3u);
+            std::vector<float> scratchSum;
+            std::vector<float> scratchWeight;
+            std::vector<float> firstPass;
+            if (!ParallelBoxMean(field.data(), alphaPlane.data(), w, h, radius,
+                    scratchSum, scratchWeight, firstPass, cancel) ||
+                !ParallelBoxMean(firstPass.data(), alphaPlane.data(), w, h, radius,
+                    scratchSum, scratchWeight, filtered, cancel)) {
+                return false;
+            }
+        } else {
+            const unsigned radius = std::max(2u, edge / 64u);
+            const float eps = 0.035f;
+            if (!LocalGuidedFilter(
+                    field.data(), field.data(), alphaPlane.data(), w, h,
+                    radius, eps, filtered, cancel)) {
+                return false;
+            }
         }
         if (!ParallelFor(0u, h, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
                 for (std::size_t y = firstRow; y < lastRow; ++y) {
@@ -878,9 +896,35 @@ bool ApplySpatialColorEffects(
                         if (work[off + 3u] <= 0.0f) continue;
                         const float baseLuma = field[i];
                         const float detail = baseLuma - filtered[i];
-                        const float midtone = effect == 0u ? 1.0f : 4.0f * baseLuma * (1.0f - baseLuma);
-                        const float delta = amount * midtone * (effect == 0u ? 0.65f : 0.8f) * detail /
-                            (1.0f + 8.0f * std::abs(detail));
+                        float delta = 0.0f;
+                        if (effect == 0u) {
+                            const float absDetail = std::abs(detail);
+                            if (amount >= 0.0f) {
+                                // Smooth noise gate preserves clean skin/bokeh,
+                                // while a rational halo limiter rolls off large
+                                // step edges without suppressing weave contrast.
+                                constexpr float kNoiseGate = 0.008f;
+                                constexpr float kEdgeRollOff = 0.22f;
+                                constexpr float kPositiveGain = 1.8f;
+                                const float adSq = absDetail * absDetail;
+                                const float gate = adSq / (adSq + kNoiseGate * kNoiseGate);
+                                const float edgeNorm = absDetail / kEdgeRollOff;
+                                const float limiter = 1.0f / (1.0f + edgeNorm * edgeNorm);
+                                delta = amount * detail * kPositiveGain * gate * limiter;
+                            } else {
+                                // Keep negative Texture strictly smoothing
+                                // (gain bounded within [-0.80, 0]) with no inversion.
+                                constexpr float kNegativeEdgeRollOff = 0.35f;
+                                constexpr float kNegativeGain = 0.80f;
+                                const float edgeNorm = absDetail / kNegativeEdgeRollOff;
+                                const float limiter = 1.0f / (1.0f + edgeNorm * edgeNorm);
+                                delta = amount * detail * kNegativeGain * limiter;
+                            }
+                        } else {
+                            const float midtone = 4.0f * baseLuma * (1.0f - baseLuma);
+                            delta = amount * midtone * 0.8f * detail /
+                                (1.0f + 8.0f * std::abs(detail));
+                        }
                         const float curLuma =
                             0.0722f * work[off + 0u] + 0.7152f * work[off + 1u] + 0.2126f * work[off + 2u];
                         if (curLuma > 1.0e-4f) {

@@ -56,8 +56,10 @@ fasticc::DocumentObjectKind MapKind(const LayerRecord& source) noexcept {
     switch (source.kind) {
     case LayerKind::Group: return fasticc::DocumentObjectKind::Group;
     case LayerKind::Text: return fasticc::DocumentObjectKind::Text;
+    case LayerKind::Shape: return fasticc::DocumentObjectKind::Vector;
     case LayerKind::SmartObject: return fasticc::DocumentObjectKind::PlacedImage;
     case LayerKind::Raster:
+    case LayerKind::Empty:
     case LayerKind::AdjustmentOrFill:
     case LayerKind::Unknown:
     default: return fasticc::DocumentObjectKind::Raster;
@@ -66,14 +68,14 @@ fasticc::DocumentObjectKind MapKind(const LayerRecord& source) noexcept {
 
 fasticc::QiewerLayer ConvertLayer(const LayerRecord& source) {
     fasticc::QiewerLayer layer;
-    layer.id = fasticc::ObjectId{static_cast<std::uint64_t>(source.stackIndex) + 1u};
+    layer.id = fasticc::ObjectId{source.stableId ? source.stableId : static_cast<std::uint64_t>(source.stackIndex) + 1u};
     layer.kind = MapKind(source);
     layer.name = Utf8ToWide(source.nameUtf8);
     layer.visible = source.visible;
     layer.blendMode = MapBlendMode(source.blendMode);
     layer.opacity = source.opacity;
 
-    if (source.kind != LayerKind::Group) {
+    if (source.kind != LayerKind::Group && source.kind != LayerKind::Empty) {
         layer.resource.uri = LayerResourceUri(source);
     }
     if (source.pixelMask || source.vectorMask) {
@@ -109,63 +111,56 @@ fasticc::QiewerLayer ConvertLayer(const LayerRecord& source) {
     if (!source.unsupportedReason.empty()) {
         AppendMetadata(layer.metadata, L"psd.unsupported_reason", Utf8ToWide(source.unsupportedReason));
     }
+    if (source.photoshopId)
+        AppendMetadata(layer.metadata, L"psd.photoshop_id", std::to_wstring(*source.photoshopId));
+    if (source.clippingBaseIndex)
+        AppendMetadata(layer.metadata, L"psd.clipping_base", std::to_wstring(*source.clippingBaseIndex));
+    if (source.hasAlpha) AppendMetadata(layer.metadata, L"psd.alpha", L"1");
+    if (source.fillOpacity != 1.0f)
+        AppendMetadata(layer.metadata, L"psd.fill_opacity", std::to_wstring(source.fillOpacity));
+    if (source.metadata.has_transform) {
+        std::wstring transform;
+        for (const double v : source.metadata.transform) {
+            if (!transform.empty()) transform += L",";
+            transform += std::to_wstring(v);
+        }
+        AppendMetadata(layer.metadata, L"psd.transform", std::move(transform));
+    }
     for (const MetadataEntry& entry : source.fallbackMetadata) {
         AppendMetadata(layer.metadata, Utf8ToWide(entry.key), Utf8ToWide(entry.value));
     }
     return layer;
 }
 
-class TreeBuilder {
-public:
-    explicit TreeBuilder(const DocumentSnapshot& snapshot)
-        : snapshot_(snapshot), index_(static_cast<std::ptrdiff_t>(snapshot.layers.size()) - 1) {}
-
-    std::vector<fasticc::QiewerLayer> Build() {
-        return BuildLevel(false);
-    }
-
-    bool MalformedGrouping() const noexcept { return malformedGrouping_; }
-
-private:
-    std::vector<fasticc::QiewerLayer> BuildLevel(bool nested) {
-        std::vector<fasticc::QiewerLayer> result;
-        while (index_ >= 0) {
-            const LayerRecord& source = snapshot_.layers[static_cast<std::size_t>(index_)];
-            if (source.section == LayerSection::GroupEnd) {
-                --index_;
-                if (nested) return result;
-                malformedGrouping_ = true;
-                continue;
-            }
-
-            if (source.section == LayerSection::GroupOpen || source.section == LayerSection::GroupClosed) {
-                fasticc::QiewerLayer group = ConvertLayer(source);
-                group.kind = fasticc::DocumentObjectKind::Group;
-                --index_;
-                group.children = BuildLevel(true);
-                result.push_back(std::move(group));
-                continue;
-            }
-
-            result.push_back(ConvertLayer(source));
-            --index_;
+std::vector<fasticc::QiewerLayer> BuildLayerTree(const DocumentSnapshot& snapshot, bool& malformed) {
+    std::vector<fasticc::QiewerLayer> roots;
+    std::vector<std::vector<fasticc::QiewerLayer>> children(snapshot.layers.size());
+    for (std::size_t i = 0; i < snapshot.layers.size(); ++i) {
+        const auto& source = snapshot.layers[i];
+        malformed |= !source.relationshipsValid;
+        if (source.section == LayerSection::GroupEnd) continue;
+        auto layer = ConvertLayer(source);
+        layer.children = std::move(children[i]);
+        std::reverse(layer.children.begin(), layer.children.end());
+        if (source.parentIndex && *source.parentIndex > i && *source.parentIndex < snapshot.layers.size() &&
+            snapshot.layers[*source.parentIndex].kind == LayerKind::Group) {
+            children[*source.parentIndex].push_back(std::move(layer));
+        } else {
+            malformed |= source.parentIndex.has_value();
+            roots.push_back(std::move(layer));
         }
-        if (nested) malformedGrouping_ = true;
-        return result;
     }
-
-    const DocumentSnapshot& snapshot_;
-    std::ptrdiff_t index_ = -1;
-    bool malformedGrouping_ = false;
-};
+    std::reverse(roots.begin(), roots.end());
+    return roots;
+}
 
 }  // namespace
 
 fasticc::QiewerDocument ToQiewerDocument(
     const DocumentSnapshot& snapshot,
     fasticc::DocumentId documentId) {
-    TreeBuilder builder(snapshot);
-    std::vector<fasticc::QiewerLayer> roots = builder.Build();
+    bool malformed = false;
+    auto roots = BuildLayerTree(snapshot, malformed);
 
     std::vector<fasticc::DocumentMetadataEntry> metadata;
     AppendMetadata(metadata, L"source.backend", L"CurrentBackend");
@@ -176,7 +171,7 @@ fasticc::QiewerDocument ToQiewerDocument(
     AppendMetadata(metadata, L"psd.color_mode", std::to_wstring(snapshot.colorMode));
     AppendMetadata(metadata, L"psd.save_authority", L"existing-current-path");
     AppendMetadata(metadata, L"psd.unsupported_preservation", L"existing-native-document");
-    if (builder.MalformedGrouping()) {
+    if (malformed) {
         AppendMetadata(metadata, L"psd.grouping_warning", L"unbalanced-section-markers");
     }
 

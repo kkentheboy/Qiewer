@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from viewer_app_source import read_psd_quick_edit_source, read_viewer_app_main_body
+from viewer_app_source import read_psd_quick_edit_source, read_source_with_includes, read_viewer_app_main_body
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOW = (ROOT / "external/AiElementEdit/src/ai_element_edit_window.cpp").read_text(encoding="utf-8")
+WINDOW = read_source_with_includes("external/AiElementEdit/src/ai_element_edit_window.cpp", ROOT)
 DOCUMENT = (ROOT / "external/AiElementEdit/src/ai_element_document.cpp").read_text(encoding="utf-8")
 WORKER = (ROOT / "external/AiElementEdit/src/ai_element_worker.cpp").read_text(encoding="utf-8")
 PSD = read_psd_quick_edit_source(ROOT)
