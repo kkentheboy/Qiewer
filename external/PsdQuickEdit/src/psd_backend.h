@@ -92,10 +92,14 @@ struct DocumentSnapshot {
     std::uint16_t colorMode = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    bool negativeLayerCount = false;
+    bool supportsCompositeRefresh = false;
     Capabilities capabilities{};
     std::vector<LayerRecord> layers;
 
     psdtext::OperationCapability LayerOperationCapability(std::size_t index, psdtext::LayerOperation operation) const;
+    psdtext::OperationCapability TextSaveCapability(
+        std::size_t index, bool fontAvailable, const std::string& missingFontName = {}) const;
     std::optional<psdtext::ImageRaster> OriginalLayerPixels(std::size_t index) const;
     const std::vector<psdtext::LayerAdditionalBlock>& AdditionalBlocks(std::size_t index) const;
 

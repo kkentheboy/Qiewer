@@ -73,9 +73,13 @@ int main() {
     assert(current.depth == 8u);
     assert(current.colorMode == 3u);
     assert(current.width == 1u && current.height == 1u);
+    assert(!current.negativeLayerCount);
+    assert(current.supportsCompositeRefresh);
     assert(current.layers.empty());
     const auto missing = current.LayerOperationCapability(0, psdtext::LayerOperation::Rename);
     assert(!missing.canCommitEdit && !missing.commitReason.empty());
+    const auto missingFont = current.TextSaveCapability(0, false, "MissingFontPS");
+    assert(!missingFont.canSavePSD && missingFont.saveReason.find("MissingFontPS") != std::string::npos);
     std::filesystem::remove(tinyPath);
 
     qiewer::psdbackend::DocumentSnapshot snapshot;

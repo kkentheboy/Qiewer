@@ -107,6 +107,12 @@ std::optional<size_t> HitTestViewportScene(
     double docX,
     double docY,
     const ViewportHitTestOptions& options = {});
+std::optional<psdtext::RgbRaster> RenderViewportSceneFullResolution(
+    const std::shared_ptr<const ViewportScene>& scene,
+    std::string& note,
+    bool applyDisplayIcc = false,
+    bool flattenOpaqueWhite = true,
+    const std::function<bool()>& canceled = {});
 
 // Worker-local source cache. Its keys are scoped to the immutable native
 // document instance. Edited text resources are provided by its rasterizer.

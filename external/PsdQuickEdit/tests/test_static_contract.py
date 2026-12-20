@@ -619,6 +619,24 @@ check(all(x in ui for x in ('g_imageOffsetXLabel', 'g_imageOffsetYLabel', 'g_ima
                              'L"X 偏移"', 'L"Y 偏移"', 'L"旋转 (°)"')) and
       'pairLabeledRow' in ui and 'measureLabelH' in ui,
       'PSD inspector transform inputs do not expose aligned labels or measured label heights')
+# S5-1 full-resolution writeback, capability matrix, refusal redlines and cleanup contracts.
+core_h = read(ROOT / 'src' / 'psd_text_core.h')
+comp_h = read(ROOT / 'src' / 'psd_viewport_compositor.h')
+check('RenderViewportSceneFullResolution' in comp_h and 'RenderViewportSceneFullResolution' in ui,
+      'S5-1 full-resolution unified compositor renderer is missing from header or save/export path')
+check('setLayerPixelMaskBounds' in core_h and 'setLayerPixelMaskBounds' in core and
+      'working.setLayerPixelMaskBounds(' in ui,
+      'S5-1 pixel mask bounds synchronization is missing')
+check('textSaveCapability' in core_h and 'textSaveCapability' in core and
+      'ValidateWritebackCapabilitiesBeforeSave' in ui and
+      'if (!g_doc || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;' in ui and
+      'if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;' in ui,
+      'S5-1 save-time writeback capability matrix / missing-font refusal gate is incomplete')
+check('Saved PSD merged composite pixel verification failed.' in core and
+      'Saved PSD structure verification failed before commit.' in core,
+      'S5-1 post-parse structure and merged-pixel verification before writeAll is missing')
+check('published.recoveryPath.empty() && !published.publicationUnknown' in ui,
+      'S5-1 unconsumed stage cleanup on non-uncertain publish failure is missing')
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

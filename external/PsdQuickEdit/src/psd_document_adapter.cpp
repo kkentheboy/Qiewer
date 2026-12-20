@@ -184,6 +184,8 @@ fasticc::QiewerDocument ToQiewerDocument(
     AppendMetadata(metadata, L"psd.version", std::to_wstring(snapshot.fileVersion));
     AppendMetadata(metadata, L"psd.depth", std::to_wstring(snapshot.depth));
     AppendMetadata(metadata, L"psd.color_mode", std::to_wstring(snapshot.colorMode));
+    AppendMetadata(metadata, L"psd.negative_layer_count", snapshot.negativeLayerCount ? L"1" : L"0");
+    AppendMetadata(metadata, L"psd.supports_composite_refresh", snapshot.supportsCompositeRefresh ? L"1" : L"0");
     AppendMetadata(metadata, L"psd.save_authority", L"existing-current-path");
     AppendMetadata(metadata, L"psd.unsupported_preservation", L"existing-native-document");
     if (malformed) {

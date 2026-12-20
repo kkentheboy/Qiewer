@@ -70,19 +70,42 @@ void ExportImageModulePreview() {
     if (!stillCurrent()) return;
 
     std::string note;
-    auto full = NativeImagePreviewBase(note);
-    if (!full) {
-        PsdSaveMessageBox(g_hwnd,
-            (L"无法生成包含当前文字修改的 PSD 复合预览：\n" + Utf8ToWide(note)).c_str(),
-            L"渲染导出", MB_OK | MB_ICONERROR);
-        return;
+    std::optional<psdtext::RgbRaster> exportRaster;
+    {
+        auto exportSnapshot = SnapshotPsdDocument();
+        if (exportSnapshot) {
+            qiewer::psdedit::ViewportResources exportResources;
+            ITextDocument::ViewportPreparation exportViewport{
+                exportResources, [] { return false; }, [](const auto&) {}, {}, std::nullopt, true};
+            std::string renderNote;
+            if (exportSnapshot->hasVisualTextEdit()) {
+                (void)exportSnapshot->editedTextPreview(0, renderNote, nullptr, &exportViewport);
+            } else {
+                exportSnapshot->prepareViewport(exportViewport);
+            }
+            if (exportViewport.scene) {
+                exportRaster = qiewer::psdedit::RenderViewportSceneFullResolution(
+                    exportViewport.scene, renderNote, true, false);
+            }
+        }
     }
-    if (!CompositeImageEditsInto(*full)) {
-        PsdSaveMessageBox(g_hwnd,
-            (L"无法安全合成导出画面：\n" + g_imageStackApproxNote).c_str(),
-            L"渲染导出", MB_OK | MB_ICONERROR);
-        return;
+    if (!exportRaster) {
+        auto full = NativeImagePreviewBase(note);
+        if (!full) {
+            PsdSaveMessageBox(g_hwnd,
+                (L"无法生成包含当前文字修改的 PSD 复合预览：\n" + Utf8ToWide(note)).c_str(),
+                L"渲染导出", MB_OK | MB_ICONERROR);
+            return;
+        }
+        if (!CompositeImageEditsInto(*full)) {
+            PsdSaveMessageBox(g_hwnd,
+                (L"无法安全合成导出画面：\n" + g_imageStackApproxNote).c_str(),
+                L"渲染导出", MB_OK | MB_ICONERROR);
+            return;
+        }
+        exportRaster = std::move(full);
     }
+    auto& full = exportRaster;
 
     std::filesystem::path src(g_openPath);
     std::filesystem::path exportPath;
@@ -1870,12 +1893,70 @@ std::filesystem::path TransactionTempPath(const std::filesystem::path& target) {
     return target.parent_path() / unique;
 }
 
+bool ValidateWritebackCapabilitiesBeforeSave() {
+    if (!PsdCanMutate() || !g_doc) return false;
+    std::wstring blocked;
+    bool suggestExport = false;
+    const auto addProblem = [&](const std::wstring& layerName, const psdtext::OperationCapability& cap) {
+        const std::string& reason = !cap.saveReason.empty() ? cap.saveReason : cap.commitReason;
+        blocked += L"• " + layerName + L"：" + Utf8ToWide(reason) + L"\n";
+        if (cap.canExportFlattened) suggestExport = true;
+    };
+    for (size_t i = 0; i < g_doc->layerCount(); ++i) {
+        const auto& li = g_doc->info(i);
+        if (!li.dirty) continue;
+        if (li.nameChanged && li.editedName != li.originalName) {
+            const auto cap = g_doc->operationCapability(li.stackIndex, psdtext::LayerOperation::Rename);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(li.editedName, cap);
+        }
+        if (HasTextTranslation(li)) {
+            const auto cap = g_doc->operationCapability(li.stackIndex, psdtext::LayerOperation::MoveContainer);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(li.editedName, cap);
+        }
+        if (HasTextRasterChange(li)) {
+            const auto cap = g_doc->operationCapability(li.stackIndex, psdtext::LayerOperation::EditText);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(li.editedName, cap);
+        }
+    }
+    for (size_t i = 0; i < g_doc->imageLayerCount(); ++i) {
+        const auto& ii = g_doc->imageInfo(i);
+        if (!ii.dirty) continue;
+        if (ii.nameChanged && ii.editedName != ii.originalName) {
+            const auto cap = g_doc->operationCapability(ii.stackIndex, psdtext::LayerOperation::Rename);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(ii.editedName, cap);
+        }
+        if (ii.sourceImage) {
+            const auto op = ii.emptyLayer
+                ? psdtext::LayerOperation::ImportContent : psdtext::LayerOperation::ReplaceSource;
+            const auto cap = g_doc->operationCapability(ii.stackIndex, op);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(ii.editedName, cap);
+        }
+        if (ImageContentTransformChanged(ii)) {
+            const auto cap = g_doc->operationCapability(ii.stackIndex, psdtext::LayerOperation::TransformContent);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(ii.editedName, cap);
+        }
+        if (ImageContainerChanged(ii)) {
+            const auto cap = g_doc->operationCapability(ii.stackIndex, psdtext::LayerOperation::MoveContainer);
+            if (!cap.canCommitEdit || !cap.canSavePSD) addProblem(ii.editedName, cap);
+        }
+    }
+    if (!blocked.empty()) {
+        std::wstring msg = L"当前编辑包含不支持原生 PSD 写回的图层，已中止保存以保护原文件：\n\n" + blocked;
+        if (suggestExport) {
+            msg += L"\n可改用“导出”输出扁平 PNG/JPG，或在 Photoshop 中保存原 PSD。";
+        }
+        PsdSaveMessageBox(g_hwnd, msg.c_str(), L"PSD 写回能力限制", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    return true;
+}
+
 void SaveDocument() {
     if (!PsdCanMutate()) return;
     FinishPsdImageInteraction();
     StoreCurrentImageEdits();
     StoreCurrentLayerEdits();
-    if (!g_doc || !ValidateFontsBeforeSave()) return;
+    if (!g_doc || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;
     const auto session = g_sessionGeneration;
     const auto document = g_documentGeneration;
     const auto revision = g_currentRevision;
@@ -1929,14 +2010,15 @@ void SaveDocument() {
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     PsdFileVersion ownedStageVersion{};
+    psdtext::SaveReport savedReport{};
     try {
         const auto snapshot = SnapshotPsdDocument();
         if (!snapshot) throw std::runtime_error("Cannot capture the current PSD edits.");
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
-            const auto saved = snapshot->saveAs(temp.wstring());
-            ownedStageVersion = PsdVersionFromCommittedIdentity(saved.stagedIdentity);
+            savedReport = snapshot->saveAs(temp.wstring());
+            ownedStageVersion = PsdVersionFromCommittedIdentity(savedReport.stagedIdentity);
         }
         if (!ownedStageVersion.valid || !PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion))
             throw std::runtime_error("PSD creator stage identity unavailable or changed.");
@@ -1953,9 +2035,25 @@ void SaveDocument() {
             auto verify = psdtext::Document::load(temp);
             if (verify.width() != snapshot->documentWidth() ||
                 verify.height() != snapshot->documentHeight() ||
-                verify.layerRecordCount() != snapshot->rawLayerCount()) {
+                verify.depth() != snapshot->depth() ||
+                verify.colorMode() != snapshot->colorMode() ||
+                verify.layerRecordCount() != snapshot->rawLayerCount() ||
+                verify.textLayerCount() != snapshot->layerCount() ||
+                verify.imageLayerCount() != snapshot->imageLayerCount()) {
                 // Preserve uncertain staging objects; never delete a path that may have been reclaimed.
                 throw std::runtime_error("Saved PSD copy structure verification failed.");
+            }
+            if (savedReport.merged_composite_refreshed) {
+                std::string verifyNote;
+                const auto reopenedMerged = verify.mergedCompositePreview(0, verifyNote);
+                const uint64_t expectedPixels =
+                    static_cast<uint64_t>(snapshot->documentWidth()) * snapshot->documentHeight();
+                if (!reopenedMerged ||
+                    reopenedMerged->width != snapshot->documentWidth() ||
+                    reopenedMerged->height != snapshot->documentHeight() ||
+                    reopenedMerged->rgb.size() != static_cast<size_t>(expectedPixels) * 3u) {
+                    throw std::runtime_error("Saved PSD merged composite pixel verification failed.");
+                }
             }
         }
         savePhase = fasticc::PerformanceStage::PsdSavePublish;
@@ -1972,6 +2070,11 @@ void SaveDocument() {
             const auto published = fasticc::FileCommitTransaction::PublishNew(
                 temp.wstring(), target.wstring(), &expectedStaged);
             if (!published.committed || !published.committedIdentity.hasStableFileId) {
+                if (!published.committed && published.recoveryPath.empty() && !published.publicationUnknown) {
+                    const auto cleanupId = published.retainedStagedIdentity.valid
+                        ? published.retainedStagedIdentity : expectedStaged;
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(temp.wstring(), cleanupId);
+                }
                 throw std::runtime_error("PSD copy publish was rejected, Win32 error " +
                     std::to_string(published.errorCode));
             }
@@ -2005,7 +2108,7 @@ void SaveOriginalDocument() {
     FinishPsdImageInteraction();
     StoreCurrentImageEdits();
     StoreCurrentLayerEdits();
-    if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave()) return;
+    if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;
     if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
         PsdSaveMessageBox(g_hwnd,
             L"原 PSD 已被其他程序修改或替换。未覆盖外部修改，请使用“保存副本”保留当前编辑。",
@@ -2025,14 +2128,15 @@ void SaveOriginalDocument() {
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     PsdFileVersion ownedStageVersion{};
+    psdtext::SaveReport savedReport{};
     try {
         const auto snapshot = SnapshotPsdDocument();
         if (!snapshot) throw std::runtime_error("Cannot capture the current PSD edits.");
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
-            const auto saved = snapshot->saveAs(temp.wstring());
-            ownedStageVersion = PsdVersionFromCommittedIdentity(saved.stagedIdentity);
+            savedReport = snapshot->saveAs(temp.wstring());
+            ownedStageVersion = PsdVersionFromCommittedIdentity(savedReport.stagedIdentity);
         }
         if (!ownedStageVersion.valid || !PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion))
             throw std::runtime_error("PSD creator stage identity unavailable or changed.");
@@ -2051,8 +2155,24 @@ void SaveOriginalDocument() {
             auto verify = psdtext::Document::load(temp);
             if (verify.width() != snapshot->documentWidth() ||
                 verify.height() != snapshot->documentHeight() ||
-                verify.layerRecordCount() != snapshot->rawLayerCount()) {
+                verify.depth() != snapshot->depth() ||
+                verify.colorMode() != snapshot->colorMode() ||
+                verify.layerRecordCount() != snapshot->rawLayerCount() ||
+                verify.textLayerCount() != snapshot->layerCount() ||
+                verify.imageLayerCount() != snapshot->imageLayerCount()) {
                 throw std::runtime_error("Saved PSD structure verification failed.");
+            }
+            if (savedReport.merged_composite_refreshed) {
+                std::string verifyNote;
+                const auto reopenedMerged = verify.mergedCompositePreview(0, verifyNote);
+                const uint64_t expectedPixels =
+                    static_cast<uint64_t>(snapshot->documentWidth()) * snapshot->documentHeight();
+                if (!reopenedMerged ||
+                    reopenedMerged->width != snapshot->documentWidth() ||
+                    reopenedMerged->height != snapshot->documentHeight() ||
+                    reopenedMerged->rgb.size() != static_cast<size_t>(expectedPixels) * 3u) {
+                    throw std::runtime_error("Saved PSD merged composite pixel verification failed.");
+                }
             }
         }
         const PsdFileVersion preparedVersion = ownedStageVersion;
@@ -2074,6 +2194,11 @@ void SaveOriginalDocument() {
                 // A failed multi-step publication can leave the original in
                 // its durable .recovery path. Show the transaction's precise
                 // recovery instructions, not only a generic Win32 error code.
+                if (published.recoveryPath.empty() && !published.publicationUnknown) {
+                    const auto cleanupId = published.retainedStagedIdentity.valid
+                        ? published.retainedStagedIdentity : stageExpected;
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(temp.wstring(), cleanupId);
+                }
                 EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
                 const std::wstring failure = published.error.empty()
                     ? L"PSD 原件提交失败；暂存副本已保留，请核对文件位置。"

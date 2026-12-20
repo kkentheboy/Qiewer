@@ -2190,24 +2190,39 @@ public:
         } catch (...) {}
         std::optional<fasticc::ScopedPerformanceStage> copyApplyTiming;
         copyApplyTiming.emplace(fasticc::PerformanceStage::PsdSaveCopyApply, std::move(context));
+        auto requireSavePsdCapability = [](const psdtext::OperationCapability& capability, const char* action) {
+            if (!capability.canCommitEdit || !capability.canSavePSD) {
+                const std::string& reason = !capability.saveReason.empty()
+                    ? capability.saveReason
+                    : (!capability.commitReason.empty()
+                        ? capability.commitReason
+                        : std::string("unsupported PSD save operation"));
+                throw std::runtime_error(std::string("Cannot save ") + action + ": " + reason);
+            }
+        };
         psdtext::Document working = *doc_;
+        std::vector<size_t> changedTextIndices;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             if (!e.dirty) continue;
 
             if (e.nameChanged && e.editedName != e.originalName) {
+                requireSavePsdCapability(operationCapability(e.stackIndex, psdtext::LayerOperation::Rename), "layer rename");
                 working.setLayerName(i, WideToUtf8(e.editedName));
             }
 
             if (HasTextTranslation(e)) {
                 const auto capability = textContainerTransformCapability(i);
                 if (!capability) throw std::runtime_error(WideToUtf8(capability.reason));
+                requireSavePsdCapability(operationCapability(e.stackIndex, psdtext::LayerOperation::MoveContainer), "text move");
                 working.setTextTranslation(i, e.translationX, e.translationY);
             }
             const bool visualChanged = HasTextRasterChange(e);
             if (visualChanged) {
                 const auto capability = TextVisualEditCapability(*this, i);
                 if (!capability) throw std::runtime_error(WideToUtf8(capability.reason));
+                requireSavePsdCapability(operationCapability(e.stackIndex, psdtext::LayerOperation::EditText), "text edit");
+                changedTextIndices.push_back(i);
             }
             if (e.editedText != e.originalText) {
                 working.setText(i, WideToUtf8(e.editedText));
@@ -2229,37 +2244,71 @@ public:
 
         bool hasImageVisualEdit = false;
         for (const auto& image : image_entries_) {
-            if (image.sourceImage || ImageContainerChanged(image) || ImageContentTransformChanged(image)) {
+            const bool containerChanged = ImageContainerChanged(image);
+            const bool contentTransformChanged = ImageContentTransformChanged(image);
+            if (image.sourceImage) {
+                const auto op = image.emptyLayer
+                    ? psdtext::LayerOperation::ImportContent : psdtext::LayerOperation::ReplaceSource;
+                requireSavePsdCapability(operationCapability(image.stackIndex, op), "image replacement");
+            }
+            if (contentTransformChanged) {
+                requireSavePsdCapability(
+                    operationCapability(image.stackIndex, psdtext::LayerOperation::TransformContent),
+                    "image content transform");
+            }
+            if (containerChanged) {
+                requireSavePsdCapability(
+                    operationCapability(image.stackIndex, psdtext::LayerOperation::MoveContainer),
+                    "image container transform");
+            }
+            if (image.sourceImage || contentTransformChanged || containerChanged) {
                 hasImageVisualEdit = true;
-                break;
             }
         }
         std::optional<psdtext::RgbRaster> refreshedComposite;
         std::optional<psdtext::RgbRaster> prevalidatedTextComposite;
+        bool compositeFromUnifiedRenderer = false;
         if (hasVisualTextEdit() || hasImageVisualEdit) {
             if (!supportsCompositeRefresh())
                 throw std::runtime_error("PSD merged composite cannot be safely refreshed.");
-            std::string note;
-            // Use the same prepared text raster that will be serialized, before
-            // replacing image layer pixels. Compose images against the immutable
-            // original document, just as the exact preview worker does.
-            psdtext::TextCompositeFidelity fidelity{};
-            refreshedComposite = working.editedTextCompositePreview(0, note, &fidelity);
-            if (!refreshedComposite || fidelity == psdtext::TextCompositeFidelity::Provisional)
-                throw std::runtime_error("PSD save composite: " + note);
-            if (hasVisualTextEdit()) {
-                // Verify the complete text-edited composite before the image
-                // owner composes its own edits over it. This is the text
-                // domain's save proof; mixed saves must not compare the final
-                // image+text raster with a single translated text layer.
-                std::string textNote;
-                working.validateTextCompositeForSave(*refreshedComposite, textNote);
-                prevalidatedTextComposite = *refreshedComposite;
+            std::optional<psdtext::RgbRaster> unifiedComposite;
+            std::string unifiedNote;
+            {
+                qiewer::psdedit::ViewportResources saveResources;
+                ViewportPreparation saveViewport{
+                    saveResources, [] { return false; }, [](const auto&) {}, {}, std::nullopt, true};
+                prepareViewport(saveViewport, working, changedTextIndices);
+                if (saveViewport.scene) {
+                    unifiedComposite = qiewer::psdedit::RenderViewportSceneFullResolution(
+                        saveViewport.scene, unifiedNote, false, true);
+                }
             }
-            if (hasImageVisualEdit) {
-                std::wstring imageNote;
-                if (!ComposeImageEditsForSave(*this, *refreshedComposite, imageNote))
-                    throw std::runtime_error("PSD save composite: " + WideToUtf8(imageNote));
+            if (unifiedComposite) {
+                refreshedComposite = std::move(unifiedComposite);
+                compositeFromUnifiedRenderer = true;
+            } else {
+                std::string note;
+                // Use the same prepared text raster that will be serialized, before
+                // replacing image layer pixels. Compose images against the immutable
+                // original document, just as the exact preview worker does.
+                psdtext::TextCompositeFidelity fidelity{};
+                refreshedComposite = working.editedTextCompositePreview(0, note, &fidelity);
+                if (!refreshedComposite || fidelity == psdtext::TextCompositeFidelity::Provisional)
+                    throw std::runtime_error("PSD save composite: " + note);
+                if (hasVisualTextEdit()) {
+                    // Verify the complete text-edited composite before the image
+                    // owner composes its own edits over it. This is the text
+                    // domain's save proof; mixed saves must not compare the final
+                    // image+text raster with a single translated text layer.
+                    std::string textNote;
+                    working.validateTextCompositeForSave(*refreshedComposite, textNote);
+                    prevalidatedTextComposite = *refreshedComposite;
+                }
+                if (hasImageVisualEdit) {
+                    std::wstring imageNote;
+                    if (!ComposeImageEditsForSave(*this, *refreshedComposite, imageNote))
+                        throw std::runtime_error("PSD save composite: " + WideToUtf8(imageNote));
+                }
             }
         }
 
@@ -2268,6 +2317,7 @@ public:
             const auto& e = image_entries_[i];
             if (!e.dirty) continue;
             if (e.nameChanged && e.editedName != e.originalName) {
+                requireSavePsdCapability(operationCapability(e.stackIndex, psdtext::LayerOperation::Rename), "layer rename");
                 working.setImageLayerName(i, WideToUtf8(e.editedName));
             }
             const bool containerChanged = ImageContainerChanged(e);
@@ -2285,6 +2335,19 @@ public:
                 requireImageCapability(imageContentTransformCapability(i), "image content transform");
             if (containerChanged)
                 requireImageCapability(imageContainerTransformCapability(i), "image container transform");
+            if (e.curvesAdjustment) {
+                if (containerChanged && e.hasActivePixelMask) {
+                    if (auto newMask = ComputeImageMaskBounds(e)) {
+                        working.setLayerPixelMaskBounds(
+                            e.stackIndex,
+                            static_cast<int32_t>(std::lround(newMask->top)),
+                            static_cast<int32_t>(std::lround(newMask->left)),
+                            static_cast<int32_t>(std::lround(newMask->bottom)),
+                            static_cast<int32_t>(std::lround(newMask->right)));
+                    }
+                }
+                continue;
+            }
             if (containerChanged) {
                 working.setImageLayerBounds(i, e.top, e.left, e.bottom, e.right);
             }
@@ -2361,13 +2424,24 @@ public:
                 // trust cached pixels before re-rendering the Smart Object still
                 // show the new content immediately.
                 working.setImageRaster(i, pendingRaster);
+                if (e.hasActivePixelMask && (containerChanged || contentTransformChanged)) {
+                    if (auto newMask = ComputeImageMaskBounds(e)) {
+                        working.setLayerPixelMaskBounds(
+                            e.stackIndex,
+                            static_cast<int32_t>(std::lround(newMask->top)),
+                            static_cast<int32_t>(std::lround(newMask->left)),
+                            static_cast<int32_t>(std::lround(newMask->bottom)),
+                            static_cast<int32_t>(std::lround(newMask->right)));
+                    }
+                }
             }
         }
 
         copyApplyTiming.reset();
         return working.saveAs(std::filesystem::path(path), EncodeJpegRgbWic, true,
             refreshedComposite ? &*refreshedComposite : nullptr,
-            prevalidatedTextComposite ? &*prevalidatedTextComposite : nullptr);
+            prevalidatedTextComposite ? &*prevalidatedTextComposite : nullptr,
+            compositeFromUnifiedRenderer);
     }
 
     std::shared_ptr<ITextDocument> snapshot() const override {
@@ -2867,11 +2941,25 @@ PsdOperationCapabilities DescribePsdLayerCapabilities(
     const bool ready = PsdCanMutate();
     out.canPreview = ready;
     if (!ready) out.reason = L"当前没有已接纳的精确预览；浏览与画布缩放仍可用，编辑已暂停";
+    bool anyVisualOp = false;
+    bool visualCanSave = false;
+    bool renameCanSave = false;
+    std::wstring visualSaveReason;
     const auto include = [&](psdtext::LayerOperation operation) {
         const auto cap = doc.operationCapability(ref.stackIndex, operation);
         out.canCommitEdit |= ready && cap.canCommitEdit;
-        out.canSavePSD |= ready && cap.canSavePSD;
         out.canExportFlattened |= ready && cap.canExportFlattened;
+        if (operation == psdtext::LayerOperation::Rename) {
+            renameCanSave |= ready && cap.canSavePSD;
+        } else {
+            anyVisualOp = true;
+            if (cap.canCommitEdit) {
+                visualCanSave |= ready && cap.canSavePSD;
+                if (ready && !cap.canSavePSD && visualSaveReason.empty() && !cap.saveReason.empty()) {
+                    visualSaveReason = Utf8ToWide(cap.saveReason);
+                }
+            }
+        }
         if (out.reason.empty()) out.reason = Utf8ToWide(cap.commitReason);
     };
     using Operation = psdtext::LayerOperation;
@@ -2887,6 +2975,10 @@ PsdOperationCapabilities DescribePsdLayerCapabilities(
         include(Operation::TransformContent);
     } else if (ref.group) {
         include(Operation::MoveGroup);
+    }
+    out.canSavePSD = anyVisualOp ? visualCanSave : renameCanSave;
+    if (!out.canSavePSD && out.reason.empty() && !visualSaveReason.empty()) {
+        out.reason = visualSaveReason;
     }
     if (!out.canCommitEdit && out.reason.empty()) out.reason = L"当前图层缺少安全可写能力";
     return out;

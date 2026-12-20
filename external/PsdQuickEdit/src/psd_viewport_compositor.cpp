@@ -5,7 +5,9 @@
 #include <d2d1effectauthor.h>
 #include <d2d1effecthelpers.h>
 #include <d2d1effects.h>
+#include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -14,6 +16,8 @@
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1685,6 +1689,201 @@ HRESULT ViewportCompositor::Draw(ID2D1DeviceContext* context, std::shared_ptr<co
 } catch (const std::bad_alloc&) {
     Reset();
     return E_OUTOFMEMORY;
+}
+
+std::optional<psdtext::RgbRaster> RenderViewportSceneFullResolution(
+    const std::shared_ptr<const ViewportScene>& scene,
+    std::string& note,
+    bool applyDisplayIcc,
+    bool flattenOpaqueWhite,
+    const std::function<bool()>& canceled) {
+    note.clear();
+    if (!scene || scene->width == 0 || scene->height == 0) {
+        note = "Viewport scene is empty.";
+        return std::nullopt;
+    }
+    const uint64_t totalPixels = static_cast<uint64_t>(scene->width) * scene->height;
+    if (totalPixels > 134217728ull) {
+        note = "Document exceeds the 128 MP full-resolution compositor budget.";
+        return std::nullopt;
+    }
+    if (canceled && canceled()) {
+        note = "Full-resolution render canceled.";
+        return std::nullopt;
+    }
+
+    auto formatHr = [](const char* step, HRESULT hr) {
+        std::ostringstream oss;
+        oss << step << " (HRESULT=0x" << std::hex << std::uppercase << static_cast<uint32_t>(hr) << ")";
+        return oss.str();
+    };
+
+    std::shared_ptr<const ViewportScene> effectiveScene = scene;
+    if (!applyDisplayIcc && !scene->embeddedIcc.empty()) {
+        auto copy = std::make_shared<ViewportScene>(*scene);
+        copy->embeddedIcc.clear();
+        effectiveScene = std::move(copy);
+    }
+
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID3D11DeviceContext> immediate;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+        d3d.GetAddressOf(), nullptr, immediate.GetAddressOf());
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+            d3d.GetAddressOf(), nullptr, immediate.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D3D11 device for full-resolution PSD render", hr);
+        return std::nullopt;
+    }
+    ComPtr<IDXGIDevice> dxgi;
+    hr = d3d.As(&dxgi);
+    if (FAILED(hr)) {
+        note = formatHr("Failed to query DXGI device", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1Factory1> factory;
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 factory", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1Device> d2dDevice;
+    hr = factory->CreateDevice(dxgi.Get(), d2dDevice.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 device", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1DeviceContext> context;
+    hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, context.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 device context", hr);
+        return std::nullopt;
+    }
+    context->SetDpi(96.0f, 96.0f);
+
+    psdtext::RgbRaster out;
+    out.width = scene->width;
+    out.height = scene->height;
+    out.rgb.resize(static_cast<size_t>(totalPixels) * 3u);
+    if (!flattenOpaqueWhite) {
+        out.alpha.resize(static_cast<size_t>(totalPixels));
+    }
+
+    ViewportCompositor compositor;
+    constexpr uint32_t kChunk = 2048u;
+    ComPtr<ID2D1Bitmap1> target;
+    ComPtr<ID2D1Bitmap1> readable;
+    uint32_t cachedW = 0, cachedH = 0;
+
+    for (uint32_t ty = 0; ty < scene->height; ty += kChunk) {
+        const uint32_t ch = std::min(kChunk, scene->height - ty);
+        for (uint32_t tx = 0; tx < scene->width; tx += kChunk) {
+            if (canceled && canceled()) {
+                note = "Full-resolution render canceled.";
+                return std::nullopt;
+            }
+            const uint32_t cw = std::min(kChunk, scene->width - tx);
+            if (!target || !readable || cachedW != cw || cachedH != ch) {
+                context->SetTarget(nullptr);
+                target.Reset();
+                readable.Reset();
+                const auto targetProps = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                hr = context->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &targetProps, target.GetAddressOf());
+                if (FAILED(hr)) {
+                    note = formatHr("Failed to create D2D1 tile render target", hr);
+                    return std::nullopt;
+                }
+                const auto readProps = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                hr = context->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &readProps, readable.GetAddressOf());
+                if (FAILED(hr)) {
+                    note = formatHr("Failed to create D2D1 tile readback bitmap", hr);
+                    return std::nullopt;
+                }
+                cachedW = cw;
+                cachedH = ch;
+            }
+
+            context->SetTarget(target.Get());
+            context->BeginDraw();
+            context->Clear(flattenOpaqueWhite
+                ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            const D2D1_RECT_F docRect{
+                -static_cast<float>(tx),
+                -static_cast<float>(ty),
+                static_cast<float>(scene->width) - static_cast<float>(tx),
+                static_cast<float>(scene->height) - static_cast<float>(ty)};
+            const D2D1_RECT_F viewRect{0.0f, 0.0f, static_cast<float>(cw), static_cast<float>(ch)};
+            const HRESULT drawHr = compositor.Draw(context.Get(), effectiveScene, docRect, viewRect, false);
+            const HRESULT endHr = context->EndDraw();
+            if (FAILED(drawHr) || drawHr == S_FALSE) {
+                note = formatHr("Full-resolution ViewportCompositor Draw failed", drawHr);
+                return std::nullopt;
+            }
+            if (FAILED(endHr)) {
+                note = formatHr("Full-resolution D2D1 EndDraw failed", endHr);
+                return std::nullopt;
+            }
+
+            context->SetTarget(nullptr);
+            hr = readable->CopyFromBitmap(nullptr, target.Get(), nullptr);
+            if (FAILED(hr)) {
+                note = formatHr("Failed to copy D2D1 tile for readback", hr);
+                return std::nullopt;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            hr = readable->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+            if (FAILED(hr)) {
+                note = formatHr("Failed to map D2D1 tile for readback", hr);
+                return std::nullopt;
+            }
+            for (uint32_t y = 0; y < ch; ++y) {
+                const uint8_t* srcRow = mapped.bits + static_cast<size_t>(y) * mapped.pitch;
+                const size_t dstBase = static_cast<size_t>(ty + y) * scene->width + tx;
+                for (uint32_t x = 0; x < cw; ++x) {
+                    const uint8_t b = srcRow[x * 4u + 0u];
+                    const uint8_t g = srcRow[x * 4u + 1u];
+                    const uint8_t r = srcRow[x * 4u + 2u];
+                    const uint8_t a = srcRow[x * 4u + 3u];
+                    const size_t p3 = (dstBase + x) * 3u;
+                    if (flattenOpaqueWhite) {
+                        out.rgb[p3 + 0u] = r;
+                        out.rgb[p3 + 1u] = g;
+                        out.rgb[p3 + 2u] = b;
+                    } else {
+                        out.alpha[dstBase + x] = a;
+                        if (a == 255u) {
+                            out.rgb[p3 + 0u] = r;
+                            out.rgb[p3 + 1u] = g;
+                            out.rgb[p3 + 2u] = b;
+                        } else if (a == 0u) {
+                            out.rgb[p3 + 0u] = 0u;
+                            out.rgb[p3 + 1u] = 0u;
+                            out.rgb[p3 + 2u] = 0u;
+                        } else {
+                            out.rgb[p3 + 0u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(r) * 255u + a / 2u) / a));
+                            out.rgb[p3 + 1u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(g) * 255u + a / 2u) / a));
+                            out.rgb[p3 + 2u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(b) * 255u + a / 2u) / a));
+                        }
+                    }
+                }
+            }
+            readable->Unmap();
+        }
+    }
+
+    note = "Full-resolution S3 ViewportCompositor render.";
+    return out;
 }
 
 } // namespace qiewer::psdedit

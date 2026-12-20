@@ -2802,6 +2802,7 @@ int MeasureRealViewport(const std::filesystem::path& path) {
 } // namespace
 
 void TestS4ViewportAndComplexLayers();
+void TestS5WritebackMatrixAndFullResRoundTrip();
 
 int RunCoreSelfTest(bool includeGui){
     RunViewportParity();
@@ -3190,9 +3191,426 @@ int RunCoreSelfTest(bool includeGui){
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
     TestS4ViewportAndComplexLayers();
+    TestS5WritebackMatrixAndFullResRoundTrip();
     if (includeGui) return RunPsdGuiSelfTest();
     std::cout << "psd_text_core core self-test OK\n";
     return 0;
+}
+
+void TestS5WritebackMatrixAndFullResRoundTrip() {
+    using Operation = psdtext::LayerOperation;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "qiewer_s5_1_matrix";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } guard{tmpDir};
+
+    const psdtext::JpegEncoder okEncoder = [](const std::vector<uint8_t>&, uint32_t, uint32_t) {
+        return std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9};
+    };
+
+    auto buildLayerRecord = [](const char* name, int32_t top, int32_t left, int32_t bottom, int32_t right,
+                               const std::vector<std::pair<int16_t, std::vector<uint8_t>>>& channels,
+                               const char* blend4, uint8_t opacity, uint8_t clipping,
+                               const std::vector<uint8_t>& maskPayload,
+                               const std::vector<uint8_t>& extraBlocks) {
+        std::vector<uint8_t> rec;
+        a32(rec, static_cast<uint32_t>(top));
+        a32(rec, static_cast<uint32_t>(left));
+        a32(rec, static_cast<uint32_t>(bottom));
+        a32(rec, static_cast<uint32_t>(right));
+        a16(rec, static_cast<uint16_t>(channels.size()));
+        for (const auto& [cid, cdata] : channels) {
+            a16(rec, static_cast<uint16_t>(cid));
+            a32(rec, static_cast<uint32_t>(cdata.size()));
+        }
+        str(rec, "8BIM");
+        rec.insert(rec.end(), blend4, blend4 + 4);
+        rec.push_back(opacity);
+        rec.push_back(clipping);
+        rec.push_back(0);
+        rec.push_back(0);
+        std::vector<uint8_t> extra;
+        a32(extra, static_cast<uint32_t>(maskPayload.size()));
+        extra.insert(extra.end(), maskPayload.begin(), maskPayload.end());
+        a32(extra, 0);
+        extra.push_back(static_cast<uint8_t>(std::strlen(name)));
+        str(extra, name);
+        while (extra.size() % 4u) extra.push_back(0);
+        extra.insert(extra.end(), extraBlocks.begin(), extraBlocks.end());
+        a32(rec, static_cast<uint32_t>(extra.size()));
+        rec.insert(rec.end(), extra.begin(), extra.end());
+        return rec;
+    };
+    auto rawChan = [](uint32_t w, uint32_t h, uint8_t val) {
+        std::vector<uint8_t> d;
+        a16(d, 0);
+        d.insert(d.end(), static_cast<size_t>(w) * h, val);
+        return d;
+    };
+    auto makeMaskPayload = [](int32_t t, int32_t l, int32_t b, int32_t r, uint8_t defVal, uint8_t flags) {
+        std::vector<uint8_t> m;
+        a32(m, static_cast<uint32_t>(t));
+        a32(m, static_cast<uint32_t>(l));
+        a32(m, static_cast<uint32_t>(b));
+        a32(m, static_cast<uint32_t>(r));
+        m.push_back(defVal);
+        m.push_back(flags);
+        a16(m, 0);
+        return m;
+    };
+    auto assemblePsd = [](uint16_t width, uint16_t height, uint16_t depth, uint16_t colorMode,
+                          int16_t layerCountSigned, const std::vector<std::vector<uint8_t>>& records,
+                          const std::vector<std::vector<uint8_t>>& allChannelData) {
+        std::vector<uint8_t> li;
+        a16(li, static_cast<uint16_t>(layerCountSigned));
+        for (const auto& rec : records) li.insert(li.end(), rec.begin(), rec.end());
+        for (const auto& ch : allChannelData) li.insert(li.end(), ch.begin(), ch.end());
+        if (li.size() & 1u) li.push_back(0);
+        std::vector<uint8_t> lm;
+        a32(lm, static_cast<uint32_t>(li.size()));
+        lm.insert(lm.end(), li.begin(), li.end());
+        a32(lm, 0);
+        std::vector<uint8_t> file;
+        str(file, "8BPS");
+        a16(file, 1);
+        file.insert(file.end(), 6, 0);
+        const uint16_t docCh = colorMode == 4 ? 4u : (colorMode == 2 ? 1u : 3u);
+        a16(file, docCh);
+        a32(file, height);
+        a32(file, width);
+        a16(file, depth);
+        a16(file, colorMode);
+        a32(file, 0);
+        a32(file, 0);
+        a32(file, static_cast<uint32_t>(lm.size()));
+        file.insert(file.end(), lm.begin(), lm.end());
+        a16(file, 0);
+        const size_t bytesPerSample = depth == 16 ? 2u : 1u;
+        file.insert(file.end(), static_cast<size_t>(width) * height * docCh * bytesPerSample, 128);
+        return file;
+    };
+    auto makeIdentityCurves = []() {
+        std::vector<uint8_t> c;
+        c.push_back(1); // map format
+        a16(c, 1);      // version 1 (bitmask)
+        a32(c, 1);      // master channel bit 0
+        for (int i = 0; i < 256; ++i) c.push_back(static_cast<uint8_t>(std::min(255, i + 10)));
+        return c;
+    };
+
+    // 1. Tier 1: 8-bit RGB positive layer count with Normal/Multiply/Screen/Overlay,
+    // linked & unlinked pixel masks, clipped layer, Curves adjustment mask, and unknown block.
+    {
+        constexpr uint16_t w = 24, h = 24;
+        std::vector<std::vector<uint8_t>> recs;
+        std::vector<std::vector<uint8_t>> chans;
+        auto pushLayer = [&](const char* name, int32_t t, int32_t l, int32_t b, int32_t r,
+                             const std::vector<std::pair<int16_t, std::vector<uint8_t>>>& ch,
+                             const char* blend, uint8_t opacity, uint8_t clipping,
+                             const std::vector<uint8_t>& mask, const std::vector<uint8_t>& extra) {
+            recs.push_back(buildLayerRecord(name, t, l, b, r, ch, blend, opacity, clipping, mask, extra));
+            for (const auto& [cid, data] : ch) { (void)cid; chans.push_back(data); }
+        };
+
+        // 0: Base Normal layer (full canvas) + unknown block zzzz with odd length 3 and 0xa5 pad
+        std::vector<uint8_t> baseExtra;
+        block(baseExtra, "zzzz", {0x11, 0x22, 0x33});
+        baseExtra.back() = 0xa5;
+        pushLayer("Base", 0, 0, h, w,
+                  {{int16_t{-1}, rawChan(w, h, 255)}, {int16_t{0}, rawChan(w, h, 100)}, {int16_t{1}, rawChan(w, h, 120)}, {int16_t{2}, rawChan(w, h, 140)}},
+                  "norm", 255, 0, {}, baseExtra);
+
+        // 1: Clipped Multiply layer
+        pushLayer("ClipMul", 2, 2, 14, 14,
+                  {{int16_t{-1}, rawChan(12, 12, 255)}, {int16_t{0}, rawChan(12, 12, 200)}, {int16_t{1}, rawChan(12, 12, 150)}, {int16_t{2}, rawChan(12, 12, 100)}},
+                  "mul ", 220, 1, {}, {});
+
+        // 2: Screen layer with LINKED pixel mask (relative_to_layer = true, flag=1)
+        pushLayer("LinkedMask", 4, 4, 12, 12,
+                  {{int16_t{-1}, rawChan(8, 8, 255)}, {int16_t{0}, rawChan(8, 8, 240)}, {int16_t{1}, rawChan(8, 8, 80)}, {int16_t{2}, rawChan(8, 8, 60)},
+                   {int16_t{-2}, rawChan(8, 8, 200)}},
+                  "scrn", 255, 0, makeMaskPayload(0, 0, 8, 8, 0, 1), {});
+
+        // 3: Overlay layer with INDEPENDENT pixel mask (relative_to_layer = false, flag=0)
+        pushLayer("IndepMask", 2, 2, 10, 10,
+                  {{int16_t{-1}, rawChan(8, 8, 255)}, {int16_t{0}, rawChan(8, 8, 90)}, {int16_t{1}, rawChan(8, 8, 210)}, {int16_t{2}, rawChan(8, 8, 120)},
+                   {int16_t{-2}, rawChan(6, 6, 180)}},
+                  "over", 255, 0, makeMaskPayload(3, 3, 9, 9, 0, 0), {});
+
+        // 4: Curves adjustment layer with pixel mask (default_value = 255)
+        std::vector<uint8_t> curvExtra;
+        block(curvExtra, "curv", makeIdentityCurves());
+        pushLayer("CurvesAdj", 0, 0, 0, 0,
+                  {{int16_t{0}, rawChan(0, 0, 0)}, {int16_t{1}, rawChan(0, 0, 0)}, {int16_t{2}, rawChan(0, 0, 0)}, {int16_t{-2}, rawChan(10, 10, 160)}},
+                  "norm", 255, 0, makeMaskPayload(1, 1, 11, 11, 255, 0), curvExtra);
+
+        const auto inPath = tmpDir / "tier1_in.psd";
+        const auto outPath = tmpDir / "tier1_out.psd";
+        write(inPath, assemblePsd(w, h, 8, 3, static_cast<int16_t>(recs.size()), recs, chans));
+
+        auto doc = psdtext::Document::load(inPath);
+        assert(!doc.hasNegativeLayerCount() && doc.supportsCompositeRefresh());
+        for (size_t i = 0; i < 4; ++i) {
+            const auto cap = doc.operationCapability(i, Operation::MoveContainer);
+            assert(cap.canPreview && cap.canCommitEdit && cap.canSavePSD && cap.canExportFlattened);
+        }
+        const auto curvCap = doc.operationCapability(4, Operation::MoveContainer);
+        assert(curvCap.canPreview && curvCap.canCommitEdit && curvCap.canSavePSD && curvCap.canExportFlattened);
+
+        // Mutate linked mask layer (move + scale from 8x8 to 12x12)
+        const auto linkedIdx = *doc.layerRecordInfo(2).image_index;
+        doc.setImageLayerBounds(linkedIdx, 6, 6, 18, 18);
+        doc.setImageRaster(linkedIdx, psdtext::ImageRaster{12, 12, std::vector<uint8_t>(12 * 12 * 4, 200)});
+        doc.setLayerPixelMaskBounds(2, 6, 6, 18, 18);
+
+        // Mutate independent mask layer (move layer only, mask stays at absolute [3,3,9,9])
+        const auto indepIdx = *doc.layerRecordInfo(3).image_index;
+        doc.setImageLayerBounds(indepIdx, 8, 8, 16, 16);
+        doc.setImageRaster(indepIdx, psdtext::ImageRaster{8, 8, std::vector<uint8_t>(8 * 8 * 4, 180)});
+
+        // Mutate Curves mask bounds
+        doc.setLayerPixelMaskBounds(4, 4, 5, 14, 15);
+
+        // Render full-resolution composite via S3 ViewportCompositor
+        auto sharedDoc = std::make_shared<const psdtext::Document>(doc);
+        ViewportResources resources;
+        std::string reason;
+        const auto scene = resources.Prepare(sharedDoc, {}, {}, {}, {}, reason);
+        assert(scene && scene->width == w && scene->height == h);
+        auto fullComposite = RenderViewportSceneFullResolution(scene, reason, false, true);
+        assert(fullComposite && fullComposite->width == w && fullComposite->height == h);
+
+        const auto report = doc.saveAs(outPath, okEncoder, true, &*fullComposite, nullptr, true);
+        assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+
+        const auto reopened = psdtext::Document::load(outPath);
+        assert(reopened.width() == w && reopened.height() == h);
+        assert(reopened.layerRecordCount() == 5);
+        // Verify linked mask resized & moved in doc space
+        const auto linkedMeta = reopened.layerMetadata(2);
+        assert(linkedMeta.user_mask && linkedMeta.user_mask->relative_to_layer);
+        assert(linkedMeta.user_mask->bounds.top == 0 && linkedMeta.user_mask->bounds.left == 0 &&
+               linkedMeta.user_mask->bounds.bottom == 12 && linkedMeta.user_mask->bounds.right == 12);
+        // Verify independent mask stayed at original absolute doc coords
+        const auto indepMeta = reopened.layerMetadata(3);
+        assert(indepMeta.user_mask && !indepMeta.user_mask->relative_to_layer);
+        assert(indepMeta.user_mask->bounds.top == 3 && indepMeta.user_mask->bounds.left == 3 &&
+               indepMeta.user_mask->bounds.bottom == 9 && indepMeta.user_mask->bounds.right == 9);
+        // Verify Curves mask updated & curv block survived
+        const auto curvMeta = reopened.layerMetadata(4);
+        assert(curvMeta.user_mask && curvMeta.user_mask->bounds.top == 4 && curvMeta.user_mask->bounds.left == 5 &&
+               curvMeta.user_mask->bounds.bottom == 14 && curvMeta.user_mask->bounds.right == 15);
+        assert(curvMeta.curves.valid);
+        // Verify unknown block bytes + non-zero padding preserved byte-for-byte
+        const auto& baseBlocks = reopened.layerAdditionalBlocks(0);
+        const auto zIt = std::find_if(baseBlocks.begin(), baseBlocks.end(), [](const auto& b) { return b.key == "zzzz"; });
+        assert(zIt != baseBlocks.end() && (zIt->data == std::vector<uint8_t>{0x11, 0x22, 0x33}) &&
+               (zIt->padding == std::vector<uint8_t>{0xa5}));
+        // Verify reopened merged composite matches rendered full-res pixels identically
+        std::string mergedNote;
+        const auto reopenedMerged = reopened.mergedCompositePreview(0, mergedNote);
+        assert(reopenedMerged && reopenedMerged->rgb == fullComposite->rgb);
+    }
+
+    // 2. Tier 2: Complex fx (enabled oglw/dsdw/bevl/DrSh) -> preview/export only, canSavePSD=false;
+    //    supported Color Overlay (sofi) -> canSavePSD=true.
+    {
+        auto makeLrFx = [](const char* key, uint32_t size, size_t enabledOff, uint8_t enabled) {
+            std::vector<uint8_t> d;
+            a16(d, 0); a16(d, 2);
+            str(d, "8BIMcmnS"); a32(d, 7); a32(d, 0); d.push_back(1); d.push_back(0); d.push_back(0);
+            str(d, "8BIM"); str(d, key); a32(d, size);
+            std::vector<uint8_t> body(size, 0);
+            body[enabledOff] = enabled;
+            d.insert(d.end(), body.begin(), body.end());
+            return d;
+        };
+        auto makeSofi = []() {
+            std::vector<uint8_t> d;
+            a16(d, 0); a16(d, 2);
+            str(d, "8BIMcmnS"); a32(d, 7); a32(d, 0); d.push_back(1); d.push_back(0); d.push_back(0);
+            str(d, "8BIMsofi"); a32(d, 34);
+            a32(d, 2); str(d, "8BIMnorm");
+            a16(d, 0);
+            std::vector<uint8_t> rest(20, 0);
+            rest[8] = 255; rest[9] = 1; // opacity=255, enabled=1
+            d.insert(d.end(), rest.begin(), rest.end());
+            return d;
+        };
+        std::vector<uint8_t> fxExtra, sofiExtra;
+        block(fxExtra, "lrFX", makeLrFx("oglw", 32, 30, 1));
+        block(sofiExtra, "lrFX", makeSofi());
+
+        const auto fxPath = tmpDir / "tier2_fx.psd";
+        write(fxPath, makePlainRasterPsd(false, false, 0, false, fxExtra));
+        const auto fxDoc = psdtext::Document::load(fxPath);
+        assert(fxDoc.hasComplexLayerEffects(0));
+        const auto fxMove = fxDoc.operationCapability(0, Operation::MoveContainer);
+        assert(fxMove.canPreview && fxMove.canCommitEdit && !fxMove.canSavePSD && fxMove.canExportFlattened);
+        assert(!fxMove.saveReason.empty());
+        const auto fxRename = fxDoc.operationCapability(0, Operation::Rename);
+        assert(fxRename.canCommitEdit && fxRename.canSavePSD);
+
+        const auto sofiPath = tmpDir / "tier1_sofi.psd";
+        write(sofiPath, makePlainRasterPsd(false, false, 0, false, sofiExtra));
+        const auto sofiDoc = psdtext::Document::load(sofiPath);
+        assert(!sofiDoc.hasComplexLayerEffects(0));
+        const auto sofiMove = sofiDoc.operationCapability(0, Operation::MoveContainer);
+        assert(sofiMove.canPreview && sofiMove.canCommitEdit && sofiMove.canSavePSD && sofiMove.canExportFlattened);
+
+        // Complex fx on a text layer
+        std::vector<uint8_t> tysh = makeTySh(u"FX", u"ArialMT", 0, true);
+        tysh[1] = 1;
+        auto fxTextRec = makeRasterLayerRecord("FXText", tysh, 4, 4);
+        // Append lrFX block before end of extra field — simpler: build directly
+        std::vector<uint8_t> fxTextExtra;
+        block(fxTextExtra, "TySh", tysh);
+        block(fxTextExtra, "lrFX", makeLrFx("bevl", 58, 55, 1));
+        const auto tRec = buildLayerRecord("FXText", 0, 0, 4, 4,
+            {{int16_t{-1}, rawChan(4, 4, 255)}, {int16_t{0}, rawChan(4, 4, 0)}, {int16_t{1}, rawChan(4, 4, 0)}, {int16_t{2}, rawChan(4, 4, 0)}},
+            "norm", 255, 0, {}, fxTextExtra);
+        const auto fxTextPath = tmpDir / "tier2_fx_text.psd";
+        write(fxTextPath, assemblePsd(16, 16, 8, 3, 1, {tRec},
+            {rawChan(4, 4, 255), rawChan(4, 4, 0), rawChan(4, 4, 0), rawChan(4, 4, 0)}));
+        const auto fxTextDoc = psdtext::Document::load(fxTextPath);
+        const auto fxTextCap = fxTextDoc.operationCapability(0, Operation::EditText);
+        assert(fxTextCap.canPreview && fxTextCap.canCommitEdit && !fxTextCap.canSavePSD && fxTextCap.canExportFlattened);
+        assert(!fxTextCap.saveReason.empty());
+        assert(fxTextDoc.operationCapability(0, Operation::Rename).canSavePSD);
+    }
+
+    // 3. Tier 2: 16-bit RGB text & raster -> preview/export only, canSavePSD=false; saveAs with composite throws.
+    {
+        auto tysh16 = makeTySh(u"Hello16", u"ArialMT", 0, true);
+        tysh16[1] = 1;
+        std::vector<uint8_t> t16Extra;
+        block(t16Extra, "TySh", tysh16);
+        auto raw16 = [](uint32_t w, uint32_t h, uint8_t v) {
+            std::vector<uint8_t> d;
+            a16(d, 0);
+            for (uint32_t i = 0; i < w * h; ++i) { d.push_back(v); d.push_back(v); }
+            return d;
+        };
+        const auto t16Rec = buildLayerRecord("Text16", 0, 0, 4, 4,
+            {{int16_t{-1}, raw16(4, 4, 255)}, {int16_t{0}, raw16(4, 4, 128)}, {int16_t{1}, raw16(4, 4, 128)}, {int16_t{2}, raw16(4, 4, 128)}},
+            "norm", 255, 0, {}, t16Extra);
+        const auto p16 = tmpDir / "tier2_16bit.psd";
+        write(p16, assemblePsd(16, 16, 16, 3, 1, {t16Rec},
+            {raw16(4, 4, 255), raw16(4, 4, 128), raw16(4, 4, 128), raw16(4, 4, 128)}));
+        auto d16 = psdtext::Document::load(p16);
+        const auto cap16 = d16.operationCapability(0, Operation::EditText);
+        assert(cap16.canPreview && cap16.canCommitEdit && !cap16.canSavePSD && cap16.canExportFlattened);
+        assert(!cap16.saveReason.empty());
+        assert(d16.operationCapability(0, Operation::Rename).canSavePSD);
+        psdtext::RgbRaster dummy{d16.width(), d16.height(), std::vector<uint8_t>(static_cast<size_t>(d16.width()) * d16.height() * 3u, 0)};
+        bool threw = false;
+        try { d16.saveAs(tmpDir / "tier2_16bit_out.psd", okEncoder, true, &dummy); }
+        catch (const std::exception&) { threw = true; }
+        assert(threw && !std::filesystem::exists(tmpDir / "tier2_16bit_out.psd"));
+    }
+
+    // 4. Tier 2: Negative layer count (merged transparency) -> preview/export only, canSavePSD=false.
+    {
+        const auto pNeg = tmpDir / "tier2_neg.psd";
+        auto bytes = makePlainRasterPsd();
+        bytes[42] = 0xff; bytes[43] = 0xff; // layer count = -1
+        write(pNeg, bytes);
+        auto dNeg = psdtext::Document::load(pNeg);
+        assert(dNeg.hasNegativeLayerCount() && !dNeg.supportsCompositeRefresh());
+        const auto negCap = dNeg.operationCapability(0, Operation::MoveContainer);
+        assert(negCap.canPreview && negCap.canCommitEdit && !negCap.canSavePSD && negCap.canExportFlattened);
+        assert(!negCap.saveReason.empty());
+        assert(dNeg.operationCapability(0, Operation::Rename).canSavePSD);
+        psdtext::RgbRaster dummy{dNeg.width(), dNeg.height(), std::vector<uint8_t>(static_cast<size_t>(dNeg.width()) * dNeg.height() * 3u, 0)};
+        bool threw = false;
+        try { dNeg.saveAs(tmpDir / "tier2_neg_out.psd", okEncoder, true, &dummy); }
+        catch (const std::exception&) { threw = true; }
+        assert(threw && !std::filesystem::exists(tmpDir / "tier2_neg_out.psd"));
+    }
+
+    // 5. Tier 3: Non-RGB modes (CMYK=4, Lab=9, Indexed=2) -> visual edits denied, unlocked Rename allowed.
+    for (uint16_t mode : {uint16_t{4}, uint16_t{9}, uint16_t{2}}) {
+        const auto pMode = tmpDir / ("tier3_mode_" + std::to_string(mode) + ".psd");
+        const auto rec = buildLayerRecord("ModeLayer", 0, 0, 4, 4,
+            {{int16_t{-1}, rawChan(4, 4, 255)}, {int16_t{0}, rawChan(4, 4, 10)}, {int16_t{1}, rawChan(4, 4, 20)}, {int16_t{2}, rawChan(4, 4, 30)}},
+            "norm", 255, 0, {}, {});
+        write(pMode, assemblePsd(4, 4, 8, mode, 1, {rec},
+            {rawChan(4, 4, 255), rawChan(4, 4, 10), rawChan(4, 4, 20), rawChan(4, 4, 30)}));
+        auto dMode = psdtext::Document::load(pMode);
+        const auto move = dMode.operationCapability(0, Operation::MoveContainer);
+        assert(!move.canPreview && !move.canCommitEdit && !move.canSavePSD && !move.canExportFlattened);
+        assert(!move.commitReason.empty());
+        const auto ren = dMode.operationCapability(0, Operation::Rename);
+        assert(ren.canCommitEdit && ren.canSavePSD && !ren.canExportFlattened);
+        dMode.setImageLayerName(0, "ModeRenamed");
+        const auto outMode = tmpDir / ("tier3_mode_" + std::to_string(mode) + "_out.psd");
+        dMode.saveAs(outMode, {}, true);
+        const auto reopenedMode = psdtext::Document::load(outMode);
+        assert(reopenedMode.colorMode() == mode && reopenedMode.imageLayer(0).name_utf8 == "ModeRenamed");
+    }
+
+    // 6. Tier 3: Locks (full=0x80000000, position=4, content=2, transparency=1).
+    {
+        auto loadLock = [&](uint32_t lockFlags, const char* name) {
+            const auto p = tmpDir / (std::string("tier3_lock_") + name + ".psd");
+            write(p, makePlainRasterPsd(false, false, lockFlags));
+            return psdtext::Document::load(p);
+        };
+        const auto full = loadLock(0x80000000u, "full");
+        assert(!full.operationCapability(0, Operation::Rename).canCommitEdit);
+        assert(!full.operationCapability(0, Operation::MoveContainer).canCommitEdit);
+        assert(!full.operationCapability(0, Operation::ReplaceSource).canCommitEdit);
+
+        const auto pos = loadLock(4u, "pos");
+        assert(pos.operationCapability(0, Operation::Rename).canSavePSD);
+        assert(!pos.operationCapability(0, Operation::MoveContainer).canCommitEdit);
+
+        const auto content = loadLock(2u, "content");
+        assert(content.operationCapability(0, Operation::Rename).canSavePSD);
+        assert(!content.operationCapability(0, Operation::ReplaceSource).canCommitEdit);
+        assert(!content.operationCapability(0, Operation::TransformContent).canCommitEdit);
+
+        // Transparency lock on text layer
+        std::vector<uint8_t> tysh = makeTySh(u"Lk", u"ArialMT", 0, true);
+        tysh[1] = 1;
+        std::vector<uint8_t> lkExtra;
+        block(lkExtra, "TySh", tysh);
+        block(lkExtra, "lspf", {0, 0, 0, 1}); // transparency lock
+        const auto tRec = buildLayerRecord("LockText", 0, 0, 4, 4,
+            {{int16_t{-1}, rawChan(4, 4, 255)}, {int16_t{0}, rawChan(4, 4, 0)}, {int16_t{1}, rawChan(4, 4, 0)}, {int16_t{2}, rawChan(4, 4, 0)}},
+            "norm", 255, 0, {}, lkExtra);
+        const auto pTxt = tmpDir / "tier3_lock_trans_text.psd";
+        write(pTxt, assemblePsd(16, 16, 8, 3, 1, {tRec},
+            {rawChan(4, 4, 255), rawChan(4, 4, 0), rawChan(4, 4, 0), rawChan(4, 4, 0)}));
+        const auto dTxt = psdtext::Document::load(pTxt);
+        assert(dTxt.operationCapability(0, Operation::Rename).canSavePSD);
+        assert(!dTxt.operationCapability(0, Operation::EditText).canCommitEdit);
+    }
+
+    // 7. Tier 3: Vector shape layer (SoCo + vmsk + vogk) -> visual reshape refused, Rename allowed.
+    {
+        const auto pShape = tmpDir / "tier3_shape.psd";
+        write(pShape, makePlainRasterPsd(false, false, 0, true));
+        const auto dShape = psdtext::Document::load(pShape);
+        const auto mv = dShape.operationCapability(0, Operation::MoveContainer);
+        assert(!mv.canCommitEdit && !mv.canSavePSD && !mv.commitReason.empty());
+        assert(dShape.operationCapability(0, Operation::Rename).canSavePSD);
+    }
+
+    // 8. Tier 3: Missing font text rasterization save refusal via textSaveCapability.
+    {
+        const auto pFont = tmpDir / "tier3_missing_font.psd";
+        write(pFont, makeTextTranslationPsd());
+        const auto dFont = psdtext::Document::load(pFont);
+        const auto cap = dFont.textSaveCapability(1, false, "MissingFontPS");
+        assert(!cap.canSavePSD && cap.saveReason.find("MissingFontPS") != std::string::npos);
+        assert(dFont.operationCapability(1, Operation::Rename).canSavePSD);
+    }
+    std::cout << "S5-1 writeback matrix & full-res round-trip OK\n";
 }
 
 void TestS4ViewportAndComplexLayers() {

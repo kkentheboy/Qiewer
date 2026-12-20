@@ -40,6 +40,7 @@ endif()
 
 target_link_libraries(QiewerPsdQuickEdit PUBLIC
     d2d1
+    d3d11
     d3dcompiler
     dxguid
     dwrite
