@@ -631,7 +631,6 @@ bool ViewportUiScale(HWND parent, HWND workspace, HWND list, HWND preview,
     const psdtext::Document& document, const ViewportUiGeometry& fit) {
     const HWND track = GetDlgItem(workspace, kImageScaleTrackControlId);
     const HWND undo = GetDlgItem(workspace, kUndoControlId);
-    sendCommand(workspace, kToolTransformControlId, BN_CLICKED, GetDlgItem(workspace, kToolTransformControlId));
     if (!track || !undo) throw std::runtime_error("scale controls unavailable");
     std::optional<psdtext::LayerRecordInfo> target;
     for (size_t i = document.layerRecordCount(); i > 0; --i) {
@@ -648,6 +647,8 @@ bool ViewportUiScale(HWND parent, HWND workspace, HWND list, HWND preview,
     }
     if (!target) throw std::runtime_error("no visible unmasked raster layer for scale");
     ViewportUiSelectRow(workspace, list, ViewportUiRow(list, *target, L"[图像]"));
+    if (HWND adjust = GetDlgItem(workspace, kContainerAdjustControlId))
+        sendCommand(workspace, kContainerAdjustControlId, BN_CLICKED, adjust);
     ViewportUiSettle(120ms);
     ViewportUiCapture frame(parent, preview, ViewportUiScreenRect(preview, fit.image, fit.canvas));
     frame.Open();
@@ -731,9 +732,8 @@ bool ViewportUiText(HWND parent, HWND workspace, HWND list, HWND preview,
     throw std::runtime_error("text measurement needs the controlled GPU paint-generation observation");
 #else
     const HWND edit = GetDlgItem(workspace, kTextEditControlId);
-    const HWND tool = GetDlgItem(workspace, kToolTextControlId);
     const HWND cancel = GetDlgItem(workspace, kTextCancelControlId);
-    if (!edit || !tool || !cancel) throw std::runtime_error("native text controls are missing");
+    if (!edit || !cancel) throw std::runtime_error("native text controls are missing");
     const auto readCanvas = [&] {
         qiewer::psdedit::ControlledCanvasMeasurement measurement;
         if (!qiewer::psdedit::ReadControlledCanvasMeasurement(workspace, measurement))
@@ -749,7 +749,6 @@ bool ViewportUiText(HWND parent, HWND workspace, HWND list, HWND preview,
         }
         return distance;
     };
-    sendCommand(workspace, kToolTextControlId, BN_CLICKED, tool);
     for (size_t i = 0; i < document.layerRecordCount(); ++i) {
         const auto layer = document.layerRecordInfo(i);
         if (!layer.visible || !layer.text_index || !layer.bounds.valid() ||

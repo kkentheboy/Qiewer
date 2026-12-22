@@ -474,9 +474,19 @@ drag uses its captured start dimensions and DPI instead of rescaling rounded
 intermediate results. Pixel-unit DPI leaves dimensions unchanged. The old
 hidden reset HWND, duplicate output-hint painter and preview history labels
 are removed; reserved Inspector action IDs remain for absence assertions.
-Scrubbing uses the existing debounced preview lane and submits the final
-proposal on release. Preview and apply validate a shared projected crop before
-use; expansion inherits the committed density. The resize/expand transaction is described below.
+Numeric scrubbing stages every validated proposal through the existing draft
+owner. When the last complete frame is bound to the current context/version
+and its pixels can represent the proposal without recovering discarded content,
+ViewerApp projects the existing D2D bitmap/tiles directly: logical canvas size,
+contain/cover geometry and background are presentation only, with linear sampling
+and no per-sample render request. The projection never replaces the accepted
+CPU/GPU pair, enters a cache or writes the Session. Incompatible source frames
+(e.g. an earlier Cover discarded pixels needed by the new ratio, or a previous
+opaque expansion) retain the existing coalesced async preview path. Release
+submits the final bounded draft, cancellation discards the projection, and
+confirmation/save retain the exact existing replay. Failure or a new accepted
+frame retires the transient projection. Preview and apply validate a shared
+projected crop before use; expansion inherits the committed density. The resize/expand transaction is described below.
 Crop flips now stage in the existing canvas draft; the ordinary browse flip command retains its separate immediate semantics.
 
 **Canvas resize/expand transaction:** ViewerApp holds a discardable value issued
@@ -773,7 +783,12 @@ history node; pointer release and valid numeric confirmation/Enter commit it.
 The shared `numeric_scrub_edit.h` lifecycle owns numeric scrubbing, bounded
 steps, cancel-on-disable/hide/capture-loss and Enter handoff for PSD numeric
 properties; each accepted gesture still enters the PSD owner's single baseline
-and commit path. Tool/layer changes, Undo/Redo, save and export finish an
+and commit path. A click without a drag enters text editing; double-click
+selects the value, never resets it. Alt+click requests the existing owner reset.
+Outside clicks release numeric input focus before the next operation and use
+the owner's existing validation/commit. Escape restores the text-edit baseline
+before leaving the field; it does not close the workspace. A card-level reset
+affordance is explicitly clickable and retains its own scoped reset authority. Tool/layer changes, Undo/Redo, save and export finish an
 active image gesture before operating on the document. During snapshot
 restoration, native text/image form collection is suppressed: reselecting and
 repopulating controls must not write the old form values into the restored

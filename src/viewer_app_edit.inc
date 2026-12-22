@@ -1114,6 +1114,19 @@
         return fasticc::HitTestEditorCardHeader(inspector, x, y);
     }
 
+    fasticc::EditorCardId HitTestEditorCardReset(float x, float y) const {
+        if (!EditorInspectorSurfaceVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
+            return fasticc::EditorCardId::None;
+        const auto shell = CurrentEditorShellLayout();
+        const auto inspector = CurrentEditorInspectorLayout(shell);
+        if (!IsPointInsideRect(EditorRect(inspector.clip), x, y)) return fasticc::EditorCardId::None;
+        for (const auto& card : inspector.cards) {
+            if (card.canReset && IsPointInsideRect(EditorRect(fasticc::EditorCardResetBounds(card)), x, y))
+                return card.id;
+        }
+        return fasticc::EditorCardId::None;
+    }
+
     bool HitTestResettableEditorCardHeader(float x, float y) const {
         if (!EditorInspectorSurfaceVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
             return false;
@@ -1428,7 +1441,7 @@
             // not reserve a persistent range row or duplicate parameter bounds.
             const auto steps = EditorParameterScrubSpec(kind);
             wchar_t rangeHint[160]{};
-            std::swprintf(rangeHint, std::size(rangeHint), L"范围：%g ～ %g；双击重置。数值框可输入或左右拖动（Shift 粗调 / Ctrl 精调）",
+            std::swprintf(rangeHint, std::size(rangeHint), L"范围：%g ～ %g；双击全选，Alt+单击重置。数值框可输入或左右拖动（Shift 粗调 / Ctrl 精调）",
                 steps.minValue, steps.maxValue);
             widget.rangeTooltip = std::wstring(EditorParameterLabel(kind)) + L" · " + rangeHint;
             AddToolbarTooltip(widget.value, widget.rangeTooltip.c_str());

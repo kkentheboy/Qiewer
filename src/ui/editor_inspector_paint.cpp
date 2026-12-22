@@ -41,16 +41,14 @@ void DrawEditorInspectorCards(
 
         const auto titleRect = rect(card.titleText);
         auto headingRect = titleRect;
-        const float hintWidth = card.canReset ? std::min(
-            std::max(0.0f, titleRect.right - titleRect.left) * 0.45f,
-            hintFormat.GetFontSize() * 4.8f) : 0.0f;
+        const auto resetRect = rect(EditorCardResetBounds(card));
         if (card.inlineBrushSize) {
             // Keep the reset affordance in the title column, below the label,
             // instead of competing with the draggable track and numeric edit.
             headingRect.bottom = (titleRect.top + titleRect.bottom) * 0.5f;
         } else if (card.canReset) {
             headingRect.right = std::max(headingRect.left,
-                titleRect.right - hintWidth - hintFormat.GetFontSize() * 0.5f);
+                resetRect.left - hintFormat.GetFontSize() * 0.5f);
         }
         target.DrawTextW(card.title, static_cast<UINT32>(std::wcslen(card.title)),
             &textFormat, headingRect, title.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -64,12 +62,10 @@ void DrawEditorInspectorCards(
             const auto hint = brush(reset ? D2D1::ColorF(41.0f / 255.0f, 110.0f / 255.0f, 77.0f / 255.0f)
                 : D2D1::ColorF(fasticc::UiPalette::kTextMuted.Rf(), fasticc::UiPalette::kTextMuted.Gf(), fasticc::UiPalette::kTextMuted.Bf(), 1.0f));
             if (hint) {
-                const wchar_t* resetHint = reset ? L"✓ 已重置" : L"双击重置";
+                const wchar_t* resetHint = reset ? L"✓ 已重置" : L"重置";
                 // Reserve only the helper's own column; the title is painted
                 // separately above so neither string can overlap the other.
-                auto hintRect = titleRect;
-                if (card.inlineBrushSize) hintRect.top = headingRect.bottom;
-                else hintRect.left = hintRect.right - hintWidth;
+                const auto hintRect = resetRect;
                 target.DrawTextW(resetHint, static_cast<UINT32>(std::wcslen(resetHint)),
                     &hintFormat, hintRect, hint.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }

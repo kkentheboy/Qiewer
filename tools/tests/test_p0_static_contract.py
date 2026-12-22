@@ -166,7 +166,7 @@ check('enum class ToolGlyph' in theme and 'BuildInspectorSplit' in theme and 'Dr
 check('s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton' in ai_ui and
       's.bottomPanelRect = RECT{};' in ai_ui and 'editorshell::BuildInspectorSplit' in ai_ui,
       'AI does not use the shared icon rail and fixed Inspector history')
-check('g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton' in psd_ui and
+check('g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton' in psd_ui and
       'g_bottomPanelRect = RECT{};' in psd_ui and 'editorshell::BuildInspectorSplit' in psd_ui,
       'PSD does not use the shared icon rail and fixed Inspector history')
 check('const UINT repaintFlags = RDW_INVALIDATE | (control == s.tree ? RDW_ERASE : RDW_NOERASE);' in ai_ui and

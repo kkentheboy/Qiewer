@@ -67,6 +67,15 @@ require('case WM_CANCELMODE:' in scrub_lifecycle and 'case WM_ENABLE:' in scrub_
 require('FinishDrag(hwnd, *state, false, true);' in scrub_destroy,
         'destroying a numeric scrub edit must close the active gesture as a cancel')
 
+scrub_double_click = block(numeric_scrub, 'case WM_LBUTTONDBLCLK:', 'case WM_SETFOCUS:')
+require('EM_SETSEL, 0, -1' in scrub_double_click and 'onReset' not in scrub_double_click,
+        'numeric double-click must select the value and never reset')
+require('BlurNumericScrubOnOutsideClick(hwnd_)' in main and
+        'RouteNumericScrubMessage(message)' in main and
+        'RouteNumericScrubMessage(message)' in settings and
+        'RouteNumericScrubMessage(message)' in batch_ui,
+        'numeric text edit must lose focus on outside pointer routing')
+
 # Shared numeric row geometry and the special Chroma/annotation layouts.
 transform_edit_create = block(main, 'HWND CreateTransformEditControl(', 'void EnsureCustomCropControls()')
 sequence_create = block(main, 'void EnsureSequenceControls()', 'void EnsureChromaControls()')
@@ -486,7 +495,8 @@ require('const WorkspaceSurface surface = ActiveWorkspaceSurface();' in cursor_a
         'surface == WorkspaceSurface::Image' in cursor_autohide and
         'surface == WorkspaceSurface::Compare' in cursor_autohide and
         'surface == WorkspaceSurface::PdfReading' in cursor_autohide and
-        '(surface == WorkspaceSurface::AdvancedPreview && CurrentBrowseContentIsModel())' in cursor_autohide and
+        'surface == WorkspaceSurface::AdvancedPreview &&' in cursor_autohide and
+        '(CurrentBrowseContentIsModel() || startupDirectModelEntryPending_)' in cursor_autohide and
         'WorkspaceSurface::PdfPageSelection' not in cursor_autohide and
         'WorkspaceSurface::Edit' not in cursor_autohide and
         'IsCompareVisualMode()' not in cursor_autohide,

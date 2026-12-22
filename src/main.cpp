@@ -343,6 +343,11 @@ constexpr UINT32 AnnotationPenSampleCount(UINT32 available, std::size_t capacity
 constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
 constexpr UINT_PTR kEditorTransformInstantApplyTimerId = 144;
 constexpr UINT_PTR kRawStatusExpiryTimerId = 145;
+constexpr std::uint64_t kRawPreviewHoldMs = 900u;
+constexpr std::uint64_t kRawPreviewFadeDownMs = 300u;
+constexpr std::uint64_t kRawReadyHoldMs = 900u;
+constexpr std::uint64_t kRawReadyFadeOutMs = 350u;
+constexpr UINT kRawStatusAnimFrameMs = 16u;
 constexpr UINT kEditorTransformInstantApplyMs = 250u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
@@ -8999,6 +9004,7 @@ public:
         KillTimer(hwnd_, kFullResolutionStableCommitTimerId);
         KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
         KillTimer(hwnd_, kThumbnailSearchDebounceTimerId);
+        KillTimer(hwnd_, kRawStatusExpiryTimerId);
         uiFeedbackTicker_.Stop();
         KillTimer(hwnd_, kUiFeedbackTimerId);
         uiFeedbackTimerArmed_ = false;
@@ -9472,6 +9478,7 @@ public:
         }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (fasticc::numeric_scrub::RouteNumericScrubMessage(message)) continue;
             // Model3D material/environment shortcuts remain active even when a
             // native toolbar button holds keyboard focus.
             if (message.message == WM_KEYDOWN && message.hwnd != hwnd_ &&
@@ -12367,8 +12374,8 @@ private:
                         SetToolbarAutoHideStateImmediate(toolbarAutoHideTarget_ >= 0.5f, false);
                     }
                     if (ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview) {
-                        LayoutToolbarButtons();
                         UpdateToolbarState();
+                        LayoutToolbarButtons();
                     }
                     SetPropW(hwnd_, kCompareActiveTickPropertyName,
                         reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetTickCount64())));
@@ -12548,8 +12555,7 @@ private:
             case WM_TIMER:
                 ServiceResourceBudgetObservation(GetTickCount64());
                 if (wParam == kRawStatusExpiryTimerId) {
-                    KillTimer(hwnd_, kRawStatusExpiryTimerId);
-                    InvalidateImageViewport();
+                    HandleRawStatusTimer();
                     return 0;
                 }
                 if (wParam == kOwnerCompletionTimerId) {
@@ -13530,6 +13536,9 @@ private:
                 const int y = GET_Y_LPARAM(lParam);
                 if (RunningImagePanelContainsPoint(x, y)) return 0;
                 if (EditorInspectorSurfaceVisible() && editorInspectorVisible_) {
+                    // The first click already invoked the explicit reset link.
+                    if (HitTestEditorCardReset(static_cast<float>(x), static_cast<float>(y)) != fasticc::EditorCardId::None)
+                        return 0;
                     const auto hit = HitTestEditorCardHeader(static_cast<float>(x), static_cast<float>(y));
                     if (hit != fasticc::EditorCardId::None) {
                         ResetEditorCardParameters(hit);
@@ -13842,6 +13851,8 @@ private:
                 break;
 
             case WM_LBUTTONDOWN: {
+                fasticc::numeric_scrub::BlurNumericScrubOnOutsideClick(hwnd_);
+                if (CollageDimensionFocused() || GetFocus() == redactEraserSizeEdit_) SetFocus(hwnd_);
                 imageInfoConsumedLeftDown_ = false;
                 if (advancedPreviewMiddlePan_) return 0;
                 const int x = GET_X_LPARAM(lParam);
@@ -13865,6 +13876,11 @@ private:
                     return 0;
                 }
                 if (HandleEditHistoryClick(x, y)) return 0;
+                const auto resetCard = HitTestEditorCardReset(static_cast<float>(x), static_cast<float>(y));
+                if (resetCard != fasticc::EditorCardId::None) {
+                    ResetEditorCardParameters(resetCard);
+                    return 0;
+                }
                 if (EditorChromeContainsPoint(x, y)) return 0;
                 if (ocrBoxSelectionActive_) {
                     if (ToolbarPanelContainsPoint(x, y)) return 0;
@@ -14536,23 +14552,23 @@ private:
         AddToolbarTooltip(customCropConfirmButton_, L"确认当前裁剪范围（Enter）");
         AddToolbarTooltip(customCropCancelButton_, L"取消裁剪并返回浏览（Esc）");
         AddToolbarTooltip(cropAspectButton_, L"裁剪比例；点击展开比例菜单");
-        AddToolbarTooltip(cropPixelWidthEdit_, L"裁剪宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(cropPixelWidthEdit_, L"裁剪宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
         AddToolbarTooltip(cropAspectLockButton_, L"锁定宽高比（开启）：修改宽或高将按比例同步");
-        AddToolbarTooltip(cropPixelHeightEdit_, L"裁剪高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(cropPixelHeightEdit_, L"裁剪高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
         AddToolbarTooltip(transformTabCropButton_, L"局部裁剪、比例调整与翻转");
         AddToolbarTooltip(transformTabFixedSizeButton_, L"按 A4、1080P、2K、4K 等指定目标尺寸重定画面（支持完整留白或裁切铺满）");
         AddToolbarTooltip(transformTabExpandButton_, L"在当前画面基础上向四周扩展画布边距并填充背景（支持 ↑/↓ 微调）");
         AddToolbarTooltip(transformUnitButton_, L"切换面板统一显示与输入单位（像素 / 厘米 / 毫米）");
-        AddToolbarTooltip(transformDpiEdit_, L"图像分辨率 DPI（默认 72，A4 预设 300）：单击输入，左右拖动调值，双击重置");
+        AddToolbarTooltip(transformDpiEdit_, L"图像分辨率 DPI（默认 72，A4 预设 300）：单击输入，左右拖动调值，双击全选，Alt+单击重置");
         AddToolbarTooltip(transformPresetButton_, L"选择 A4（300 DPI）或常用屏幕目标尺寸预设");
         AddToolbarTooltip(transformSwapOrientationButton_, L"交换目标宽高（横竖对调）");
-        AddToolbarTooltip(transformResizeWidthEdit_, L"目标宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformResizeWidthEdit_, L"目标宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
         AddToolbarTooltip(transformResizeLockButton_, L"锁定原图比例；解锁后可设为任意目标宽高并选择保留或裁切");
-        AddToolbarTooltip(transformResizeHeightEdit_, L"目标高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformResizeHeightEdit_, L"目标高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
         AddToolbarTooltip(transformFitContainButton_, L"完整保留：等比缩放到目标框内不裁任何内容，多出区域填充背景");
         AddToolbarTooltip(transformFitCoverButton_, L"裁切铺满：等比缩放铺满目标框，居中裁切较长边");
-        AddToolbarTooltip(transformExpandWidthEdit_, L"扩展后总宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
-        AddToolbarTooltip(transformExpandHeightEdit_, L"扩展后总高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformExpandWidthEdit_, L"扩展后总宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
+        AddToolbarTooltip(transformExpandHeightEdit_, L"扩展后总高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置");
         AddToolbarTooltip(transformExpandTopEdit_, L"向上扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
         AddToolbarTooltip(transformExpandBottomEdit_, L"向下扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
         AddToolbarTooltip(transformExpandLeftEdit_, L"向左扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
@@ -14653,10 +14669,10 @@ private:
         AddToolbarTooltip(chromaAddButton_, L"移除：把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：从当前抠像结果中恢复已移除区域");
         AddToolbarTooltip(chromaToleranceScrubButton_, L"容差（0–100）：拖动滑块调整相似颜色范围，双击滑轨重置为 30");
-        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
+        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置为 30");
         AddToolbarTooltip(chromaConnectivityScrubButton_,
             L"连通限制（0–100）：相连区域可用，数值越高越不易跨过细小连接；双击滑轨重置为 50");
-        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
+        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
         AddToolbarTooltip(chromaBackgroundColorButton_, L"颜色背景：打开 HSL 拾色器自定义背景色，导出带该背景色");
@@ -14732,9 +14748,9 @@ private:
         AddToolbarTooltip(chromaAddButton_, L"移除：连续点击会把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：连续点击可把已移除区域恢复到当前抠像结果");
         AddToolbarTooltip(chromaToleranceScrubButton_, L"容差（0–100）：拖动滑块调整相似颜色范围，双击滑轨重置为 30");
-        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
+        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置为 30");
         AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制（0–100）：相连区域可用，数值越高越不易跨过细小连接；双击滑轨重置为 50");
-        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
+        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击全选，Alt+单击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
         AddToolbarTooltip(chromaBackgroundColorButton_, L"颜色背景：打开 HSL 拾色器自定义背景色，导出带该背景色");
@@ -15174,7 +15190,8 @@ private:
              surface == WorkspaceSurface::Compare ||
              surface == WorkspaceSurface::CompareThumbnailBrowser ||
              surface == WorkspaceSurface::PdfReading ||
-             (surface == WorkspaceSurface::AdvancedPreview && CurrentBrowseContentIsModel()));
+             (surface == WorkspaceSurface::AdvancedPreview &&
+              (CurrentBrowseContentIsModel() || startupDirectModelEntryPending_)));
     }
 
     bool ToolbarInteractionOwnsFocusOrCapture() const {
@@ -15868,9 +15885,10 @@ private:
             toolbarRevealBlockedUntilZoneExit_ = false;
         }
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-            CurrentBrowseContentIsModel() ||
+            CurrentBrowseContentIsModel() || startupDirectModelEntryPending_ ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        const bool pinnedAdvanced = isAdvancedContent && !CurrentBrowseContentIsModel();
+        const bool pinnedAdvanced = isAdvancedContent &&
+            !CurrentBrowseContentIsModel() && !startupDirectModelEntryPending_;
         if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_) {
             const bool preserveHidden = settings_.toolbarAutoHideEnabled &&
                 (startupToolbarPreferencePending_ ? !settings_.toolbarShowOnStartup
@@ -19494,6 +19512,12 @@ private:
     bool editorTransformResizeLocked_ = true;
     bool editorTransformPreviewActive_ = false;
     std::optional<fasticc::DocumentSession::CanvasTransformDraft> editorCanvasTransformDraft_;
+    // Presentation witness only: never a source for history, save or Session writes.
+    std::weak_ptr<DecodedImage> editorCanvasPresentedImage_;
+    fasticc::CropTransformState editorCanvasPresentedCrop_{};
+    std::uint64_t editorCanvasPresentedContext_ = 0u;
+    std::uint64_t editorCanvasPresentedVersion_ = 0u;
+    bool editorCanvasScrubProjectionActive_ = false;
     bool editorCanvasLogicalView_ = false;
     bool editorTransformUpdatingInputs_ = false;
     bool editorTransformDefaultOpaqueWhite_ = true;
@@ -19855,7 +19879,7 @@ private:
     std::uint64_t editorClippingOverlayRevision_ = 0;
     bool editorClippingOverlayHighlight_ = false, editorClippingOverlayShadow_ = false;
     std::wstring rawStatusPath_;
-    std::uint64_t rawStatusGeneration_ = 0, rawReadyUntil_ = 0;
+    std::uint64_t rawStatusGeneration_ = 0, rawStatusPhaseStartedAt_ = 0;
     bool rawStatusWasPreview_ = false;
     std::shared_ptr<CompareFamilyCandidateScan> compareFamilyCandidateScan_;
     std::wstring compareFamilyDirectory_;

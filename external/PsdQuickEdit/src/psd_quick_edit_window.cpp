@@ -14,12 +14,14 @@
 #include <wrl/client.h>
 
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/edit_control_centering.h"
 #include "../../../src/performance_metrics.h"
 #include "psd_output_stage.h"
 #include "../../../src/file_commit_transaction.h"
 #include "../../../src/diagnostics.h"
 #include "../../../src/ui/popup_toggle_guard.h"
 #include "../../../src/ui/numeric_scrub_edit.h"
+#include "../../../src/ui/hsl_color_picker_popup.h"
 
 #include <algorithm>
 #include <atomic>
@@ -90,6 +92,7 @@ constexpr int IDC_IMAGE_PREVIEW_HINT = 1112;
 constexpr int IDC_LAYER_SEARCH_EDIT = 1201;
 constexpr int IDC_LAYER_VIEW_FILTER = 1212;
 constexpr int IDC_LAYER_TARGET_MENU = 1213;
+constexpr int IDC_LAYER_FILTER_BUTTON = 1216;
 constexpr int IDC_LAYER_ALIAS_EDIT = 1214;
 constexpr int IDC_REPLACE_EDIT = 1202;
 constexpr int IDC_REPLACE_CURRENT_BUTTON = 1203;
@@ -101,12 +104,10 @@ constexpr int IDC_DIRTY_STATUS = 1208;
 constexpr int IDC_FONT_SIZE_EDIT = 1209;
 constexpr int IDC_FONT_SIZE_MINUS = 1210;
 constexpr int IDC_FONT_SIZE_PLUS = 1211;
+constexpr int IDC_FONT_SIZE_TRACK = 1215;
 // Unified PSD Edit Workspace controls. These live inside the same Qiewer client
 // surface; the workspace is a visual overlay, not a second top-level editor.
 constexpr int IDC_TOOL_SELECT_MOVE = 1301;
-constexpr int IDC_TOOL_TEXT = 1302;
-constexpr int IDC_TOOL_IMAGE = 1303;
-constexpr int IDC_TOOL_TRANSFORM = 1304;
 constexpr int IDC_TOOL_BATCH = 1305;
 constexpr int IDC_TEXT_CANCEL = 1310;
 constexpr int IDC_TEXT_CONFIRM = 1311;
@@ -124,6 +125,9 @@ constexpr int IDC_CONTAINER_ROTATION = 1324;
 constexpr int IDC_CONTAINER_LOCK = 1325;
 constexpr int IDC_TEXT_COLOR = 1330;
 constexpr int IDC_TEXT_ALIGN = 1331;
+constexpr int IDC_TEXT_ALIGN_LEFT = 1332;
+constexpr int IDC_TEXT_ALIGN_CENTER = 1333;
+constexpr int IDC_TEXT_ALIGN_RIGHT = 1334;
 constexpr int IDC_BATCH_LIST = 1340;
 constexpr int IDC_BATCH_SEARCH = 1341;
 constexpr int IDC_BATCH_FILTER = 1342;
@@ -135,6 +139,9 @@ constexpr int IDC_BATCH_CONFIRM = 1347;
 constexpr int IDC_IMAGE_OFFSET_X = 1350;
 constexpr int IDC_IMAGE_OFFSET_Y = 1351;
 constexpr int IDC_IMAGE_ROTATION = 1352;
+constexpr int IDC_IMAGE_SCALE_EDIT = 1353;
+constexpr int IDC_IMAGE_ROTATION_TRACK = 1354;
+constexpr int IDC_CONTAINER_ROTATION_TRACK = 1355;
 constexpr int IDC_CLIPPING_MOVE_INDEPENDENT = 1360;
 constexpr int IDC_CLIPPING_MOVE_LINKED = 1361;
 constexpr int IDC_CLIPPING_MOVE_CANCEL = 1362;
@@ -164,6 +171,7 @@ bool g_forceClose = false;
 HWND g_layerSearchEdit = nullptr;
 HWND g_layerViewFilter = nullptr;
 HWND g_layerTargetMenu = nullptr;
+HWND g_layerFilterButton = nullptr;
 HWND g_layerAliasEdit = nullptr;
 HWND g_replaceEdit = nullptr;
 HWND g_replaceCurrentButton = nullptr;
@@ -171,6 +179,7 @@ HWND g_replaceAllButton = nullptr;
 HWND g_fontSearchEdit = nullptr;
 HWND g_fontSizeLabel = nullptr;
 HWND g_fontSizeEdit = nullptr;
+HWND g_fontSizeTrack = nullptr;
 HWND g_fontSizeMinusButton = nullptr;
 HWND g_fontSizePlusButton = nullptr;
 HWND g_saveOriginalButton = nullptr;
@@ -179,6 +188,9 @@ HWND g_dirtyStatus = nullptr;
 HWND g_layerList = nullptr;
 HWND g_layerTooltip = nullptr;
 std::wstring g_layerTooltipText;
+int g_layerHoverRow = -1;
+int g_layerHoverActionIndex = -1;
+int g_layerHoverEyeRow = -1;
 HWND g_textEdit = nullptr;
 HWND g_layerNameEdit = nullptr;
 HWND g_fontCombo = nullptr;
@@ -204,6 +216,9 @@ HWND g_imageStatus = nullptr;
 HWND g_imagePreview = nullptr;
 bool g_imagePreviewZOrderInitialized = false;
 HWND g_imageScaleTrack = nullptr;
+HWND g_imageScaleEdit = nullptr;
+HWND g_imageRotationTrack = nullptr;
+HWND g_containerRotationTrack = nullptr;
 HWND g_imageTransformStatus = nullptr;
 HWND g_imageResetButton = nullptr;
 HWND g_imageExportButton = nullptr;
@@ -221,6 +236,11 @@ HWND g_containerRotationLabel = nullptr;
 HWND g_layerAliasLabel = nullptr;
 HWND g_imagePreviewHint = nullptr;
 HFONT g_uiFont = nullptr;
+HFONT g_uiBoldFont = nullptr;
+HFONT g_uiSmallFont = nullptr;
+HFONT g_uiSmallBoldFont = nullptr;
+HFONT g_uiItalicFont = nullptr;
+HFONT g_monoFont = nullptr;
 RECT g_hostImageRect{};
 bool g_hostImageRectValid = false;
 ULONGLONG g_entryAnimationStartedAt = 0u;
@@ -234,10 +254,13 @@ ULONGLONG g_exitAnimationStartedAt = 0u;
 constexpr UINT_PTR IDT_EDITOR_EXIT_ANIMATION = 2192;
 HWND g_hoveredOwnerDrawButton = nullptr;
 constexpr UINT_PTR kOwnerDrawButtonHoverSubclassId = 2;
+HWND g_hoveredOwnerDrawCombo = nullptr;
+constexpr UINT_PTR kOwnerDrawComboSubclassId = 3;
+constexpr UINT_PTR kMultilineTextEditSubclassId = 4;
 qiewer::editorshell::InspectorSplit g_inspectorSplit{};
 int g_historyHeight = qiewer::editorshell::kHistoryHeight;
 int g_historyScroll = 0;
-bool g_historyCollapsed = false;
+bool g_historyCollapsed = true;
 bool g_historyDividerDragging = false;
 std::vector<uint8_t> g_hostEntryPreviewBgra;
 std::uint32_t g_hostEntryPreviewWidth = 0;
@@ -282,9 +305,6 @@ bool g_controlledSaveShift = false;
 
 // Floating-panel workspace chrome.
 HWND g_toolSelectMoveButton = nullptr;
-HWND g_toolTextButton = nullptr;
-HWND g_toolImageButton = nullptr;
-HWND g_toolTransformButton = nullptr;
 HWND g_toolBatchButton = nullptr;
 HWND g_textCancelButton = nullptr;
 HWND g_textConfirmButton = nullptr;
@@ -305,6 +325,9 @@ HWND g_clippingLinkedButton = nullptr;
 HWND g_clippingCancelButton = nullptr;
 HWND g_textColorButton = nullptr;
 HWND g_textAlignCombo = nullptr;
+HWND g_textAlignLeftButton = nullptr;
+HWND g_textAlignCenterButton = nullptr;
+HWND g_textAlignRightButton = nullptr;
 HWND g_batchList = nullptr;
 HWND g_batchSearchEdit = nullptr;
 HWND g_batchFilterCombo = nullptr;
@@ -316,18 +339,77 @@ HWND g_batchConfirmButton = nullptr;
 HIMAGELIST g_batchRowImageList = nullptr;
 
 RECT g_leftPanelRect{};
+int g_leftRailDividerY = 0;
 RECT g_topPanelRect{};
 RECT g_rightPanelRect{};
 RECT g_rightLayersRect{};
 RECT g_rightPropertiesRect{};
+RECT g_inspectorMetaRect{};
+RECT g_propertyCardRect{};
+RECT g_propertyCardInnerRect{};
+RECT g_inspectorStatusRect{};
+RECT g_propertyCardFontSearchLinkRect{};
+RECT g_propertyCardStatusClickRect{};
+enum class PsdInspectorState : uint8_t {
+    NoSelection = 0,
+    TextLayer,
+    PixelContainer,
+    ImageContentAdjust,
+    SmartObject,
+    GroupLayer,
+    AdjustmentLayer,
+    ProtectedLayer,
+    EmptyLayer,
+};
+enum class PsdInspectorItemKind : uint8_t {
+    CardHeader = 0,
+    SubBanner,
+    SummaryStrip,
+    FieldCaption,
+    SegmentTray,
+    SemanticPill,
+    HintText,
+    ScaleTicks,
+    OverviewRow,
+    ParamLabel,
+};
+enum class PsdSemanticTone : uint8_t {
+    Neutral = 0,
+    Success,
+    Warning,
+    Error,
+};
+struct PsdInspectorCardItem {
+    PsdInspectorItemKind kind = PsdInspectorItemKind::HintText;
+    RECT rect{};
+    std::wstring text;
+    std::wstring rightText;
+    qiewer::lucide::Icon icon = qiewer::lucide::Icon::Square;
+    PsdSemanticTone tone = PsdSemanticTone::Neutral;
+    bool hasIcon = false;
+    bool hasInlineAction = false;
+    bool readOnlyLocked = false;
+    std::wstring inlineActionText;
+};
+std::vector<PsdInspectorCardItem> g_inspectorCardItems;
+PsdInspectorState g_inspectorState = PsdInspectorState::NoSelection;
+std::wstring g_inspectorMetaLeft;
+std::wstring g_inspectorMetaRight;
+std::wstring g_inspectorStatusReason;
+bool g_hasDocHeader = false;
+uint16_t g_docHeaderVersion = 1;
+uint16_t g_docHeaderDepth = 8;
+uint16_t g_docHeaderColorMode = 3;
 RECT g_canvasRect{};
 HWND g_propertyScrollBar = nullptr;
 HWND g_moreCommandsButton = nullptr;
+HWND g_fitViewButton = nullptr;
 fasticc::PopupButtonToggleGuard g_popupToggleGuard{};
 int g_propertyScroll = 0;
 int g_propertyScrollMaximum = 0;
 constexpr int IDC_PROPERTY_SCROLL = 1490;
 constexpr int IDC_MORE_COMMANDS = 1491;
+constexpr int IDC_FIT_VIEW_BUTTON = 1492;
 RECT g_bottomPanelRect{};
 RECT g_batchPanelRect{};
 HBRUSH g_panelBrush = nullptr;
@@ -342,12 +424,12 @@ HWND g_batchPanelBg = nullptr;
 // the operation, top controls its parameters, bottom owns the whole session.
 enum class PsdWorkspaceTool : uint8_t {
     SelectMove = 0,
-    Text = 1,
-    ImageReplace = 2,
-    Transform = 3,
-    Batch = 4,
+    Batch = 1,
 };
 PsdWorkspaceTool g_workspaceTool = PsdWorkspaceTool::SelectMove;
+// Session-only presentation sub-state for editing image content inside its
+// container frame. Never enters g_doc, history, dirty, or revision.
+bool g_imageContentAdjustMode = false;
 // Session-only clipping move policy. Independent coordinates are the default;
 // linked movement is an explicit opt-in for each session. This is presentation
 // intent, not a second document or history owner.
@@ -403,6 +485,7 @@ struct LayerThumbReady {
     uint64_t sessionGeneration = 0;
     uint64_t documentGeneration = 0;
     uint64_t revision = 0;
+    bool revisionBound = true;
     size_t sourceIndex = 0;
     bool interactionSourceOnly = false;
     bool textMoveProxyOnly = false;
@@ -500,6 +583,32 @@ bool g_previewDragging = false;
 POINT g_previewDragLast{};
 POINT g_previewDragLatest{};
 bool g_previewDragFramePending = false;
+struct PsdTextGapCycleState {
+    bool active = false;
+    POINT anchorPt{};
+    uint64_t revision = 0;
+    size_t lastSelectedStack = 0;
+    std::vector<size_t> skippedStackIndices;
+    bool drilledOnLastUp = false;
+
+    bool pending = false;
+    POINT pendingDownPt{};
+    double pendingDocX = 0.0;
+    double pendingDocY = 0.0;
+    size_t pendingStackIndex = 0;
+
+    void ClearPending() noexcept { pending = false; }
+    void Reset() noexcept {
+        active = false;
+        anchorPt = {};
+        revision = 0;
+        lastSelectedStack = 0;
+        skippedStackIndices.clear();
+        drilledOnLastUp = false;
+        pending = false;
+    }
+};
+PsdTextGapCycleState g_gapCycle;
 int g_previewScaleLatestPos = 100;
 bool g_previewScaleFramePending = false;
 bool g_previewScaleFrameTimerArmed = false;
@@ -547,6 +656,8 @@ ComPtr<ID2D1Bitmap> g_previewD2dExactBitmap;
 ComPtr<ID2D1Bitmap> g_textMoveBackgroundBitmap;
 ComPtr<ID2D1Bitmap> g_textMoveGlyphBitmap;
 ComPtr<ID2D1SolidColorBrush> g_previewD2dOutlineBrush;
+ComPtr<ID2D1StrokeStyle> g_previewD2dDashStroke;
+ComPtr<IDWriteTextFormat> g_previewCapsuleTextFormat;
 bool g_previewD2dHardware = false;
 bool g_previewExactBitmapDirty = true;
 ULONGLONG g_previewTransformUiTick = 0;
@@ -1648,6 +1759,10 @@ RectD ExactLayerFootprint(const ImageLayerUiInfo& ii) {
 
 struct UnifiedLayerRef;
 std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canvasY);
+std::optional<UnifiedLayerRef> HitTestWorkspaceLayerImpl(
+    double canvasX, double canvasY,
+    std::span<const size_t> skipStackIndices,
+    bool* outTextBoxGap);
 void SelectUnifiedLayerByRef(const UnifiedLayerRef& ref);
 void FinishPsdImageInteraction();
 void CancelPsdImageInteraction();
@@ -1663,6 +1778,9 @@ void StoreCurrentImageEdits();
 bool BeginPendingTextEdit(bool visual = true);
 void LoadImageLayerIntoUi(int idx);
 void SetEditorMode(int mode);
+bool PsdImageContentAdjustActive() noexcept;
+bool CanEnterImageContentAdjustMode(size_t imageIndex, std::wstring* reason = nullptr);
+void SetImageContentAdjustMode(bool active, bool commitPendingInteraction = true);
 UINT PsdWorkspaceDpi(HWND hwnd) noexcept;
 int PsdUiPx(HWND hwnd, int logical) noexcept;
 void Layout(HWND hwnd);
@@ -1681,6 +1799,8 @@ void RequestTextMoveProxy(size_t index);
 void UpdateViewportDragPreview();
 std::shared_ptr<const qiewer::psdedit::ViewportScene> ResolveActiveViewportScene();
 bool PrepareViewportDragPreviewBase(bool scaling = false);
+bool PrepareViewportDragPreviewBaseFrom(
+    bool scaling, std::shared_ptr<const qiewer::psdedit::ViewportScene> base);
 bool GroupMoveCapability(const UnifiedLayerRef& group, std::wstring* reason = nullptr);
 bool GroupScaleCapability(const UnifiedLayerRef& group, std::wstring* reason = nullptr);
 std::optional<LayerContainerState> ComputeGroupBounds(const ITextDocument& doc, const UnifiedLayerRef& group);
@@ -1728,6 +1848,7 @@ struct LayerThumbJob {
     uint64_t sessionGeneration = 0;
     uint64_t documentGeneration = 0;
     uint64_t revision = 0;
+    bool revisionBound = true;
     uint64_t epoch = 0;
     bool includeInteractionSource = false;
 };
@@ -1740,6 +1861,8 @@ std::atomic<uint64_t> g_layerThumbEpoch{1};
 
 void RefreshUnifiedLayerRow(UnifiedLayerKind kind, size_t sourceIndex);
 void UpdateDirtyStatus();
+bool PsdPanelRectVisible(const RECT& rect) noexcept;
+void InvalidateLayerListRow(HWND list, int row) noexcept;
 
 std::vector<UnifiedLayerRef> g_unifiedLayers;
 std::vector<UnifiedLayerRef> g_allUnifiedLayers;
@@ -1762,7 +1885,11 @@ void ResetLayerViewState() {
     g_layerViewPreferencesDirty = false;
     g_revealedLayerStack.reset();
     g_collapsedGroupStackIndices.clear();
+    g_layerHoverRow = -1;
+    g_layerHoverActionIndex = -1;
+    g_layerHoverEyeRow = -1;
     if (g_layerViewFilter) SendMessageW(g_layerViewFilter, CB_SETCURSEL, 1, 0);
+    if (g_layerFilterButton) InvalidateRect(g_layerFilterButton, nullptr, FALSE);
     if (g_layerSearchEdit) SetWindowTextW(g_layerSearchEdit, L"");
     if (g_layerAliasEdit) SetWindowTextW(g_layerAliasEdit, L"");
 }
@@ -1824,6 +1951,10 @@ public:
     virtual psdtext::SaveReport saveAs(const std::wstring& path) const = 0;
     virtual std::shared_ptr<ITextDocument> snapshot() const = 0;
     virtual bool hasVisualTextEdit() const = 0;
+    virtual bool layerVisible(size_t stackIndex) const = 0;
+    virtual void setLayerVisible(size_t stackIndex, bool visible) = 0;
+    virtual bool hasVisibilityEdit() const = 0;
+    virtual const std::unordered_map<size_t, bool>& visibilityOverrides() const = 0;
     virtual LayerCapability imageSourceReplacementCapability(size_t i) const = 0;
     virtual LayerCapability imageContainerTransformCapability(size_t i) const = 0;
     virtual LayerCapability imageContentTransformCapability(size_t i) const = 0;
@@ -1984,7 +2115,13 @@ public:
     ImageLayerUiInfo& imageInfo(size_t i) override { return image_entries_.at(i); }
     const ImageLayerUiInfo& imageInfo(size_t i) const override { return image_entries_.at(i); }
     size_t rawLayerCount() const override { return doc_->layerRecordCount(); }
-    psdtext::LayerRecordInfo rawLayerInfo(size_t i) const override { return doc_->layerRecordInfo(i); }
+    psdtext::LayerRecordInfo rawLayerInfo(size_t i) const override {
+        auto info = doc_->layerRecordInfo(i);
+        if (const auto it = visibility_overrides_.find(i); it != visibility_overrides_.end()) {
+            info.visible = it->second;
+        }
+        return info;
+    }
     psdtext::OperationCapability operationCapability(size_t rawIndex, psdtext::LayerOperation operation) const override {
         if (rawIndex >= rawLayerCount()) return doc_->operationCapability(rawIndex, operation);
         const auto record = doc_->layerRecordInfo(rawIndex);
@@ -2103,6 +2240,18 @@ public:
                 ov.placement = std::move(placement);
                 ov.maskBounds = ComputeImageMaskBounds(image);
                 overrides.push_back(std::move(ov));
+            }
+            for (const auto& [stackIndex, visible] : visibility_overrides_) {
+                auto it = std::find_if(overrides.begin(), overrides.end(),
+                    [&](const auto& ov) { return ov.recordIndex == stackIndex; });
+                if (it != overrides.end()) {
+                    it->visible = visible;
+                } else {
+                    qiewer::psdedit::ViewportLayerOverride ov;
+                    ov.recordIndex = stackIndex;
+                    ov.visible = visible;
+                    overrides.push_back(std::move(ov));
+                }
             }
             std::string reason;
             viewport.scene = viewport.resources.Prepare(doc_, changedText, translations,
@@ -2266,10 +2415,11 @@ public:
                 hasImageVisualEdit = true;
             }
         }
+        const bool hasVisibilityChange = hasVisibilityEdit();
         std::optional<psdtext::RgbRaster> refreshedComposite;
         std::optional<psdtext::RgbRaster> prevalidatedTextComposite;
         bool compositeFromUnifiedRenderer = false;
-        if (hasVisualTextEdit() || hasImageVisualEdit) {
+        if (hasVisualTextEdit() || hasImageVisualEdit || hasVisibilityChange) {
             if (!supportsCompositeRefresh())
                 throw std::runtime_error("PSD merged composite cannot be safely refreshed.");
             std::optional<psdtext::RgbRaster> unifiedComposite;
@@ -2287,6 +2437,8 @@ public:
             if (unifiedComposite) {
                 refreshedComposite = std::move(unifiedComposite);
                 compositeFromUnifiedRenderer = true;
+            } else if (hasVisibilityChange) {
+                throw std::runtime_error("PSD merged composite cannot be refreshed for layer visibility changes: " + unifiedNote);
             } else {
                 std::string note;
                 // Use the same prepared text raster that will be serialized, before
@@ -2438,6 +2590,10 @@ public:
             }
         }
 
+        for (const auto& [stackIndex, visible] : visibility_overrides_) {
+            working.setLayerVisible(stackIndex, visible);
+        }
+
         copyApplyTiming.reset();
         return working.saveAs(std::filesystem::path(path), EncodeJpegRgbWic, true,
             refreshedComposite ? &*refreshedComposite : nullptr,
@@ -2461,6 +2617,33 @@ public:
             if (HasVisualTextChange(e)) return true;
         }
         return false;
+    }
+
+    bool layerVisible(size_t stackIndex) const override {
+        if (const auto it = visibility_overrides_.find(stackIndex); it != visibility_overrides_.end()) {
+            return it->second;
+        }
+        if (stackIndex >= doc_->layerRecordCount()) return false;
+        return doc_->layerRecordInfo(stackIndex).visible;
+    }
+
+    void setLayerVisible(size_t stackIndex, bool visible) override {
+        if (stackIndex >= doc_->layerRecordCount()) return;
+        const auto original = doc_->layerRecordInfo(stackIndex);
+        if (original.visible == visible) visibility_overrides_.erase(stackIndex);
+        else visibility_overrides_[stackIndex] = visible;
+        if (original.text_index && *original.text_index < entries_.size()) {
+            entries_[*original.text_index].visible = visible;
+        }
+        if (original.image_index && *original.image_index < image_entries_.size()) {
+            image_entries_[*original.image_index].visible = visible;
+        }
+    }
+
+    bool hasVisibilityEdit() const override { return !visibility_overrides_.empty(); }
+
+    const std::unordered_map<size_t, bool>& visibilityOverrides() const override {
+        return visibility_overrides_;
     }
 
     LayerCapability imageSourceReplacementCapability(size_t i) const override {
@@ -2490,6 +2673,7 @@ private:
     std::shared_ptr<const psdtext::Document> doc_;
     std::vector<LayerInfo> entries_;
     std::vector<ImageLayerUiInfo> image_entries_;
+    std::unordered_map<size_t, bool> visibility_overrides_;
 };
 
 enum class PreviewOperationKind : uint8_t {
@@ -2498,6 +2682,7 @@ enum class PreviewOperationKind : uint8_t {
     ImageReplacement,
     ImageContentTransform,
     ImageContainerTransform,
+    Visibility,
     Mixed,
     Unsupported,
 };
@@ -2508,18 +2693,20 @@ struct PreviewOperation {
     bool hasImageReplacement = false;
     bool hasImageContentTransform = false;
     bool hasImageContainerTransform = false;
+    bool hasVisibilityEdit = false;
     bool supported = true;
     std::wstring unsupportedReason;
 
     bool hasImageEdits() const noexcept {
         return hasImageReplacement || hasImageContentTransform || hasImageContainerTransform;
     }
-    bool hasVisualEdits() const noexcept { return hasTextEdit || hasImageEdits(); }
+    bool hasVisualEdits() const noexcept { return hasTextEdit || hasImageEdits() || hasVisibilityEdit; }
 };
 
 PreviewOperation DescribePreviewOperation(const ITextDocument& doc) {
     PreviewOperation operation;
     operation.hasTextEdit = doc.hasVisualTextEdit();
+    operation.hasVisibilityEdit = doc.hasVisibilityEdit();
     if (operation.hasTextEdit) {
         for (size_t i = 0; i < doc.layerCount(); ++i) {
             if (!HasVisualTextChange(doc.info(i))) continue;
@@ -2559,6 +2746,10 @@ PreviewOperation DescribePreviewOperation(const ITextDocument& doc) {
         operation.kind = PreviewOperationKind::Unsupported;
     } else if (operation.hasTextEdit && operation.hasImageEdits()) {
         operation.kind = PreviewOperationKind::Mixed;
+    } else if (operation.hasVisibilityEdit && (operation.hasTextEdit || operation.hasImageEdits())) {
+        operation.kind = PreviewOperationKind::Mixed;
+    } else if (operation.hasVisibilityEdit) {
+        operation.kind = PreviewOperationKind::Visibility;
     } else if ((operation.hasImageReplacement ? 1 : 0) +
                (operation.hasImageContentTransform ? 1 : 0) +
                (operation.hasImageContainerTransform ? 1 : 0) > 1) {
@@ -2587,7 +2778,7 @@ struct LinkedLayerTargets {
 // It may only drive live presentation while this text layer's integer
 // translation is the document's sole visual edit (relative to its baseline).
 bool TextMoveProxyPresentationEligible(const ITextDocument& doc, size_t textIndex) {
-    if (textIndex >= doc.layerCount()) return false;
+    if (textIndex >= doc.layerCount() || doc.hasVisibilityEdit()) return false;
     const auto& target = doc.info(textIndex);
     if (HasTextRasterChange(target)) return false;
     for (size_t i = 0; i < doc.layerCount(); ++i) {
@@ -2733,6 +2924,19 @@ bool GroupScaleCapability(const UnifiedLayerRef& group, std::wstring* reason) {
 }
 
 std::optional<LayerContainerState> g_groupInteractionBaselineBounds;
+enum class PsdResizeHandle : uint8_t {
+    None = 0,
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+};
+PsdResizeHandle g_previewResizeHandle = PsdResizeHandle::None;
+LayerContainerState g_previewResizeBaseContainer{};
 
 std::optional<LayerContainerState> ComputeGroupBounds(const ITextDocument& doc, const UnifiedLayerRef& group) {
     if (!group.group) return std::nullopt;
@@ -3423,7 +3627,7 @@ HWND Open(const OpenOptions& options) {
     g_exitAnimationStartedAt = 0u;
     g_hoveredOwnerDrawButton = nullptr;
     g_entryAnimationStartedAt=0u;g_animateEntry=options.animateEntry;
-    g_historyHeight=qiewer::editorshell::kHistoryHeight;g_historyScroll=0;g_historyCollapsed=false;g_historyDividerDragging=false;
+    g_historyHeight=qiewer::editorshell::kHistoryHeight;g_historyScroll=0;g_historyCollapsed=true;g_historyDividerDragging=false;
     g_psdDocumentViewportReady = false;
     g_previewDeviceRecovering = false;
     g_previewDeviceRecoveryAttempts = 0;

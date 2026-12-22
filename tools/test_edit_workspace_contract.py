@@ -401,3 +401,17 @@ assert 'SendMessageW(app->hwnd_, message, wParam, lParam)' in VIEWER_APP_IMPL
 # 02A #8: the pencil/edit action must describe the editor, not auto-optimization.
 TOOLTIP_CATALOG = (ROOT / 'src' / 'tooltip_catalog.cpp').read_text(encoding='utf-8')
 assert '打开 Qiewer 内置编辑器。' in TOOLTIP_CATALOG
+
+# Width/height scrubbing must preserve accepted frame identity and bypass the
+# expensive render lane when a valid presentation-only projection is available.
+canvas_scrub = body('std::optional<CanvasScrubProjection> CurrentCanvasScrubProjection()', 'void RecordCanvasPresentedFrame(')
+for token in ('editorCanvasPresentedImage_.lock() != currentImage_', 'ContextEpoch()', 'StateVersion()',
+              'IsCanvasTransformDraftCurrent', 'ContainSize(', 'CoverBox('):
+    assert token in canvas_scrub, token
+assert 'RefreshEditSessionPreview' not in canvas_scrub and 'Checkpoint(' not in canvas_scrub
+canvas_update = body('void UpdateTransformEditScrub(', 'void EndTransformEditScrub(')
+fast_scrub = canvas_update.split('if (CurrentCanvasScrubProjection())', 1)[1].split('} else {', 1)[0]
+assert 'InvalidateImageViewport()' in fast_scrub and 'CancelTransformInstantApply()' in fast_scrub
+assert 'ArmTransformInstantApply' not in fast_scrub and 'RefreshEditSessionPreview' not in fast_scrub
+assert 'PreviewEditorCanvasTransform();' in body('void EndTransformEditScrub(', 'void ResetTransformEditControl(')
+assert 'Repeated FixedSize scrub samples still reuse the accepted GPU frame' in EDIT_SESSION_TESTS

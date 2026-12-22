@@ -695,6 +695,7 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             state->qualitySlider = makeChild(TRACKBAR_CLASSW, L"",
                 WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 0,
                 l.fieldX, l.qualityRowY, l.sliderW, 28, kIdQualitySlider);
+            qiewer::editorshell::AttachPropertyTrackbarFullRepaint(state->qualitySlider);
             SendMessageW(state->qualitySlider, TBM_SETRANGE, TRUE, MAKELPARAM(60, 100));
             const int initQuality = std::clamp(state->input.initialJpegQuality, 60, 100);
             SendMessageW(state->qualitySlider, TBM_SETPOS, TRUE, initQuality);
@@ -1126,6 +1127,7 @@ SaveCopyDialogResult ShowSaveCopyOptionsDialog(
 
     MSG msg{};
     while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (numeric_scrub::RouteNumericScrubMessage(msg)) continue;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             if (numeric_scrub::CancelActiveNumericScrub(GetCapture())) {
                 continue;

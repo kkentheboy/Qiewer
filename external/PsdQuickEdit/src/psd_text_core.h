@@ -394,6 +394,7 @@ public:
     bool hasComplexLayerEffects(std::size_t recordIndex) const;
     void setLayerPixelMaskBounds(std::size_t recordIndex,
         int32_t docTop, int32_t docLeft, int32_t docBottom, int32_t docRight);
+    void setLayerVisible(std::size_t recordIndex, bool visible);
     std::vector<std::size_t> operationTargets(std::size_t recordIndex, LayerOperation operation) const;
     // A gesture captures the same target set at Begin and checks it again at Update.
     bool operationCovers(std::size_t recordIndex, LayerOperation operation,
@@ -505,6 +506,7 @@ private:
         uint8_t opacity = 255;
         uint8_t clipping = 0;
         uint8_t flags = 0;
+        bool visibility_changed = false;
         uint32_t protection_flags = 0;
         std::optional<uint32_t> photoshop_id;
         uint64_t stable_id = 0;

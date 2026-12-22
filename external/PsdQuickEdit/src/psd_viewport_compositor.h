@@ -42,6 +42,7 @@ struct ViewportLayer {
     float opacity = 1.0f, fillOpacity = 1.0f;
     bool clipped = false;
     bool textGamma = false;
+    bool isText = false;
     psdtext::LayerBounds bounds;
     std::optional<ViewportPlacement> placement;
     std::shared_ptr<const ViewportPixels> pixels;
@@ -63,6 +64,7 @@ struct ViewportLayerOverride {
     std::optional<ViewportPlacement> placement;
     std::optional<ViewportRect> maskBounds;
     std::optional<ViewportRect> vectorMaskBounds;
+    std::optional<bool> visible;
     bool forceVisibleEmpty = false;
 };
 
@@ -78,6 +80,8 @@ struct ViewportLayerUpdate {
 struct ViewportHitTestOptions {
     uint8_t alphaThreshold = 10;
     std::optional<size_t> selectedTextRecordIndex;
+    std::span<const size_t> skipRecordIndices{};
+    bool* outHitTextBoxGap = nullptr;
 };
 
 struct ViewportScene {

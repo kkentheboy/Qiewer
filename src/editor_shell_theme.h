@@ -231,7 +231,7 @@ inline void DrawHistoryPane(HDC dc, const InspectorSplit& split, HFONT font,
 
 enum class ToolGlyph { Optimize, Color, Crop, Mask, Annotation, Select, Text, Image, Transform, Batch, Cluster,
     Undo, Redo, Menu, Exit, Save, SaveCopy, History, ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
-    Fit, Actual };
+    Fit, Actual, Export };
 
 inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyph glyph) noexcept {
     if (glyph == ToolGlyph::Actual) {
@@ -275,6 +275,7 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::Exit: icon = Icon::LogOut; break;
         case ToolGlyph::Save: icon = Icon::Save; break;
         case ToolGlyph::SaveCopy: icon = Icon::CopyPlus; break;
+        case ToolGlyph::Export: icon = Icon::Download; break;
         case ToolGlyph::History: icon = Icon::RotateCcw; break;
         case ToolGlyph::ChevronDown: icon = Icon::ChevronDown; break;
         case ToolGlyph::ChevronUp: icon = Icon::ChevronUp; break;
@@ -687,13 +688,77 @@ inline void PaintSmoothCircle(
     if (memDc) DeleteDC(memDc);
 }
 
+inline bool HighContrastEnabled() noexcept {
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+inline LRESULT CALLBACK PropertyTrackbarRepaintSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    constexpr wchar_t kHoverProp[] = L"QiewerPropertyTrackHover";
+    switch (msg) {
+        case WM_ERASEBKGND:
+            if (!HighContrastEnabled()) return 1;
+            break;
+        case TBM_SETPOS: {
+            // Suppress ComCtl32's partial native-thumb invalidation/repaint, then
+            // invalidate the whole slider so wider custom halos never smear.
+            const LRESULT res = DefSubclassProc(hwnd, msg, FALSE, lParam);
+            if (wParam) InvalidateRect(hwnd, nullptr, FALSE);
+            return res;
+        }
+        case WM_MOUSEMOVE: {
+            const bool hoverChanged = !GetPropW(hwnd, kHoverProp);
+            if (hoverChanged) {
+                SetPropW(hwnd, kHoverProp, reinterpret_cast<HANDLE>(1));
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+            }
+            const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            if (hoverChanged || GetCapture() == hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+            return res;
+        }
+        case WM_MOUSELEAVE:
+            RemovePropW(hwnd, kHoverProp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_ENABLE:
+        case WM_KEYDOWN:
+        case WM_MOUSEWHEEL: {
+            const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return res;
+        }
+        case WM_NCDESTROY:
+            RemovePropW(hwnd, kHoverProp);
+            RemoveWindowSubclass(hwnd, PropertyTrackbarRepaintSubclassProc, subclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+inline void AttachPropertyTrackbarFullRepaint(HWND control) noexcept {
+    if (!control) return;
+    constexpr UINT_PTR kPropertyTrackbarRepaintSubclassId = 0x5154524Bu;
+    SetWindowSubclass(control, PropertyTrackbarRepaintSubclassProc,
+                      kPropertyTrackbarRepaintSubclassId, 0);
+}
+
 // Paint native property sliders without replacing their hit-test, range or
 // keyboard behavior. The native control remains the single value owner.
-inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi) noexcept {
+inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi,
+    COLORREF background = kPanelColor) noexcept {
     if (!draw || draw->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
-    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
-    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
-        (contrast.dwFlags & HCF_HIGHCONTRASTON)) return CDRF_DODEFAULT;
+    if (HighContrastEnabled()) return CDRF_DODEFAULT;
     const HWND control = draw->hdr.hwndFrom;
     const auto px = [dpi](int v) { return std::max(1, MulDiv(v, dpi, 96)); };
     RECT client{}, channel{}, thumb{};
@@ -701,15 +766,38 @@ inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi) noexcept 
     SendMessageW(control, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
     SendMessageW(control, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
     if (channel.right <= channel.left || thumb.right <= thumb.left) return CDRF_DODEFAULT;
-    const HDC dc = draw->hdc;
+    const int clientW = static_cast<int>(client.right - client.left);
+    const int clientH = static_cast<int>(client.bottom - client.top);
+    if (clientW <= 0 || clientH <= 0) return CDRF_DODEFAULT;
+    const HDC screenDc = draw->hdc;
+    HDC memDc = CreateCompatibleDC(screenDc);
+    HBITMAP memBmp = memDc ? CreateCompatibleBitmap(screenDc, clientW, clientH) : nullptr;
+    HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+    const bool buffered = oldBmp && oldBmp != HGDI_ERROR;
+    const HDC dc = buffered ? memDc : screenDc;
+    if (buffered) {
+        SetViewportOrgEx(memDc, -client.left, -client.top, nullptr);
+    } else if (memDc) {
+        if (memBmp) DeleteObject(memBmp);
+        DeleteDC(memDc);
+        memDc = nullptr;
+        memBmp = nullptr;
+    }
     const int saved = SaveDC(dc);
-    if (!saved) return CDRF_DODEFAULT;
+    if (!saved) {
+        if (buffered) {
+            SelectObject(memDc, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDc);
+        }
+        return CDRF_DODEFAULT;
+    }
     IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
     const auto fill = [dc](const RECT& rect, COLORREF color) {
         HBRUSH brush = CreateSolidBrush(color);
         if (brush) { FillRect(dc, &rect, brush); DeleteObject(brush); }
     };
-    fill(client, kPanelColor);
+    fill(client, background);
     const LONG cx = (thumb.left + thumb.right) / 2;
     const LONG cy = (thumb.top + thumb.bottom) / 2;
     const LONG left = std::min(channel.left, cx), right = std::max(channel.right, cx);
@@ -720,9 +808,13 @@ inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi) noexcept 
     const LONG minimum = static_cast<LONG>(SendMessageW(control, TBM_GETRANGEMIN, 0, 0));
     const LONG maximum = static_cast<LONG>(SendMessageW(control, TBM_GETRANGEMAX, 0, 0));
     LONG origin = left;
-    if (minimum < 0 && maximum > 0) origin = left + MulDiv(right - left, -minimum, maximum - minimum);
+    if (minimum < 0 && maximum > 0) {
+        origin = left + MulDiv(right - left, -minimum, maximum - minimum);
+        const LONG tickHalf = px(3);
+        fill(RECT{origin, cy - tickHalf, origin + 1, cy + tickHalf + 1}, kControlBorder);
+    }
     fill(RECT{std::min(origin, cx), track.top, std::max(origin, cx), track.bottom},
-        enabled ? kToolAccent : kTextDisabled);
+        enabled ? kBrandAccent : kTextDisabled);
     POINT cursor{};
     const bool pressed = enabled && GetCapture() == control;
     const bool hovered = enabled && GetCursorPos(&cursor) && ScreenToClient(control, &cursor) && PtInRect(&client, cursor);
@@ -740,6 +832,13 @@ inline LRESULT DrawPropertyTrackbar(const NMCUSTOMDRAW* draw, int dpi) noexcept 
         DrawFocusRect(dc, &focus);
     }
     RestoreDC(dc, saved);
+    if (buffered) {
+        SetViewportOrgEx(memDc, 0, 0, nullptr);
+        BitBlt(screenDc, client.left, client.top, clientW, clientH, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDc);
+    }
     return CDRF_SKIPDEFAULT;
 }
 

@@ -5405,6 +5405,27 @@ void Document::setLayerName(std::size_t index, const std::string& utf8) {
     text_layers_.at(index).new_name_utf8 = utf8;
 }
 
+void Document::setLayerVisible(std::size_t recordIndex, bool visible) {
+    if (recordIndex >= layers_.size()) fail("Layer record does not exist for visibility update.");
+    auto& layer = layers_[recordIndex];
+    if (layer.fixed_prefix.size() < 30u ||
+        std::memcmp(layer.fixed_prefix.data() + layer.fixed_prefix.size() - 12u, "8BIM", 4u) != 0) {
+        fail("PSD layer record is too short for visibility update.");
+    }
+    const bool current = (layer.flags & 0x02u) == 0;
+    if (current == visible) return;
+    if (visible) layer.flags = static_cast<uint8_t>(layer.flags & ~0x02u);
+    else layer.flags = static_cast<uint8_t>(layer.flags | 0x02u);
+    layer.fixed_prefix[layer.fixed_prefix.size() - 2u] = layer.flags;
+    layer.visibility_changed = true;
+    if (layer.public_text_index && *layer.public_text_index < text_layers_.size()) {
+        text_layers_[*layer.public_text_index].info.visible = visible;
+    }
+    if (layer.public_image_index && *layer.public_image_index < image_layers_.size()) {
+        image_layers_[*layer.public_image_index].info.visible = visible;
+    }
+}
+
 void Document::setImageLayerName(std::size_t index, const std::string& utf8) {
     std::u16string check;
     if (!decodeUtf8(utf8, check)) fail("Layer name is not valid UTF-8.");
@@ -7379,6 +7400,9 @@ SaveReport Document::saveAs(
     if (!refreshedComposite && std::any_of(image_layers_.begin(), image_layers_.end(), [](const auto& image) {
             return image.mask_bounds_replaced;
         })) fail("Pixel mask update requires a refreshed merged composite.");
+    if (!refreshedComposite && std::any_of(layers_.begin(), layers_.end(), [](const auto& layer) {
+            return layer.visibility_changed;
+        })) fail("Layer visibility update requires a refreshed merged composite.");
     if (translationRequested && !refreshedComposite)
         fail("Text translation requires a refreshed merged composite.");
     if (refreshedComposite && hasTextCompositeEdit && !unifiedCompositorVerified) {

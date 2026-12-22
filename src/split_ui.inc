@@ -906,6 +906,7 @@
                     RequestSplitRedetect();
                 }
             };
+            cb.onCommitRequested = [this] { RequestSplitRedetect(); };
             cb.onReset = [this, edit] {
                 if (!IsSplitMode() || splitPreparing_ || splitExporting_) return;
                 splitUpdatingControls_ = true;

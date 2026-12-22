@@ -25,7 +25,7 @@ namespace qiewer::psdedit {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-constexpr size_t kSourceByteBudget = 128u * 1024u * 1024u;
+constexpr size_t kSourceByteBudget = 512u * 1024u * 1024u;
 constexpr size_t kMaximumGroupDepth = 64;
 
 std::optional<ViewportBlend> ParseBlend(const std::string& mode) {
@@ -521,7 +521,11 @@ std::optional<size_t> HitTestViewportScene(
     double docX,
     double docY,
     const ViewportHitTestOptions& options) {
+    if (options.outHitTextBoxGap) *options.outHitTextBoxGap = false;
     if (!scene.width || !scene.height) return std::nullopt;
+    const auto isSkipped = [&](size_t recordIndex) -> bool {
+        return std::ranges::find(options.skipRecordIndices, recordIndex) != options.skipRecordIndices.end();
+    };
     const auto maskRect = [](const psdtext::AlphaMaskRaster& mask) {
         return ViewportRect{static_cast<float>(mask.left), static_cast<float>(mask.top),
             static_cast<float>(mask.right), static_cast<float>(mask.bottom)};
@@ -600,10 +604,11 @@ std::optional<size_t> HitTestViewportScene(
         else if (idx < px.bgra.size()) a = px.bgra[idx];
         return static_cast<uint8_t>(std::clamp(std::lround(a * mf), 0L, 255L));
     };
-    const auto selectedTextGapHit = [&](const ViewportLayer& layer, double groupAlpha) -> bool {
-        if (!options.selectedTextRecordIndex || layer.recordIndex != *options.selectedTextRecordIndex)
-            return false;
+    const auto textBoxGapHit = [&](const ViewportLayer& layer, double groupAlpha) -> bool {
         if (layer.kind != ViewportLayer::Kind::Pixels) return false;
+        const bool selectedText = options.selectedTextRecordIndex &&
+            layer.recordIndex == *options.selectedTextRecordIndex;
+        if (!layer.isText && !selectedText) return false;
         const double mf = maskFactor(layer, docX, docY) * groupAlpha;
         if (mf * 255.0 < options.alphaThreshold) return false;
         double u = 0.0, v = 0.0;
@@ -622,25 +627,31 @@ std::optional<size_t> HitTestViewportScene(
             if (base.kind == ViewportLayer::Kind::Curves) continue;
             if (base.kind == ViewportLayer::Kind::PassThroughGroup ||
                 base.kind == ViewportLayer::Kind::IsolatedGroup) {
+                if (isSkipped(base.recordIndex)) continue;
                 const double gAlpha = groupAlpha * maskFactor(base, docX, docY);
                 if (gAlpha * 255.0 < options.alphaThreshold) continue;
                 if (auto hit = self(self, base.children, gAlpha)) return hit;
                 continue;
             }
+            if (isSkipped(base.recordIndex)) continue;
             const bool baseRealHit = pixelAlpha(base, groupAlpha) >= options.alphaThreshold;
-            const bool baseGapHit = !baseRealHit && selectedTextGapHit(base, groupAlpha);
+            const bool baseGapHit = !baseRealHit && textBoxGapHit(base, groupAlpha);
             if (!baseRealHit && !baseGapHit) continue;
             // Base is hit; test clipped children above it top-to-bottom.
             if (baseRealHit) {
                 for (size_t ci = chainEnd; ci-- > baseIdx + 1;) {
                     const auto& child = layers[ci];
                     if (child.kind == ViewportLayer::Kind::Curves) continue;
-                    if (pixelAlpha(child, groupAlpha) >= options.alphaThreshold ||
-                        selectedTextGapHit(child, groupAlpha)) {
+                    if (isSkipped(child.recordIndex)) continue;
+                    const bool childRealHit = pixelAlpha(child, groupAlpha) >= options.alphaThreshold;
+                    const bool childGapHit = !childRealHit && textBoxGapHit(child, groupAlpha);
+                    if (childRealHit || childGapHit) {
+                        if (options.outHitTextBoxGap) *options.outHitTextBoxGap = childGapHit;
                         return child.recordIndex;
                     }
                 }
             }
+            if (options.outHitTextBoxGap) *options.outHitTextBoxGap = baseGapHit;
             return base.recordIndex;
         }
         return std::nullopt;
@@ -763,11 +774,12 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
             const auto& record = records[index];
             const auto ovIt = overrideMap.find(index);
             const ViewportLayerOverride* ov = ovIt != overrideMap.end() ? ovIt->second : nullptr;
+            const bool effectiveVisible = (ov && ov->visible.has_value()) ? *ov->visible : record.visible;
             const bool effectiveEmpty = record.kind == psdtext::LayerKind::Empty &&
                 !(ov && ov->forceVisibleEmpty && ov->pixels);
-            if (!record.clipping) base = record.visible && !effectiveEmpty
+            if (!record.clipping) base = effectiveVisible && !effectiveEmpty
                 ? std::optional<size_t>(index) : std::nullopt;
-            if (!record.visible || effectiveEmpty) continue;
+            if (!effectiveVisible || effectiveEmpty) continue;
             if (record.clipping && !base) continue;
             if (canceled && canceled()) return false;
             const auto blend = ParseBlend(record.blend_mode);
@@ -781,6 +793,7 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
             layer.blend = *blend;
             layer.clipped = record.clipping != 0;
             layer.textGamma = !wide && record.text_index.has_value() && scene->embeddedIcc.empty();
+            layer.isText = record.text_index.has_value();
             layer.opacity = record.opacity / 255.0f;
             layer.fillOpacity = record.fill_opacity / 255.0f;
             layer.bounds = record.bounds;
@@ -885,11 +898,7 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
                     std::ranges::find(changedText, *record.text_index) != changedText.end();
                 const auto translation = std::ranges::find(translations, index, &ViewportTranslation::recordIndex);
                 const bool translated = translation != translations.end();
-                const bool requestPixels = sampling && (wide || !record.text_index) && !(ov && ov->pixels);
-                // A moved cropped image requires a differently positioned source
-                // region. Leave it on the full/exact image path until its source
-                // placement can be reused across viewport requests.
-                if (requestPixels && translated) return false;
+                const bool requestPixels = sampling && !translated && (wide || !record.text_index) && !(ov && ov->pixels);
                 if (ov && ov->pixels) {
                     layer.pixels = ov->pixels;
                     if (ov->bounds) layer.bounds = *ov->bounds;
@@ -1034,7 +1043,7 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
 struct ViewportCompositor::State {
     // Bound uploaded bitmaps and reserve space for retained D2D outputs.
     // Direct2D manages temporary execution surfaces.
-    static constexpr size_t kUploadBudget = 192u * 1024u * 1024u;
+    static constexpr size_t kUploadBudget = 512u * 1024u * 1024u;
     static constexpr size_t kSurfaceBudget = 64u * 1024u * 1024u;
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
     uint64_t uploads = 0;
@@ -1307,7 +1316,7 @@ struct ViewportCompositor::State {
                     tile.backdropCount = 0;
                 }
                 tile.nextBackdropCount = prefix < after.size() ? prefix : 0;
-                if (!localized || droppedGroup || droppedBackdrop ||
+                if (!localized || droppedGroup ||
                     std::ranges::any_of(changed, [&](auto rect) { return Intersects(tile.rect, rect); }))
                     Drop(tile.output);
             }

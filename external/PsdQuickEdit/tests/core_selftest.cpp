@@ -1006,9 +1006,9 @@ constexpr int kTextEditControlId = 1002;
 constexpr int kLayerNameControlId = 1008;
 constexpr int kImagePreviewControlId = 1107;
 constexpr int kImageScaleTrackControlId = 1108;
-constexpr int kToolTextControlId = 1302;
 constexpr int kToolSelectMoveControlId = 1301;
-constexpr int kToolTransformControlId = 1304;
+constexpr int kToolBatchControlId = 1305;
+constexpr int kContainerAdjustControlId = 1315;
 constexpr int kTextCancelControlId = 1310;
 constexpr int kTextConfirmControlId = 1311;
 constexpr int kUndoControlId = 1312;
@@ -1018,6 +1018,7 @@ constexpr int kContainerXControlId = 1320;
 constexpr int kContainerYControlId = 1321;
 constexpr int kContainerWControlId = 1322;
 constexpr int kContainerHControlId = 1323;
+constexpr int kImageOffsetXControlId = 1350;
 constexpr int kClippingIndependentControlId = 1360;
 constexpr int kClippingLinkedControlId = 1361;
 
@@ -1336,19 +1337,25 @@ bool runPsdQuickEditUiHistoryRegression() {
         // The Inspector is a real set of child HWNDs over a full-client preview
         // surface. Keep this host hidden, so hit testing must use the workspace's
         // child tree instead of WindowFromPoint (which requires a visible parent).
-        HWND textTool = GetDlgItem(session.workspace, kToolTextControlId);
+        if (GetDlgItem(session.workspace, 1302) || GetDlgItem(session.workspace, 1303) ||
+            GetDlgItem(session.workspace, 1304))
+            throw std::runtime_error("removed legacy PSD left-rail tool buttons were created");
+        HWND selectTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        HWND batchTool = GetDlgItem(session.workspace, kToolBatchControlId);
         HWND preview = GetDlgItem(session.workspace, kImagePreviewControlId);
         HWND layerNameEdit = GetDlgItem(session.workspace, kLayerNameControlId);
-        if (!textTool || !preview || !layerNameEdit)
-            throw std::runtime_error("PSD text-tool controls were not created");
+        if (!selectTool || !batchTool || !preview || !layerNameEdit)
+            throw std::runtime_error("PSD unified-tool controls were not created");
+        HWND fontCombo = GetDlgItem(session.workspace, 1003);
+        if (!fontCombo || !hasVisibleStyle(layerNameEdit) || !hasVisibleStyle(fontCombo) ||
+            !IsWindowEnabled(textEdit))
+            throw std::runtime_error("selecting a text layer did not immediately expose text inspector controls");
 
         RECT originalWorkspaceClient{};
         if (!GetClientRect(session.workspace, &originalWorkspaceClient) ||
             originalWorkspaceClient.right <= originalWorkspaceClient.left ||
             originalWorkspaceClient.bottom <= originalWorkspaceClient.top)
             throw std::runtime_error("PSD workspace client rectangle is invalid");
-
-        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, textTool);
         const std::wstring scrollDraft = baseline + L" scroll draft";
         setTextThroughProductionCommand(session.workspace, textEdit, scrollDraft);
         const bool scrollDraftDirty = qiewer::psdedit::IsDirty(session.workspace);
@@ -1806,19 +1813,26 @@ bool runPsdQuickEditImageTransactionRegression() {
 
         // v2.1: every canvas-area wheel is presentation-only canvas zoom. It
         // must never edit layer geometry, history, dirty or revision.
-        HWND transformTool = GetDlgItem(session.workspace, kToolTransformControlId);
-        if (!transformTool) throw std::runtime_error("Transform tool button was not created");
-        sendCommand(session.workspace, kToolTransformControlId, BN_CLICKED, transformTool);
+        HWND selectMoveTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
+        HWND batchToolBtn = GetDlgItem(session.workspace, kToolBatchControlId);
+        HWND adjustBtn = GetDlgItem(session.workspace, kContainerAdjustControlId);
+        HWND containerXEdit = GetDlgItem(session.workspace, kContainerXControlId);
+        HWND imageOffsetXEdit = GetDlgItem(session.workspace, kImageOffsetXControlId);
+        if (!selectMoveTool || !batchToolBtn || !adjustBtn || !containerXEdit || !imageOffsetXEdit)
+            throw std::runtime_error("T1 unified workspace controls were not created");
+        if (GetDlgItem(session.workspace, 1302) || GetDlgItem(session.workspace, 1303) ||
+            GetDlgItem(session.workspace, 1304))
+            throw std::runtime_error("T1 legacy tool buttons (1302/1303/1304) must not exist");
         POINT wheelPoint{previewClient.right / 2, previewClient.bottom / 2};
         if (!ClientToScreen(preview, &wheelPoint))
             throw std::runtime_error("could not resolve the PSD preview wheel position");
         const LPARAM wheelPosition = MAKELPARAM(wheelPoint.x, wheelPoint.y);
 
         const double zoomBefore = qiewer::psdedit::CanvasZoomScale(session.workspace);
-        SendMessageW(transformTool, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
+        SendMessageW(selectMoveTool, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
         const double zoomAfterToolWheel = qiewer::psdedit::CanvasZoomScale(session.workspace);
         if (!(zoomAfterToolWheel > zoomBefore))
-            throw std::runtime_error("canvas wheel over the active Transform tool did not zoom the canvas");
+            throw std::runtime_error("canvas wheel over the active Select tool did not zoom the canvas");
         SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
         SendMessageW(session.workspace, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPosition);
         const double zoomAfterWorkspaceWheel = qiewer::psdedit::CanvasZoomScale(session.workspace);
@@ -1827,12 +1841,53 @@ bool runPsdQuickEditImageTransactionRegression() {
         (void)pumpUntil([]() { return false; }, std::chrono::milliseconds(200));
         if (qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("canvas wheel created a layer edit or history entry");
-        HWND selectMoveTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
-        if (selectMoveTool)
-            sendCommand(session.workspace, kToolSelectMoveControlId, BN_CLICKED, selectMoveTool);
+
+        // T1: image layer defaults to container mode; entering/exiting
+        // imageContentAdjustMode via button, double-click, Enter or Esc
+        // never dirties history or closes the workspace.
+        const auto parseField = [](HWND field) {
+            wchar_t* end = nullptr;
+            return wcstod(windowText(field).c_str(), &end);
+        };
+        if (!hasVisibleStyle(containerXEdit) || hasVisibleStyle(imageOffsetXEdit))
+            throw std::runtime_error("T1 image layer did not default to container inspector mode");
+        const double baseContainerX = parseField(containerXEdit);
+        SendMessageW(preview, WM_LBUTTONDBLCLK, MK_LBUTTON, centerPoint);
+        if (!hasVisibleStyle(imageOffsetXEdit) || windowText(adjustBtn) != L"完成调整" ||
+            qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("T1 double-click did not cleanly enter imageContentAdjustMode");
+        const double baseOffsetX = parseField(imageOffsetXEdit);
+        SendMessageW(preview, WM_KEYDOWN, VK_RIGHT, 0);
+        if (!pumpUntil([&]() { return qiewer::psdedit::IsDirty(session.workspace); },
+                std::chrono::seconds(2)))
+            throw std::runtime_error("T1 content-adjust arrow key did not commit offsetX edit");
+        if (std::fabs(parseField(imageOffsetXEdit) - baseOffsetX) < 0.5 ||
+            std::fabs(parseField(containerXEdit) - baseContainerX) > 0.1)
+            throw std::runtime_error("T1 content-adjust arrow key moved container instead of content offsetX");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("T1 Undo did not revert content-adjust arrow key");
+        SendMessageW(preview, WM_KEYDOWN, VK_RETURN, 0);
+        if (!IsWindow(session.workspace) || hasVisibleStyle(imageOffsetXEdit) ||
+            windowText(adjustBtn) != L"调整容器内图片")
+            throw std::runtime_error("T1 Enter did not exit imageContentAdjustMode");
+        sendCommand(session.workspace, kContainerAdjustControlId, BN_CLICKED, adjustBtn);
+        if (!hasVisibleStyle(imageOffsetXEdit) || windowText(adjustBtn) != L"完成调整" ||
+            qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("T1 adjust button did not cleanly enter imageContentAdjustMode");
+        SendMessageW(preview, WM_KEYDOWN, VK_ESCAPE, 0);
+        if (!IsWindow(session.workspace) || hasVisibleStyle(imageOffsetXEdit) ||
+            windowText(adjustBtn) != L"调整容器内图片")
+            throw std::runtime_error("T1 Esc exited workspace instead of imageContentAdjustMode");
+        SendMessageW(preview, WM_LBUTTONDBLCLK, MK_LBUTTON, centerPoint);
+        SendMessageW(preview, WM_LBUTTONDBLCLK, MK_LBUTTON, centerPoint);
+        if (!IsWindow(session.workspace) || hasVisibleStyle(imageOffsetXEdit) ||
+            windowText(adjustBtn) != L"调整容器内图片")
+            throw std::runtime_error("T1 second double-click did not exit imageContentAdjustMode");
 
         // Multiple thumb updates remain one draft until release. Capture loss
         // is interruption and must cancel instead of committing.
+        sendCommand(session.workspace, kContainerAdjustControlId, BN_CLICKED, adjustBtn);
         HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId);
         if (!scaleTrack) throw std::runtime_error("image scale trackbar was not created");
         if (!pumpUntil([&]() { return IsWindowEnabled(scaleTrack) != FALSE; }, std::chrono::seconds(5)))
@@ -1865,6 +1920,72 @@ bool runPsdQuickEditImageTransactionRegression() {
         SendMessageW(scaleTrack, WM_CANCELMODE, 0, 0);
         if (qiewer::psdedit::IsDirty(session.workspace))
             throw std::runtime_error("scale WM_CANCELMODE did not restore its baseline");
+
+        // T5: 8-handle resize drag (Esc rollback, proportional corner resize,
+        // single-axis edge resize, and single-step Undo).
+        SendMessageW(preview, WM_KEYDOWN, VK_ESCAPE, 0);
+        if (hasVisibleStyle(imageOffsetXEdit) || windowText(adjustBtn) != L"调整容器内图片")
+            throw std::runtime_error("T5 failed to exit imageContentAdjustMode before handle resize test");
+        HWND containerWEdit = GetDlgItem(session.workspace, kContainerWControlId);
+        HWND containerHEdit = GetDlgItem(session.workspace, kContainerHControlId);
+        if (!containerWEdit || !containerHEdit)
+            throw std::runtime_error("T5 container W/H controls unavailable");
+        const double baseW = parseField(containerWEdit);
+        const double baseH = parseField(containerHEdit);
+        const double t5Zoom = qiewer::psdedit::CanvasZoomScale(session.workspace);
+        const double t5FitLeft = canvasLeft + (canvasWidth - drawSize) / 2.0;
+        const double t5FitTop = (canvasHeight - drawSize) / 2.0;
+        const double t5Cx = t5FitLeft + drawSize * 0.5;
+        const double t5Cy = t5FitTop + drawSize * 0.5;
+        const double t5DrW = std::max(1.0, static_cast<double>(std::lround(drawSize * t5Zoom)));
+        const double t5DrH = std::max(1.0, static_cast<double>(std::lround(drawSize * t5Zoom)));
+        const double t5DrLeft = std::lround(t5Cx - t5DrW * 0.5);
+        const double t5DrTop = std::lround(t5Cy - t5DrH * 0.5);
+        const POINT brHandle{
+            static_cast<LONG>(std::lround(t5DrLeft + (10.0 / 20.0) * t5DrW)),
+            static_cast<LONG>(std::lround(t5DrTop + (8.0 / 20.0) * t5DrH))};
+        const POINT rightHandle{
+            static_cast<LONG>(std::lround(t5DrLeft + (10.0 / 20.0) * t5DrW)),
+            static_cast<LONG>(std::lround(t5DrTop + (6.5 / 20.0) * t5DrH))};
+        const LPARAM brPt = MAKELPARAM(brHandle.x, brHandle.y);
+        const LPARAM brMoved = MAKELPARAM(brHandle.x + 40, brHandle.y + 30);
+        const LPARAM rPt = MAKELPARAM(rightHandle.x, rightHandle.y);
+        const LPARAM rMoved = MAKELPARAM(rightHandle.x + 40, rightHandle.y);
+
+        // Esc cancels handle resize and restores baseline W/H.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, brPt);
+        SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON, brMoved);
+        SendMessageW(preview, WM_KEYDOWN, VK_ESCAPE, 0);
+        if (!IsWindow(session.workspace) || qiewer::psdedit::IsDirty(session.workspace) ||
+            std::fabs(parseField(containerWEdit) - baseW) > 0.1 ||
+            std::fabs(parseField(containerHEdit) - baseH) > 0.1)
+            throw std::runtime_error("T5 Esc did not roll back handle resize");
+
+        // Corner handle drag scales W and H proportionally in one history entry.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, brPt);
+        SendMessageW(preview, WM_LBUTTONUP, 0, brMoved);
+        if (!qiewer::psdedit::IsDirty(session.workspace) ||
+            !(parseField(containerWEdit) > baseW + 0.5) ||
+            !(parseField(containerHEdit) > baseH + 0.5))
+            throw std::runtime_error("T5 BottomRight handle drag did not scale W and H");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace) ||
+            std::fabs(parseField(containerWEdit) - baseW) > 0.1 ||
+            std::fabs(parseField(containerHEdit) - baseH) > 0.1)
+            throw std::runtime_error("T5 single Undo did not revert corner handle resize");
+
+        // Edge handle drag scales W only while keeping H unchanged.
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, rPt);
+        SendMessageW(preview, WM_LBUTTONUP, 0, rMoved);
+        if (!qiewer::psdedit::IsDirty(session.workspace) ||
+            !(parseField(containerWEdit) > baseW + 0.5) ||
+            std::fabs(parseField(containerHEdit) - baseH) > 0.1)
+            throw std::runtime_error("T5 Right handle drag did not perform single-axis W resize");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(session.workspace) ||
+            std::fabs(parseField(containerWEdit) - baseW) > 0.1 ||
+            std::fabs(parseField(containerHEdit) - baseH) > 0.1)
+            throw std::runtime_error("T5 single Undo did not revert Right handle resize");
 
         if (!qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
             throw std::runtime_error("image-transaction workspace did not close cleanly");
@@ -2003,8 +2124,6 @@ bool runPsdQuickEditPart1UiRegression() {
         if(!containerX) throw std::runtime_error("container X property field missing");
         // Exercise native numeric capture on the fresh selection before the
         // clipping test changes revisions and retires its source preview jobs.
-        const HWND transformTool=GetDlgItem(session.workspace,kToolTransformControlId);
-        sendCommand(session.workspace,kToolTransformControlId,BN_CLICKED,transformTool);
         const std::wstring numericBaseline = windowText(containerX);
         const UINT fieldDpi = GetDpiForWindow(containerX);
         const int dragPixels = MulDiv(48, static_cast<int>(fieldDpi ? fieldDpi : 96u), 96);
@@ -2064,8 +2183,6 @@ bool runPsdQuickEditPart1UiRegression() {
         sendCommand(session.workspace,kUndoControlId,BN_CLICKED,undo);
         if(qiewer::psdedit::IsDirty(session.workspace) || windowText(containerX)!=numericBaseline)
             throw std::runtime_error("Undo did not restore numeric scrub baseline");
-        const HWND selectMoveTool=GetDlgItem(session.workspace,kToolSelectMoveControlId);
-        sendCommand(session.workspace,kToolSelectMoveControlId,BN_CLICKED,selectMoveTool);
         selectRow(childRow);
         const double childBefore=parseNumber(windowText(containerX));
         selectRow(baseRow);
@@ -2201,8 +2318,6 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
         constexpr int kLayerSearchEditId = 1201;
         constexpr int kCloseButtonId = 1207;
         constexpr int kToolSelectMoveId = 1301;
-        constexpr int kToolImageId = 1303;
-        constexpr int kToolTransformId = 1304;
         constexpr int kToolBatchId = 1305;
         constexpr int kMoreCommandsId = 1491;
 
@@ -2212,9 +2327,6 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
         HWND closeButton = nullptr;
         HWND moreCommands = nullptr;
         HWND toolSelectMove = nullptr;
-        HWND toolText = nullptr;
-        HWND toolImage = nullptr;
-        HWND toolTransform = nullptr;
         HWND toolBatch = nullptr;
         HWND textEdit = nullptr;
 
@@ -2225,26 +2337,25 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
             closeButton = GetDlgItem(session.workspace, kCloseButtonId);
             moreCommands = GetDlgItem(session.workspace, kMoreCommandsId);
             toolSelectMove = GetDlgItem(session.workspace, kToolSelectMoveId);
-            toolText = GetDlgItem(session.workspace, kToolTextControlId);
-            toolImage = GetDlgItem(session.workspace, kToolImageId);
-            toolTransform = GetDlgItem(session.workspace, kToolTransformId);
             toolBatch = GetDlgItem(session.workspace, kToolBatchId);
             textEdit = GetDlgItem(session.workspace, kTextEditControlId);
             return parentState.readyCount.load() >= 1 &&
                    layerList && infoLabel && searchEdit && closeButton &&
-                   moreCommands && toolSelectMove && toolText && toolImage &&
-                   toolTransform && toolBatch && textEdit && IsWindowEnabled(layerList) != FALSE;
+                   moreCommands && toolSelectMove && toolBatch && textEdit &&
+                   IsWindowEnabled(layerList) != FALSE;
         }, std::chrono::seconds(5));
         if (!openReady || !parentState.readyOk.load())
             throw std::runtime_error("PSD workspace did not reach early OPEN_READY reveal state");
+        if (GetDlgItem(session.workspace, 1302) || GetDlgItem(session.workspace, 1303) ||
+            GetDlgItem(session.workspace, 1304))
+            throw std::runtime_error("Pending PSD workspace created removed legacy tool buttons");
 
         if (!hasVisibleStyle(session.workspace) ||
             (IsWindowVisible(session.parent) && !IsWindowVisible(session.workspace)))
             throw std::runtime_error("PSD workspace was not revealed on early OPEN_READY");
         if (!IsWindowEnabled(layerList) || !IsWindowEnabled(searchEdit) || IsWindowEnabled(moreCommands) ||
-            !IsWindowEnabled(toolSelectMove) || !IsWindowEnabled(toolText) ||
-            !IsWindowEnabled(toolImage) || !IsWindowEnabled(toolTransform) ||
-            !IsWindowEnabled(toolBatch) || IsWindowEnabled(textEdit)) {
+            !IsWindowEnabled(toolSelectMove) || !IsWindowEnabled(toolBatch) ||
+            IsWindowEnabled(textEdit)) {
             throw std::runtime_error("Pending PSD workspace did not separate browse controls from edit controls");
         }
         selectCompleteLayerView(session.workspace);
@@ -2254,16 +2365,16 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
             throw std::runtime_error("Pending PSD workspace info label did not show pending preview status");
 
         setTextThroughProductionCommand(session.workspace, searchEdit, L"TextA");
-        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) != 1 || hasVisibleStyle(textEdit))
-            throw std::runtime_error("Search filter while preview pending failed or activated editor mode prematurely");
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) != 1 || IsWindowEnabled(textEdit))
+            throw std::runtime_error("Search filter while preview pending failed or enabled text edit prematurely");
         setTextThroughProductionCommand(session.workspace, searchEdit, L"");
-        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) < 2 || hasVisibleStyle(textEdit))
-            throw std::runtime_error("Clearing search filter while preview pending broke layer count or activated editor");
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) < 2 || IsWindowEnabled(textEdit))
+            throw std::runtime_error("Clearing search filter while preview pending broke layer count or enabled text edit");
 
         SendMessageW(layerList, LB_SETCURSEL, 0, 0);
-        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, toolText);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
         if (IsWindowEnabled(textEdit) || qiewer::psdedit::IsDirty(session.workspace))
-            throw std::runtime_error("Text tool during pending preview permitted mutation");
+            throw std::runtime_error("Text selection during pending preview permitted mutation");
 
         gateRelease.release();
         const bool previewReady = pumpUntil([&]() {
@@ -2275,9 +2386,7 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
         if (decoderCalls.load() != 1)
             throw std::runtime_error("compositePreviewDecoder was not called once");
         if (!IsWindowEnabled(moreCommands) || !IsWindowEnabled(toolSelectMove) ||
-            !IsWindowEnabled(toolText) || !IsWindowEnabled(toolImage) ||
-            !IsWindowEnabled(toolTransform) || !IsWindowEnabled(toolBatch) ||
-            !IsWindowEnabled(closeButton)) {
+            !IsWindowEnabled(toolBatch) || !IsWindowEnabled(closeButton)) {
             throw std::runtime_error("PSD workspace controls did not re-enable after initial preview completed");
         }
 
@@ -3386,15 +3495,45 @@ void TestS5WritebackMatrixAndFullResRoundTrip() {
         std::string reason;
         const auto scene = resources.Prepare(sharedDoc, {}, {}, {}, {}, reason);
         assert(scene && scene->width == w && scene->height == h);
+        // Verify ViewportLayerOverride::visible hides a layer without mutating the source document.
+        const ViewportLayerOverride hideOverride{.recordIndex = 2, .visible = false};
+        const auto hiddenScene = resources.Prepare(sharedDoc, {}, {}, {}, {}, reason,
+            std::nullopt, true, std::span<const ViewportLayerOverride>(&hideOverride, 1));
+        assert(hiddenScene);
+        assert(std::none_of(hiddenScene->layers.begin(), hiddenScene->layers.end(),
+            [](const auto& layer) { return layer.recordIndex == 2; }));
+        assert(sharedDoc->layerRecordInfo(2).visible);
         auto fullComposite = RenderViewportSceneFullResolution(scene, reason, false, true);
         assert(fullComposite && fullComposite->width == w && fullComposite->height == h);
 
-        const auto report = doc.saveAs(outPath, okEncoder, true, &*fullComposite, nullptr, true);
+        // Toggle layer 2 visibility off and verify save requires composite refresh and persists on reload.
+        doc.setLayerVisible(2, false);
+        assert(!doc.layerRecordInfo(2).visible);
+        bool rejectedNoComposite = false;
+        try {
+            (void)doc.saveAs(outPath, okEncoder, true, nullptr, nullptr, false);
+        } catch (const std::exception&) {
+            rejectedNoComposite = true;
+        }
+        assert(rejectedNoComposite);
+        auto hiddenComposite = RenderViewportSceneFullResolution(hiddenScene, reason, false, true);
+        assert(hiddenComposite && hiddenComposite->width == w && hiddenComposite->height == h);
+        const auto report = doc.saveAs(outPath, okEncoder, true, &*hiddenComposite, nullptr, true);
         assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
 
         const auto reopened = psdtext::Document::load(outPath);
         assert(reopened.width() == w && reopened.height() == h);
         assert(reopened.layerRecordCount() == 5);
+        assert(!reopened.layerRecordInfo(2).visible);
+        // Verify toggling back on persists as visible on reload.
+        auto reopenedMut = reopened;
+        reopenedMut.setLayerVisible(2, true);
+        assert(reopenedMut.layerRecordInfo(2).visible);
+        const auto outShowPath = tmpDir / "tier1_out_show.psd";
+        const auto showReport = reopenedMut.saveAs(outShowPath, okEncoder, true, &*fullComposite, nullptr, true);
+        assert(showReport.merged_composite_refreshed && showReport.thumbnail_refreshed);
+        const auto reopenedShown = psdtext::Document::load(outShowPath);
+        assert(reopenedShown.layerRecordInfo(2).visible);
         // Verify linked mask resized & moved in doc space
         const auto linkedMeta = reopened.layerMetadata(2);
         assert(linkedMeta.user_mask && linkedMeta.user_mask->relative_to_layer);
@@ -3418,7 +3557,9 @@ void TestS5WritebackMatrixAndFullResRoundTrip() {
         // Verify reopened merged composite matches rendered full-res pixels identically
         std::string mergedNote;
         const auto reopenedMerged = reopened.mergedCompositePreview(0, mergedNote);
-        assert(reopenedMerged && reopenedMerged->rgb == fullComposite->rgb);
+        assert(reopenedMerged && reopenedMerged->rgb == hiddenComposite->rgb);
+        const auto reopenedShownMerged = reopenedShown.mergedCompositePreview(0, mergedNote);
+        assert(reopenedShownMerged && reopenedShownMerged->rgb == fullComposite->rgb);
     }
 
     // 2. Tier 2: Complex fx (enabled oglw/dsdw/bevl/DrSh) -> preview/export only, canSavePSD=false;
@@ -4134,6 +4275,84 @@ void TestS4ViewportAndComplexLayers() {
         assert(HitTestViewportScene(*scene, 3.0, 3.0, {10, 1u}) == 1u);
     }
 
+    // 2b. Adobe-style text-box priority hit-testing and gap drill-through cycling.
+    {
+        auto scene = std::make_shared<ViewportScene>();
+        scene->width = 30;
+        scene->height = 30;
+        ViewportLayer bg;
+        bg.recordIndex = 0;
+        bg.bounds = {0, 0, 30, 30};
+        bg.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {20, 40, 60, 255}}));
+
+        // Lower transparent non-text overlay (must still fall through when unselected).
+        ViewportLayer transparentImage;
+        transparentImage.recordIndex = 1;
+        transparentImage.bounds = {2, 2, 28, 28};
+        transparentImage.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(
+            psdtext::ImageRaster{1, 1, {255, 0, 0, 0}}));
+
+        // Lower text layer ("SUBTITLE"): opaque at corner (0,0), transparent gap in center.
+        psdtext::ImageRaster subGlyph{10, 10, std::vector<uint8_t>(10 * 10 * 4, 0)};
+        subGlyph.rgba[0 + 3] = 255;
+        ViewportLayer textBottom;
+        textBottom.recordIndex = 2;
+        textBottom.isText = true;
+        textBottom.bounds = {5, 5, 15, 15};
+        textBottom.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(subGlyph));
+
+        // Upper text layer ("COATING"): opaque at (0,0) and (1,0), transparent gap at center.
+        psdtext::ImageRaster topGlyph{10, 10, std::vector<uint8_t>(10 * 10 * 4, 0)};
+        topGlyph.rgba[0 + 3] = 255;
+        ViewportLayer textTop;
+        textTop.recordIndex = 3;
+        textTop.isText = true;
+        textTop.bounds = {5, 5, 15, 15};
+        textTop.pixels = std::make_shared<ViewportPixels>(PremultiplyViewportPixels(topGlyph));
+
+        // Clipped layer over textTop: must NOT hijack gap clicks where textTop alpha == 0.
+        ViewportLayer clippedOverTop;
+        clippedOverTop.recordIndex = 4;
+        clippedOverTop.clipped = true;
+        clippedOverTop.bounds = {5, 5, 15, 15};
+        clippedOverTop.pixels = bg.pixels;
+
+        // Masked-out text layer outside top/bottom overlap: masked gap must fall through to bg.
+        ViewportLayer maskedText;
+        maskedText.recordIndex = 5;
+        maskedText.isText = true;
+        maskedText.bounds = {20, 20, 26, 26};
+        maskedText.pixels = textTop.pixels;
+        maskedText.mask = std::make_shared<psdtext::AlphaMaskRaster>(
+            psdtext::AlphaMaskRaster{20, 20, 22, 22, 0, std::vector<uint8_t>(4, 255)});
+
+        scene->layers = {bg, transparentImage, textBottom, textTop, clippedOverTop, maskedText};
+
+        bool isGap = false;
+        ViewportHitTestOptions opts{};
+        opts.outHitTextBoxGap = &isGap;
+
+        // Click 1 in gap of unselected textTop -> hits textTop with isGap == true.
+        assert(HitTestViewportScene(*scene, 10.5, 10.5, opts) == 3u && isGap);
+        // Click on opaque glyph stroke of textTop -> hits clippedOverTop with isGap == false.
+        assert(HitTestViewportScene(*scene, 5.5, 5.5, opts) == 4u && !isGap);
+        // Click outside textTop/textBottom bounds (inside transparentImage) -> falls through to bg.
+        assert(HitTestViewportScene(*scene, 3.5, 3.5, opts) == 0u && !isGap);
+        // Click 2 skipping textTop -> hits textBottom's gap with isGap == true.
+        const std::array<size_t, 1> skipTop{3u};
+        opts.skipRecordIndices = skipTop;
+        assert(HitTestViewportScene(*scene, 10.5, 10.5, opts) == 2u && isGap);
+        // Click 3 skipping both textTop and textBottom -> skips transparentImage, hits bg.
+        const std::array<size_t, 2> skipBoth{3u, 2u};
+        opts.skipRecordIndices = skipBoth;
+        assert(HitTestViewportScene(*scene, 10.5, 10.5, opts) == 0u && !isGap);
+        // Masked-out text gap falls through to bg; inside mask hits maskedText gap.
+        opts.skipRecordIndices = {};
+        assert(HitTestViewportScene(*scene, 24.5, 24.5, opts) == 0u && !isGap);
+        assert(HitTestViewportScene(*scene, 21.5, 21.5, opts) == 5u && isGap);
+    }
+
     // 3. Curves + PassThrough/Isolated group opacity + Smart Object shared upload + Vector mask.
     {
         ViewportTestDevice device(D3D_DRIVER_TYPE_WARP, {4, 4});
@@ -4530,8 +4749,7 @@ bool runPsdQuickEditS4Regression() {
         HWND cx = GetDlgItem(session.workspace, kContainerXControlId);
         HWND cw = GetDlgItem(session.workspace, kContainerWControlId);
         HWND selectTool = GetDlgItem(session.workspace, kToolSelectMoveControlId);
-        HWND transformTool = GetDlgItem(session.workspace, kToolTransformControlId);
-        if (!cx || !cw || !selectTool || !transformTool)
+        if (!cx || !cw || !selectTool)
             throw std::runtime_error("S4 group inspector controls missing");
         const auto parseNum = [](HWND h) { wchar_t* e = nullptr; return wcstod(windowText(h).c_str(), &e); };
         const double initX = parseNum(cx);
@@ -4556,7 +4774,6 @@ bool runPsdQuickEditS4Regression() {
             throw std::runtime_error("S4 group Undo did not restore baseline X");
 
         // 2. Inspector group scale via trackbar -> single Undo restores baseline W.
-        sendCommand(session.workspace, kToolTransformControlId, BN_CLICKED, transformTool);
         HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId);
         if (!scaleTrack || !IsWindowEnabled(scaleTrack))
             throw std::runtime_error("S4 image-only group scale trackbar was not enabled");
@@ -4792,7 +5009,39 @@ bool runPsdQuickEditS5_2DpiAndLeakRegression() {
 #endif
 #endif
 
-        // 2. Canvas wheel zoom vs layer list wheel scroll (never dirty document).
+        // 2. T2/T3 UI v2.1 runtime control styles & variable-height layer list check.
+        const LONG_PTR listStyle = GetWindowLongPtrW(layerList, GWL_STYLE);
+        if ((listStyle & LBS_OWNERDRAWVARIABLE) == 0 || (listStyle & LBS_OWNERDRAWFIXED) != 0)
+            throw std::runtime_error("T3 layer list does not use LBS_OWNERDRAWVARIABLE");
+        if (HWND scaleTrack = GetDlgItem(session.workspace, kImageScaleTrackControlId)) {
+            const LONG_PTR trackStyle = GetWindowLongPtrW(scaleTrack, GWL_STYLE);
+            if ((trackStyle & TBS_AUTOTICKS) != 0 || (trackStyle & TBS_NOTICKS) == 0)
+                throw std::runtime_error("T2 scale trackbar still uses TBS_AUTOTICKS");
+        }
+        std::string childStyleError;
+        EnumChildWindows(session.workspace, [](HWND child, LPARAM lp) -> BOOL {
+            auto* err = reinterpret_cast<std::string*>(lp);
+            if ((GetWindowLongPtrW(child, GWL_EXSTYLE) & WS_EX_CLIENTEDGE) != 0) {
+                *err = "T2 child control still has WS_EX_CLIENTEDGE";
+                return FALSE;
+            }
+            wchar_t cls[64]{};
+            GetClassNameW(child, cls, static_cast<int>(std::size(cls)));
+            const LONG_PTR st = GetWindowLongPtrW(child, GWL_STYLE);
+            if (_wcsicmp(cls, L"ComboBox") == 0 && (st & CBS_OWNERDRAWFIXED) == 0) {
+                *err = "T2 ComboBox missing CBS_OWNERDRAWFIXED";
+                return FALSE;
+            }
+            if (_wcsicmp(cls, L"Button") == 0 && (st & BS_OWNERDRAW) == 0) {
+                *err = "T2 Button missing BS_OWNERDRAW";
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&childStyleError));
+        if (!childStyleError.empty())
+            throw std::runtime_error(childStyleError);
+
+        // 3. Canvas wheel zoom vs layer list wheel scroll (never dirty document).
         int textRow = -1, bgRow = -1;
         for (int r = 0; r < static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0)); ++r) {
             const auto t = listBoxText(layerList, r);
@@ -4802,6 +5051,10 @@ bool runPsdQuickEditS5_2DpiAndLeakRegression() {
         if (textRow < 0 || bgRow < 0) throw std::runtime_error("S5-2 fixture rows missing");
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(bgRow), 0);
         sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        const LRESULT selectedRowH = SendMessageW(layerList, LB_GETITEMHEIGHT, static_cast<WPARAM>(bgRow), 0);
+        const LRESULT unselectedRowH = SendMessageW(layerList, LB_GETITEMHEIGHT, static_cast<WPARAM>(textRow), 0);
+        if (selectedRowH == LB_ERR || unselectedRowH == LB_ERR || !(selectedRowH > unselectedRowH))
+            throw std::runtime_error("T3 variable-height layer list did not expand selected row");
         const double z0 = qiewer::psdedit::CanvasZoomScale(session.workspace);
         POINT canvasPt{400, 300};
         ClientToScreen(preview, &canvasPt);
@@ -4822,8 +5075,6 @@ bool runPsdQuickEditS5_2DpiAndLeakRegression() {
         // 3. Focus, IME lifecycle, and capture-loss cancellation.
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
         sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
-        HWND textTool = GetDlgItem(session.workspace, kToolTextControlId);
-        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, textTool);
         SetFocus(textEdit);
         SendMessageW(textEdit, WM_IME_STARTCOMPOSITION, 0, 0);
         SendMessageW(textEdit, WM_IME_ENDCOMPOSITION, 0, 0);

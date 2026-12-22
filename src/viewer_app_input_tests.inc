@@ -527,6 +527,20 @@
                 SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(Ui(70), 3));
                 check(ended == 4 && committed == 1,
                     L"ordinary numeric mouse-up commits exactly once");
+                // A click followed by double click must never call reset.
+                SetFocus(hwnd_);
+                SendMessageW(field, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(3, 3));
+                SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(3, 3));
+                check(GetFocus() == field, L"numeric single click enters text editing");
+                SendMessageW(field, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(3, 3));
+                SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(3, 3));
+                DWORD selStart = 0, selEnd = 0;
+                SendMessageW(field, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart),
+                    reinterpret_cast<LPARAM>(&selEnd));
+                check(selStart == 0 && selEnd == 2 && ended == 4,
+                    L"numeric double click selects text without starting a drag");
+                fasticc::numeric_scrub::BlurNumericScrubOnOutsideClick(hwnd_);
+                check(GetFocus() == hwnd_, L"outside click releases numeric focus");
                 hideOnBegin = true;
                 const int beforeReentry = values;
                 check(!begin() && ended == 5 && values == beforeReentry && committed == 1,

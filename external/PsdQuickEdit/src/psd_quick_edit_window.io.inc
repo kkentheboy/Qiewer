@@ -311,6 +311,10 @@ void LoadImageLayerIntoUi(int idx) {
                        g_containerHEdit, g_containerRotationEdit}) {
         if (field) SendMessageW(field, EM_SETREADONLY, FALSE, 0);
     }
+    if (ii.curvesAdjustment && !contCap) {
+        if (g_containerXEdit) SendMessageW(g_containerXEdit, EM_SETREADONLY, TRUE, 0);
+        if (g_containerYEdit) SendMessageW(g_containerYEdit, EM_SETREADONLY, TRUE, 0);
+    }
     EnableWindow(g_imageNameEdit, canEdit);
     EnableWindow(g_imagePathEdit, canEdit);
     EnableWindow(g_imageChooseButton, (canEdit && replCap) ? TRUE : FALSE);
@@ -318,12 +322,19 @@ void LoadImageLayerIntoUi(int idx) {
     EnableWindow(g_imageScaleTrack,
         (canEdit && interactionSourceReady &&
          (contentCap || (contCap && ii.containerMode == ContainerMode::Removed))) ? TRUE : FALSE);
+    if (g_imageScaleEdit) EnableWindow(g_imageScaleEdit,
+        (canEdit && interactionSourceReady &&
+         (contentCap || (contCap && ii.containerMode == ContainerMode::Removed))) ? TRUE : FALSE);
     EnableWindow(g_imageResetButton, (canEdit && (replCap || ii.dirty)) ? TRUE : FALSE);
     EnableWindow(g_imageExportButton, canEdit);
     if (g_imageOffsetXEdit) EnableWindow(g_imageOffsetXEdit, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
     if (g_imageOffsetYEdit) EnableWindow(g_imageOffsetYEdit, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
     if (g_imageRotationEdit) EnableWindow(g_imageRotationEdit, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
-    if (g_containerAdjustButton) EnableWindow(g_containerAdjustButton, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
+    if (g_imageRotationTrack) EnableWindow(g_imageRotationTrack, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
+    if (g_containerAdjustButton) {
+        SetWindowTextW(g_containerAdjustButton, g_imageContentAdjustMode ? L"完成调整" : L"调整容器内图片");
+        EnableWindow(g_containerAdjustButton, (g_imageContentAdjustMode || (canEdit && interactionSourceReady && (contentCap || (contCap && ii.containerMode == ContainerMode::Removed)))) ? TRUE : FALSE);
+    }
     if (g_containerRemoveButton)
         EnableWindow(g_containerRemoveButton, (canEdit && interactionSourceReady && contCap && ii.containerMode != ContainerMode::Removed) ? TRUE : FALSE);
     if (g_containerRestoreButton)
@@ -333,12 +344,13 @@ void LoadImageLayerIntoUi(int idx) {
     if (g_containerWEdit) EnableWindow(g_containerWEdit, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
     if (g_containerHEdit) EnableWindow(g_containerHEdit, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
     if (g_containerRotationEdit) EnableWindow(g_containerRotationEdit, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
+    if (g_containerRotationTrack) EnableWindow(g_containerRotationTrack, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
     if (g_containerLockButton) EnableWindow(g_containerLockButton, (canEdit && interactionSourceReady && contCap) ? TRUE : FALSE);
     if (g_renderToImageButton) EnableWindow(g_renderToImageButton, canEdit);
     EnableWindow(g_saveButton, canEdit);
     UpdateImageTransformUi();
     LoadContainerControls();
-    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
     g_loadingUi = false;
     const bool needsSourceProxy = !ii.interactionSourcePreview &&
         (!ii.sourceImage || !ii.originalRaster);
@@ -401,8 +413,12 @@ void UpdateGroupTransformUi() {
     SetDoubleControl(g_containerHEdit, gb->height);
     if (g_imageScaleTrack && g_groupInteractionBaselineBounds &&
         g_groupInteractionBaselineBounds->width > 0.0) {
-        const int pct = static_cast<int>(std::lround(gb->width * 100.0 / g_groupInteractionBaselineBounds->width));
-        SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, std::clamp(pct, 25, 400));
+        const int pct = std::clamp(static_cast<int>(std::lround(gb->width * 100.0 / g_groupInteractionBaselineBounds->width)), 25, 400);
+        SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, pct);
+        if (g_imageScaleEdit && GetFocus() != g_imageScaleEdit) {
+            const std::wstring pctText = std::to_wstring(pct);
+            SetWindowTextW(g_imageScaleEdit, pctText.c_str());
+        }
     }
     g_loadingUi = wasLoading;
 }
@@ -432,6 +448,7 @@ void LoadGroupLayerIntoUi(const UnifiedLayerRef& group) {
         SetDoubleControl(g_containerHEdit, gb->height);
     }
     if (g_imageScaleTrack) SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, 100);
+    if (g_imageScaleEdit) SetWindowTextW(g_imageScaleEdit, L"100");
     g_loadingUi = wasLoading;
     const BOOL canEdit = PsdCanMutate() ? TRUE : FALSE;
     for (HWND field : {g_containerXEdit, g_containerYEdit}) {
@@ -447,6 +464,7 @@ void LoadGroupLayerIntoUi(const UnifiedLayerRef& group) {
         }
     }
     if (g_imageScaleTrack) EnableWindow(g_imageScaleTrack, (canEdit && canScale) ? TRUE : FALSE);
+    if (g_imageScaleEdit) EnableWindow(g_imageScaleEdit, (canEdit && canScale) ? TRUE : FALSE);
 }
 
 bool ApplyContainerControlsAsOperation() {
@@ -748,7 +766,7 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
         UpdateViewportDragPreview();
         UpdateGroupTransformUi();
         UpdateDirtyStatus();
-        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+        if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
         return;
     }
     if (g_selectedImageLayer < 0 ||
@@ -817,7 +835,7 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
     g_loadingUi = false;
     SetPsdDynamicLabelText(g_imageStatus, BuildImageStatus(ii));
     UpdateDirtyStatus();
-    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
 }
 
 void BeginPsdNumericFieldScrub(PsdNumericField field) {
@@ -836,9 +854,11 @@ void BeginPsdNumericFieldScrub(PsdNumericField field) {
         return;
     }
     const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    if (!BeginPsdImageInteractionTransaction(PsdImageNumericOperation(field, image))) return;
-    PrepareViewportDragPreviewBase(
-        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH);
+    std::shared_ptr<const qiewer::psdedit::ViewportScene> activeViewportScene;
+    if (!BeginPsdImageInteractionTransaction(PsdImageNumericOperation(field, image), &activeViewportScene)) return;
+    PrepareViewportDragPreviewBaseFrom(
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH,
+        std::move(activeViewportScene));
     g_numericScrubState = PsdNumericScrubState{field, true, true};
 }
 
@@ -882,7 +902,29 @@ void ResetPsdNumericFieldFromScrub(PsdNumericField field) {
         ConfirmPendingTextEdit();
         return;
     }
-    ResetCurrentImageTransform();
+    if (g_editorMode == 2 || !g_doc || g_selectedImageLayer < 0 ||
+        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
+    const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    const bool ownsContainer = image.containerMode == ContainerMode::Removed;
+    const auto& base = ownsContainer && image.removedBaseValid
+        ? image.removedBaseContainer : image.originalContainer;
+    double value = 0.0;
+    switch (field) {
+        case PsdNumericField::ImageOffsetX: value = ownsContainer ? base.x : 0.0; break;
+        case PsdNumericField::ImageOffsetY: value = ownsContainer ? base.y : 0.0; break;
+        case PsdNumericField::ImageRotation: value = ownsContainer ? base.rotation : 0.0; break;
+        case PsdNumericField::ContainerX: value = base.x; break;
+        case PsdNumericField::ContainerY: value = base.y; break;
+        case PsdNumericField::ContainerW: value = base.width; break;
+        case PsdNumericField::ContainerH: value = base.height; break;
+        case PsdNumericField::ContainerRotation: value = base.rotation; break;
+        default: return;
+    }
+    if (std::fabs(PsdNumericFieldValue(field) - value) <= 1e-6) return;
+    BeginPsdNumericFieldScrub(field);
+    if (!g_numericScrubState.active || g_numericScrubState.field != field) return;
+    ApplyPsdNumericFieldValue(field, value);
+    FinishPsdNumericFieldScrub(true, true);
 }
 
 void AttachPsdNumericScrubControls() {
@@ -900,19 +942,6 @@ void AttachPsdNumericScrubControls() {
         cb.onEndScrub = [field](bool commit, bool changed, double) {
             if (g_numericScrubState.active && g_numericScrubState.field == field)
                 FinishPsdNumericFieldScrub(commit, changed);
-        };
-        cb.onCommitRequested = [field] {
-            if (field == PsdNumericField::FontSize && g_doc && g_selectedLayer >= 0) {
-                double value = 0.0;
-                if (g_fontSizeEdit && ParseFontSizeText(GetWindowTextString(g_fontSizeEdit), value))
-                    ApplySelectedFontSize(value, true);
-                if (g_textEditPending) ConfirmPendingTextEdit();
-            } else if (g_hwnd) {
-                // Native single-line EDIT commit: move focus to the owner so
-                // the existing EN_KILLFOCUS path validates and commits all
-                // related properties through the same PSD transaction.
-                SetFocus(g_hwnd);
-            }
         };
         cb.onReset = [field] { ResetPsdNumericFieldFromScrub(field); };
         cb.unfocusTarget = g_hwnd;
@@ -1538,7 +1567,7 @@ void OpenPsd(const std::wstring& path, bool retainHostEntryPreview = false) {
     g_psdOpenBusy = true;
     SetWindowTextW(g_pathLabel, path.c_str());
     SetPsdDynamicLabelText(g_infoLabel, L"正在解析 PSD / PSB…");
-    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
 
     if (!SetTimer(g_hwnd, IDT_PSD_ASYNC_RECOVERY, 100, nullptr)) {
         g_psdOpenBusy = false;

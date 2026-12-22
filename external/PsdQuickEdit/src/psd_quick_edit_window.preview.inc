@@ -1067,6 +1067,13 @@ bool CompositeImageEditsIntoDocument(
                     built->clippingHandled = true;
                     continue;
                 }
+                if (upper.blendMode != "norm" && upper.blendMode != "pass") {
+                    // Non-normal blends (e.g. Screen/Multiply/Overlay) depend on
+                    // the lower backdrop color; treating their alpha as an
+                    // opaque occluder freezes stale rectangles underneath them.
+                    built->usedApproximation = true;
+                    continue;
+                }
                 multiplyCoverage(
                     built->values, x0, y0, x1, y1,
                     *r, upper.left, upper.top, upper.right, upper.bottom, upper.opacity);
@@ -1080,6 +1087,10 @@ bool CompositeImageEditsIntoDocument(
                 if (upper.hasVectorMask) built->vectorMaskApprox = true;
                 if (upper.clipping != 0) {
                     built->clippingHandled = true;
+                    continue;
+                }
+                if (upper.blendMode != "norm" && upper.blendMode != "pass") {
+                    built->usedApproximation = true;
                     continue;
                 }
                 multiplyCoverage(
@@ -1103,11 +1114,19 @@ bool CompositeImageEditsIntoDocument(
 
         for (int y = y0; y < y1; ++y) {
             if (cancelled()) return false;
+            const size_t localY = static_cast<size_t>(y - y0);
+            const size_t tRow = localY * static_cast<size_t>(roiW);
+            const bool oldRowInside = oldY[localY] != kOutside;
+            const bool newRowInside = newY[localY] != kOutside;
+            if (!oldRowInside && !newRowInside) continue;
             for (int x = x0; x < x1; ++x) {
                 const size_t localX = static_cast<size_t>(x - x0);
-                const size_t localY = static_cast<size_t>(y - y0);
-                const bool oldInside = oldX[localX] != kOutside && oldY[localY] != kOutside;
-                const bool newInside = newX[localX] != kOutside && newY[localY] != kOutside;
+                const bool oldInside = oldRowInside && oldX[localX] != kOutside;
+                const bool newInside = newRowInside && newX[localX] != kOutside;
+                if (!oldInside && !newInside) continue;
+                const size_t tk = tRow + localX;
+                const int trans = T[tk];
+                if (trans == 0) continue;
                 uint8_t or_ = 0, og = 0, ob = 0, oa8 = 0;
                 uint8_t nr = 0, ng = 0, nb = 0, na8 = 0;
                 if (oldInside) {
@@ -1167,11 +1186,6 @@ bool CompositeImageEditsIntoDocument(
 
                 const size_t k = static_cast<size_t>(y) * canvas.width + static_cast<size_t>(x);
                 const size_t p = k * 3u;
-                const size_t tk =
-                    static_cast<size_t>(y - y0) * static_cast<size_t>(roiW) +
-                    static_cast<size_t>(x - x0);
-                const int trans = T[tk];
-                if (trans == 0) continue;
 
                 if (oa != na) {
                     // Post-v36 alpha-drop path: solve against the reconstructed lower
@@ -1591,8 +1605,40 @@ void PreviewWorkerMain() {
             textEditedBase = std::make_shared<psdtext::RgbRaster>(std::move(*textPreview));
             if (!textNote.empty()) exactNote = Utf8ToWide(textNote);
         }
+        if (!job.operation.hasTextEdit) {
+            job.document->prepareViewport(viewport);
+            if (stale()) continue;
+        }
+        bool visibilityUnifiedReady = false;
+        if (job.operation.hasVisibilityEdit) {
+            if (!viewport.scene) {
+                RecordPreviewDeliveryFailure(job, L"无法为图层显示/隐藏状态生成实时合成预览。");
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
+                continue;
+            }
+            std::string visNote;
+            auto rendered = qiewer::psdedit::RenderViewportSceneFullResolution(
+                viewport.scene, visNote, false, true, stale);
+            if (stale()) continue;
+            if (!rendered) {
+                RecordPreviewDeliveryFailure(job,
+                    (L"无法合成图层显示/隐藏预览：" + Utf8ToWide(visNote)).c_str());
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
+                continue;
+            }
+            exactScratch = std::move(*rendered);
+            scratchBaseOwner.reset();
+            scratchDirtyRois.clear();
+            compositorCache.lowerBackdrops.clear();
+            compositorCache.transmittance.clear();
+            if (!job.operation.hasTextEdit) textFidelity = psdtext::TextCompositeFidelity::Native;
+            visibilityUnifiedReady = true;
+        }
         std::shared_ptr<const psdtext::RgbRaster> hydratedNativeBase = job.nativeBase;
-        if (!hydratedNativeBase) {
+        if (!visibilityUnifiedReady) {
+            if (!hydratedNativeBase) {
             std::string baseNote;
             auto native = job.document->mergedPreview(0, baseNote);
             if (!native && job.compositeDecoder && !stale()) {
@@ -1621,10 +1667,6 @@ void PreviewWorkerMain() {
 
         const std::shared_ptr<const psdtext::RgbRaster> effectiveBase =
             textEditedBase ? std::shared_ptr<const psdtext::RgbRaster>(std::move(textEditedBase)) : hydratedNativeBase;
-        if (!job.operation.hasTextEdit) {
-            job.document->prepareViewport(viewport);
-            if (stale()) continue;
-        }
 
         // Keep one native scratch alive without memcpying the complete merged
         // frame after every transform-only settle. Text edits intentionally
@@ -1669,6 +1711,7 @@ void PreviewWorkerMain() {
         } else {
             scratchDirtyRois.clear();
         }
+        } // !visibilityUnifiedReady
 
         auto exactResult = makeResult();
         exactResult->exactReady = true;
@@ -1756,7 +1799,7 @@ void CancelExactPreviewWork() {
 
 std::optional<psdtext::LayerRasterRequest> CurrentViewportSampling() {
     if (!g_doc || !g_imagePreview ||
-        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() <= 8'388'608)
+        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() <= 33'554'432)
         return std::nullopt;
     const RECT draw = ImagePreviewDrawRect(g_imagePreview);
     RECT client{}, visible{};
@@ -1799,7 +1842,7 @@ void QueueViewportPreparation(PreviewOperation operation,
 
 void PrimeOriginalViewportAsync() {
     if (!PsdCanMutate() || g_originalViewportScene ||
-        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() > 8'388'608) return;
+        static_cast<uint64_t>(g_doc->documentWidth()) * g_doc->documentHeight() > 33'554'432) return;
     QueueViewportPreparation({}, std::nullopt);
 }
 
@@ -1901,13 +1944,14 @@ void ScheduleExactPreviewAsync() {
     CancelExactPreviewWork();
     const bool hasTextEdit = g_doc && g_doc->hasVisualTextEdit();
     const bool hasImageEdit = HasPendingImagePreviewEdit();
-    if (hasTextEdit && !hasImageEdit) {
+    const bool hasVisibilityEdit = g_doc && g_doc->hasVisibilityEdit();
+    if ((hasTextEdit || hasVisibilityEdit) && !hasImageEdit) {
         QueueExactPreviewAsync();
         RefreshTextOverflowWarningUi();
         return;
     }
     RefreshTextOverflowWarningUi();
-    if (g_doc && !hasTextEdit && !hasImageEdit) {
+    if (g_doc && !hasTextEdit && !hasImageEdit && !hasVisibilityEdit) {
         g_imageStackApproxNote.clear();
         RebuildImagePreviewCache();
         UpdateImagePreviewHint();
@@ -1987,8 +2031,19 @@ bool HasPendingImagePreviewEdit() {
 std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
     if (!g_doc) return std::nullopt;
 
-    // Text mutations require the document's edited composite. A retained
-    // original/native base must never hide unsupported or changed text.
+    // Text or visibility mutations require the document's recomputed composite.
+    if (g_doc->hasVisibilityEdit()) {
+        qiewer::psdedit::ViewportResources resources;
+        ITextDocument::ViewportPreparation viewport{
+            resources, [] { return false; }, [](const auto&) {}, {}, std::nullopt, true};
+        g_doc->prepareViewport(viewport);
+        if (!viewport.scene) {
+            note = "visibility viewport preparation failed";
+            return std::nullopt;
+        }
+        return qiewer::psdedit::RenderViewportSceneFullResolution(
+            viewport.scene, note, false, true);
+    }
     if (g_doc->hasVisualTextEdit()) {
         psdtext::TextCompositeFidelity fidelity{};
         auto base = g_doc->editedTextPreview(0, note, nullptr, nullptr, &fidelity);
@@ -2031,6 +2086,8 @@ void ReleasePreviewD2DTarget() {
     g_previewChromeBorderBrush.Reset();
     g_previewChromeFillBrush.Reset();
     g_previewD2dContext.Reset();
+    g_previewCapsuleTextFormat.Reset();
+    g_previewD2dDashStroke.Reset();
     g_previewD2dOutlineBrush.Reset();
     g_previewD2dExactBitmap.Reset();
     g_textMoveBackgroundBitmap.Reset();
@@ -2103,23 +2160,23 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
         g_previewD2dContext.Reset();
         g_previewD2dTarget.As(&g_previewD2dContext);
         g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 1.0f),
+            D2D1::ColorF(fasticc::UiPalette::kSurfacePanel.Rf(), fasticc::UiPalette::kSurfacePanel.Gf(), fasticc::UiPalette::kSurfacePanel.Bf(), 1.0f),
             g_previewChromeFillBrush.ReleaseAndGetAddressOf());
         g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f, 0.92f),
+            D2D1::ColorF(fasticc::UiPalette::kShellBorder.Rf(), fasticc::UiPalette::kShellBorder.Gf(), fasticc::UiPalette::kShellBorder.Bf(), 0.92f),
             g_previewChromeBorderBrush.ReleaseAndGetAddressOf());
         g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(42.0f / 255.0f, 42.0f / 255.0f, 42.0f / 255.0f),
+            D2D1::ColorF(fasticc::UiPalette::kNeutralText.Rf(), fasticc::UiPalette::kNeutralText.Gf(), fasticc::UiPalette::kNeutralText.Bf()),
             g_previewHistoryTextBrush.ReleaseAndGetAddressOf());
         g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f),
+            D2D1::ColorF(fasticc::UiPalette::kDivider.Rf(), fasticc::UiPalette::kDivider.Gf(), fasticc::UiPalette::kDivider.Bf()),
             g_previewHistoryEdgeBrush.ReleaseAndGetAddressOf());
         g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(232.0f / 255.0f, 226.0f / 255.0f, 218.0f / 255.0f),
+            D2D1::ColorF(fasticc::UiPalette::kBrandLightFill.Rf(), fasticc::UiPalette::kBrandLightFill.Gf(), fasticc::UiPalette::kBrandLightFill.Bf()),
             g_previewHistorySelectedBrush.ReleaseAndGetAddressOf());
 
         hr = g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(1.0f, 186.0f / 255.0f, 0.0f),
+            D2D1::ColorF(0xE0 / 255.0f, 0x91 / 255.0f, 0x32 / 255.0f),
             g_previewD2dOutlineBrush.ReleaseAndGetAddressOf());
         if (FAILED(hr)) {
             ReleasePreviewD2DTarget();
@@ -2228,7 +2285,8 @@ std::shared_ptr<const qiewer::psdedit::ViewportScene> ResolveActiveViewportScene
     if (g_viewportScene &&
         g_viewportSceneGeneration == g_previewGeneration.load(std::memory_order_relaxed))
         return g_viewportScene;
-    if (!g_doc->hasVisualTextEdit() && !HasPendingImagePreviewEdit() && g_originalViewportScene)
+    if (!g_doc->hasVisualTextEdit() && !HasPendingImagePreviewEdit() &&
+        !g_doc->hasVisibilityEdit() && g_originalViewportScene)
         return g_originalViewportScene;
     return nullptr;
 }

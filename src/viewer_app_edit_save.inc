@@ -3325,6 +3325,7 @@
     }
 
     void DiscardEditorCanvasTransformDraft() {
+        editorCanvasScrubProjectionActive_ = false;
         preservePendingCropOverlayOnce_ = false;
         CancelTransformInstantApply();
         editorCanvasTransformDraft_.reset();
@@ -3982,6 +3983,115 @@
         PreviewEditorCanvasTransform(true);
     }
 
+    // Geometry only. The input is the last owner-qualified, fully presented frame.
+    // Never try to reconstruct pixels lost by a previous Cover or opaque matte.
+    struct CanvasScrubProjection {
+        UINT width = 0u, height = 0u;
+        D2D1_RECT_F source{}; // normalized source rectangle
+        D2D1_RECT_F image{};  // logical output coordinates
+        D2D1_RECT_F resizeCanvas{};
+        bool resizeBackground = false, expandBackground = false;
+        std::uint32_t resizeRgb = 0u, expandRgb = 0u;
+    };
+
+    std::optional<CanvasScrubProjection> CurrentCanvasScrubProjection() const {
+        if (!editorCanvasScrubProjectionActive_ || !IsEditorCanvasTransformDraftMode() ||
+            !editorCanvasLogicalView_ || !bitmap_ || !currentImage_ ||
+            editorCanvasPresentedImage_.lock() != currentImage_ ||
+            editorCanvasPresentedContext_ != editWorkspaceRuntime_.ContextEpoch() ||
+            editorCanvasPresentedVersion_ != editWorkspaceRuntime_.Session().StateVersion() ||
+            editEffectsHidden_ || editDifferencePreviewActive_ || editorHighlightWarning_ || editorShadowWarning_ ||
+            (cmykProof_ && cmykProofVisibleGeneration_ == cmykProof_->generation)) return std::nullopt;
+        if (editorCanvasTransformDraft_ &&
+            !editWorkspaceRuntime_.Session().IsCanvasTransformDraftCurrent(*editorCanvasTransformDraft_)) return std::nullopt;
+        const auto& old = editorCanvasPresentedCrop_;
+        const auto& next = editorCanvasTransformDraft_ ? editorCanvasTransformDraft_->crop : CurrentEditSessionState().crop;
+        auto baseOnly = [](fasticc::CropTransformState crop) {
+            crop.resizeEnabled = crop.expandEnabled = false;
+            crop.outputDpi = 0u;
+            return crop;
+        };
+        if (!fasticc::CropStateEqual(baseOnly(old), baseOnly(next))) return std::nullopt;
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        if (!baseW || !baseH) return std::nullopt;
+        if (old.HasExpand() && (editorTransformSubMode_ != fasticc::CropTransformSubMode::ExpandMargins ||
+            (old.expandBackgroundEnabled && (!next.HasExpand() || !next.expandBackgroundEnabled ||
+                old.expandBackgroundRgb != next.expandBackgroundRgb)))) return std::nullopt;
+        const UINT oldW = old.HasResize() ? old.resizeWidthPx : baseW;
+        const UINT oldH = old.HasResize() ? old.resizeHeightPx : baseH;
+        const UINT w = next.HasResize() ? next.resizeWidthPx : baseW;
+        const UINT h = next.HasResize() ? next.resizeHeightPx : baseH;
+        const bool oldFit = fasticc::CanvasResizeNeedsFitChoice(baseW, baseH, oldW, oldH);
+        const bool newFit = fasticc::CanvasResizeNeedsFitChoice(baseW, baseH, w, h);
+        const bool sameFittedCanvas = oldFit && newFit && old.resizeFitMode == next.resizeFitMode &&
+            old.resizeBackgroundEnabled == next.resizeBackgroundEnabled &&
+            (!old.resizeBackgroundEnabled || old.resizeBackgroundRgb == next.resizeBackgroundRgb) &&
+            !fasticc::CanvasResizeNeedsFitChoice(oldW, oldH, w, h);
+        const bool reusableContain = oldFit && old.resizeFitMode == fasticc::CanvasResizeFitMode::Contain &&
+            (!old.resizeBackgroundEnabled || (newFit && next.resizeFitMode == fasticc::CanvasResizeFitMode::Contain &&
+                next.resizeBackgroundEnabled && old.resizeBackgroundRgb == next.resizeBackgroundRgb));
+        if (oldFit && !sameFittedCanvas && !reusableContain) return std::nullopt;
+        // The old frame's logical dimensions must agree with the witness.
+        const UINT frameW = currentImage_->outputWidth ? currentImage_->outputWidth :
+            (currentImage_->sourceWidth ? currentImage_->sourceWidth : currentImage_->width);
+        const UINT frameH = currentImage_->outputHeight ? currentImage_->outputHeight :
+            (currentImage_->sourceHeight ? currentImage_->sourceHeight : currentImage_->height);
+        const UINT oldLeft = old.HasExpand() ? old.expandLeftPx : 0u;
+        const UINT oldTop = old.HasExpand() ? old.expandTopPx : 0u;
+        if (frameW != oldW + oldLeft + (old.HasExpand() ? old.expandRightPx : 0u) ||
+            frameH != oldH + oldTop + (old.HasExpand() ? old.expandBottomPx : 0u)) return std::nullopt;
+        CanvasScrubProjection p;
+        const UINT left = next.HasExpand() ? next.expandLeftPx : 0u;
+        const UINT top = next.HasExpand() ? next.expandTopPx : 0u;
+        p.width = w + left + (next.HasExpand() ? next.expandRightPx : 0u);
+        p.height = h + top + (next.HasExpand() ? next.expandBottomPx : 0u);
+        p.source = D2D1::RectF(static_cast<float>(oldLeft) / frameW, static_cast<float>(oldTop) / frameH,
+            static_cast<float>(oldLeft + oldW) / frameW, static_cast<float>(oldTop + oldH) / frameH);
+        p.resizeCanvas = p.image = D2D1::RectF(static_cast<float>(left), static_cast<float>(top),
+            static_cast<float>(left + w), static_cast<float>(top + h));
+        p.expandBackground = next.HasExpand() && next.expandBackgroundEnabled;
+        p.expandRgb = next.expandBackgroundRgb;
+        if (reusableContain && !sameFittedCanvas) {
+            const auto fit = fasticc::annotation_projection::ContainSize({baseW, baseH}, {oldW, oldH},
+                {currentImage_->width, currentImage_->height});
+            const UINT x = (currentImage_->width - fit.w) / 2u, y = (currentImage_->height - fit.h) / 2u;
+            p.source = D2D1::RectF(static_cast<float>(x) / currentImage_->width,
+                static_cast<float>(y) / currentImage_->height,
+                static_cast<float>(x + fit.w) / currentImage_->width,
+                static_cast<float>(y + fit.h) / currentImage_->height);
+        }
+        if (newFit && !sameFittedCanvas) {
+            if (next.resizeFitMode == fasticc::CanvasResizeFitMode::Contain) {
+                const auto fitted = fasticc::annotation_projection::ContainSize({baseW, baseH}, {w, h}, {w, h});
+                const UINT x = left + (w - fitted.w) / 2u, y = top + (h - fitted.h) / 2u;
+                p.image = D2D1::RectF(static_cast<float>(x), static_cast<float>(y),
+                    static_cast<float>(x + fitted.w), static_cast<float>(y + fitted.h));
+                p.resizeBackground = next.resizeBackgroundEnabled;
+                p.resizeRgb = next.resizeBackgroundRgb;
+            } else {
+                // Crop the reusable image region, not its surrounding letterbox.
+                const auto src = p.source;
+                const auto box = fasticc::annotation_projection::CoverBox({baseW, baseH}, {w, h}, {baseW, baseH});
+                p.source = D2D1::RectF(src.left + (src.right - src.left) * box.l / baseW,
+                    src.top + (src.bottom - src.top) * box.t / baseH,
+                    src.left + (src.right - src.left) * box.r / baseW,
+                    src.top + (src.bottom - src.top) * box.b / baseH);
+            }
+        }
+        return p;
+    }
+
+    void RecordCanvasPresentedFrame(const fasticc::EditSessionState& snapshot,
+        const fasticc::EditSessionRenderOptions& options) {
+        editorCanvasScrubProjectionActive_ = false;
+        editorCanvasPresentedImage_.reset();
+        if (!IsEditorCanvasTransformDraftMode() || !options.applyCropTransform || !currentImage_) return;
+        editorCanvasPresentedImage_ = currentImage_;
+        editorCanvasPresentedCrop_ = snapshot.crop;
+        editorCanvasPresentedContext_ = editWorkspaceRuntime_.ContextEpoch();
+        editorCanvasPresentedVersion_ = editWorkspaceRuntime_.Session().StateVersion();
+    }
+
     void BeginTransformEditScrub(UINT cid) {
         CancelTransformInstantApply();
         if (cid == kEditCropWidth || cid == kEditCropHeight) {
@@ -4042,7 +4152,24 @@
         }
         UpdateEditorTransformControlTexts();
         SyncTransformLayoutIfNeeded();
-        ArmTransformInstantApply(33u);
+        // Stage through the existing Session authority, but do not submit pixel
+        // work for a gesture sample if the retained frame can project it safely.
+        if (StageEditorCanvasTransform()) {
+            if (editorCanvasTransformDraft_) FreezeCanvasTransformFit();
+            editorCanvasScrubProjectionActive_ = true;
+            if (CurrentCanvasScrubProjection()) {
+                CancelTransformInstantApply();
+                if (pendingRestorePreviewToken_.generation != 0u) {
+                    editWorkspaceRuntime_.CancelRestoreRequest();
+                    pendingRestorePreviewToken_ = {};
+                }
+                editorTransformPreviewActive_ = true;
+                InvalidateImageViewport();
+            } else {
+                editorCanvasScrubProjectionActive_ = false;
+                ArmTransformInstantApply(33u);
+            }
+        } else editorCanvasScrubProjectionActive_ = false;
         RefreshTransformOutputHintInPlace();
         if (edit) InvalidateRect(edit,nullptr,FALSE);
     }
@@ -4063,6 +4190,7 @@
             return;
         }
         if (!commit) {
+            editorCanvasScrubProjectionActive_ = false;
             editorTransformDpi_ = editorTransformScrubStartDpi_;
             editorTransformResizeWidthPx_ = editorTransformScrubStartResizeW_;
             editorTransformResizeHeightPx_ = editorTransformScrubStartResizeH_;
@@ -5399,6 +5527,8 @@
         }
         const std::uint32_t prevPreviewW = currentImage_ ? currentImage_->width : 0u;
         const std::uint32_t prevPreviewH = currentImage_ ? currentImage_->height : 0u;
+        editorCanvasScrubProjectionActive_ = false;
+        editorCanvasPresentedImage_.reset();
         ReleaseCurrentImagePresentation();
         currentImage_ = std::move(preview);
         currentImageMatchesSource_ = false;
@@ -5451,6 +5581,10 @@
         editWorkspaceRuntime_.CompleteRestoreRequest(pendingRestorePreviewToken_);
         pendingRestorePreviewToken_ = {};
         lastRestorePreviewStatus_ = fasticc::RestoreSdkRunStatus::Failed;
+        if (editorCanvasScrubProjectionActive_) {
+            editorCanvasScrubProjectionActive_ = false;
+            InvalidateImageViewport();
+        }
         if (IsChromaMode() && chromaSessionUsesDocument_ && !chromaWorkingImage_) {
             chromaBusy_ = false;
             UpdateToolbarState();
@@ -5533,6 +5667,10 @@
             IsChromaMode() && chromaSessionUsesDocument_ && !chromaWorkingImage_;
         if (preparingQuickChroma) chromaBusy_ = false;
         if (!result->image) {
+            if (editorCanvasScrubProjectionActive_) {
+                editorCanvasScrubProjectionActive_ = false;
+                InvalidateImageViewport();
+            }
             if (preparingQuickChroma) UpdateToolbarState();
             if (!result->error.empty() &&
                 result->execution.restoreStatus != fasticc::RestoreSdkRunStatus::Cancelled) {
@@ -5572,6 +5710,12 @@
         const bool presented = result->regionPreview
             ? PresentEditRegionPreview(result->image, result->sourceRegion, result->viewDestination)
             : PresentEditSessionPreview(std::move(result->image), result->gpuKey, cacheable);
+        if (presented && !result->regionPreview && !result->annotationGestureDraftPreview)
+            RecordCanvasPresentedFrame(result->sessionSnapshot, result->renderOptions);
+        else if (!presented && result->canvasDraftPreview && editorCanvasScrubProjectionActive_) {
+            editorCanvasScrubProjectionActive_ = false;
+            InvalidateImageViewport();
+        }
         if (presented && !transientDraft) {
             ClearPendingSolidRedactOverlaysThrough(result->stateVersion);
         } else if (presented && result->annotationGestureDraftPreview && !result->regionPreview && currentImage_) {
@@ -5996,6 +6140,7 @@
             pendingRestorePreviewToken_ = {};
             const ULONGLONG presentStartedAt = GetTickCount64();
             const bool presented = PresentEditSessionPreview(std::move(preview), gpuKey, true);
+            if (presented) RecordCanvasPresentedFrame(snapshot, options);
             if (presented && !transientDraft) {
                 ClearPendingSolidRedactOverlaysThrough(editWorkspaceRuntime_.Session().StateVersion());
             }
