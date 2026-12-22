@@ -1478,10 +1478,13 @@
         WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
         auto* app = reinterpret_cast<ViewerApp*>(data);
         // A focused native trackbar must route the workspace's configured
-        // original/result shortcut, but retain its own arrow-key behavior.
+        // original/result and undo/redo shortcuts, but retain its own arrow-key behavior.
         if (app && app->hwnd_ && app->editWorkspaceRuntime_.Active()) {
+            const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (message == WM_KEYDOWN &&
-                app->ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam)) {
+                (app->ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam) ||
+                 app->ShortcutMatchesWithControl(app->settings_.shortcutUndo, wParam, controlDown) ||
+                 app->MatchesEditRedo(wParam, controlDown))) {
                 return SendMessageW(app->hwnd_, message, wParam, lParam);
             }
             if (message == WM_KEYUP && app->editOriginalActiveKey_ != 0 &&

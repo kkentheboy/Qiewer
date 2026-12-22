@@ -14,6 +14,17 @@ add_library(QiewerPsdQuickEdit STATIC
     src/text_rasterizer_win.cpp
     src/thumbnail_encoder_win.cpp
     src/image_replace_win.cpp
+    src/psd_batch_package.cpp
+)
+
+# NMake's localized include output may omit these implementation slices from
+# compiler dependencies. Keep edits to a slice rebuilding its owning unit.
+set_property(SOURCE src/psd_quick_edit_window.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/psd_quick_edit_window.layers.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/psd_quick_edit_window.preview.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/psd_quick_edit_window.canvas.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/psd_quick_edit_window.io.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/psd_quick_edit_window.controls.inc"
 )
 
 target_compile_features(QiewerPsdQuickEdit PRIVATE cxx_std_20)
@@ -48,11 +59,15 @@ target_link_libraries(QiewerPsdQuickEdit PUBLIC
     shlwapi
     comdlg32
     ole32
+    imm32
     shell32
     comctl32
     user32
     gdi32
     dwmapi
+    xmllite
+    urlmon
+    oleaut32
 )
 if(TARGET QiewerHslColorPickerObj)
     target_link_libraries(QiewerPsdQuickEdit PUBLIC QiewerHslColorPickerObj)

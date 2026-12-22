@@ -51,7 +51,7 @@ check('g_bottomPanelRect = RECT{};' in ui,
       'PSD still reserves the removed full-width footer')
 # Full background erase is allowed for DPI-parent transitions, but ordinary layout/tool switching
 # should not use it as a masking refresh strategy.
-layout_start = ui.index('void Layout(')
+layout_start = ui.index('void Layout(HWND hwnd) {')
 layout_end = ui.index('LRESULT CALLBACK WndProc', layout_start)
 layout = ui[layout_start:layout_end]
 check('InvalidateRect(hwnd, nullptr, TRUE)' not in layout and 'RDW_ALLCHILDREN' not in layout and
@@ -491,10 +491,16 @@ check('bool CompositeImageEditsInto(' in ui and 'return composed;' in ui and
       ui.count('if (!CompositeImageEditsInto(*full))') == 2,
       'PSD compositor must publish pixels instead of failing closed on approximate real-world structures')
 close_request = ui[ui.index('void PreparePsdCloseInteraction(HWND hwnd) {'):ui.index('void DiscardPsdAsyncMessage(')]
+drop_start = ui.index('case WM_DROPFILES: {')
+drop_case = ui[drop_start:ui.index('case WM_MOUSEWHEEL: {', drop_start)]
 check('FinishPsdImageInteraction();' in close_request and
       'IDT_PSD_ASYNC_RECOVERY' not in close_request and 'IDT_PSD_FONT_CATALOG' not in close_request and
       'CancelExactPreviewWork' not in close_request and
-      'if (answer != IDOK) return 0;' in ui and 'MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2' in ui,
+      'if (answer != IDOK) return false;' in close_request and
+      'if (!ConfirmDiscardOrSaveCurrentPsd(hwnd, false)) return 0;' in ui and
+      'if (!ConfirmDiscardOrSaveCurrentPsd(hwnd, true)) return 0;' in drop_case and
+      drop_case.index('ConfirmDiscardOrSaveCurrentPsd(hwnd, true)') < drop_case.index('OpenPsd(droppedPath);') and
+      'MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2' in close_request,
       'PSD canceled close retires live work or degraded dirty workspace cannot exit safely')
 check('SetTimer(g_hwnd, IDT_IMAGE_SCALE_FRAME, IMAGE_SCALE_FRAME_MS, nullptr) != 0' in ui,
       'PSD scale frame timer failure is not observed')
@@ -705,6 +711,11 @@ check(all(sym in ui for sym in (
 check(all(tok in history_d2d for tok in (
           'UiPalette::kBrandLightFill', 'UiPalette::kBrandLightBorder', 'UiPalette::kBrandLightText')),
       'T5 DrawPsdHistoryD2D is not aligned with UiPalette brand-light roles')
+export_start = ui.index('void ExportImageModulePreview()')
+export_end = ui.index('void StoreCurrentImageEdits() {', export_start)
+export_body = ui[export_start:export_end]
+check('bool any = g_doc->hasVisibilityEdit();' in export_body,
+      'ExportImageModulePreview ignores visibility-only layer edits')
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

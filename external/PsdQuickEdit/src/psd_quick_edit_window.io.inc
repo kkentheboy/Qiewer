@@ -39,7 +39,7 @@ void ExportImageModulePreview() {
             document == g_documentGeneration && revision == g_currentRevision &&
             preview == g_previewGeneration.load(std::memory_order_relaxed);
     };
-    bool any = false;
+    bool any = g_doc->hasVisibilityEdit();
     bool complex = false;
     for (size_t i = 0; i < g_doc->layerCount(); ++i) {
         const auto& li = g_doc->info(i);
@@ -1230,11 +1230,28 @@ void HandlePsdAsyncDeliveryRecovery() {
         previewFailure->sessionGeneration == g_sessionGeneration &&
         previewFailure->documentGeneration == g_documentGeneration &&
         previewFailure->requestGeneration == previewFailure->generation;
-    if (currentPreviewRequest && previewFailure->revision != g_currentRevision &&
+    if (currentPreviewRequest && previewFailure->isBatchTrial) {
+        if (previewFailure->revision == g_currentRevision &&
+            g_workspaceTool == PsdWorkspaceTool::Batch &&
+            previewFailure->batchDraftSequence == g_batchSession.draftSequence) {
+            handled = true;
+            g_previewAsyncPending = false;
+            g_batchSession.trialBusy = false;
+            g_batchSession.trialPreviewReady = false;
+            g_batchSession.statusHint = previewFailure->reason;
+            for (const auto& [key, edit] : g_batchPending) {
+                if (edit.enabled) g_batchSession.diagnostics[key].push_back(
+                    {true, L"试排失败", previewFailure->reason});
+            }
+            UpdateBatchFooterAndHeaderUi();
+            if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+        }
+    }
+    if (currentPreviewRequest && !previewFailure->isBatchTrial && previewFailure->revision != g_currentRevision &&
         g_previewAsyncPending && PsdCanMutate()) {
         ScheduleExactPreviewAsync();
     }
-    if (currentPreviewRequest && previewFailure->revision == g_currentRevision) {
+    if (currentPreviewRequest && !previewFailure->isBatchTrial && previewFailure->revision == g_currentRevision) {
         handled = true;
         g_previewAsyncPending = false;
         g_psdReadiness = PsdWorkspaceReadiness::PreviewDegraded;

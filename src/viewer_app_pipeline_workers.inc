@@ -3431,28 +3431,53 @@
 
     bool NativeDecodeAdmissionAvailable(
         const std::wstring& path,
-        const std::shared_ptr<DecodedImage>& image) const noexcept {
+        const std::shared_ptr<DecodedImage>& image,
+        UINT requestedMaximumEdge = 0u) const noexcept {
         if (!image) return false;
-        const std::uint64_t width = image->sourceWidth != 0u ? image->sourceWidth : image->width;
-        const std::uint64_t height = image->sourceHeight != 0u ? image->sourceHeight : image->height;
-        if (width == 0u || height == 0u || width > UINT_MAX || height > UINT_MAX) return false;
+        const std::uint64_t sourceWidth = image->sourceWidth != 0u ? image->sourceWidth : image->width;
+        const std::uint64_t sourceHeight = image->sourceHeight != 0u ? image->sourceHeight : image->height;
+        if (sourceWidth == 0u || sourceHeight == 0u || sourceWidth > UINT_MAX || sourceHeight > UINT_MAX) return false;
+        std::uint64_t width = sourceWidth;
+        std::uint64_t height = sourceHeight;
+        if (requestedMaximumEdge > 0u) {
+            const std::uint64_t sourceEdge = std::max(sourceWidth, sourceHeight);
+            if (requestedMaximumEdge < sourceEdge) {
+                width = std::max<std::uint64_t>(1ull, (sourceWidth * requestedMaximumEdge + sourceEdge - 1u) / sourceEdge);
+                height = std::max<std::uint64_t>(1ull, (sourceHeight * requestedMaximumEdge + sourceEdge - 1u) / sourceEdge);
+            }
+        }
         if (height > (std::numeric_limits<std::uint64_t>::max)() / width) return false;
         const std::uint64_t pixels = width * height;
         if (pixels > (std::numeric_limits<std::uint64_t>::max)() / 4ull) return false;
-        const std::uint64_t nativeBytes = pixels * 4ull;
+        const std::uint64_t targetBytes = pixels * 4ull;
         const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
-        // This is only an admission safety estimate, not a Direct-Native policy.
-        // Formats with heavier temporary surfaces get more headroom; actual
-        // Direct-vs-Proxy routing remains benchmark-gated elsewhere.
+        // Combined peak budget: decode buffer + working sRGB + optional monitor
+        // display buffer + GPU presentation upload.
         std::uint64_t multiplier = 3ull;
         if (ext == L".png" || ext == L".tif" || ext == L".tiff" ||
             ext == L".avif" || ext == L".heic" || ext == L".heif") multiplier = 4ull;
-        // CMYK/YCCK decode can hold source CMYK, converted sRGB/display pixels
-        // and ICC transform scratch concurrently. Keep more peak headroom than
-        // ordinary RGB JPEG instead of treating every .jpg alike.
-        if (image->sourceCmyk) multiplier = std::max<std::uint64_t>(multiplier, 6ull);
-        if (nativeBytes > (std::numeric_limits<std::uint64_t>::max)() / multiplier) return false;
-        const std::uint64_t estimatedPeak = nativeBytes * multiplier;
+        if (image->sourceCmyk) {
+            // In-place CMYK->sRGB avoids a second full working buffer during ICC,
+            // so budget intermediate/working + display/GPU upload + scratch.
+            multiplier = std::max<std::uint64_t>(multiplier, 4ull);
+        }
+        if (targetBytes > (std::numeric_limits<std::uint64_t>::max)() / multiplier) return false;
+        std::uint64_t estimatedPeak = targetBytes * multiplier;
+        // Progressive CMYK JPEGs retain full-resolution DCT coefficient planes
+        // inside libjpeg while decoding even reduced-scale IDCT outputs.
+        if (image->sourceCmyk && fasticc::IsJpegFamilyExtension(path) &&
+            fasticc::FastJpegDecoderAvailable()) {
+            fasticc::JpegDecodeTraits traits{};
+            if (fasticc::ProbeJpegDecodeTraits(path, traits) && traits.progressive && traits.cmyk &&
+                sourceHeight <= (std::numeric_limits<std::uint64_t>::max)() / sourceWidth) {
+                const std::uint64_t srcPixels = sourceWidth * sourceHeight;
+                const std::uint64_t coeffBytes = srcPixels <= (std::numeric_limits<std::uint64_t>::max)() / 8ull
+                    ? srcPixels * 8ull : (std::numeric_limits<std::uint64_t>::max)();
+                const std::uint64_t decodePeak = coeffBytes <= (std::numeric_limits<std::uint64_t>::max)() - targetBytes
+                    ? coeffBytes + targetBytes : (std::numeric_limits<std::uint64_t>::max)();
+                estimatedPeak = std::max(estimatedPeak, decodePeak);
+            }
+        }
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof(memory);
         if (ControlledGuiValidationMode() && controlledTotalPhysBytes_ != 0u &&
@@ -10575,12 +10600,19 @@
                     }
                 }
                 if (!gViewerShutdownCompleted.load(std::memory_order_acquire)) {
+                    const wchar_t* activeStep = shutdownStepName_.load(std::memory_order_acquire);
+                    const ULONGLONG stepStart = shutdownStepStartedAtMs_.load(std::memory_order_acquire);
+                    const ULONGLONG stepElapsed = stepStart > 0u ? (GetTickCount64() - stepStart) : 0u;
                     fasticc::AppendDiagnosticLog(
                         L"SHUTDOWN",
                         L"watchdog observed stalled shutdown without forced exit; phase=" +
                             std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)) +
+                            L"; step=" + std::wstring(activeStep ? activeStep : L"unknown") +
+                            L"; stepElapsedMs=" + std::to_wstring(stepElapsed) +
                             L"; activeFileCommits=" +
-                            std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)));
+                            std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)) +
+                            L"; cancelPasses=" +
+                            std::to_wstring(shutdownWatchdogCancelPasses_.load(std::memory_order_acquire)));
                     // This is the user's application, not an owned worker.
                     // Never terminate it while a file/recovery operation may
                     // still be outstanding. A stalled close remains diagnosable
@@ -10973,6 +11005,7 @@
     void ResetZoomDetailUpgradeState() {
         zoomDetailUpgradeInFlight_ = false;
         zoomDetailUpgradeGeneration_ = 0u;
+        zoomDetailUpgradeRequestedEdge_ = 0u;
         zoomDetailUpgradePath_.clear();
         CancelPendingFullResolutionCommit();
     }
@@ -10992,29 +11025,61 @@
         const bool rawPreview = currentImage_->fromRawPreview &&
             IsRawExtension(files_[currentIndex_]) &&
             !RawFullDecodeKnownUnavailable(files_[currentIndex_]);
-        if (decodedEdge == 0u || (!rawPreview && sourceEdge <= decodedEdge)) return;
+        const bool svgZoomUpgrade = HasExtension(files_[currentIndex_], {L".svg"}) &&
+            decodedEdge < fasticc::kSvgHighResMaximumEdge;
+        if (decodedEdge == 0u || (!rawPreview && !svgZoomUpgrade && sourceEdge <= decodedEdge)) return;
 
-        // Zoom is only a demand signal now; detail quality itself has one terminal
-        // state: source/native pixels. Avoid staged/partial rebuilds that competed
-        // with the final decode and made large-image quality arrive later.
-        const float visibleDemand = static_cast<float>(decodedEdge) * std::max(0.01f, targetZoom);
-        if (visibleDemand < static_cast<float>(decodedEdge) * 0.82f) return;
-        if (PendingFullResolutionHasNativeDetail()) {
+        // Compute the image edge actually required by the current zoom level so
+        // ultra-large images step up proportionally (e.g. 1/8 -> 1/4 -> 1/2 IDCT)
+        // and only decode full source pixels when zoom genuinely needs native detail.
+        const float effectiveZoom = std::max(0.01f, targetZoom);
+        const float neededEdgeF = static_cast<float>(decodedEdge) * effectiveZoom;
+        if (neededEdgeF < static_cast<float>(decodedEdge) * 0.82f) return;
+
+        UINT requestedEdge = 0u;
+        if (svgZoomUpgrade) {
+            if (neededEdgeF <= static_cast<float>(decodedEdge) * 1.02f) return;
+            requestedEdge = fasticc::kSvgHighResMaximumEdge;
+        } else if (!rawPreview) {
+            if (neededEdgeF <= static_cast<float>(decodedEdge) * 1.02f) return;
+            if (sourceEdge > 0u && neededEdgeF < static_cast<float>(sourceEdge) * 0.90f) {
+                requestedEdge = std::min<UINT>(sourceEdge, static_cast<UINT>(std::ceil(neededEdgeF)));
+            }
+        }
+        if (requestedEdge == 0u && PendingFullResolutionHasNativeDetail()) {
             RestartPendingFullResolutionStableCommit();
+            return;
+        }
+        if (pendingForeground_.active && pendingForeground_.qualityResult && IsCurrentPendingForeground()) {
+            const auto& pendingImage = pendingForeground_.qualityResult->image;
+            const UINT pendingEdge = pendingImage
+                ? std::max(pendingImage->width, pendingImage->height) : 0u;
+            const bool pendingCoversTarget = pendingImage &&
+                ((!pendingImage->displayProxy && !pendingImage->fromRawPreview) ||
+                 (requestedEdge != 0u && pendingEdge >= requestedEdge));
+            if (pendingCoversTarget) return;
+        }
+        if (zoomDetailUpgradeInFlight_ &&
+            zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration() &&
+            SamePath(zoomDetailUpgradePath_, files_[currentIndex_]) &&
+            (zoomDetailUpgradeRequestedEdge_ == 0u ||
+             (requestedEdge != 0u && zoomDetailUpgradeRequestedEdge_ >= requestedEdge))) {
             return;
         }
         if (imageLoad_.HasPendingFullUpgrade()) {
             imageLoad_.ClearPendingFullUpgrade();
         }
-        if (ScheduleCurrentNativeCacheHitIfAvailable()) return;
+        if (requestedEdge == 0u && ScheduleCurrentNativeCacheHitIfAvailable()) return;
         // Admission may reject this demand without queueing any work. Only an
         // accepted request owns in-flight state, so the same view can retry.
-        if (!QueueFullUpgrade(files_[currentIndex_], imageLoad_.CurrentGeneration(), 0u)) return;
+        if (!QueueFullUpgrade(files_[currentIndex_], imageLoad_.CurrentGeneration(), requestedEdge)) return;
         zoomDetailUpgradeInFlight_ = true;
         zoomDetailUpgradeGeneration_ = imageLoad_.CurrentGeneration();
+        zoomDetailUpgradeRequestedEdge_ = requestedEdge;
         zoomDetailUpgradePath_ = files_[currentIndex_];
         fasticc::AppendDiagnosticLogVerbose(
-            L"NATIVE_ARM", L"reason=zoom delayMs=0 path=" + zoomDetailUpgradePath_);
+            L"NATIVE_ARM", L"reason=zoom delayMs=0 edge=" + std::to_wstring(requestedEdge) +
+            L" path=" + zoomDetailUpgradePath_);
     }
 
     void CancelPendingFullUpgrade() {
@@ -11077,7 +11142,7 @@
         bool idleDetailCache = false) {
         if (path.empty() || generation == 0u || generation != imageLoad_.CurrentGeneration()) return false;
         DecodeRequest request{generation, path, monitorProfilePath_, maximumEdge, false, false};
-        if (maximumEdge != 0u && ViewportPrefetchPolicy(path)) {
+        if (maximumEdge != 0u && idleDetailCache && ViewportPrefetchPolicy(path)) {
             const RECT viewport = ImageFitViewportRect();
             request.fitViewportWidth = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
             request.fitViewportHeight = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
@@ -11100,10 +11165,11 @@
                 L" interactive=" + std::to_wstring(idleDetailCache ? 0 : 1) + L" path=" + path);
             return true;
         }
-        if (maximumEdge == 0u && currentImage_ && SamePath(path, CurrentSourcePath()) &&
-            !NativeDecodeAdmissionAvailable(path, currentImage_)) {
+        if (currentImage_ && SamePath(path, CurrentSourcePath()) &&
+            !NativeDecodeAdmissionAvailable(path, currentImage_, maximumEdge)) {
             fasticc::AppendDiagnosticLogVerbose(
-                L"UPGRADE_ADMISSION", L"native decode deferred by peak-memory budget path=" + path);
+                L"UPGRADE_ADMISSION", L"detail decode deferred by peak-memory budget edge=" +
+                    std::to_wstring(maximumEdge) + L" path=" + path);
             return false;
         }
         if (!EnsureUpgradeWorkerStarted()) {

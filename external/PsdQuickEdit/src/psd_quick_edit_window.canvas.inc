@@ -1371,6 +1371,82 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
         }
     }
     DrawPsdInspectorChromeD2D(hwnd);
+    if (g_workspaceTool == PsdWorkspaceTool::Batch && PsdPanelRectVisible(g_batchSession.layout.panel)) {
+        const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+        const auto toF = [](const RECT& r) {
+            return D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                               static_cast<float>(r.right), static_cast<float>(r.bottom));
+        };
+        ComPtr<ID2D1SolidColorBrush> textBrush;
+        ComPtr<IDWriteFactory> dwFactory;
+        if (SUCCEEDED(g_previewD2dTarget->CreateSolidColorBrush(
+                InspectorD2DColor(fasticc::UiPalette::kTextPrimary), &textBrush)) &&
+            SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf())))) {
+            ComPtr<IDWriteTextFormat> fmtBold, fmtSmall, fmtSmallRight;
+            dwFactory->CreateTextFormat(fasticc::UiTypography::family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * scale, L"zh-cn", &fmtBold);
+            dwFactory->CreateTextFormat(fasticc::UiTypography::family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f * scale, L"zh-cn", &fmtSmall);
+            dwFactory->CreateTextFormat(fasticc::UiTypography::family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f * scale, L"zh-cn", &fmtSmallRight);
+            if (fmtBold) fmtBold->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (fmtSmall) { fmtSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); fmtSmall->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+            if (fmtSmallRight) { fmtSmallRight->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); fmtSmallRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); fmtSmallRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+
+            const auto& L = g_batchSession.layout;
+            if (PsdPanelRectVisible(L.header) && fmtBold) {
+                const RECT titleRc{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(84 * scale)), L.header.bottom};
+                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kTextPrimary));
+                g_previewD2dTarget->DrawTextW(L"批量", 2, fmtBold.Get(), toF(titleRc), textBrush.Get());
+                const size_t pendingCnt = BatchEnabledCount();
+                if (pendingCnt > 0 && fmtSmallRight) {
+                    const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
+                    const RECT badgeRc{L.header.left + static_cast<LONG>(std::lround(42 * scale)), L.header.top,
+                                       L.header.right - static_cast<LONG>(std::lround(82 * scale)), L.header.bottom};
+                    textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+                    g_previewD2dTarget->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmtSmallRight.Get(), toF(badgeRc), textBrush.Get());
+                }
+            }
+            if (L.showHint && PsdPanelRectVisible(L.hint) && fmtSmall && !g_batchSession.statusHint.empty()) {
+                textBrush->SetColor(InspectorD2DColor(
+                    g_batchSession.trialBusy || g_batchSession.importBusy
+                        ? fasticc::UiPalette::kBrandLightText
+                        : fasticc::UiPalette::kNeutralSecondary));
+                g_previewD2dTarget->DrawTextW(g_batchSession.statusHint.c_str(),
+                    static_cast<UINT32>(g_batchSession.statusHint.size()), fmtSmall.Get(),
+                    toF(L.hint), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            if (PsdPanelRectVisible(L.propCard)) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(toF(L.propCard), 8.0f * scale, 8.0f * scale);
+                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+                g_previewD2dTarget->FillRoundedRectangle(rr, textBrush.Get());
+                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+                g_previewD2dTarget->DrawRoundedRectangle(rr, textBrush.Get(), std::max(1.0f, scale));
+            }
+            if (PsdPanelRectVisible(L.footerSummary) && fmtSmall) {
+                std::wstring summary;
+                size_t errCnt = 0, warnCnt = 0;
+                BatchIssueCounts(errCnt, warnCnt);
+                const size_t enabledCnt = BatchEnabledCount();
+                if (BatchHasDraft()) {
+                    summary = std::to_wstring(enabledCnt) + L" 项待应用";
+                    if (errCnt > 0) summary += L" · " + std::to_wstring(errCnt) + L" 项错误";
+                    if (warnCnt > 0) summary += L" · " + std::to_wstring(warnCnt) + L" 项需留意";
+                    textBrush->SetColor(InspectorD2DColor(
+                        errCnt > 0 ? fasticc::UiPalette::kFeedbackError
+                        : (warnCnt > 0 ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kNeutralSecondary)));
+                } else {
+                    summary = g_batchSession.checkedForExport.empty()
+                        ? L"点画面文字或搜索原文，直接替换"
+                        : (L"已勾选 " + std::to_wstring(g_batchSession.checkedForExport.size()) + L" 项作为导出范围");
+                    textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                }
+                g_previewD2dTarget->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()),
+                    fmtSmall.Get(), toF(L.footerSummary), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
     DrawPsdHistoryD2D(hwnd);
 }
 
@@ -1380,6 +1456,60 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     GetClientRect(hwnd, &client);
     qiewer::editorshell::DrawDockedFrame(dc, client, g_canvasRect);
     DrawPsdInspectorChromeGdi(hwnd, dc);
+    if (g_workspaceTool == PsdWorkspaceTool::Batch && PsdPanelRectVisible(g_batchSession.layout.panel)) {
+        const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+        const auto& L = g_batchSession.layout;
+        SetBkMode(dc, TRANSPARENT);
+        HFONT smallFont = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
+        HFONT boldFont = g_uiBoldFont ? g_uiBoldFont : g_uiFont;
+        if (PsdPanelRectVisible(L.header)) {
+            HGDIOBJ oldF = boldFont ? SelectObject(dc, boldFont) : nullptr;
+            SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+            RECT tr = L.header;
+            DrawTextW(dc, L"批量", 2, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (oldF) SelectObject(dc, oldF);
+            const size_t pendingCnt = BatchEnabledCount();
+            if (pendingCnt > 0) {
+                oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                SetTextColor(dc, qiewer::editorshell::kBrandLightText);
+                RECT br{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(82 * scale)), L.header.bottom};
+                const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
+                DrawTextW(dc, badge.c_str(), -1, &br, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                if (oldF) SelectObject(dc, oldF);
+            }
+        }
+        if (L.showHint && PsdPanelRectVisible(L.hint) && !g_batchSession.statusHint.empty()) {
+            HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+            SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+            RECT hr = L.hint;
+            DrawTextW(dc, g_batchSession.statusHint.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (oldF) SelectObject(dc, oldF);
+        }
+        if (PsdPanelRectVisible(L.propCard)) {
+            qiewer::editorshell::PaintSmoothRoundRect(dc, L.propCard, 8.0f * scale,
+                qiewer::editorshell::kPanelColor, true, qiewer::editorshell::kSurfaceCard,
+                true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+        }
+        if (PsdPanelRectVisible(L.footerSummary)) {
+            std::wstring summary;
+            size_t errCnt = 0, warnCnt = 0;
+            BatchIssueCounts(errCnt, warnCnt);
+            if (BatchHasDraft()) {
+                summary = std::to_wstring(BatchEnabledCount()) + L" 项待应用";
+                if (errCnt > 0) summary += L" · " + std::to_wstring(errCnt) + L" 项错误";
+                if (warnCnt > 0) summary += L" · " + std::to_wstring(warnCnt) + L" 项需留意";
+            } else {
+                summary = g_batchSession.checkedForExport.empty()
+                    ? L"点画面文字或搜索原文，直接替换"
+                    : (L"已勾选 " + std::to_wstring(g_batchSession.checkedForExport.size()) + L" 项作为导出范围");
+            }
+            HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+            SetTextColor(dc, errCnt > 0 ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+            RECT sr = L.footerSummary;
+            DrawTextW(dc, summary.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (oldF) SelectObject(dc, oldF);
+        }
+    }
     qiewer::editorshell::DrawHistoryPane(dc,g_inspectorSplit,g_uiFont,g_historyCollapsed,
         static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1),static_cast<int>(g_undoHistory.size()),
         g_historyScroll,static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f,
@@ -1460,6 +1590,28 @@ PsdSelectionOverlay BuildPsdSelectionOverlay(HWND hwnd, const RECT& dr) {
     PsdSelectionOverlay out{};
     if (!g_doc || g_doc->documentWidth() == 0 || g_doc->documentHeight() == 0 ||
         dr.right <= dr.left || dr.bottom <= dr.top) {
+        return out;
+    }
+    if (g_workspaceTool == PsdWorkspaceTool::Batch) {
+        if (!g_batchSession.activeKey) return out;
+        UnifiedLayerKind kind{};
+        size_t idx = 0;
+        if (!DecodeBatchKey(*g_batchSession.activeKey, kind, idx)) return out;
+        const auto docRc = BatchLayerDocRect(*g_doc, kind, idx);
+        if (!docRc) return out;
+        const double sx = static_cast<double>(dr.right - dr.left) / std::max<uint32_t>(1u, g_doc->documentWidth());
+        const double sy = static_cast<double>(dr.bottom - dr.top) / std::max<uint32_t>(1u, g_doc->documentHeight());
+        out.valid = true;
+        out.isText = (kind == UnifiedLayerKind::Text);
+        out.isImage = (kind == UnifiedLayerKind::Image);
+        out.outline = D2D1::RectF(
+            static_cast<float>(dr.left + docRc->left * sx),
+            static_cast<float>(dr.top + docRc->top * sy),
+            static_cast<float>(dr.left + docRc->right * sx),
+            static_cast<float>(dr.top + docRc->bottom * sy));
+        out.label = BatchRowPrimaryText(kind, idx);
+        out.showHandles = false;
+        out.contentAdjustSubmode = (kind == UnifiedLayerKind::Image && BatchHasDraft() && !g_batchSession.compareBefore);
         return out;
     }
     if (g_selectedImageLayer >= 0 &&
@@ -1968,8 +2120,37 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
             PreviewRectF(dr), PreviewRectF(viewport), interactive);
         return viewportDrawResult == S_OK;
     };
-    const bool preferCommittedViewport = !g_previewDragging && !g_imageInteractionBaseline && hasViewportScene;
-    if (preferCommittedViewport) {
+    const bool useBatchTrialFrame =
+        g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft() && !g_batchSession.compareBefore &&
+        g_batchSession.trialPreviewReady && g_batchSession.trialWidth > 0 && g_batchSession.trialHeight > 0 &&
+        !g_batchSession.trialBgra.empty();
+    const bool useBatchTrialScene =
+        g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft() && !g_batchSession.compareBefore &&
+        g_batchSession.trialPreviewReady && static_cast<bool>(g_batchSession.trialViewportScene);
+    const bool preferCommittedViewport = !useBatchTrialFrame && !useBatchTrialScene &&
+        !g_previewDragging && !g_imageInteractionBaseline && hasViewportScene;
+    if (useBatchTrialScene) {
+        drewViewportEdit = drawViewport(g_batchSession.trialViewportScene, false);
+    }
+    if (!drewViewportEdit && useBatchTrialFrame) {
+        if (!g_previewD2dBatchTrialBitmap || g_previewD2dBatchTrialSeq != g_batchSession.trialReadySequence) {
+            g_previewD2dBatchTrialBitmap.Reset();
+            D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            g_previewD2dTarget->CreateBitmap(
+                D2D1::SizeU(g_batchSession.trialWidth, g_batchSession.trialHeight),
+                g_batchSession.trialBgra.data(),
+                g_batchSession.trialWidth * 4u,
+                props,
+                g_previewD2dBatchTrialBitmap.ReleaseAndGetAddressOf());
+            g_previewD2dBatchTrialSeq = g_batchSession.trialReadySequence;
+        }
+        if (g_previewD2dBatchTrialBitmap) {
+            DrawPreviewBitmapD2D(g_previewD2dBatchTrialBitmap.Get(), PreviewRectF(dr), 1.0f, false);
+            drewExactBitmap = true;
+        }
+    }
+    if (!drewViewportEdit && !drewExactBitmap && preferCommittedViewport) {
         drewViewportEdit = drawViewport(g_viewportScene, false);
         if (drewViewportEdit) g_viewportDragPreview = {};
     }
@@ -1977,7 +2158,7 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
         g_viewportDragPreview.revision == g_currentRevision &&
         drawViewport(g_viewportDragPreview.frame, g_previewDragging || static_cast<bool>(g_viewportDragPreview.base));
 
-    if (!drewViewportEdit && !drewViewportDrag && useTextMove) {
+    if (!drewViewportEdit && !drewExactBitmap && !drewViewportDrag && useTextMove) {
         const auto& proxy = *g_textMoveProxy;
         const auto& layer = g_doc->info(static_cast<size_t>(g_selectedLayer));
         const float sx = static_cast<float>(dr.right-dr.left) / g_doc->documentWidth();
@@ -1990,7 +2171,7 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
             dr.left + (proxy.right + layer.translationX)*sx,
             dr.top + (proxy.bottom + layer.translationY)*sy), 1.0f, true);
         g_previewD2dTarget->PopAxisAlignedClip();
-    } else if (!drewViewportEdit && !drewViewportDrag && (hasViewportScene || hasPendingViewportHold || hasExact)) {
+    } else if (!drewViewportEdit && !drewExactBitmap && !drewViewportDrag && (hasViewportScene || hasPendingViewportHold || hasExact)) {
         if (!preferCommittedViewport && hasViewportScene) {
             drewViewportEdit = drawViewport(g_viewportScene, false);
         }
@@ -2450,6 +2631,28 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             const double canvasX = displayScaleX > 0.0 ? (pt.x - dr.left) / displayScaleX : 0.0;
             const double canvasY = displayScaleY > 0.0 ? (pt.y - dr.top) / displayScaleY : 0.0;
 
+            if (g_workspaceTool == PsdWorkspaceTool::Batch) {
+                if (BeginBatchTextEditAtCanvasPoint(canvasX, canvasY)) return 0;
+                if (!g_batchSession.compareBefore && g_batchSession.activeKey && PsdCanMutate()) {
+                    UnifiedLayerKind k{}; size_t idx = 0;
+                    if (DecodeBatchKey(*g_batchSession.activeKey, k, idx) && k == UnifiedLayerKind::Image) {
+                        if (auto docRc = BatchLayerDocRect(*g_doc, k, idx);
+                            docRc && canvasX >= docRc->left && canvasX <= docRc->right &&
+                            canvasY >= docRc->top && canvasY <= docRc->bottom) {
+                            const auto pit = g_batchPending.find(*g_batchSession.activeKey);
+                            const auto& ii = g_doc->imageInfo(idx);
+                            g_batchContentDragging = true;
+                            g_batchDragKey = *g_batchSession.activeKey;
+                            g_batchDragStartPt = pt;
+                            g_batchDragStartOffsetX = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetX : ii.offsetX;
+                            g_batchDragStartOffsetY = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetY : ii.offsetY;
+                            SetCapture(hwnd);
+                            return 0;
+                        }
+                    }
+                }
+                return 0;
+            }
             if (g_workspaceTool != PsdWorkspaceTool::SelectMove) return 0;
             if (PsdImageContentAdjustActive()) {
                 const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -2667,6 +2870,13 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 }
                 g_gapCycle.Reset();
             }
+            if (g_batchContentDragging) {
+                g_batchContentDragging = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                BuildAndQueueBatchTrial(true);
+                UpdateBatchPropertyControls();
+                return 0;
+            }
             if (g_previewDragging) {
                 // The release can arrive before a final WM_MOUSEMOVE/frame tick.
                 // Both image and text transactions must include its position.
@@ -2692,6 +2902,32 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             CancelPsdImageInteraction();
             return 0;
         case WM_MOUSEMOVE:
+            if (g_batchContentDragging && g_doc) {
+                const RECT dr = ImagePreviewDrawRect(hwnd);
+                const double sx = (dr.right > dr.left && g_doc->documentWidth() > 0)
+                    ? static_cast<double>(dr.right - dr.left) / g_doc->documentWidth() : 1.0;
+                const double sy = (dr.bottom > dr.top && g_doc->documentHeight() > 0)
+                    ? static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight() : 1.0;
+                const double dxDoc = (GET_X_LPARAM(lParam) - g_batchDragStartPt.x) / std::max(1e-6, sx);
+                const double dyDoc = (GET_Y_LPARAM(lParam) - g_batchDragStartPt.y) / std::max(1e-6, sy);
+                UnifiedLayerKind k{}; size_t idx = 0;
+                if (DecodeBatchKey(g_batchDragKey, k, idx) && k == UnifiedLayerKind::Image && idx < g_doc->imageLayerCount()) {
+                    EnsureBatchBaseline();
+                    auto& edit = g_batchPending[g_batchDragKey];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    edit.transformOverridden = true;
+                    const auto& ii = g_doc->imageInfo(idx);
+                    if (!edit.fitModeOverridden) edit.fitMode = ii.fitMode;
+                    edit.userScale = edit.userScale > 0.0 ? edit.userScale : ii.userScale;
+                    edit.offsetX = g_batchDragStartOffsetX + dxDoc;
+                    edit.offsetY = g_batchDragStartOffsetY + dyDoc;
+                    ScheduleBatchTrialPreview();
+                    UpdateBatchPropertyControls();
+                }
+                return 0;
+            }
             if (g_historyDividerDragging) {
                 g_historyHeight=std::max(0,MulDiv(g_rightPanelRect.bottom-GET_Y_LPARAM(lParam),96,static_cast<int>(PsdWorkspaceDpi(hwnd)))-qiewer::editorshell::kHistoryHeaderHeight-qiewer::editorshell::kHistoryDividerHeight);
                 Layout(GetParent(hwnd));InvalidateRect(hwnd,&g_rightPanelRect,FALSE);return 0;

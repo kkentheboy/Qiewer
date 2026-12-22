@@ -85,6 +85,7 @@
 #include "jpeg_fast_decoder.h"
 #include "jpeg_structure.h"
 #include "image_types.h"
+#include "svg_decode.h"
 #include "editor_preview_histogram.h"
 #include "sequence_runtime.h"
 #include "sequence_session_runtime.h"
@@ -4293,6 +4294,176 @@ HRESULT ConvertIccCmykToDestination(
     return S_OK;
 }
 
+// Converts a 32bpp CMYK buffer to 32bpp PBGRA sRGB in-place using bounded per-thread
+// row strips so ultra-large CMYK JPEGs avoid holding both a full CMYK buffer and a
+// full sRGB output buffer concurrently. All ICC transformers are initialized before
+// any pixel is mutated; *mutatedOut is set to true only once row writes may begin.
+HRESULT ConvertEmbeddedIccCmykToSrgbInPlace(
+    IWICImagingFactory* factory,
+    UINT width,
+    UINT height,
+    std::vector<BYTE>& pixels,
+    const std::vector<BYTE>& iccProfile,
+    const std::function<bool()>& shouldCancel = {},
+    bool* mutatedOut = nullptr) {
+    if (mutatedOut) *mutatedOut = false;
+    fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::Icc);
+    ScopedIccCpuMeasurement cpuMeasurement;
+    const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(width) * height;
+    const std::uint64_t stride64 = static_cast<std::uint64_t>(width) * 4ull;
+    const std::uint64_t bytes64 = stride64 * height;
+    if (!factory || width == 0u || height == 0u || iccProfile.empty() ||
+        !IccProfileIsCmyk(iccProfile) || pixelCount64 > SIZE_MAX / 4u ||
+        stride64 > UINT_MAX || bytes64 > UINT_MAX ||
+        pixels.size() < static_cast<std::size_t>(bytes64)) {
+        return E_INVALIDARG;
+    }
+    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    IWICColorContext* sourceContext = nullptr;
+    IWICColorContext* destination = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
+    HRESULT hr = CreateValidatedIccContextFromBytes(factory, iccProfile, &sourceContext);
+    if (SUCCEEDED(hr)) hr = AcquireWorkerSrgbContext(factory, &destination);
+    if (SUCCEEDED(hr)) {
+        hr = fasticc::CreateReadOnlyMemoryBitmapSource(
+            width, height, GUID_WICPixelFormat32bppCMYK,
+            static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
+            pixels.data(), &sourceBitmap);
+    }
+    if (FAILED(hr) || !sourceBitmap || !sourceContext || !destination) {
+        SafeRelease(sourceBitmap);
+        SafeRelease(destination);
+        SafeRelease(sourceContext);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    const UINT rowsPerStrip = std::max<UINT>(
+        1u, std::min<UINT>(128u, static_cast<UINT>((1024ull * 1024ull) / std::max<std::uint64_t>(1ull, stride64))));
+    const std::size_t poolWorkers = fasticc::GlobalThreadPool().WorkerCount();
+    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u &&
+        !fasticc::GlobalThreadPool().IsCurrentWorker();
+    const std::size_t taskCount = useParallel ? std::min<std::size_t>(poolWorkers, 16u) : 1u;
+
+    std::vector<IWICColorTransform*> transformers(taskCount, nullptr);
+    struct ScopedTransformerRelease {
+        std::vector<IWICColorTransform*>& transformers;
+        ~ScopedTransformerRelease() {
+            for (auto*& transformer : transformers) SafeRelease(transformer);
+        }
+    } transformerRelease{transformers};
+
+    // Phase 1: initialize every transformer before mutating any pixel row so a
+    // malformed or incompatible ICC profile leaves pixels untouched for fallback.
+    std::atomic<HRESULT> initError{S_OK};
+    if (!useParallel) {
+        IWICColorTransform* tr = nullptr;
+        hr = factory->CreateColorTransformer(&tr);
+        if (SUCCEEDED(hr)) {
+            hr = tr->Initialize(sourceBitmap, sourceContext, destination, GUID_WICPixelFormat32bppPBGRA);
+        }
+        transformers[0] = tr;
+    } else {
+        fasticc::SubmitBatchAndJoin(
+            taskCount,
+            [](auto&& task) {
+                return fasticc::GlobalThreadPool().Submit(
+                    std::forward<decltype(task)>(task), fasticc::TaskPriority::Interactive);
+            },
+            [&](std::size_t i) {
+                if (shouldCancel && shouldCancel()) {
+                    initError.store(HRESULT_FROM_WIN32(ERROR_CANCELLED), std::memory_order_relaxed);
+                    return;
+                }
+                IWICColorTransform* tr = nullptr;
+                HRESULT localHr = factory->CreateColorTransformer(&tr);
+                if (SUCCEEDED(localHr)) {
+                    localHr = tr->Initialize(sourceBitmap, sourceContext, destination, GUID_WICPixelFormat32bppPBGRA);
+                }
+                transformers[i] = tr;
+                if (FAILED(localHr) || !tr) {
+                    HRESULT expected = S_OK;
+                    initError.compare_exchange_strong(
+                        expected, FAILED(localHr) ? localHr : E_FAIL, std::memory_order_relaxed);
+                }
+            });
+        hr = initError.load(std::memory_order_relaxed);
+    }
+
+    if (FAILED(hr) || (shouldCancel && shouldCancel())) {
+        const HRESULT failHr = (shouldCancel && shouldCancel())
+            ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : hr;
+        SafeRelease(sourceBitmap);
+        SafeRelease(destination);
+        SafeRelease(sourceContext);
+        return failHr;
+    }
+
+    // Phase 2: convert disjoint row strips via a small per-thread scratch buffer.
+    if (mutatedOut) *mutatedOut = true;
+    const auto processRange = [&](std::size_t i, UINT yStart, UINT yEnd,
+                                  std::atomic<bool>& cancelledOrFailed,
+                                  std::atomic<HRESULT>& firstError) {
+        if (yStart >= yEnd || !transformers[i]) return;
+        std::vector<BYTE> scratch;
+        const std::size_t maxStripBytes = static_cast<std::size_t>(stride64) *
+            std::min<UINT>(rowsPerStrip, yEnd - yStart);
+        try { scratch.resize(maxStripBytes); }
+        catch (...) {
+            cancelledOrFailed.store(true, std::memory_order_relaxed);
+            firstError.store(E_OUTOFMEMORY, std::memory_order_relaxed);
+            return;
+        }
+        IWICColorTransform* tr = transformers[i];
+        for (UINT y = yStart; y < yEnd; y += rowsPerStrip) {
+            if (cancelledOrFailed.load(std::memory_order_relaxed)) break;
+            if (shouldCancel && shouldCancel()) {
+                cancelledOrFailed.store(true, std::memory_order_relaxed);
+                firstError.store(HRESULT_FROM_WIN32(ERROR_CANCELLED), std::memory_order_relaxed);
+                break;
+            }
+            const UINT rows = std::min<UINT>(rowsPerStrip, yEnd - y);
+            WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), static_cast<INT>(rows)};
+            const std::size_t chunkBytes = static_cast<std::size_t>(stride64) * rows;
+            const HRESULT copyHr = tr->CopyPixels(
+                &rect, static_cast<UINT>(stride64), static_cast<UINT>(chunkBytes), scratch.data());
+            if (FAILED(copyHr)) {
+                cancelledOrFailed.store(true, std::memory_order_relaxed);
+                firstError.store(copyHr, std::memory_order_relaxed);
+                break;
+            }
+            std::memcpy(pixels.data() + static_cast<std::size_t>(stride64) * y,
+                        scratch.data(), chunkBytes);
+        }
+    };
+
+    std::atomic<bool> cancelledOrFailed{false};
+    std::atomic<HRESULT> firstError{S_OK};
+    if (!useParallel) {
+        processRange(0u, 0u, height, cancelledOrFailed, firstError);
+    } else {
+        const UINT chunkRows = (height + static_cast<UINT>(taskCount) - 1u) / static_cast<UINT>(taskCount);
+        fasticc::SubmitBatchAndJoin(
+            taskCount,
+            [](auto&& task) {
+                return fasticc::GlobalThreadPool().Submit(
+                    std::forward<decltype(task)>(task), fasticc::TaskPriority::Interactive);
+            },
+            [&](std::size_t i) {
+                ScopedIccCpuMeasurement workerCpu;
+                const UINT yStart = static_cast<UINT>(i * chunkRows);
+                const UINT yEnd = std::min<UINT>(height, static_cast<UINT>((i + 1u) * chunkRows));
+                processRange(i, yStart, yEnd, cancelledOrFailed, firstError);
+            });
+    }
+
+    SafeRelease(sourceBitmap);
+    SafeRelease(destination);
+    SafeRelease(sourceContext);
+    return cancelledOrFailed.load(std::memory_order_relaxed)
+        ? firstError.load(std::memory_order_relaxed) : S_OK;
+}
+
 const std::vector<BYTE>* SafeDefaultCmykProfile() {
     static std::once_flag once;
     static std::vector<BYTE> profile;
@@ -8176,16 +8347,27 @@ HRESULT DecodeImageFileLegacy(
     // at a native 1/2, 1/4 or 1/8 DCT scale and yields after scanlines, so a
     // superseded camera JPEG stops consuming CPU/disk almost immediately.
     if (HasExtension(path, {L".svg"})) {
-        // Windows has no general SVG WIC decoder. The installed Qiewer SVG
-        // thumbnail provider renders the vector through Direct2D; reuse that
-        // isolated Shell path for the normal viewer instead of treating SVG as
-        // an unsupported raster file.
-        const HRESULT svgHr = DecodeShellThumbnail(
-            factory, path, monitorProfilePath, output,
-            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel,
+        // Windows has no general SVG WIC decoder, and Explorer's Shell
+        // thumbnail route returns Qiewer's badged thumbnail bitmap. Rasterize
+        // SVG directly through Direct2D so the viewer stays badge-free and can
+        // re-decode up to kSvgHighResMaximumEdge (4K) when zooming in.
+        const HRESULT svgHr = fasticc::svg_decode::DecodeSvgFile(
+            path, output, maximumEdge, sequenceProxy, shouldCancel,
             fitViewportWidth, fitViewportHeight);
-        if (SUCCEEDED(svgHr) && output) return S_OK;
         if (svgHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return svgHr;
+        if (FAILED(svgHr) || !output) return FAILED(svgHr) ? svgHr : WINCODEC_ERR_BADIMAGE;
+        if (FAILED(ConvertSrgbPixelsForMonitor(
+                factory,
+                output->width,
+                output->height,
+                output->srgbPixels,
+                monitorProfilePath,
+                output->displayPixels,
+                shouldCancel))) {
+            output->displayPixels.clear();
+        }
+        SetDiagDecodeRoute(L"svg-direct2d");
+        return S_OK;
     }
 
     if (fasticc::IsJpegFamilyExtension(path) &&
@@ -8257,11 +8439,11 @@ HRESULT DecodeImageFileLegacy(
                         factory, draftImage->width, draftImage->height,
                         draftImage->srgbPixels, monitorProfilePath,
                         draftImage->displayPixels, shouldCancel);
-                    if (FAILED(monitorHr) || draftImage->displayPixels.empty()) {
-                        draftImage->displayPixels = draftImage->srgbPixels;
+                    if (FAILED(monitorHr)) {
+                        draftImage->displayPixels.clear();
                     }
                 } else {
-                    draftImage->displayPixels = draftImage->srgbPixels;
+                    draftImage->displayPixels.clear();
                 }
 
                 if (!draftImage->srgbPixels.empty() && !(shouldCancel && shouldCancel())) {
@@ -8325,15 +8507,19 @@ HRESULT DecodeImageFileLegacy(
             if (fastJpeg.cmyk) {
                 HRESULT cmykHr = E_FAIL;
                 bool embeddedProfileAccepted = false;
+                bool cmykBufferMutated = false;
                 if (!fastJpeg.iccProfile.empty()) {
-                    cmykHr = ConvertEmbeddedIccCmykToSrgb(
+                    cmykHr = ConvertEmbeddedIccCmykToSrgbInPlace(
                         factory, fastImage->width, fastImage->height,
-                        fastJpeg.cmykPixels, {}, fastJpeg.iccProfile,
-                        fastImage->srgbPixels, shouldCancel);
-                    if (SUCCEEDED(cmykHr) && !fastImage->srgbPixels.empty()) {
+                        fastJpeg.cmykPixels, fastJpeg.iccProfile,
+                        shouldCancel, &cmykBufferMutated);
+                    if (SUCCEEDED(cmykHr)) {
                         embeddedProfileAccepted = true;
                         fastImage->usedEmbeddedIcc = true;
+                        fastImage->srgbPixels = std::move(fastJpeg.cmykPixels);
                     } else if (cmykHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                        return cmykHr;
+                    } else if (cmykBufferMutated) {
                         return cmykHr;
                     } else {
                         // Embedded ICC is optional. A malformed/incompatible profile
@@ -8345,13 +8531,16 @@ HRESULT DecodeImageFileLegacy(
 
                 if (!embeddedProfileAccepted && fastImage->srgbPixels.empty()) {
                     if (const std::vector<BYTE>* fallbackProfile = SafeDefaultCmykProfile()) {
-                        cmykHr = ConvertEmbeddedIccCmykToSrgb(
+                        cmykHr = ConvertEmbeddedIccCmykToSrgbInPlace(
                             factory, fastImage->width, fastImage->height,
-                            fastJpeg.cmykPixels, {}, *fallbackProfile,
-                            fastImage->srgbPixels, shouldCancel);
-                        if (cmykHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return cmykHr;
-                        if (FAILED(cmykHr) || fastImage->srgbPixels.empty()) {
-                            fastImage->srgbPixels.clear();
+                            fastJpeg.cmykPixels, *fallbackProfile,
+                            shouldCancel, &cmykBufferMutated);
+                        if (SUCCEEDED(cmykHr)) {
+                            fastImage->srgbPixels = std::move(fastJpeg.cmykPixels);
+                        } else if (cmykHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                            return cmykHr;
+                        } else if (cmykBufferMutated) {
+                            return cmykHr;
                         }
                     }
                 }
@@ -8425,6 +8614,14 @@ HRESULT DecodeImageFileLegacy(
         if (fastJpeg.cancelled || (shouldCancel && shouldCancel())) {
             return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         }
+        fasticc::AppendDiagnosticLog(
+            L"FAST_JPEG_FALLBACK",
+            L"ok=" + std::to_wstring(fastDecoded ? 1 : 0) +
+            L" havePixels=" + std::to_wstring(haveFastPixels ? 1 : 0) +
+            L" cmyk=" + std::to_wstring(fastJpeg.cmyk ? 1 : 0) +
+            L" size=" + std::to_wstring(fastJpeg.width) + L"x" + std::to_wstring(fastJpeg.height) +
+            L" err=" + fastJpegError +
+            L" path=" + path);
         // Any unsupported/corrupt case falls through to WIC/GDI+ for maximum
         // compatibility; the fast decoder never reduces format coverage.
     }
@@ -8850,6 +9047,20 @@ public:
         }
         StopEdgeComparePreviewAnimation();
         KillTimer(hwnd_, kToolbarAutoHideIdleTimerId);
+        const auto shutdownStep = [&](const wchar_t* stepName, auto&& action) {
+            const ULONGLONG startedAt = GetTickCount64();
+            shutdownStepName_.store(stepName, std::memory_order_release);
+            shutdownStepStartedAtMs_.store(startedAt, std::memory_order_release);
+            action();
+            const ULONGLONG elapsedMs = GetTickCount64() - startedAt;
+            if (elapsedMs >= 50u || fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLog(
+                    L"SHUTDOWN_STEP",
+                    L"phase=" + std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)) +
+                    L" step=" + std::wstring(stepName) +
+                    L" elapsedMs=" + std::to_wstring(elapsedMs));
+            }
+        };
         shutdownPhase_.store(1u, std::memory_order_release); // cancel requested
         shuttingDown_.store(true);
         NotifyHeavyOperationCancel();
@@ -8891,32 +9102,40 @@ public:
         ClearCompareCandidateStripState();
         CancelAllCompareShootingInfoReads();
         CaptureShutdownCancelHandlesSnapshot();
-        CancelShutdownSynchronousIo();
-        StopFolderScanWorker();
-        StopUpgradeWorker();
-        StopLoadWorkers();
-        StopFastBrowseFeedbackWorker();
-        StopPrefetchWorker();
-        StopRecipeSaveWorker();
-        StopTemporaryGroupAvailabilityWorker();
-        StopInitialPathResolveWorker();
-        StopCompareLoadWorkers();
-        StopMonitorColorRefreshWorker();
-        StopChromaPreviewWorker();
-        if (animationColorWindowThread_.joinable()) {
-            CancelSynchronousIo(animationColorWindowThread_.native_handle());
-            animationColorWindowThread_.join();
-        }
+        shutdownStep(L"CancelShutdownSynchronousIo", [&]() { CancelShutdownSynchronousIo(); });
+        shutdownStep(L"StopFolderScanWorker", [&]() { StopFolderScanWorker(); });
+        shutdownStep(L"StopUpgradeWorker", [&]() { StopUpgradeWorker(); });
+        shutdownStep(L"StopLoadWorkers", [&]() { StopLoadWorkers(); });
+        shutdownStep(L"StopFastBrowseFeedbackWorker", [&]() { StopFastBrowseFeedbackWorker(); });
+        shutdownStep(L"StopPrefetchWorker", [&]() { StopPrefetchWorker(); });
+        shutdownStep(L"StopRecipeSaveWorker", [&]() { StopRecipeSaveWorker(); });
+        shutdownStep(L"StopTemporaryGroupAvailabilityWorker", [&]() { StopTemporaryGroupAvailabilityWorker(); });
+        shutdownStep(L"StopInitialPathResolveWorker", [&]() { StopInitialPathResolveWorker(); });
+        shutdownStep(L"StopCompareLoadWorkers", [&]() { StopCompareLoadWorkers(); });
+        shutdownStep(L"StopMonitorColorRefreshWorker", [&]() { StopMonitorColorRefreshWorker(); });
+        shutdownStep(L"StopChromaPreviewWorker", [&]() { StopChromaPreviewWorker(); });
+        shutdownStep(L"JoinAnimationColorWindowThread", [&]() {
+            if (animationColorWindowThread_.joinable()) {
+                CancelSynchronousIo(animationColorWindowThread_.native_handle());
+                animationColorWindowThread_.join();
+            }
+        });
         shutdownPhase_.store(2u, std::memory_order_release); // joining auxiliary work
-        for (auto& entry : compareSession_.UpgradeThreads()) {
-            if (entry.worker.joinable()) entry.worker.join();
-        }
-        compareSession_.UpgradeThreads().clear();
-        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
-        for (std::thread& worker : auxiliaryThreads_) {
-            if (worker.joinable()) worker.join();
-        }
-        auxiliaryThreads_.clear();
+        shutdownStep(L"JoinCompareUpgradeThreads", [&]() {
+            for (auto& entry : compareSession_.UpgradeThreads()) {
+                if (entry.worker.joinable()) entry.worker.join();
+            }
+            compareSession_.UpgradeThreads().clear();
+        });
+        shutdownStep(L"JoinRecipePreviewWorkers", [&]() {
+            editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        });
+        shutdownStep(L"JoinAuxiliaryThreads", [&]() {
+            for (std::thread& worker : auxiliaryThreads_) {
+                if (worker.joinable()) worker.join();
+            }
+            auxiliaryThreads_.clear();
+        });
         for (auto& entry : ocrPrepareMailbox_.CloseAndTake()) DeleteOwnedOcrPreparation(*entry.second);
         ocrResultMailbox_.Close();
         compareLoadMailbox_.Close();
@@ -8958,18 +9177,30 @@ public:
         // teardown so text-only/search requests that did not hold a document
         // session lease never leave QiewerPdfWorker.exe alive until static
         // destructor order.
-        fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
-        fasticc::ipc::mediaworker::MediaWorkerClient::Shared().Shutdown();
-        browse2dHdrClient_.Shutdown();
-        restoreExecutionService_.Shutdown();
+        shutdownStep(L"ShutdownPdfWorker", [&]() {
+            fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+        });
+        shutdownStep(L"ShutdownMediaWorker", [&]() {
+            fasticc::ipc::mediaworker::MediaWorkerClient::Shared().Shutdown();
+        });
+        shutdownStep(L"ShutdownBrowse2dHdrClient", [&]() {
+            browse2dHdrClient_.Shutdown();
+        });
+        shutdownStep(L"ShutdownRestoreExecutionService", [&]() {
+            restoreExecutionService_.Shutdown();
+        });
         // All Qiewer-owned callers that may wait on pool futures have stopped.
         // Shut the shared pool down while the shutdown watchdog is still active;
         // otherwise a blocked running task can leave an invisible zombie process
         // during static destruction after the Viewer has declared shutdown complete.
-        fasticc::GlobalThreadPool().Shutdown(true);
+        shutdownStep(L"ShutdownGlobalThreadPool", [&]() {
+            fasticc::GlobalThreadPool().Shutdown(true);
+        });
         // PreviewCore owns D3D resources; join its Qiewer-owned worker before
         // releasing the parent rendering/COM lifetime.
-        advancedPreviewHost_.Shutdown();
+        shutdownStep(L"ShutdownAdvancedPreviewHost", [&]() {
+            advancedPreviewHost_.Shutdown();
+        });
         // Final Stage 4 evidence is emitted only after every producer that can
         // record decode/color/identity work has stopped, so shutdown cannot
         // under-count the last in-flight samples.
@@ -17036,7 +17267,6 @@ private:
                 if (!PostMessageW(result->windows[i].hwnd, WM_CLOSE, 0, 0)) ++result->closePostFailed;
             }
             if (result->closePostFailed != 0u) ShowToast(L"部分窗口未能提交关闭请求");
-            else ShowActionToast(L"正在关闭其他窗口");
             runningImagePanelWindows_.clear();
             ClearRunningImagePanelTransientState(true);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -17044,6 +17274,7 @@ private:
             if (SetTimer(hwnd_, kRunningImagePanelCloseReconcileTimerId,
                     kRunningImagePanelCloseReconcileMs, nullptr) == 0u) {
                 runningImagePanelCloseReconcilePending_ = false;
+                if (result->closePostFailed == 0u) ShowActionToast(L"正在关闭其他窗口");
                 ScheduleRunningImagePanelRefresh();
             }
             return;
@@ -19068,6 +19299,8 @@ private:
     std::optional<ThumbnailCompareReturnState> pendingThumbnailCompareRestore_;
     std::uint64_t thumbnailCompareRestoreGeneration_ = 0u;
     std::optional<std::size_t> normalThumbnailFocusedItem_;
+    int thumbnailSizeWheelRemainder_ = 0;
+    int thumbnailSidebarWheelRemainder_ = 0;
     bool normalThumbnailMarqueeActive_ = false;
     bool normalThumbnailMarqueeMoved_ = false;
     POINT normalThumbnailMarqueeStart_{0, 0};
@@ -19176,7 +19409,11 @@ private:
     float normalViewLockAppliedPanY_ = 0.0f;
     bool zoomDetailUpgradeInFlight_ = false;
     uint64_t zoomDetailUpgradeGeneration_ = 0u;
+    UINT zoomDetailUpgradeRequestedEdge_ = 0u;
     std::wstring zoomDetailUpgradePath_;
+    std::wstring decodeFailurePath_;
+    std::wstring decodeFailureMessage_;
+    uint64_t decodeFailureGeneration_ = 0u;
     std::unique_ptr<AsyncLoadResult> pendingFullResolutionResult_;
     std::unique_ptr<RecipePreviewAsyncResult> pendingRecipePreviewResult_;
     StableFullResolutionViewSnapshot stableFullResolutionViewSnapshot_{};
@@ -20124,6 +20361,8 @@ private:
     std::atomic_bool shuttingDown_{false};
     std::atomic_bool shutdownWatchdogArmed_{false};
     std::atomic<unsigned int> shutdownPhase_{0u};
+    std::atomic<const wchar_t*> shutdownStepName_{L"none"};
+    std::atomic<unsigned long long> shutdownStepStartedAtMs_{0u};
     std::atomic<unsigned int> activeFileCommitCount_{0u};
     std::atomic<std::uint64_t> fileCommitActivityRevision_{0u};
     std::mutex fileCommitAdmissionMutex_;
@@ -20596,7 +20835,9 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
     const int jpegQuality = std::clamp(settings.quickJpegQuality, 1, 100);
     const int pngQuality = std::clamp(settings.quickPngQuality, 1, 100);
 
-    bool isPng = (ext == L".png");
+    // Explorer's single-file conversion keeps transparency in PNG and uses
+    // JPEG for opaque images, including PNGs with an entirely opaque alpha channel.
+    bool isPng = false;
     const bool isJpeg = fasticc::IsJpegFamilyExtension(ext);
     const bool structuredSource =
         IsPsdExtension(sourcePath) || IsAiExtension(sourcePath) || IsRawExtension(sourcePath);
@@ -20612,7 +20853,7 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
 
     bool prelimNativeSupported = false;
     if (nativeInput) {
-        if (!isPng && !isJpeg) isPng = nativeInput->meaningfulAlpha;
+        if (!isJpeg) isPng = nativeInput->meaningfulAlpha;
         const GUID prelimContainer = isPng ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
         prelimNativeSupported = BatchNativeFormatSupportedByTarget(
             prelimContainer, nativeInput->model, nativeInput->meaningfulAlpha);
@@ -20628,7 +20869,7 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
             image->srgbPixels.empty() || image->IsAnimated() || image->animationSource) {
             return 1;
         }
-        if (!isPng && !isJpeg) {
+        if (!isJpeg) {
             isPng = HasMeaningfulAlpha(*image);
         }
     }

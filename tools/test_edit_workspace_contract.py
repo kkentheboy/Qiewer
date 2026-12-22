@@ -392,8 +392,10 @@ assert 'NormalizeEditedJpegMetadata(path' in MAIN
 
 
 # 02A #5: a focused native trackbar must forward the configured original/result
-# shortcut to the editor owner, while key-up remains paired with the key-down.
+# and undo/redo shortcuts to the editor owner, while key-up remains paired with the key-down.
 assert 'ShortcutMatches(app->settings_.shortcutEditToggleOriginal, wParam)' in VIEWER_APP_IMPL
+assert 'ShortcutMatchesWithControl(app->settings_.shortcutUndo, wParam, controlDown)' in VIEWER_APP_IMPL
+assert 'MatchesEditRedo(wParam, controlDown)' in VIEWER_APP_IMPL
 assert 'message == WM_KEYUP && app->editOriginalActiveKey_ != 0' in VIEWER_APP_IMPL
 assert 'app->editOriginalActiveKey_ == wParam' in VIEWER_APP_IMPL
 assert 'SendMessageW(app->hwnd_, message, wParam, lParam)' in VIEWER_APP_IMPL

@@ -1330,7 +1330,10 @@ def main() -> int:
     # MSVC-only regressions that GCC/Clang core tests do not compile through main.cpp.
     if "EditOutputKind outputKind = EditOutputKind::General;" not in main_cpp:
         failures.append("EditSnapshot is missing outputKind required by Undo/Redo")
-    if "std::min<LONG>(static_cast<LONG>(x + cell), swatch.right)" not in main_cpp:
+    draw_owner_button = extract_function(main_cpp, "bool DrawOwnerButton(DRAWITEMSTRUCT* item)")
+    if any(token not in draw_owner_button for token in (
+            "std::min<LONG>(static_cast<LONG>(x + cell), swatch.right - 1)",
+            "std::min<LONG>(static_cast<LONG>(y + cell), swatch.bottom - 1)")):
         failures.append("checkerboard RECT min must use LONG explicitly for MSVC")
     toolbar_measurement_removed = (
         "void UpdateToolbarMinimumWidth()" in main_cpp and
@@ -2143,7 +2146,14 @@ def main() -> int:
 
     # 4.5.28 startup/context/icon regressions.
     run_4528 = extract_function(main_cpp, "int Run(")
-    if "startupControlsVisible_ = true" not in run_4528 or "RDW_ALLCHILDREN" not in run_4528:
+    startup_present = extract_function(main_cpp, "void PresentStartupWindow()")
+    controls_ready = run_4528.find("startupControlsVisible_ = true")
+    present_call = run_4528.find("PresentStartupWindow();")
+    show_window = startup_present.find("ShowWindow(hwnd_,")
+    redraw_window = startup_present.find("RedrawWindow(hwnd_,")
+    if (controls_ready < 0 or present_call <= controls_ready or
+            show_window < 0 or redraw_window <= show_window or
+            "RDW_ALLCHILDREN" not in startup_present or "RDW_UPDATENOW" not in startup_present):
         failures.append("4.5.28 startup first-frame gating is missing")
     create_owner_4528 = extract_function(main_cpp, "HWND CreateOwnerButton(")
     if "WS_VISIBLE" in create_owner_4528:
@@ -2864,11 +2874,24 @@ def main() -> int:
                       "CreateToolbarTooltips()", "QueryMonitorProfilePath(hwnd_)"):
         if forbidden in initialize_4537:
             failures.append(f"4.5.37 startup regression: Initialize performs deferred work: {forbidden}")
-    for token in ("RedrawWindow", "QueueDeferredStartupInitialization"):
-        if token not in run_4537:
-            failures.append(f"startup first-frame/deferred init missing: {token}")
-    if run_4537.find("StartInitialPathResolve(initialPath)") > run_4537.find("ShowWindow(hwnd_, SW_SHOWMAXIMIZED)"):
+    if "RedrawWindow" not in startup_present or "QueueDeferredStartupInitialization" not in run_4537:
+        failures.append("startup first-frame/deferred init missing")
+    resolve_start = run_4537.find("StartInitialPathResolve(startupPath);")
+    present_start = run_4537.find("PresentStartupWindow();")
+    deferred_start = run_4537.find("QueueDeferredStartupInitialization();")
+    if resolve_start < 0 or present_start <= resolve_start:
         failures.append("startup path resolution no longer overlaps window presentation")
+    if deferred_start <= present_start:
+        failures.append("startup initialization is queued before window presentation")
+    startup_wndproc = extract_function(main_cpp, "LRESULT WndProc(UINT message, WPARAM wParam, LPARAM lParam)")
+    startup_paint = startup_wndproc.partition("case WM_PAINT:")[2].partition(
+        "case kMessageRawJpegPreviewNotice:")[0]
+    paint_call = startup_paint.find("Paint();")
+    first_draw = startup_paint.find("if (completedFirstImageDraw &&", paint_call)
+    defer_timer = startup_paint.find("SetTimer(hwnd_, kStartupDeferredInitDelayTimerId", first_draw)
+    defer_queue = startup_paint.find("QueueDeferredStartupInitialization();", defer_timer)
+    if paint_call < 0 or first_draw <= paint_call or defer_timer <= first_draw or defer_queue <= defer_timer:
+        failures.append("startup initialization is no longer deferred until after the first image paint")
     if "SettingsPersistenceStore::Load()" not in settings_registration or "ReadProfileDocument" not in settings_registration:
         failures.append("4.5.37 settings startup path/bulk INI optimization missing")
     if "ProtectSecretForStorage" not in settings_registration or 'L"DPAPI:"' not in settings_registration:

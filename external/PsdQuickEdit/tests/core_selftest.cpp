@@ -9,6 +9,7 @@
 #include "psd_preview_occlusion.h"
 #include "psd_viewport_compositor.h"
 #include "image_replace_win.h"
+#include "psd_batch_package.h"
 #include "text_rasterizer_win.h"
 #include <dwrite.h>
 #include "../../../src/performance_metrics.h"
@@ -19,6 +20,9 @@
 #include <dxgi1_4.h>
 #include <dwmapi.h>
 #include <psapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <oleidl.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -210,7 +214,7 @@ std::vector<uint8_t> makeRasterLayerRecord(const char* name, const std::vector<u
 std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart,
     uint32_t lockFlags, bool shape, uint8_t clipping, const std::vector<uint8_t>& extraBlocks);
 
-std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
+std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false, bool batchImages = false){
     constexpr int w=8,h=4;
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
@@ -220,7 +224,7 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     auto rec=makeRasterLayerRecord("RasterText",firstTySh,w,h);
     auto background=makePlainRasterLayerRecord("Background",100,100,false,0,false,0,{});
     std::fill_n(background.begin(),16,uint8_t{0}); background[11]=100; background[15]=100;
-    std::vector<uint8_t> li; a16(li,twoTextLayers ? 3 : 2);
+    std::vector<uint8_t> li; a16(li,static_cast<uint16_t>(2 + (twoTextLayers ? 1 : 0) + (batchImages ? 4 : 0)));
     li.insert(li.end(),background.begin(),background.end());
     li.insert(li.end(),rec.begin(),rec.end());
     if(twoTextLayers){
@@ -228,6 +232,13 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
         secondTySh[1]=1;
         const auto second=makeRasterLayerRecord("OtherText",secondTySh,w,h);
         li.insert(li.end(),second.begin(),second.end());
+    }
+    if (batchImages) {
+        for (const char* name : {"BatchImageA", "BatchImageB", "BatchImageC", "BatchLocked"}) {
+            const uint32_t lock = std::string(name) == "BatchLocked" ? 2u : 0u;
+            const auto image = makePlainRasterLayerRecord(name, w, h, false, lock, false, 0, {});
+            li.insert(li.end(), image.begin(), image.end());
+        }
     }
     for (const uint8_t value : std::array<uint8_t,4>{255,40,80,120}) {
         a16(li,0); li.insert(li.end(),100u*100u,value);
@@ -240,6 +251,13 @@ std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
                 if(c==0 && x>=1 && x<=6 && y>=1 && y<=2) v=255;
                 li.push_back(v);
             }
+        }
+    }
+    if (batchImages) {
+        for (int layer = 0; layer < 4; ++layer) for (int channel = 0; channel < 4; ++channel) {
+            a16(li, 0);
+            const uint8_t value = channel == 0 ? 255 : static_cast<uint8_t>(30 + layer * 50 + channel * 10);
+            li.insert(li.end(), w * h, value);
         }
     }
     if(li.size()&1) li.push_back(0);
@@ -1390,6 +1408,20 @@ bool runPsdQuickEditUiHistoryRegression() {
         if (expectedScrollMaximum <= initialScroll.nMin)
             throw std::runtime_error("PSD Inspector scrollbar cannot reach its bottom");
 
+        RECT scrollClient{};
+        GetClientRect(propertyScroll, &scrollClient);
+        const int scrollX = (scrollClient.left + scrollClient.right) / 2;
+        SendMessageW(propertyScroll, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(scrollX, 2));
+        if (GetCapture() != propertyScroll)
+            throw std::runtime_error("PSD Inspector thumb drag did not capture the pointer");
+        SendMessageW(propertyScroll, WM_MOUSEMOVE, MK_LBUTTON,
+            MAKELPARAM(scrollX, scrollClient.bottom - 2));
+        SendMessageW(propertyScroll, WM_LBUTTONUP, 0,
+            MAKELPARAM(scrollX, scrollClient.bottom - 2));
+        if (GetScrollPos(propertyScroll, SB_CTL) != expectedScrollMaximum || GetCapture() == propertyScroll)
+            throw std::runtime_error("PSD Inspector thumb drag did not reach bottom and release capture");
+        SendMessageW(session.workspace, WM_VSCROLL, SB_TOP, reinterpret_cast<LPARAM>(propertyScroll));
+
         RECT scrollbarScreen{};
         if (!GetWindowRect(propertyScroll, &scrollbarScreen))
             throw std::runtime_error("PSD Inspector scrollbar rectangle is unavailable");
@@ -2218,6 +2250,1059 @@ bool runPsdQuickEditPart1UiRegression() {
     }
 }
 
+
+// Batch interactions enter through the real list, edit, drop and command HWNDs.
+constexpr int kBatchListId = 1340;
+constexpr int kBatchSearchId = 1341;
+constexpr int kBatchEditId = 1343;
+constexpr int kBatchPackageId = 1370;
+constexpr int kBatchCancelId = 1346;
+constexpr int kBatchApplyId = 1347;
+constexpr int kBatchBeforeId = 1371;
+constexpr int kBatchAfterId = 1372;
+constexpr int kBatchTextId = 1373;
+constexpr int kBatchImageId = 1374;
+constexpr int kBatchAllId = 1375;
+constexpr int kBatchPropertyToggleId = 1379;
+
+std::wstring batchItemName(HWND list, int row) {
+    wchar_t name[256]{};
+    LVITEMW item{};
+    item.iSubItem = 0;
+    item.pszText = name;
+    item.cchTextMax = static_cast<int>(std::size(name));
+    SendMessageW(list, LVM_GETITEMTEXTW, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&item));
+    return name;
+}
+
+int batchRowNamed(HWND list, const std::wstring& name) {
+    const int count = ListView_GetItemCount(list);
+    for (int row = 0; row < count; ++row)
+        if (batchItemName(list, row) == name) return row;
+    return -1;
+}
+
+std::optional<LPARAM> batchItemKey(HWND list, int row) {
+    if (!list || row < 0) return std::nullopt;
+    LVITEMW item{};
+    item.mask = LVIF_PARAM;
+    item.iItem = row;
+    if (!SendMessageW(list, LVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&item))) return std::nullopt;
+    return item.lParam;
+}
+
+int batchRowForKey(HWND list, LPARAM key) {
+    for (int row = 0; row < ListView_GetItemCount(list); ++row)
+        if (batchItemKey(list, row) == key) return row;
+    return -1;
+}
+
+RECT batchWindowRect(HWND window) {
+    RECT rect{};
+    if (!window || !GetWindowRect(window, &rect)) throw std::runtime_error("batch control has no rectangle");
+    return rect;
+}
+
+POINT batchRowPoint(HWND list, int row) {
+    RECT rect{};
+    if (row < 0 || !ListView_EnsureVisible(list, row, FALSE) ||
+        !ListView_GetItemRect(list, row, &rect, LVIR_BOUNDS))
+        throw std::runtime_error("batch row is not visible");
+    const int x = rect.left + MulDiv(75, static_cast<int>(GetDpiForWindow(list)), 96);
+    if (x >= rect.right) throw std::runtime_error("batch row has no body");
+    POINT point{x, (rect.top + rect.bottom) / 2};
+    LVHITTESTINFO hit{};
+    hit.pt = point;
+    if (ListView_HitTest(list, &hit) != row) throw std::runtime_error("batch row hit test failed");
+    return point;
+}
+
+void postBatchClick(HWND window, LPARAM point) {
+    // Native controls may enter a mouse-tracking loop during button-down.
+    // Queue both messages first so the matching button-up is available to it.
+    if (!PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point) ||
+        !PostMessageW(window, WM_LBUTTONUP, 0, point))
+        throw std::runtime_error("cannot queue batch click");
+    (void)pumpUntil([] { return true; }, std::chrono::milliseconds(0));
+}
+
+void clickBatchRow(HWND list, int row) {
+    const POINT point = batchRowPoint(list, row);
+    postBatchClick(list, MAKELPARAM(point.x, point.y));
+}
+
+void batchCtrlEnter(HWND edit) {
+    BYTE previous[256]{}, keys[256]{};
+    if (!GetKeyboardState(previous)) throw std::runtime_error("cannot read thread keyboard state");
+    std::copy(std::begin(previous), std::end(previous), std::begin(keys));
+    keys[VK_CONTROL] |= 0x80;
+    keys[VK_LCONTROL] |= 0x80;
+    if (!SetKeyboardState(keys)) throw std::runtime_error("cannot set thread Ctrl state");
+    SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 1);
+    SendMessageW(edit, WM_KEYUP, VK_RETURN, 0xC0000001);
+    if (!SetKeyboardState(previous)) throw std::runtime_error("cannot restore thread keyboard state");
+}
+
+HGLOBAL makeBatchDropStorage(const std::vector<std::wstring>& paths, POINT point = {}) noexcept {
+    if (paths.empty() || paths.size() > 16u) return nullptr;
+    size_t chars = 1;
+    for (const auto& path : paths) {
+        if (path.empty() || path.size() >= 32768u) return nullptr;
+        chars += path.size() + 1;
+    }
+    HGLOBAL memory = GlobalAlloc(GHND, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+    if (!memory) return nullptr;
+    auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
+    if (!drop) { GlobalFree(memory); return nullptr; }
+    drop->pFiles = static_cast<DWORD>(sizeof(DROPFILES));
+    drop->pt = point;
+    drop->fWide = TRUE;
+    auto* dest = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(drop) + sizeof(DROPFILES));
+    for (const auto& path : paths) {
+        dest = std::copy(path.begin(), path.end(), dest);
+        *dest++ = L'\0';
+    }
+    *dest = L'\0';
+    GlobalUnlock(memory);
+    return memory;
+}
+
+void batchDrop(HWND workspace, HWND list, POINT point, const std::vector<std::wstring>& paths) {
+    MapWindowPoints(list, workspace, &point, 1);
+    HGLOBAL memory = makeBatchDropStorage(paths, point);
+    if (!memory) throw std::runtime_error("cannot allocate batch drop");
+    // The production WM_DROPFILES handler owns the HDROP and calls DragFinish.
+    SendMessageW(workspace, WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
+}
+
+// Every GetData returns a fresh HGLOBAL. The IDropTarget releases each
+// STGMEDIUM through ReleaseStgMedium after reading it.
+class BatchTestDataObject final : public IDataObject {
+    ULONG references_ = 1;
+    std::vector<std::wstring> paths_;
+public:
+    explicit BatchTestDataObject(std::vector<std::wstring> paths) : paths_(std::move(paths)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IDataObject) return E_NOINTERFACE;
+        *object = static_cast<IDataObject*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
+        if (!format) return E_POINTER;
+        return format->cfFormat == CF_HDROP && format->dwAspect == DVASPECT_CONTENT &&
+            format->lindex == -1 && (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
+        if (!medium) return E_POINTER;
+        *medium = {};
+        const HRESULT result = QueryGetData(format);
+        if (FAILED(result)) return result;
+        HGLOBAL memory = makeBatchDropStorage(paths_);
+        if (!memory) return STG_E_MEDIUMFULL;
+        medium->tymed = TYMED_HGLOBAL;
+        medium->hGlobal = memory;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out) override {
+        if (out) out->ptd = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC** out) override {
+        if (out) *out = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD* connection) override {
+        if (connection) *connection = 0;
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA** out) override {
+        if (out) *out = nullptr;
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+};
+
+std::vector<uint8_t> makeBatchReplacementBmp(bool alternate = false) {
+    // 2x2, 24-bit BI_RGB, with DWORD-aligned scanlines.
+    std::vector<uint8_t> bytes{
+        'B','M',70,0,0,0,0,0,0,0,54,0,0,0,
+        40,0,0,0,2,0,0,0,2,0,0,0,1,0,24,0,
+        0,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,255,0,255,0,0,0,255,0,0,255,255,255,0,0
+    };
+    if (alternate) {
+        for (size_t pixel : {54u, 57u, 62u, 65u}) std::swap(bytes[pixel], bytes[pixel + 2]);
+    }
+    return bytes;
+}
+
+// A batch GUI regression must fail if production unexpectedly opens a modal
+// dialog. Prevent creating the dialog on this test thread without choosing any
+// answer to a save, discard or confirmation prompt.
+thread_local bool batchDialogAttempted = false;
+
+LRESULT CALLBACK batchDialogHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HCBT_CREATEWND && lParam) {
+        const auto* creation = reinterpret_cast<const CBT_CREATEWNDW*>(lParam);
+        const wchar_t* name = creation->lpcs ? creation->lpcs->lpszClass : nullptr;
+        const bool dialogClass = name && (IS_INTRESOURCE(name)
+            ? reinterpret_cast<ULONG_PTR>(name) == 32770u
+            : _wcsicmp(name, L"#32770") == 0);
+        if (dialogClass) {
+            batchDialogAttempted = true;
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+struct BatchDialogGuard {
+    HHOOK hook = nullptr;
+    BatchDialogGuard() {
+        batchDialogAttempted = false;
+        hook = SetWindowsHookExW(WH_CBT, batchDialogHook, nullptr, GetCurrentThreadId());
+        if (!hook) throw std::runtime_error("cannot monitor unexpected batch dialogs");
+    }
+    ~BatchDialogGuard() { if (hook) UnhookWindowsHookEx(hook); }
+    void check() const {
+        if (batchDialogAttempted) throw std::runtime_error("batch operation attempted an unexpected dialog");
+    }
+};
+
+void batchStage(const char* stage) {
+    std::cout << "PSD_BATCH_GUI stage=" << stage << std::endl;
+}
+
+// Visible, disposable host for manual batch acceptance. It only opens a project
+// test artifact and never drives editor commands or answers a dialog.
+constexpr wchar_t kBatchInteractiveHostClass[] = L"QiewerPsdBatchInteractiveHost";
+constexpr UINT_PTR kBatchInteractiveTimer = 1;
+
+LRESULT CALLBACK batchInteractiveHostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* session = reinterpret_cast<PsdQuickEditUiSession*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_SIZE && session && session->workspace && qiewer::psdedit::IsWorkspace(session->workspace)) {
+        RECT client{};
+        if (GetClientRect(hwnd, &client)) qiewer::psdedit::Resize(session->workspace, client);
+        return 0;
+    }
+    if (msg == WM_CLOSE || (msg == WM_TIMER && wParam == kBatchInteractiveTimer) ||
+        msg == qiewer::psdedit::kMessageQuickEditClosed) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+std::filesystem::path batchInteractiveProjectRoot() {
+    auto candidate = std::filesystem::canonical(std::filesystem::current_path());
+    for (;;) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(
+                candidate / "external" / "PsdQuickEdit" / "tests" / "core_selftest.cpp", ec))
+            return candidate;
+        const auto parent = candidate.parent_path();
+        if (parent == candidate || parent.empty())
+            throw std::runtime_error("run batch acceptance from the Qiewer project or its build directory");
+        candidate = parent;
+    }
+}
+
+int runPsdBatchInteractive(const std::filesystem::path& path) {
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    try {
+        const auto project = batchInteractiveProjectRoot();
+        const auto root = std::filesystem::canonical(project / "test_artifacts");
+        const auto source = std::filesystem::canonical(path);
+        if (!std::filesystem::equivalent(root.parent_path(), project) ||
+            !std::filesystem::is_regular_file(source) || _wcsicmp(source.extension().c_str(), L".psd") != 0)
+            throw std::runtime_error("batch acceptance requires a PSD copy inside project test_artifacts");
+        bool inside = false;
+        for (auto parent = source.parent_path(); !parent.empty();) {
+            if (std::filesystem::equivalent(parent, root)) { inside = true; break; }
+            const auto next = parent.parent_path();
+            if (next == parent) break;
+            parent = next;
+        }
+        if (!inside) throw std::runtime_error("batch PSD resolves outside project test_artifacts");
+
+        const auto previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (!previousDpi) throw std::runtime_error("cannot set batch host thread DPI awareness");
+        struct RestoreBatchDpi {
+            DPI_AWARENESS_CONTEXT previous;
+            ~RestoreBatchDpi() { SetThreadDpiAwarenessContext(previous); }
+        } restoreDpi{previousDpi};
+        ControlledPsdGuiEnvironment controlled;
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        WNDCLASSW hostClass{};
+        hostClass.lpfnWndProc = batchInteractiveHostProc;
+        hostClass.hInstance = instance;
+        hostClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        hostClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        hostClass.lpszClassName = kBatchInteractiveHostClass;
+        if (!RegisterClassW(&hostClass)) throw std::runtime_error("cannot register batch acceptance host");
+        struct UnregisterBatchClass {
+            HINSTANCE instance;
+            ~UnregisterBatchClass() { UnregisterClassW(kBatchInteractiveHostClass, instance); }
+        } unregisterClass{instance};
+
+        PsdQuickEditUiSession session;
+        RECT work{};
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+            throw std::runtime_error("cannot locate desktop work area");
+        const int width = std::min(1200, static_cast<int>(work.right - work.left));
+        const int height = std::min(850, static_cast<int>(work.bottom - work.top));
+        session.parent = CreateWindowExW(0, kBatchInteractiveHostClass, L"PSD batch acceptance",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, work.left, work.top, width, height,
+            nullptr, nullptr, instance, &session);
+        if (!session.parent) throw std::runtime_error("cannot create batch acceptance host");
+        ShowWindow(session.parent, SW_SHOWNORMAL);
+        UpdateWindow(session.parent);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = source.wstring();
+        options.generation = 1;
+        options.animateEntry = false;
+        options.deferShowUntilReady = false;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("cannot open batch acceptance PSD");
+        RECT client{};
+        if (GetClientRect(session.parent, &client)) qiewer::psdedit::Resize(session.workspace, client);
+        if (!SetTimer(session.parent, kBatchInteractiveTimer, 180000u, nullptr))
+            throw std::runtime_error("cannot start batch acceptance deadline");
+
+        std::cout << "PSD_BATCH_INTERACTIVE status=open deadline_s=180 dpi="
+                  << GetDpiForWindow(session.parent) << " unsaved_changes_discarded_on_exit"
+                  << std::endl;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+        bool quit = false;
+        while (!quit && IsWindow(session.parent) && std::chrono::steady_clock::now() < deadline) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) { quit = true; break; }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (!quit) MsgWaitForMultipleObjectsEx(0, nullptr, 50u, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+        if (IsWindow(session.parent)) KillTimer(session.parent, kBatchInteractiveTimer);
+        std::cout << "PSD_BATCH_INTERACTIVE status=closed" << std::endl;
+        // Session destruction force-closes this workspace, destroys the host
+        // and joins the existing native workers.
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD_BATCH_INTERACTIVE failed=" << error.what() << '\n';
+        return 1;
+    }
+#else
+    (void)path;
+    std::cerr << "PSD_BATCH_INTERACTIVE requires a test-hooks build\n";
+    return 1;
+#endif
+}
+
+
+int runPsdQuickEditRealBatchRegression(const std::filesystem::path& psdPath,
+                                       const std::filesystem::path& imagePath) {
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    std::string stage = "validate-paths";
+    const auto logStage = [&] { std::cout << "PSD_BATCH_REAL stage=" << stage << std::endl; };
+    try {
+        const auto project = batchInteractiveProjectRoot();
+        const auto artifacts = std::filesystem::canonical(project / "test_artifacts");
+        if (!std::filesystem::equivalent(artifacts.parent_path(), project))
+            throw std::runtime_error("project test_artifacts root resolved unexpectedly");
+        const auto insideArtifacts = [&](const std::filesystem::path& file) {
+            for (auto parent = file.parent_path(); !parent.empty();) {
+                if (std::filesystem::equivalent(parent, artifacts)) return true;
+                const auto next = parent.parent_path();
+                if (next == parent) break;
+                parent = next;
+            }
+            return false;
+        };
+        const auto psd = std::filesystem::canonical(psdPath);
+        const auto image = std::filesystem::canonical(imagePath);
+        if (!std::filesystem::is_regular_file(psd) || _wcsicmp(psd.extension().c_str(), L".psd") != 0 ||
+            !std::filesystem::is_regular_file(image) ||
+            (_wcsicmp(image.extension().c_str(), L".jpg") != 0 &&
+             _wcsicmp(image.extension().c_str(), L".jpeg") != 0) ||
+            !insideArtifacts(psd) || !insideArtifacts(image))
+            throw std::runtime_error("real batch inputs must be PSD and JPG copies inside project test_artifacts");
+        logStage();
+
+        const auto previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (!previousDpi) throw std::runtime_error("cannot set real batch test thread DPI awareness");
+        struct RestoreRealBatchDpi {
+            DPI_AWARENESS_CONTEXT previous;
+            ~RestoreRealBatchDpi() { SetThreadDpiAwarenessContext(previous); }
+        } restoreDpi{previousDpi};
+        ControlledPsdGuiEnvironment controlled;
+        BatchDialogGuard dialogs;
+        PsdQuickEditUiSession session;
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        // Keep the host off screen while preserving normal window visibility and focus.
+        session.parent = CreateWindowExW(0, L"STATIC", L"PSD real batch self-test",
+            WS_POPUP, -30000, -30000, 1200, 850, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("real batch host creation failed");
+        ShowWindow(session.parent, SW_SHOWNOACTIVATE);
+
+        stage = "open";
+        logStage();
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = psd.wstring();
+        options.generation = 1;
+        options.animateEntry = false;
+        options.deferShowUntilReady = false;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("real batch workspace Open failed");
+        const HWND workspace = session.workspace;
+        stage = "wait-ready";
+        logStage();
+        HWND tool = nullptr;
+        const HWND layers = GetDlgItem(workspace, kLayerListControlId);
+        const HWND more = GetDlgItem(workspace, 1491);
+        if (!pumpUntil([&] {
+                tool = GetDlgItem(workspace, kToolBatchControlId);
+                return tool && layers && more && IsWindowEnabled(tool) && IsWindowEnabled(more) &&
+                    SendMessageW(layers, LB_GETCOUNT, 0, 0) >= 2;
+            }, std::chrono::seconds(60)))
+            throw std::runtime_error("real PSD and preview did not become ready within 60 seconds");
+        dialogs.check();
+
+        stage = "open-batch";
+        logStage();
+        sendCommand(workspace, kToolBatchControlId, BN_CLICKED, tool);
+        const HWND list = GetDlgItem(workspace, kBatchListId);
+        const HWND edit = GetDlgItem(workspace, kBatchEditId);
+        const HWND apply = GetDlgItem(workspace, kBatchApplyId);
+        const HWND cancel = GetDlgItem(workspace, kBatchCancelId);
+        const HWND imageFilter = GetDlgItem(workspace, kBatchImageId);
+        if (!list || !edit || !apply || !cancel || !imageFilter)
+            throw std::runtime_error("real batch controls were not created");
+        const auto oneItemReady = [&] {
+            return IsWindowEnabled(apply) && windowText(apply).find(L"1") != std::wstring::npos;
+        };
+        const auto reportState = [&] {
+            const std::wstring label = windowText(apply);
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, label.data(),
+                static_cast<int>(label.size()), nullptr, 0, nullptr, nullptr);
+            std::string utf8(bytes > 0 ? static_cast<size_t>(bytes) : 0u, '\0');
+            if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, label.data(),
+                static_cast<int>(label.size()), utf8.data(), bytes, nullptr, nullptr);
+            std::cerr << "PSD_BATCH_REAL state stage=" << stage
+                      << " applyEnabled=" << IsWindowEnabled(apply) << " applyLabel=[" << utf8 << "]"
+                      << " applyVisible=" << hasVisibleStyle(apply)
+                      << " beforeVisible=" << hasVisibleStyle(GetDlgItem(workspace, kBatchBeforeId))
+                      << " afterVisible=" << hasVisibleStyle(GetDlgItem(workspace, kBatchAfterId))
+                      << " rows=" << ListView_GetItemCount(list)
+                      << " selected=" << ListView_GetNextItem(list, -1, LVNI_SELECTED) << std::endl;
+        };
+
+        stage = "text-draft";
+        logStage();
+        if (ListView_GetItemCount(list) < 1) throw std::runtime_error("real PSD has no initial text batch row");
+        clickBatchRow(list, 0);
+        if (GetFocus() != edit) throw std::runtime_error("real text row did not open its inline editor");
+        setTextThroughProductionCommand(workspace, edit, L"\u554a");
+        if (!pumpUntil(oneItemReady, std::chrono::seconds(8))) {
+            reportState();
+            throw std::runtime_error("real text draft did not enable one-item Apply");
+        }
+        dialogs.check();
+        stage = "cancel-text-draft";
+        logStage();
+        sendCommand(workspace, kBatchCancelId, BN_CLICKED, cancel);
+        if (IsWindowEnabled(apply) || qiewer::psdedit::IsDirty(workspace))
+            throw std::runtime_error("cancelling the temporary text draft changed the real PSD");
+
+        stage = "select-image-row-2";
+        logStage();
+        sendCommand(workspace, kBatchImageId, BN_CLICKED, imageFilter);
+        if (ListView_GetItemCount(list) < 2)
+            throw std::runtime_error("real PSD has fewer than two image batch rows");
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (ListView_GetNextItem(list, -1, LVNI_SELECTED) != 1)
+            throw std::runtime_error("real second image row was not selected");
+        stage = "drop-real-jpg";
+        logStage();
+        batchDrop(workspace, list, batchRowPoint(list, 1), {image.wstring()});
+        dialogs.check();
+        stage = "wait-image-apply";
+        logStage();
+        if (!pumpUntil(oneItemReady, std::chrono::seconds(8))) {
+            reportState();
+            throw std::runtime_error("real JPG drop did not enable one-item Apply within 8 seconds");
+        }
+        dialogs.check();
+        stage = "force-close-unsaved";
+        logStage();
+        qiewer::psdedit::ForceClose(workspace);
+        session.workspace = nullptr;
+        stage = "done";
+        logStage();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD_BATCH_REAL failed stage=" << stage << " error=" << error.what() << '\n';
+        return 1;
+    }
+#else
+    (void)psdPath;
+    (void)imagePath;
+    std::cerr << "PSD_BATCH_REAL requires a test-hooks build\n";
+    return 1;
+#endif
+}
+
+bool runPsdQuickEditBatchInlineRegression() {
+    const auto root = std::filesystem::current_path() / "test_artifacts";
+    const auto fixture = root / "psd_batch_inline_regression.psd";
+    const auto replacement = root / "psd_batch_replacement_b.bmp";
+    const auto other = root / "psd_batch_replacement_other.bmp";
+    const auto unsupported = root / "psd_batch_unsupported.txt";
+    const auto canvasFixture = root / "psd_batch_canvas_text.psd";
+    TestFixtureCleanup cleanFixture{fixture}, cleanReplacement{replacement}, cleanOther{other},
+        cleanUnsupported{unsupported}, cleanCanvas{canvasFixture};
+    PsdQuickEditUiSession session;
+    try {
+        ControlledPsdGuiEnvironment controlled;
+        BatchDialogGuard dialogs;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        struct BatchDpiGuard {
+            ~BatchDpiGuard() { qiewer::psdedit::SetControlledWorkspaceDpiOverride(0u); }
+        } dpiGuard;
+#endif
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+        if (ec) throw std::runtime_error("cannot create batch test directory");
+        write(fixture, makeRasterPsd(true, true));
+        write(replacement, makeBatchReplacementBmp());
+        write(other, makeBatchReplacementBmp(true));
+        write(unsupported, {'n','o','t',' ','a','n',' ','i','m','a','g','e'});
+        if (!std::filesystem::exists(fixture) || !std::filesystem::exists(replacement) ||
+            !std::filesystem::exists(other) || !std::filesystem::exists(unsupported))
+            throw std::runtime_error("cannot write batch test fixtures");
+        // Layer names deliberately differ from the text content.
+        const auto fixtureDocument = psdtext::Document::load(fixture);
+        if (fixtureDocument.textLayerCount() != 2 ||
+            fixtureDocument.textLayer(0).name_utf8 != "RasterText" ||
+            fixtureDocument.textLayer(0).text_utf8 != "Hello" ||
+            fixtureDocument.textLayer(1).name_utf8 != "OtherText" ||
+            fixtureDocument.textLayer(1).text_utf8 != "Other")
+            throw std::runtime_error("batch fixture must distinguish names from text content");
+
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        // A visible off-screen parent preserves real focus and child visibility
+        // without covering the user's desktop.
+        session.parent = CreateWindowExW(0, L"STATIC", L"PSD batch self-test",
+            WS_POPUP, -30000, -30000, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("batch test parent creation failed");
+        ShowWindow(session.parent, SW_SHOWNOACTIVATE);
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = false;
+        options.animateEntry = false;
+        batchStage("open");
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("batch workspace Open failed");
+        const HWND workspace = session.workspace;
+        HWND tool = nullptr;
+        batchStage("wait-ready");
+        if (!pumpUntil([&] {
+                tool = GetDlgItem(workspace, kToolBatchControlId);
+                const HWND layers = GetDlgItem(workspace, kLayerListControlId);
+                const HWND more = GetDlgItem(workspace, 1491);
+                return tool && layers && more && IsWindowEnabled(tool) && IsWindowEnabled(more) &&
+                    SendMessageW(layers, LB_GETCOUNT, 0, 0) >= 2 && hasVisibleStyle(workspace);
+            }, std::chrono::seconds(15)))
+            throw std::runtime_error("batch document and preview did not become ready");
+        dialogs.check();
+        batchStage("ready");
+        sendCommand(workspace, kToolBatchControlId, BN_CLICKED, tool);
+        const HWND list = GetDlgItem(workspace, kBatchListId);
+        const HWND search = GetDlgItem(workspace, kBatchSearchId);
+        const HWND edit = GetDlgItem(workspace, kBatchEditId);
+        const HWND cancel = GetDlgItem(workspace, kBatchCancelId);
+        const HWND apply = GetDlgItem(workspace, kBatchApplyId);
+        const HWND before = GetDlgItem(workspace, kBatchBeforeId);
+        const HWND after = GetDlgItem(workspace, kBatchAfterId);
+        const HWND package = GetDlgItem(workspace, kBatchPackageId);
+        const HWND textFilter = GetDlgItem(workspace, kBatchTextId);
+        const HWND imageFilter = GetDlgItem(workspace, kBatchImageId);
+        const HWND allFilter = GetDlgItem(workspace, kBatchAllId);
+        const HWND propertyToggle = GetDlgItem(workspace, kBatchPropertyToggleId);
+        const HWND undo = GetDlgItem(workspace, kUndoControlId);
+        if (!list || !search || !edit || !cancel || !apply || !before || !after || !package ||
+            !textFilter || !imageFilter || !allFilter || !propertyToggle || !undo)
+            throw std::runtime_error("batch controls were not created");
+        const auto filter = [&](int id, HWND button) { sendCommand(workspace, id, BN_CLICKED, button); };
+        const auto draftCount = [&](int count) {
+            return hasVisibleStyle(before) && hasVisibleStyle(after) && hasVisibleStyle(apply) &&
+                windowText(apply).find(std::to_wstring(count)) != std::wstring::npos;
+        };
+        const auto requireSelectedText = [&]() {
+            DWORD first = 1, last = 0;
+            SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&first), reinterpret_cast<LPARAM>(&last));
+            if (GetFocus() != edit || !hasVisibleStyle(edit) || first != 0 ||
+                last != windowText(edit).size() || last == 0)
+                throw std::runtime_error("batch inline editor did not focus and select its text");
+        };
+
+        const auto requireInlineRow = [&](int row, UINT dpi) {
+            RECT rowRect{}, editRect{};
+            if (row < 0 || ListView_GetNextItem(list, -1, LVNI_FOCUSED) != row || !hasVisibleStyle(edit) ||
+                !ListView_GetItemRect(list, row, &rowRect, LVIR_BOUNDS) || !GetWindowRect(edit, &editRect))
+                throw std::runtime_error("batch inline editor disappeared");
+            MapWindowPoints(HWND_DESKTOP, list, reinterpret_cast<POINT*>(&editRect), 2);
+            const int expectedLeft = rowRect.left + MulDiv(30, static_cast<int>(dpi), 96);
+            const int expectedHeight = MulDiv(38, static_cast<int>(dpi), 96);
+            if (std::abs(editRect.left - expectedLeft) > 2 ||
+                std::abs((editRect.bottom - editRect.top) - expectedHeight) > 2 ||
+                editRect.top < rowRect.top || editRect.bottom > rowRect.bottom || editRect.right > rowRect.right)
+                throw std::runtime_error("batch inline editor escaped its row at DPI " + std::to_string(dpi));
+        };
+
+        batchStage("first-text");
+        filter(kBatchTextId, textFilter);
+        if (ListView_GetItemCount(list) != 2) throw std::runtime_error("batch fixture needs two text rows");
+        const int helloRow = batchRowNamed(list, L"Hello");
+        const int otherRow = batchRowNamed(list, L"Other");
+        const auto helloKey = batchItemKey(list, helloRow);
+        if (helloRow < 0 || otherRow < 0 || !helloKey ||
+            batchRowNamed(list, L"RasterText") >= 0 || batchRowNamed(list, L"OtherText") >= 0)
+            throw std::runtime_error("batch text rows must show content instead of layer names");
+        if (hasVisibleStyle(propertyToggle))
+            throw std::runtime_error("collapsed batch view shows a full-width adjustment button");
+        const LONG_PTR editStyle = GetWindowLongPtrW(edit, GWL_STYLE);
+        if (!(editStyle & ES_MULTILINE) || (editStyle & WS_VSCROLL))
+            throw std::runtime_error("batch inline editor must be multiline without a vertical scrollbar");
+        {
+            const UINT dpi = GetDpiForWindow(workspace);
+            const auto px = [dpi](int dip) { return MulDiv(dip, static_cast<int>(dpi), 96); };
+            const RECT headerRect = batchWindowRect(package);
+            const RECT tabsRect = batchWindowRect(textFilter);
+            const RECT searchRect = batchWindowRect(search);
+            const RECT listRect = batchWindowRect(list);
+            const auto withinTwoPixels = [](int a, int b) { return std::abs(a - b) <= 2; };
+            if (!withinTwoPixels(headerRect.bottom - headerRect.top, px(28)) ||
+                !withinTwoPixels(tabsRect.top - headerRect.bottom, px(8)) ||
+                !withinTwoPixels(tabsRect.bottom - tabsRect.top, px(28)) ||
+                !withinTwoPixels(searchRect.top - tabsRect.bottom, px(6)) ||
+                !withinTwoPixels(searchRect.bottom - searchRect.top, px(28)) ||
+                !withinTwoPixels(listRect.top - searchRect.bottom, px(6)) ||
+                !withinTwoPixels(searchRect.left, listRect.left) || !withinTwoPixels(searchRect.right, listRect.right))
+                throw std::runtime_error("batch header, tabs and full-width search have unexpected spacing");
+        }
+        clickBatchRow(list, 0);
+        requireSelectedText();
+        // Re-clicking the same native edit must move the caret, not reselect all.
+        SendMessageW(edit, EM_SETSEL, 2, 2);
+        RECT editClient{};
+        GetClientRect(edit, &editClient);
+        const LPARAM editPoint = MAKELPARAM(std::min(12L, editClient.right - 1),
+            (editClient.top + editClient.bottom) / 2);
+        postBatchClick(edit, editPoint);
+        DWORD caretStart = 0, caretEnd = 1;
+        SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&caretStart), reinterpret_cast<LPARAM>(&caretEnd));
+        if (GetFocus() != edit || caretStart != caretEnd)
+            throw std::runtime_error("re-clicking the inline editor selected the whole text");
+
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        for (const auto& [dpi, logicalWidth, logicalHeight] :
+             std::vector<std::tuple<UINT, int, int>>{{96u, 1024, 768}, {144u, 1024, 768},
+                                                   {192u, 1024, 768}, {96u, 800, 600}}) {
+            qiewer::psdedit::SetControlledWorkspaceDpiOverride(dpi);
+            const int width = MulDiv(logicalWidth, static_cast<int>(dpi), 96);
+            const int height = MulDiv(logicalHeight, static_cast<int>(dpi), 96);
+            SetWindowPos(session.parent, nullptr, 0, 0, width, height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+#ifdef WM_DPICHANGED_AFTERPARENT
+            SendMessageW(workspace, WM_DPICHANGED_AFTERPARENT, 0, 0);
+#endif
+            qiewer::psdedit::Resize(workspace, RECT{0, 0, width, height});
+            requireInlineRow(ListView_GetNextItem(list, -1, LVNI_FOCUSED), dpi);
+        }
+        qiewer::psdedit::SetControlledWorkspaceDpiOverride(0u);
+        SetWindowPos(session.parent, nullptr, 0, 0, 1024, 768, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+#ifdef WM_DPICHANGED_AFTERPARENT
+        SendMessageW(workspace, WM_DPICHANGED_AFTERPARENT, 0, 0);
+#endif
+        qiewer::psdedit::Resize(workspace, RECT{0, 0, 1024, 768});
+#endif
+        const auto firstKey = batchItemKey(list, 0);
+        const std::wstring originalFirstText = batchItemName(list, 0);
+        const RECT listBeforeTyping = batchWindowRect(list);
+        if (!firstKey || originalFirstText != windowText(edit))
+            throw std::runtime_error("inline text does not match its native row title");
+        // The first keystroke updates the native title immediately without moving
+        // the list. The layer name is checked after the later committed edit.
+        setTextThroughProductionCommand(workspace, edit, L"B");
+        const RECT listAfterTyping = batchWindowRect(list);
+        if (!EqualRect(&listBeforeTyping, &listAfterTyping) ||
+            batchRowForKey(list, *firstKey) < 0 ||
+            batchItemName(list, batchRowForKey(list, *firstKey)) != L"B")
+            throw std::runtime_error("typing did not update the native row title in place");
+        for (HWND footer : {before, after, cancel, apply}) {
+            if (!hasVisibleStyle(footer) || batchWindowRect(footer).top < listAfterTyping.bottom)
+                throw std::runtime_error("batch comparison and actions must remain below the list");
+        }
+        const std::wstring firstText = L"First translation\r\n  preserved  ";
+        setTextThroughProductionCommand(workspace, edit, firstText);
+        // No message pump or WM_SIZE between the first change and these checks.
+        if (windowText(edit) != firstText || !draftCount(1) || IsWindowEnabled(apply))
+            throw std::runtime_error("first text draft did not immediately expose pending comparison and apply");
+        (void)pumpUntil([] { return false; }, std::chrono::milliseconds(80));
+        if (GetFocus() != edit || windowText(edit) != firstText)
+            throw std::runtime_error("first text draft lost inline focus after refresh");
+
+        // Opening row adjustments must not keep the next row's editor in the panel.
+        RECT firstRow{};
+        if (!ListView_GetItemRect(list, 0, &firstRow, LVIR_BOUNDS))
+            throw std::runtime_error("first batch row missing");
+        const UINT actualDpi = GetDpiForWindow(list);
+        postBatchClick(list, MAKELPARAM(firstRow.right - MulDiv(16, actualDpi, 96),
+                                       (firstRow.top + firstRow.bottom) / 2));
+        if (!hasVisibleStyle(propertyToggle) || windowText(propertyToggle) != L"返回列表")
+            throw std::runtime_error("per-row adjustment did not open the property view");
+        clickBatchRow(list, 1);
+        requireSelectedText();
+        requireInlineRow(1, actualDpi);
+        clickBatchRow(list, 0);
+        requireSelectedText();
+        requireInlineRow(0, actualDpi);
+        if (windowText(edit) != firstText || !draftCount(1))
+            throw std::runtime_error("adjusting another row lost the first text draft");
+        batchCtrlEnter(edit);
+        requireSelectedText();
+        if (ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 1 || windowText(edit) == firstText)
+            throw std::runtime_error("Ctrl+Enter did not advance to the next visible text row");
+        setTextThroughProductionCommand(workspace, edit, L"Second translation");
+        batchCtrlEnter(edit);
+        if (GetFocus() != edit || ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 1 ||
+            windowText(edit) != L"Second translation" || !draftCount(2))
+            throw std::runtime_error("Ctrl+Enter wrapped or lost a text draft at the last row");
+
+        // Filtering to one row must prevent Ctrl+Enter from visiting a hidden row.
+        SetFocus(search);
+        setTextThroughProductionCommand(workspace, search, L"Second translation");
+        const int filtered = batchRowForKey(list, *helloKey);
+        if (ListView_GetItemCount(list) != 1 || filtered != 0 ||
+            batchItemName(list, filtered) != L"Second translation")
+            throw std::runtime_error("batch text search did not filter to the requested row");
+        clickBatchRow(list, filtered);
+        requireSelectedText();
+        batchCtrlEnter(edit);
+        if (GetFocus() != edit || ListView_GetItemCount(list) != 1 ||
+            ListView_GetNextItem(list, -1, LVNI_FOCUSED) != filtered)
+            throw std::runtime_error("Ctrl+Enter escaped the visible filtered text rows");
+        SetFocus(search);
+        setTextThroughProductionCommand(workspace, search, L"");
+        sendCommand(workspace, kBatchCancelId, BN_CLICKED, cancel);
+        if (qiewer::psdedit::IsDirty(workspace) || IsWindowEnabled(apply))
+            throw std::runtime_error("cancelling text drafts changed the document");
+
+        dialogs.check();
+        batchStage("images");
+        filter(kBatchImageId, imageFilter);
+        int a = batchRowNamed(list, L"BatchImageA");
+        int b = batchRowNamed(list, L"BatchImageB");
+        if (a < 0 || b < 0) throw std::runtime_error("batch fixture needs two image rows");
+        // Native list selection leaves A selected while the drop targets B.
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(list, a, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (ListView_GetNextItem(list, -1, LVNI_SELECTED) != a)
+            throw std::runtime_error("image A was not selected");
+        const std::wstring imagePath = std::filesystem::absolute(replacement).wstring();
+        const std::wstring otherPath = std::filesystem::absolute(other).wstring();
+        batchDrop(workspace, list, batchRowPoint(list, b), {imagePath});
+        if (!draftCount(1) || IsWindowEnabled(apply) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != a)
+            throw std::runtime_error("first image drop did not stage on the hit row while keeping A selected");
+
+        // Multiple files and blank-space drops must leave the one B draft alone.
+        batchDrop(workspace, list, batchRowPoint(list, a), {imagePath, otherPath});
+        RECT client{}, lastRect{};
+        GetClientRect(list, &client);
+        const int last = ListView_GetItemCount(list) - 1;
+        if (!ListView_GetItemRect(list, last, &lastRect, LVIR_BOUNDS) || lastRect.bottom >= client.bottom - 2)
+            throw std::runtime_error("batch list has no blank drop area");
+        batchDrop(workspace, list, POINT{client.left + 10, client.bottom - 1}, {imagePath});
+        const int blankSelection = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (!draftCount(1) || blankSelection != a)
+            throw std::runtime_error("invalid image drop changed draft count or selection");
+
+        filter(kBatchAllId, allFilter);
+        a = batchRowNamed(list, L"BatchImageA");
+        const int text = batchRowForKey(list, *helloKey);
+        const int locked = batchRowNamed(list, L"BatchLocked");
+        if (a < 0 || text < 0 || locked < 0) throw std::runtime_error("batch invalid-drop rows missing");
+        if (ListView_GetNextItem(list, -1, LVNI_SELECTED) != a) {
+            ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(list, a, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+        batchDrop(workspace, list, batchRowPoint(list, text), {imagePath});
+        batchDrop(workspace, list, batchRowPoint(list, locked), {imagePath});
+        batchDrop(workspace, list, batchRowPoint(list, a),
+            {std::filesystem::absolute(unsupported).wstring()});
+        if (!draftCount(1) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != a)
+            throw std::runtime_error("text, locked or unsupported drop changed the draft");
+
+        batchDrop(workspace, list, batchRowPoint(list, a), {otherPath});
+        if (!draftCount(2) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != a)
+            throw std::runtime_error("second image drop did not accumulate while A stayed selected");
+        SetFocus(search);
+        setTextThroughProductionCommand(workspace, search, replacement.filename().wstring());
+        if (ListView_GetItemCount(list) != 1 || batchRowNamed(list, L"BatchImageB") != 0)
+            throw std::runtime_error("first drop changed a selected image instead of B");
+        setTextThroughProductionCommand(workspace, search, other.filename().wstring());
+        if (ListView_GetItemCount(list) != 1 || batchRowNamed(list, L"BatchImageA") != 0)
+            throw std::runtime_error("second drop did not target A");
+        setTextThroughProductionCommand(workspace, search, L"");
+
+        // Mix one text draft with the B image draft and commit one history entry.
+        filter(kBatchTextId, textFilter);
+        const int textRow = batchRowForKey(list, *helloKey);
+        if (textRow < 0) throw std::runtime_error("mixed batch text row missing");
+        clickBatchRow(list, textRow);
+        requireSelectedText();
+        setTextThroughProductionCommand(workspace, edit, L"Mixed batch translation");
+        if (!draftCount(3)) throw std::runtime_error("mixed batch did not retain all three drafts");
+        SetFocus(list);
+        if (!pumpUntil([&] { return IsWindowEnabled(apply) != FALSE; }, std::chrono::seconds(15)))
+            throw std::runtime_error("mixed batch exact preview did not enable apply");
+        dialogs.check();
+        batchStage("apply");
+        sendCommand(workspace, kBatchApplyId, BN_CLICKED, apply);
+        dialogs.check();
+        if (!qiewer::psdedit::IsDirty(workspace)) throw std::runtime_error("mixed batch was not committed");
+        const int committedRow = batchRowForKey(list, *helloKey);
+        if (committedRow < 0 || batchItemName(list, committedRow) != L"Mixed batch translation")
+            throw std::runtime_error("committed text is missing from the native batch row");
+        // Inspect the committed document through the regular layer controls.
+        sendCommand(workspace, kToolSelectMoveControlId, BN_CLICKED,
+                    GetDlgItem(workspace, kToolSelectMoveControlId));
+        const HWND layers = GetDlgItem(workspace, kLayerListControlId);
+        int layerRow = -1;
+        for (int row = 0; row < static_cast<int>(SendMessageW(layers, LB_GETCOUNT, 0, 0)); ++row) {
+            if (listBoxText(layers, row).find(L"RasterText") != std::wstring::npos) {
+                layerRow = row;
+                break;
+            }
+        }
+        if (layerRow < 0) throw std::runtime_error("committed text layer name changed");
+        SendMessageW(layers, LB_SETCURSEL, static_cast<WPARAM>(layerRow), 0);
+        sendCommand(workspace, kLayerListControlId, LBN_SELCHANGE, layers);
+        if (windowText(GetDlgItem(workspace, kTextEditControlId)) != L"Mixed batch translation" ||
+            windowText(GetDlgItem(workspace, kLayerNameControlId)) != L"RasterText")
+            throw std::runtime_error("batch edit changed the layer name or failed to commit text");
+        sendCommand(workspace, kUndoControlId, BN_CLICKED, undo);
+        if (qiewer::psdedit::IsDirty(workspace))
+            throw std::runtime_error("one Undo did not restore the mixed batch");
+        sendCommand(workspace, kToolBatchControlId, BN_CLICKED, tool);
+
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        {
+        // Exercise the registered OLE target itself, including a release point
+        // different from the last hover point. A remains selected throughout.
+        batchStage("ole");
+        sendCommand(workspace, kToolBatchControlId, BN_CLICKED, GetDlgItem(workspace, kToolBatchControlId));
+        filter(kBatchImageId, imageFilter);
+        const int imageA = batchRowNamed(list, L"BatchImageA");
+        const int imageB = batchRowNamed(list, L"BatchImageB");
+        const int imageC = batchRowNamed(list, L"BatchImageC");
+        const int oleLocked = batchRowNamed(list, L"BatchLocked");
+        if (imageA < 0 || imageB < 0 || imageC < 0 || oleLocked < 0)
+            throw std::runtime_error("OLE batch image rows missing");
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(list, imageA, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (ListView_GetNextItem(list, -1, LVNI_SELECTED) != imageA)
+            throw std::runtime_error("OLE batch could not select A");
+
+        Microsoft::WRL::ComPtr<IDropTarget> target;
+        target.Attach(qiewer::psdedit::AcquireControlledBatchDropTarget(workspace));
+        if (!target) throw std::runtime_error("registered batch OLE target unavailable");
+        struct LeaveOnFailure {
+            IDropTarget* target;
+            bool active = false;
+            ~LeaveOnFailure() { if (active) target->DragLeave(); }
+        } drag{target.Get()};
+        const auto screenAt = [&](int row) {
+            POINT point = batchRowPoint(list, row);
+            if (!ClientToScreen(list, &point)) throw std::runtime_error("cannot map OLE row");
+            return POINTL{point.x, point.y};
+        };
+        const auto hover = [&]() -> std::optional<size_t> {
+            size_t key = 0;
+            if (!qiewer::psdedit::ReadControlledBatchDropHover(workspace, key)) return std::nullopt;
+            return key;
+        };
+        const auto enter = [&](IDataObject* data, int row, DWORD expected) {
+            DWORD effect = DROPEFFECT_COPY;
+            const HRESULT hr = target->DragEnter(data, 0, screenAt(row), &effect);
+            drag.active = SUCCEEDED(hr);
+            if (hr != S_OK || effect != expected) throw std::runtime_error("OLE DragEnter effect mismatch");
+        };
+        const auto over = [&](int row, DWORD expected) {
+            DWORD effect = DROPEFFECT_COPY;
+            if (target->DragOver(0, screenAt(row), &effect) != S_OK || effect != expected)
+                throw std::runtime_error("OLE DragOver effect mismatch");
+        };
+        const auto drop = [&](IDataObject* data, int row, DWORD expected) {
+            DWORD effect = DROPEFFECT_COPY;
+            const HRESULT hr = target->Drop(data, 0, screenAt(row), &effect);
+            drag.active = false;
+            if (hr != S_OK || effect != expected || hover())
+                throw std::runtime_error("OLE Drop effect or hover cleanup mismatch");
+        };
+        Microsoft::WRL::ComPtr<IDataObject> firstData, secondData, multiData;
+        firstData.Attach(new BatchTestDataObject({imagePath}));
+        secondData.Attach(new BatchTestDataObject({otherPath}));
+        multiData.Attach(new BatchTestDataObject({imagePath, otherPath}));
+
+        enter(firstData.Get(), imageA, DROPEFFECT_COPY);
+        const auto hoverA = hover();
+        over(imageB, DROPEFFECT_COPY);
+        const auto hoverB = hover();
+        if (!hoverA || !hoverB || hoverA == hoverB)
+            throw std::runtime_error("OLE hover did not follow the target row");
+        over(oleLocked, DROPEFFECT_NONE);
+        if (hover()) throw std::runtime_error("OLE hover remained on a locked image");
+        over(imageB, DROPEFFECT_COPY);
+        if (hover() != hoverB) throw std::runtime_error("OLE hover did not return to B");
+        drop(firstData.Get(), imageC, DROPEFFECT_COPY);
+        if (!draftCount(1) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != imageA)
+            throw std::runtime_error("OLE release did not stage C while A stayed selected");
+
+        enter(firstData.Get(), imageB, DROPEFFECT_COPY);
+        if (!hover()) throw std::runtime_error("OLE enter did not set hover");
+        if (target->DragLeave() != S_OK) throw std::runtime_error("OLE DragLeave failed");
+        drag.active = false;
+        if (hover() || !draftCount(1)) throw std::runtime_error("OLE leave changed the draft or hover");
+
+        enter(secondData.Get(), imageC, DROPEFFECT_COPY);
+        over(imageB, DROPEFFECT_COPY);
+        drop(secondData.Get(), imageB, DROPEFFECT_COPY);
+        if (!draftCount(2) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != imageA)
+            throw std::runtime_error("OLE second drop did not accumulate on B");
+
+        enter(multiData.Get(), imageB, DROPEFFECT_NONE);
+        if (hover()) throw std::runtime_error("multiple OLE files showed a valid hover");
+        over(imageC, DROPEFFECT_NONE);
+        drop(multiData.Get(), imageC, DROPEFFECT_NONE);
+        if (!draftCount(2) || ListView_GetNextItem(list, -1, LVNI_SELECTED) != imageA)
+            throw std::runtime_error("multiple OLE files changed the drafts or selection");
+
+        SetFocus(search);
+        setTextThroughProductionCommand(workspace, search, replacement.filename().wstring());
+        if (ListView_GetItemCount(list) != 1 || batchRowNamed(list, L"BatchImageC") != 0)
+            throw std::runtime_error("OLE drop used the hover row instead of the release row");
+        setTextThroughProductionCommand(workspace, search, other.filename().wstring());
+        if (ListView_GetItemCount(list) != 1 || batchRowNamed(list, L"BatchImageB") != 0)
+            throw std::runtime_error("OLE second drop targeted the wrong image");
+        setTextThroughProductionCommand(workspace, search, L"");
+        sendCommand(workspace, kBatchCancelId, BN_CLICKED, cancel);
+        dialogs.check();
+        } // Release the OLE target before closing its workspace.
+#endif
+        qiewer::psdedit::ForceClose(workspace);
+        session.workspace = nullptr;
+        dialogs.check();
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        // The separate fixture has a known opaque glyph at document
+        // (21.5, 11.5). Hide its text row with both the type and search filters.
+        write(canvasFixture, makeTextTranslationPsd());
+        options.path = std::filesystem::absolute(canvasFixture).wstring();
+        options.generation = 2;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("batch canvas workspace Open failed");
+        const HWND canvasWorkspace = session.workspace;
+        HWND canvasTool = nullptr;
+        if (!pumpUntil([&] {
+                canvasTool = GetDlgItem(canvasWorkspace, kToolBatchControlId);
+                const HWND more = GetDlgItem(canvasWorkspace, 1491);
+                const HWND layers = GetDlgItem(canvasWorkspace, kLayerListControlId);
+                return canvasTool && more && layers && IsWindowEnabled(canvasTool) &&
+                    IsWindowEnabled(more) && SendMessageW(layers, LB_GETCOUNT, 0, 0) >= 2;
+            }, std::chrono::seconds(15)))
+            throw std::runtime_error("batch canvas fixture did not become ready");
+        const HWND overviewLayers = GetDlgItem(canvasWorkspace, kLayerListControlId);
+        const HWND overviewScroll = GetDlgItem(canvasWorkspace, kPropertyScrollControlId);
+        if (!overviewLayers || !overviewScroll ||
+            SendMessageW(overviewLayers, LB_GETCURSEL, 0, 0) != LB_ERR ||
+            hasVisibleStyle(overviewScroll))
+            throw std::runtime_error("unselected document overview should not show a scrollbar");
+        sendCommand(canvasWorkspace, kToolBatchControlId, BN_CLICKED, canvasTool);
+        const HWND canvasList = GetDlgItem(canvasWorkspace, kBatchListId);
+        const HWND canvasSearch = GetDlgItem(canvasWorkspace, kBatchSearchId);
+        const HWND canvasEdit = GetDlgItem(canvasWorkspace, kBatchEditId);
+        const HWND canvasPreview = GetDlgItem(canvasWorkspace, kImagePreviewControlId);
+        const HWND canvasImageFilter = GetDlgItem(canvasWorkspace, kBatchImageId);
+        const HWND canvasCancel = GetDlgItem(canvasWorkspace, kBatchCancelId);
+        if (!canvasList || !canvasSearch || !canvasEdit || !canvasPreview ||
+            !canvasImageFilter || !canvasCancel)
+            throw std::runtime_error("batch canvas controls were not created");
+        sendCommand(canvasWorkspace, kBatchImageId, BN_CLICKED, canvasImageFilter);
+        SetFocus(canvasSearch);
+        setTextThroughProductionCommand(canvasWorkspace, canvasSearch, L"No matching layer");
+        if (ListView_GetItemCount(canvasList) != 0)
+            throw std::runtime_error("batch canvas fixture was not hidden by filters");
+        (void)pumpUntil([] { return false; }, std::chrono::milliseconds(150));
+        qiewer::psdedit::ControlledCanvasMeasurement viewport{};
+        if (!qiewer::psdedit::ReadControlledCanvasMeasurement(canvasWorkspace, viewport) ||
+            viewport.image.right <= viewport.image.left || viewport.image.bottom <= viewport.image.top)
+            throw std::runtime_error("batch canvas measurement unavailable");
+        const int imageWidth = viewport.image.right - viewport.image.left;
+        const int imageHeight = viewport.image.bottom - viewport.image.top;
+        const int x = viewport.image.left + static_cast<int>(std::lround(21.5 * imageWidth / 32.0));
+        const int y = viewport.image.top + static_cast<int>(std::lround(11.5 * imageHeight / 24.0));
+        const LPARAM point = MAKELPARAM(x, y);
+        SendMessageW(canvasPreview, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(canvasPreview, WM_LBUTTONUP, 0, point);
+        if (GetFocus() != canvasEdit || !hasVisibleStyle(canvasEdit) || windowText(canvasEdit) != L"Move" ||
+            !windowText(canvasSearch).empty() || ListView_GetItemCount(canvasList) != 1 ||
+            batchItemName(canvasList, 0) != L"Move")
+            throw std::runtime_error("canvas text click did not reveal and focus its inline editor");
+        setTextThroughProductionCommand(canvasWorkspace, canvasEdit, L"Canvas replacement");
+        if (batchItemName(canvasList, 0) != L"Canvas replacement")
+            throw std::runtime_error("canvas-selected text draft did not update its row");
+        sendCommand(canvasWorkspace, kBatchCancelId, BN_CLICKED, canvasCancel);
+        if (qiewer::psdedit::IsDirty(canvasWorkspace))
+            throw std::runtime_error("cancelling the canvas text draft changed the document");
+        qiewer::psdedit::ForceClose(canvasWorkspace);
+        session.workspace = nullptr;
+        dialogs.check();
+#endif
+        batchStage("done");
+        std::cout << "PSD batch inline/drop/undo GUI regression OK\n";
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD batch inline/drop/undo GUI regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
 bool runPsdQuickEditInitialPreviewPendingRegression() {
     const std::filesystem::path fixture =
         std::filesystem::current_path() / "test_artifacts" /
@@ -2917,7 +4002,113 @@ void TestS4ViewportAndComplexLayers();
 void TestS5WritebackMatrixAndFullResRoundTrip();
 void TestS5_2BoundarySampleSuite();
 
+void RunBatchPackageSelfTest() {
+    namespace bp = qiewer::psdbatch;
+    // 1. Layer keys
+    auto kNative = bp::MakeBatchLayerKey(42u, true, 7u, L"tok1");
+    assert(!kNative.fallbackKey && kNative.key == L"ps:42");
+    auto kDup = bp::MakeBatchLayerKey(42u, false, 7u, L"tok1");
+    assert(kDup.fallbackKey && kDup.key == L"fb:tok1:7");
+    auto kMissing = bp::MakeBatchLayerKey(std::nullopt, true, 9u, L"tok2");
+    assert(kMissing.fallbackKey && kMissing.key == L"fb:tok2:9");
+
+    // 2. Source identity comparison
+    bp::BatchSourceIdentity srcA{};
+    srcA.valid = true; srcA.hasStableFileId = true; srcA.hasChangeTime = true;
+    srcA.volumeSerial = 100u; srcA.fileId = 200u; srcA.bytes = 4096u;
+    srcA.lastWriteLow = 10u; srcA.lastWriteHigh = 20u; srcA.changeTime = 30;
+    srcA.docWidth = 800; srcA.docHeight = 600; srcA.pathHint = L"C:\\a.psd";
+    srcA.exportSessionToken = L"sess1";
+    auto srcSame = srcA;
+    assert(bp::CompareBatchSourceIdentity(srcA, srcSame) == bp::SourceMatchStatus::ExactMatch);
+    auto srcChanged = srcA; srcChanged.bytes = 8192u;
+    assert(bp::CompareBatchSourceIdentity(srcA, srcChanged) == bp::SourceMatchStatus::LayoutChanged);
+    auto srcOther = srcA; srcOther.fileId = 999u;
+    assert(bp::CompareBatchSourceIdentity(srcA, srcOther) == bp::SourceMatchStatus::Mismatch);
+    auto srcInvalid = srcA; srcInvalid.valid = false;
+    assert(bp::CompareBatchSourceIdentity(srcA, srcInvalid) == bp::SourceMatchStatus::Mismatch);
+
+    // 3. Asset stem sanitization & unique dir
+    assert(bp::SanitizeBatchAssetStem(3, L"主图:A/B*?") == L"003_主图_A_B__");
+    const std::filesystem::path tmpRoot =
+        std::filesystem::temp_directory_path() / L"qiewer_psd_batch_pkg_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+    const auto pkgDir = bp::SuggestUniqueBatchPackageDir(tmpRoot, L"海报");
+    assert(pkgDir.filename().wstring() == L"海报_替换包");
+    std::filesystem::create_directories(pkgDir / bp::kImagesFolderName, ec);
+    const auto pkgDir2 = bp::SuggestUniqueBatchPackageDir(tmpRoot, L"海报");
+    assert(pkgDir2.filename().wstring() == L"海报_替换包_2");
+
+    // 4. Safe asset path & auto match
+    const auto imgDir = pkgDir / bp::kImagesFolderName;
+    std::filesystem::create_directories(imgDir / L"sub", ec);
+    { std::ofstream(imgDir / L"sub" / L"ok.png", std::ios::binary) << "png"; }
+    { std::ofstream(imgDir / L"001_banner.PNG", std::ios::binary) << "png"; }
+    std::filesystem::path resolved;
+    std::wstring err;
+    assert(bp::ResolveSafePackageAssetPath(imgDir, L"sub/ok.png", resolved, err));
+    assert(!bp::ResolveSafePackageAssetPath(imgDir, L"C:\\Windows\\win.ini", resolved, err));
+    assert(!bp::ResolveSafePackageAssetPath(imgDir, L"..\\escape.png", resolved, err));
+    assert(!bp::ResolveSafePackageAssetPath(imgDir, L"\\\\server\\share\\x.png", resolved, err));
+    assert(!bp::ResolveSafePackageAssetPath(imgDir, L"missing.png", resolved, err));
+    const std::vector<std::wstring> exts = {L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff"};
+    assert(bp::AutoMatchImageInDir(imgDir, L"001_banner", exts, resolved, err) && !resolved.empty());
+    assert(bp::AutoMatchImageInDir(imgDir, L"999_none", exts, resolved, err) && resolved.empty());
+    { std::ofstream(imgDir / L"001_banner.jpg", std::ios::binary) << "jpg"; }
+    assert(!bp::AutoMatchImageInDir(imgDir, L"001_banner", exts, resolved, err) && err.find(L"匹配到多张图片") != std::wstring::npos);
+
+    // 5. XLSX export/import round-trip (OPC + XmlLite)
+    bp::BatchExportRequest req;
+    req.workbookPath = pkgDir / bp::kWorkbookFileName;
+    req.source = srcA;
+    req.textRows = {
+        {L"ps:1", L"组A / 子组", L"标题", L"原文", L"200×100", L"24", L"  00123\n=SUM(A1)  ", L""},
+        {L"ps:2", L"组B", L"副标", L"旧副标", L"点文字", L"18", L"", L"清空"},
+        {L"ps:3", L"组B", L"备注", L"不变", L"点文字", L"14", L"", L""},
+        {L"ps:4", L"组C", L"冲突", L"原文", L"点文字", L"14", L"", L"替换"},
+        {L"ps:5", L"组C", L"冲突2", L"原文", L"点文字", L"14", L"多出的字", L"清空"},
+    };
+    req.imageRows = {
+        {L"ps:10", L"组A", L"主图", L"400×300", L"001_主图", L"sub/ok.png", L"完整显示"},
+        {L"ps:11", L"组B", L"角标", L"100×100", L"002_角标", L"", L""},
+    };
+    req.targets = {
+        {L"ps:1", L"text", false}, {L"ps:2", L"text", false},
+        {L"ps:10", L"image", false},
+    };
+    assert(bp::ExportBatchPackageXlsx(req, err));
+    const auto imp = bp::ImportBatchPackageXlsx(req.workbookPath);
+    assert(imp.ok);
+    assert(imp.formatVersion == bp::kPackageFormatVersion);
+    assert(bp::CompareBatchSourceIdentity(imp.source, srcA) == bp::SourceMatchStatus::ExactMatch);
+    assert(imp.textRows.size() == 5);
+    assert(!imp.textRows[0].hasError && imp.textRows[0].action == bp::TextRowAction::Replace);
+    assert(imp.textRows[0].newText == L"  00123\n=SUM(A1)  ");
+    assert(!imp.textRows[1].hasError && imp.textRows[1].action == bp::TextRowAction::Clear);
+    assert(!imp.textRows[2].hasError && imp.textRows[2].action == bp::TextRowAction::Keep);
+    assert(imp.textRows[3].hasError); // 替换 with empty new text
+    assert(imp.textRows[4].hasError); // 清空 with non-empty new text
+    assert(imp.imageRows.size() == 2);
+    assert(!imp.imageRows[0].hasError && imp.imageRows[0].fit == bp::ImageRowFit::Contain && imp.imageRows[0].imageFile == L"sub/ok.png");
+    assert(!imp.imageRows[1].hasError && imp.imageRows[1].fit == bp::ImageRowFit::Inherit && imp.imageRows[1].imageFile.empty());
+
+    // 6. Crop fraction & AutoFit font size
+    assert(std::fabs(bp::EstimateImageCropFraction(200, 100, 100, 100, 200, 100, 0, 0, 0) - 0.5) < 1e-6);
+    assert(std::fabs(bp::EstimateImageCropFraction(100, 100, 100, 100, 100, 100, 0, 0, 0) - 0.0) < 1e-6);
+    assert(bp::EstimateImageCropFraction(200, 100, 100, 100, 200, 100, 0, 0, 45) > 0.25);
+    auto fitted = bp::ComputeAutoFitFontSize(24.0, 12.0, 1.0, [](double pt) { return pt <= 18.0; });
+    assert(fitted.has_value() && std::fabs(*fitted - 18.0) < 1e-6);
+    auto impossible = bp::ComputeAutoFitFontSize(24.0, 12.0, 1.0, [](double) { return false; });
+    assert(!impossible.has_value());
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::cout << "PSD_BATCH_PACKAGE_SELFTEST status=PASS\n";
+}
+
 int RunCoreSelfTest(bool includeGui){
+    RunBatchPackageSelfTest();
     RunViewportParity();
     RunViewportRgb16Parity();
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
@@ -4834,6 +6025,7 @@ bool runPsdQuickEditS4Regression() {
     TestFixtureCleanup textCleanup{textFixture};
     PsdQuickEditUiSession textSession;
     try {
+        ControlledPsdGuiEnvironment controlledTextGap;
         std::error_code ec;
         std::filesystem::create_directories(textFixture.parent_path(), ec);
         write(textFixture, makeTextTranslationPsd());
@@ -4868,25 +6060,21 @@ bool runPsdQuickEditS4Regression() {
             if (t.find(L"Background") != std::wstring::npos) bgRow = r;
         }
         if (textRow < 0 || bgRow < 0) throw std::runtime_error("S4 text-gap rows missing");
-        RECT rc{}; GetClientRect(preview, &rc);
-        const int dpi = static_cast<int>(GetDpiForWindow(textSession.workspace));
-        const int lw = MulDiv(rc.right, 96, dpi), lh = MulDiv(rc.bottom, 96, dpi);
-        const int rail = qiewer::editorshell::kRailWidth;
-        const int insp = std::min(qiewer::editorshell::kInspectorWidth, std::max(160, lw - rail - 1));
-        const int cleft = MulDiv(rail, dpi, 96), cright = MulDiv(std::max(rail + 1, lw - insp), dpi, 96);
-        const int cw = cright - cleft;
-        const int ch = MulDiv(std::max(0, lh - qiewer::editorshell::kBottomPanelHeight), dpi, 96);
-        const double sc = std::min(std::max(1, cw - 16) / 32.0, std::max(1, ch - 16) / 24.0);
-        const int dw = std::max(1, static_cast<int>(std::lround(32.0 * sc)));
-        const int dh = std::max(1, static_cast<int>(std::lround(24.0 * sc)));
-        // Pixel (20.5, 10.5) is the transparent (0,0) corner inside MoveText [20..28)x[10..14).
-        const int gx = cleft + (cw - dw) / 2 + static_cast<int>(std::lround(20.5 * dw / 32.0));
-        const int gy = (ch - dh) / 2 + static_cast<int>(std::lround(10.5 * dh / 24.0));
-        const LPARAM gapPt = MAKELPARAM(gx, gy);
-        const LPARAM dragEnd = MAKELPARAM(gx + std::max(4, dw / 8), gy);
-
-        // Wait for viewport scene warmup so HitTestViewportScene is active.
+        // The actual canvas image rectangle is authoritative for the current
+        // layout and DPI. Let the viewport scene settle before hit testing.
         (void)pumpUntil([]() { return false; }, std::chrono::milliseconds(150));
+        qiewer::psdedit::ControlledCanvasMeasurement viewport{};
+        if (!qiewer::psdedit::ReadControlledCanvasMeasurement(textSession.workspace, viewport) ||
+            viewport.image.right <= viewport.image.left || viewport.image.bottom <= viewport.image.top)
+            throw std::runtime_error("S4 text-gap canvas measurement unavailable");
+        const int imageWidth = viewport.image.right - viewport.image.left;
+        const int imageHeight = viewport.image.bottom - viewport.image.top;
+        // Fixture pixel (20.5, 10.5) is transparent inside MoveText's
+        // [20,28) x [10,14) bounds on the 32x24 document.
+        const int gx = viewport.image.left + static_cast<int>(std::lround(20.5 * imageWidth / 32.0));
+        const int gy = viewport.image.top + static_cast<int>(std::lround(10.5 * imageHeight / 24.0));
+        const LPARAM gapPt = MAKELPARAM(gx, gy);
+        const LPARAM dragEnd = MAKELPARAM(gx + std::max(4, imageWidth / 8), gy);
 
         // When MoveText is SELECTED, dragging its transparent gap moves MoveText (commits dirty).
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(textRow), 0);
@@ -4899,13 +6087,22 @@ bool runPsdQuickEditS4Regression() {
         if (qiewer::psdedit::IsDirty(textSession.workspace))
             throw std::runtime_error("S4 text-gap drag Undo failed");
 
-        // When Background is selected, clicking the transparent gap falls through to Background (no penetration to text).
+        // A gap click first selects the top text box. A second click at the
+        // same point skips the selected box and reaches the background.
         SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(bgRow), 0);
         sendCommand(textSession.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        if (static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0)) != bgRow)
+            throw std::runtime_error("S4 background selection did not take effect");
         SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, gapPt);
         SendMessageW(preview, WM_LBUTTONUP, 0, gapPt);
-        if (static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0)) != bgRow)
-            throw std::runtime_error("S4 unselected text transparent gap intercepted click instead of falling through");
+        if (static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0)) != textRow ||
+            qiewer::psdedit::IsDirty(textSession.workspace))
+            throw std::runtime_error("S4 first transparent-gap click did not select cleanly");
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, gapPt);
+        SendMessageW(preview, WM_LBUTTONUP, 0, gapPt);
+        if (static_cast<int>(SendMessageW(layerList, LB_GETCURSEL, 0, 0)) != bgRow ||
+            qiewer::psdedit::IsDirty(textSession.workspace))
+            throw std::runtime_error("S4 repeated transparent-gap click did not reach the clean background");
 
         if (!qiewer::psdedit::RequestClose(textSession.workspace, false) || IsWindow(textSession.workspace))
             throw std::runtime_error("S4 text-gap workspace did not close cleanly");
@@ -5009,7 +6206,7 @@ bool runPsdQuickEditS5_2DpiAndLeakRegression() {
 #endif
 #endif
 
-        // 2. T2/T3 UI v2.1 runtime control styles & variable-height layer list check.
+        // 2. T2/T3 runtime control styles; row actions live in the inspector.
         const LONG_PTR listStyle = GetWindowLongPtrW(layerList, GWL_STYLE);
         if ((listStyle & LBS_OWNERDRAWVARIABLE) == 0 || (listStyle & LBS_OWNERDRAWFIXED) != 0)
             throw std::runtime_error("T3 layer list does not use LBS_OWNERDRAWVARIABLE");
@@ -5053,8 +6250,9 @@ bool runPsdQuickEditS5_2DpiAndLeakRegression() {
         sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
         const LRESULT selectedRowH = SendMessageW(layerList, LB_GETITEMHEIGHT, static_cast<WPARAM>(bgRow), 0);
         const LRESULT unselectedRowH = SendMessageW(layerList, LB_GETITEMHEIGHT, static_cast<WPARAM>(textRow), 0);
-        if (selectedRowH == LB_ERR || unselectedRowH == LB_ERR || !(selectedRowH > unselectedRowH))
-            throw std::runtime_error("T3 variable-height layer list did not expand selected row");
+        const int rowHeight = MulDiv(42, static_cast<int>(GetDpiForWindow(layerList)), 96);
+        if (selectedRowH != rowHeight || unselectedRowH != rowHeight)
+            throw std::runtime_error("T3 layer list row height changed on selection");
         const double z0 = qiewer::psdedit::CanvasZoomScale(session.workspace);
         POINT canvasPt{400, 300};
         ClientToScreen(preview, &canvasPt);
@@ -5124,6 +6322,7 @@ int RunPsdGuiSelfTest() {
     if (!runPsdQuickEditImageTransactionRegression()) return 1;
     if (!runPsdQuickEditPart1UiRegression()) return 1;
     if (!runPsdQuickEditTextTranslationRegression()) return 1;
+    if (!runPsdQuickEditBatchInlineRegression()) return 1;
     if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
     if (!runPsdQuickEditS4Regression()) return 1;
     if (!runPsdQuickEditS5_2DpiAndLeakRegression()) return 1;
@@ -5599,6 +6798,12 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--gui-batch-real")
+        return runPsdQuickEditRealBatchRegression(std::filesystem::path(argv[2]), std::filesystem::path(argv[3]));
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--batch-interactive")
+        return runPsdBatchInteractive(std::filesystem::path(argv[2]));
+    if (argc == 2 && std::wstring(argv[1]) == L"--gui-batch")
+        return runPsdQuickEditBatchInlineRegression() ? 0 : 1;
     if (argc == 2 && std::wstring(argv[1]) == L"--gui") return RunPsdGuiSelfTest();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--acceptance-s5-2")
         return RunS5_2RealAcceptance(std::filesystem::path(argv[2]));
@@ -5633,7 +6838,7 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
     }
-    std::wcerr << L"usage: QiewerPsdQuickEditTests [--core|--gui|--inspect-real <psd-path>|"
+    std::wcerr << L"usage: QiewerPsdQuickEditTests [--core|--gui|--gui-batch|--gui-batch-real <project-psd> <project-jpg>|--batch-interactive <project-copy.psd>|--inspect-real <psd-path>|"
                   L"--measure-viewport <psd-path>|--measure-real-ui <psd-copy> [--verify-text-output]|"
                   L"--compare-photoshop <psd-path> <reference-png>]\n";
     return 2;

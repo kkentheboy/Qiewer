@@ -9,6 +9,8 @@ DOCUMENT = (ROOT / "external/AiElementEdit/src/ai_element_document.cpp").read_te
 WORKER = (ROOT / "external/AiElementEdit/src/ai_element_worker.cpp").read_text(encoding="utf-8")
 PSD = read_psd_quick_edit_source(ROOT)
 MAIN = read_viewer_app_main_body(ROOT)
+PSD_TOOL_SWITCH_START = PSD.index("void SetWorkspaceTool(PsdWorkspaceTool tool) {")
+PSD_TOOL_SWITCH = PSD[PSD_TOOL_SWITCH_START:PSD.index("void RunPsdLayerRowAction(", PSD_TOOL_SWITCH_START)]
 
 
 checks = {
@@ -28,7 +30,10 @@ checks = {
     "ai layout avoids all-child redraw": "RDW_ALLCHILDREN" not in WINDOW and "RDW_NOERASE" in WINDOW,
     "psd layout moves without immediate erase repaint": ("BeginDeferWindowPos" in PSD and
         "DeferWindowPos(deferred, control" in PSD and "SWP_NOREDRAW" in PSD),
-    "psd tool switch avoids full workspace invalidation": "Layout(g_hwnd);\n    // Layout repaints" in PSD,
+    "psd tool switch avoids full workspace invalidation": (
+        "Layout(g_hwnd);" in PSD_TOOL_SWITCH and
+        "InvalidateRect(g_hwnd" not in PSD_TOOL_SWITCH and
+        "RedrawWindow(g_hwnd" not in PSD_TOOL_SWITCH),
     "psd entry avoids erase all-child redraw": (
         "RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW" in MAIN and
         "RDW_ERASE | RDW_ALLCHILDREN" not in MAIN[MAIN.find("void EnterPsdQuickEdit()"):MAIN.find("void ShowImageContextMenu")]

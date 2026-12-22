@@ -1,4 +1,6 @@
 void ClearDocumentUi() {
+    EndBatchInlineEdit(false);
+    ClearBatchDropHover();
     g_viewportScene.reset();
     g_originalViewportScene.reset();
     g_viewportDragPreview = {};
@@ -12,6 +14,34 @@ void ClearDocumentUi() {
     g_inspectorCardItems.clear();
     g_propertyCardFontSearchLinkRect = RECT{};
     g_propertyCardStatusClickRect = RECT{};
+    g_batchPending.clear();
+    g_batchSession.compareBefore = false;
+    g_batchSession.typeFilter = 0;
+    g_batchSession.reviewFilter = 0;
+    g_batchSession.draftSequence = 0;
+    g_batchSession.trialReadySequence = 0;
+    g_batchSession.trialBusy = false;
+    g_batchSession.trialPreviewReady = false;
+    g_batchSession.propertyViewExpanded = false;
+    g_batchSession.layoutChangedWarning = false;
+    g_batchSession.statusHint.clear();
+    g_batchSession.baselineDoc.reset();
+    g_batchSession.trialDoc.reset();
+    g_batchSession.baselineOverflowWarnings.clear();
+    g_batchSession.trialOverflowWarnings.clear();
+    g_batchSession.trialBgra.clear();
+    g_batchSession.trialWidth = 0;
+    g_batchSession.trialHeight = 0;
+    g_batchSession.trialViewportScene.reset();
+    g_batchSession.decodedAssetCache.clear();
+    g_batchSession.diagnostics.clear();
+    g_batchSession.checkedForExport.clear();
+    g_batchSession.selectedKeys.clear();
+    g_batchSession.activeKey.reset();
+    g_batchSession.groupPaths.clear();
+    g_batchSession.visibleKeys.clear();
+    g_batchSession.importGeneration.fetch_add(1, std::memory_order_relaxed);
+    g_batchSession.importBusy = false;
     g_inspectorMetaLeft.clear();
     g_inspectorMetaRight.clear();
     if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
@@ -2421,6 +2451,138 @@ bool DecodeBatchKey(size_t key, UnifiedLayerKind& kind, size_t& index) {
     return false;
 }
 
+void QueueBatchTrialPreviewAsync(const std::shared_ptr<ITextDocument>& trialDoc, uint64_t draftSequence,
+    std::vector<BatchImageDecode> imageDecodes = {});
+void UpdateBatchPropertyControls();
+void UpdateBatchFooterAndHeaderUi();
+void PanCanvasToShowDocRect(const RECT& docRect, bool centerAndZoom);
+
+bool BatchHasDraft() noexcept {
+    return !g_batchPending.empty();
+}
+
+size_t BatchEnabledCount() noexcept {
+    size_t count = 0;
+    for (const auto& [key, edit] : g_batchPending) {
+        (void)key;
+        if (edit.enabled) ++count;
+    }
+    return count;
+}
+
+void BatchIssueCounts(size_t& outErrors, size_t& outWarnings) noexcept {
+    outErrors = 0;
+    outWarnings = 0;
+    for (const auto& [key, edit] : g_batchPending) {
+        if (!edit.enabled) continue;
+        const auto dit = g_batchSession.diagnostics.find(key);
+        if (dit == g_batchSession.diagnostics.end()) continue;
+        bool hasErr = false;
+        bool hasWarn = false;
+        for (const auto& d : dit->second) {
+            if (d.isError) hasErr = true;
+            else hasWarn = true;
+        }
+        if (hasErr) ++outErrors;
+        else if (hasWarn) ++outWarnings;
+    }
+}
+
+void BatchKeySeverity(size_t key, bool& outHasError, bool& outHasWarning) noexcept {
+    outHasError = false;
+    outHasWarning = false;
+    const auto dit = g_batchSession.diagnostics.find(key);
+    if (dit == g_batchSession.diagnostics.end()) return;
+    for (const auto& d : dit->second) {
+        if (d.isError) outHasError = true;
+        else outHasWarning = true;
+    }
+}
+
+std::wstring BatchShortStatusTag(size_t key) {
+    const auto pit = g_batchPending.find(key);
+    const auto dit = g_batchSession.diagnostics.find(key);
+    if (dit != g_batchSession.diagnostics.end() && !dit->second.empty()) {
+        for (const auto& d : dit->second) {
+            if (d.isError && !d.shortTag.empty()) return d.shortTag;
+        }
+        if (!dit->second.front().shortTag.empty()) return dit->second.front().shortTag;
+    }
+    if (pit != g_batchPending.end()) {
+        if (!pit->second.enabled) return L"已跳过";
+        if (pit->second.kind == UnifiedLayerKind::Image && pit->second.contentOverridden &&
+            !pit->second.decodedImage && pit->second.importError.empty()) return L"处理中";
+        if (pit->second.explicitClear) return L"清空";
+        return L"已修改";
+    }
+    return {};
+}
+
+std::wstring BatchLayerName(UnifiedLayerKind kind, size_t index) {
+    if (!g_doc) return {};
+    if (kind == UnifiedLayerKind::Text && index < g_doc->layerCount()) {
+        const auto& n = g_doc->info(index).editedName;
+        return n.empty() ? L"(未命名文字)" : n;
+    }
+    if (kind == UnifiedLayerKind::Image && index < g_doc->imageLayerCount()) {
+        const auto& n = g_doc->imageInfo(index).editedName;
+        return n.empty() ? L"(未命名图片)" : n;
+    }
+    return {};
+}
+
+size_t BatchLayerStackIndex(UnifiedLayerKind kind, size_t index) {
+    if (!g_doc) return 0;
+    if (kind == UnifiedLayerKind::Text && index < g_doc->layerCount()) return g_doc->info(index).stackIndex;
+    if (kind == UnifiedLayerKind::Image && index < g_doc->imageLayerCount()) return g_doc->imageInfo(index).stackIndex;
+    return 0;
+}
+
+bool BatchLayerVisible(UnifiedLayerKind kind, size_t index) {
+    if (!g_doc) return false;
+    const size_t stackIdx = BatchLayerStackIndex(kind, index);
+    for (size_t cur = stackIdx; ; ) {
+        if (!g_doc->layerVisible(cur)) return false;
+        if (cur >= g_doc->rawLayerCount()) break;
+        const auto raw = g_doc->rawLayerInfo(cur);
+        if (!raw.parent_index || *raw.parent_index == cur) break;
+        cur = *raw.parent_index;
+    }
+    return true;
+}
+
+void RebuildBatchGroupPaths() {
+    g_batchSession.groupPaths.clear();
+    if (!g_doc) return;
+    const size_t rawCount = g_doc->rawLayerCount();
+    for (size_t i = 0; i < rawCount; ++i) {
+        std::vector<std::wstring> parts;
+        std::unordered_set<size_t> visited;
+        auto raw = g_doc->rawLayerInfo(i);
+        while (raw.parent_index && *raw.parent_index < rawCount && visited.insert(*raw.parent_index).second) {
+            const size_t pIdx = *raw.parent_index;
+            raw = g_doc->rawLayerInfo(pIdx);
+            const std::wstring name = Utf8ToWide(raw.name_utf8);
+            if (!name.empty()) parts.push_back(name);
+        }
+        if (parts.empty()) continue;
+        std::reverse(parts.begin(), parts.end());
+        std::wstring path;
+        for (size_t k = 0; k < parts.size(); ++k) {
+            if (k > 0) path += L" / ";
+            path += parts[k];
+        }
+        g_batchSession.groupPaths[i] = std::move(path);
+    }
+}
+
+std::wstring BatchGroupPath(UnifiedLayerKind kind, size_t index) {
+    if (!g_doc) return {};
+    const size_t stackIdx = BatchLayerStackIndex(kind, index);
+    const auto it = g_batchSession.groupPaths.find(stackIdx);
+    return it == g_batchSession.groupPaths.end() ? std::wstring{} : it->second;
+}
+
 std::wstring BatchCurrentContent(UnifiedLayerKind kind, size_t index) {
     if (!g_doc) return {};
     if (kind == UnifiedLayerKind::Text && index < g_doc->layerCount()) return g_doc->info(index).editedText;
@@ -2431,38 +2593,580 @@ std::wstring BatchCurrentContent(UnifiedLayerKind kind, size_t index) {
     return {};
 }
 
-void PopulateBatchList() {
-    if (!g_batchList || !g_doc) return;
-    ListView_DeleteAllItems(g_batchList);
-    const std::wstring query = g_batchSearchEdit ? Lower(GetWindowTextString(g_batchSearchEdit)) : std::wstring{};
-    const int filter = g_batchFilterCombo ? static_cast<int>(SendMessageW(g_batchFilterCombo, CB_GETCURSEL, 0, 0)) : 0;
-    int row = 0;
-    for (const auto& ref : g_allUnifiedLayers) {
-        if (ref.kind != UnifiedLayerKind::Text && ref.kind != UnifiedLayerKind::Image) continue;
-        if (filter == 1 && ref.kind != UnifiedLayerKind::Text) continue;
-        if (filter == 2 && ref.kind != UnifiedLayerKind::Image) continue;
-        std::wstring layerName;
-        if (ref.kind == UnifiedLayerKind::Text) layerName = g_doc->info(ref.sourceIndex).editedName;
-        else layerName = g_doc->imageInfo(ref.sourceIndex).editedName;
-        const std::wstring current = BatchCurrentContent(ref.kind, ref.sourceIndex);
-        if (!query.empty() && Lower(layerName + L" " + current).find(query) == std::wstring::npos) continue;
-        const size_t key = BatchKey(ref.kind, ref.sourceIndex);
-        LVITEMW item{}; item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE; item.iItem = row; item.iImage = 0;
-        std::wstring number = std::to_wstring(row + 1);
-        item.pszText = number.data(); item.lParam = static_cast<LPARAM>(key);
-        ListView_InsertItem(g_batchList, &item);
-        ListView_SetItemText(g_batchList, row, 1, const_cast<wchar_t*>(ref.kind == UnifiedLayerKind::Text ? L"T" : L"图"));
-        ListView_SetItemText(g_batchList, row, 2, layerName.data());
-        std::wstring compact = current; if (compact.size() > 120) compact = compact.substr(0,120) + L"…";
-        ListView_SetItemText(g_batchList, row, 3, compact.data());
-        const auto staged = g_batchPending.find(key);
-        std::wstring next = staged == g_batchPending.end() ? L"" : staged->second.newContent;
-        ListView_SetItemText(g_batchList, row, 4, next.data());
-        ++row;
+std::wstring BatchCompactSingleLine(std::wstring text, size_t maxLen = 120) {
+    for (wchar_t& ch : text) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    }
+    if (text.size() > maxLen) text = text.substr(0, maxLen) + L"…";
+    return text;
+}
+
+std::wstring BatchRowPrimaryText(UnifiedLayerKind kind, size_t index) {
+    if (kind == UnifiedLayerKind::Image) return BatchLayerName(kind, index);
+    const auto it = g_batchPending.find(BatchKey(kind, index));
+    const bool overridden = it != g_batchPending.end() && it->second.contentOverridden;
+    const std::wstring content = overridden ? it->second.newContent : BatchCurrentContent(kind, index);
+    return content.empty() ? (overridden ? L"(已清空)" : L"(空文案)")
+                           : BatchCompactSingleLine(content, 180);
+}
+
+std::optional<RECT> BatchLayerDocRect(const ITextDocument& doc, UnifiedLayerKind kind, size_t index) {
+    if (kind == UnifiedLayerKind::Text && index < doc.layerCount()) {
+        const auto& li = doc.info(index);
+        if (li.originalBounds) {
+            const auto& b = *li.originalBounds;
+            return RECT{b[1] + li.translationX, b[0] + li.translationY,
+                        b[3] + li.translationX, b[2] + li.translationY};
+        }
+        if (li.hasTextBox && li.textBoxDocWidth > 0 && li.textBoxDocHeight > 0) {
+            return RECT{0, 0, static_cast<LONG>(std::lround(li.textBoxDocWidth)),
+                        static_cast<LONG>(std::lround(li.textBoxDocHeight))};
+        }
+    } else if (kind == UnifiedLayerKind::Image && index < doc.imageLayerCount()) {
+        const auto& ii = doc.imageInfo(index);
+        const auto& c = ii.currentContainer;
+        if (c.width > 0.5 && c.height > 0.5) {
+            return RECT{static_cast<LONG>(std::lround(c.x)), static_cast<LONG>(std::lround(c.y)),
+                        static_cast<LONG>(std::lround(c.x + c.width)), static_cast<LONG>(std::lround(c.y + c.height))};
+        }
+        if (ii.right > ii.left && ii.bottom > ii.top) {
+            return RECT{ii.left, ii.top, ii.right, ii.bottom};
+        }
+    }
+    return std::nullopt;
+}
+
+const std::vector<std::wstring>& BatchSupportedImageExts() {
+    static const std::vector<std::wstring> kExts = {
+        L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff"
+    };
+    return kExts;
+}
+
+std::shared_ptr<DecodedReplacementImage> BatchLoadDecodedImageCached(const std::filesystem::path& path) {
+    std::error_code ec;
+    const std::wstring key = Lower(std::filesystem::weakly_canonical(path, ec).wstring());
+    const std::wstring lookupKey = key.empty() ? Lower(path.wstring()) : key;
+    const auto it = g_batchSession.decodedAssetCache.find(lookupKey);
+    if (it != g_batchSession.decodedAssetCache.end() && it->second) {
+        return it->second;
+    }
+    auto decoded = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(path));
+    // Keep session asset cache bounded (max 48 images or ~256 MiB RGBA).
+    size_t totalBytes = 0;
+    for (const auto& [k, v] : g_batchSession.decodedAssetCache) {
+        (void)k;
+        if (v) totalBytes += v->rgba.size();
+    }
+    if (g_batchSession.decodedAssetCache.size() >= 48u ||
+        totalBytes + decoded->rgba.size() > (256ull * 1024ull * 1024ull)) {
+        g_batchSession.decodedAssetCache.clear();
+    }
+    g_batchSession.decodedAssetCache[lookupKey] = decoded;
+    return decoded;
+}
+
+void EnsureBatchBaseline() {
+    if (!g_doc || g_batchSession.baselineDoc) return;
+    g_batchSession.baselineDoc = SnapshotPsdDocument(-1);
+    g_batchSession.baselineOverflowWarnings = g_textOverflowWarnings;
+}
+
+void ClearBatchDraftState(bool preserveLastPackageDir = true) {
+    ClearBatchDropHover();
+    if (g_hwnd) KillTimer(g_hwnd, IDT_BATCH_TRIAL_DEBOUNCE);
+    g_batchSession.importGeneration.fetch_add(1, std::memory_order_relaxed);
+    g_batchSession.importBusy = false;
+    g_batchPending.clear();
+    g_batchSession.compareBefore = false;
+    g_batchSession.draftSequence = 0;
+    g_batchSession.trialReadySequence = 0;
+    g_batchSession.trialBusy = false;
+    g_batchSession.trialPreviewReady = false;
+    g_batchSession.layoutChangedWarning = false;
+    g_batchSession.pendingApplyAfterExact = 0;
+    g_batchSession.statusHint.clear();
+    g_batchSession.baselineDoc.reset();
+    g_batchSession.trialDoc.reset();
+    g_batchSession.baselineOverflowWarnings.clear();
+    g_batchSession.trialOverflowWarnings.clear();
+    g_batchSession.trialBgra.clear();
+    g_batchSession.trialWidth = 0;
+    g_batchSession.trialHeight = 0;
+    g_batchSession.trialViewportScene.reset();
+    g_batchSession.diagnostics.clear();
+    g_batchSession.decodedAssetCache.clear();
+    if (!preserveLastPackageDir) g_batchSession.lastPackageDir.clear();
+    // Restore exact preview generation for g_doc if needed.
+    CancelExactPreviewWork();
+    if (g_doc && (g_doc->hasVisualTextEdit() || HasPendingImagePreviewEdit() || g_doc->hasVisibilityEdit())) {
+        ScheduleExactPreviewAsync();
+    }
+    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+}
+
+bool ConfirmLeaveBatchWithDraft(HWND hwnd, const wchar_t* caption) {
+    if (!BatchHasDraft()) return true;
+    const int answer = PsdSaveMessageBox(
+        hwnd,
+        L"当前有未应用的批量修改草稿。\n\n是 = 丢弃草稿并继续\n否 = 返回继续编辑",
+        caption ? caption : L"批量替换",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    if (answer != IDYES) return false;
+    ClearBatchDraftState(true);
+    return true;
+}
+
+void EvaluateBatchOverflowWarningsAgainstBaseline() {
+    if (!g_doc) return;
+    for (auto& [key, edit] : g_batchPending) {
+        if (edit.kind != UnifiedLayerKind::Text || !edit.enabled) continue;
+        if (edit.sourceIndex >= g_batchSession.trialOverflowWarnings.size()) continue;
+        auto& diags = g_batchSession.diagnostics[key];
+        diags.erase(std::remove_if(diags.begin(), diags.end(), [](const BatchRowDiagnostic& d) {
+            return d.shortTag == L"超出原框" || d.shortTag == L"比原来更宽";
+        }), diags.end());
+
+        const auto& trialWarn = g_batchSession.trialOverflowWarnings[edit.sourceIndex];
+        if (!trialWarn.has_value()) continue;
+        const bool hadBaselineWarn = edit.sourceIndex < g_batchSession.baselineOverflowWarnings.size() &&
+            g_batchSession.baselineOverflowWarnings[edit.sourceIndex].has_value();
+        const auto& li = g_doc->info(edit.sourceIndex);
+        if (li.paragraphText && li.hasTextBox) {
+            if (!hadBaselineWarn) {
+                diags.push_back({false, L"超出原框", L"实际排版超出段落框"});
+            } else {
+                diags.push_back({false, L"原已超框", L"原稿已超出段落框，请检查排版"});
+            }
+        } else {
+            if (!hadBaselineWarn) {
+                diags.push_back({false, L"比原来更宽", L"点文字新内容超出原字形范围"});
+            }
+        }
     }
 }
 
+bool TryAutoFitTextInDoc(ITextDocument& doc, size_t index, double minFontSize, double& outSize, std::wstring& outErr) {
+    outErr.clear();
+    if (index >= doc.layerCount()) { outErr = L"文字图层索引无效"; return false; }
+    const auto& li = doc.info(index);
+    if (!li.paragraphText || !li.hasTextBox) {
+        outErr = L"仅拥有明确段落框的文字层支持自动缩字";
+        return false;
+    }
+    if (!PsdTextGeometryScaleEnabled(doc, index)) {
+        outErr = L"当前文字层不支持修改字号";
+        return false;
+    }
+    const double startSize = std::clamp(li.editedFontSize > 0.0 ? li.editedFontSize : li.originalFontSize, 6.0, 200.0);
+    const double safeMin = std::clamp(minFontSize > 0.0 ? minFontSize : std::floor(startSize * 0.85), 6.0, startSize);
+    auto baseSpec = doc.textRenderSpec(index);
+    if (!baseSpec) { outErr = L"无法读取文字排版参数"; return false; }
+    const double sx = std::hypot(baseSpec->transform_xx, baseSpec->transform_xy);
+    const double sy = std::hypot(baseSpec->transform_yx, baseSpec->transform_yy);
+    const double boxW = (baseSpec->text_box_right - baseSpec->text_box_left) * (sx > 1e-6 ? sx : 1.0);
+    const double boxH = (baseSpec->text_box_bottom - baseSpec->text_box_top) * (sy > 1e-6 ? sy : 1.0);
+    if (!(boxW > 1.0 && boxH > 1.0)) {
+        outErr = L"段落框尺寸无效";
+        return false;
+    }
+    const double originDocX = baseSpec->origin_x + baseSpec->text_box_left * (sx > 1e-6 ? sx : 1.0);
+    const double originDocY = baseSpec->origin_y + baseSpec->text_box_top * (sy > 1e-6 ? sy : 1.0);
+    constexpr double kTol = 2.0;
+
+    auto fitsAt = [&](double pt) -> bool {
+        try {
+            psdtext::TextRenderSpec s = *baseSpec;
+            s.font_size = pt;
+            auto raster = RasterizePsdTextLayer(s);
+            const double rw = static_cast<double>(raster.right - raster.left);
+            const double rh = static_cast<double>(raster.bottom - raster.top);
+            if (rw <= 0.0 || rh <= 0.0) return true;
+            if (rw > boxW + kTol || rh > boxH + kTol) return false;
+            if (raster.bottom > static_cast<int32_t>(std::ceil(originDocY + boxH + kTol))) return false;
+            if (raster.right > static_cast<int32_t>(std::ceil(originDocX + boxW + kTol))) return false;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const auto best = qiewer::psdbatch::ComputeAutoFitFontSize(startSize, safeMin, 1.0, fitsAt);
+    if (!best.has_value()) return false;
+    outSize = *best;
+    return true;
+}
+
+void ApplySingleEditToWorkingDoc(
+    ITextDocument& working,
+    size_t key,
+    BatchPendingEdit& edit,
+    std::vector<BatchRowDiagnostic>& diags,
+    bool decodeFromDiskIfNeeded) {
+    (void)key;
+    if (!edit.enabled) return;
+    if (!edit.importError.empty()) {
+        diags.push_back({true, L"导入错误", edit.importError});
+        return;
+    }
+    if (edit.kind == UnifiedLayerKind::Text) {
+        if (edit.sourceIndex >= working.layerCount()) {
+            diags.push_back({true, L"图层缺失", L"目标文字图层不存在"});
+            return;
+        }
+        auto& li = working.info(edit.sourceIndex);
+        if (!g_fontCatalogReady) {
+            diags.push_back({true, L"字体未就绪", L"系统字体尚未就绪，暂不能修改文字"});
+            return;
+        }
+        const auto capability = TextVisualEditCapability(working, edit.sourceIndex);
+        if (!capability) {
+            diags.push_back({true, L"不可编辑", capability.reason});
+            return;
+        }
+        if (edit.explicitClear) {
+            li.editedText.clear();
+        } else if (edit.contentOverridden) {
+            li.editedText = edit.newContent;
+        }
+        if (edit.fontSizeOverridden) {
+            if (!PsdTextGeometryScaleEnabled(working, edit.sourceIndex)) {
+                diags.push_back({true, L"字号受限", L"该文字层不支持修改字号"});
+            } else {
+                const double clamped = std::clamp(edit.fontSize, 6.0, 200.0);
+                li.editedFontSize = clamped;
+                li.fontSizeChanged = std::fabs(li.editedFontSize - li.originalFontSize) > 1e-4;
+            }
+        }
+        if (edit.autoFitEnabled) {
+            double fitted = 0.0;
+            std::wstring fitErr;
+            if (TryAutoFitTextInDoc(working, edit.sourceIndex, edit.autoFitMinFontSize, fitted, fitErr)) {
+                edit.autoFitResultSize = fitted;
+                edit.autoFitFailed = false;
+                li.editedFontSize = fitted;
+                li.fontSizeChanged = std::fabs(li.editedFontSize - li.originalFontSize) > 1e-4;
+            } else {
+                edit.autoFitFailed = true;
+                if (!fitErr.empty()) {
+                    diags.push_back({false, L"无法缩字", fitErr});
+                } else {
+                    diags.push_back({false, L"已达下限", L"缩小至最小字号仍可能超出段落框，请精简文案"});
+                }
+            }
+        }
+        RecomputeTextLayerDirty(li);
+    } else if (edit.kind == UnifiedLayerKind::Image) {
+        if (edit.sourceIndex >= working.imageLayerCount()) {
+            diags.push_back({true, L"图层缺失", L"目标图片图层不存在"});
+            return;
+        }
+        auto& ii = working.imageInfo(edit.sourceIndex);
+        const auto replCap = working.imageSourceReplacementCapability(edit.sourceIndex);
+        const bool replacingSource = edit.contentOverridden && !edit.newContent.empty();
+        if (replacingSource && !replCap) {
+            diags.push_back({true, L"不可替换", replCap.reason.empty() ? L"该图层不支持替换图片" : replCap.reason});
+            return;
+        }
+        if (replacingSource) {
+            if (!edit.decodedImage && decodeFromDiskIfNeeded) {
+                try {
+                    edit.decodedImage = BatchLoadDecodedImageCached(std::filesystem::path(edit.newContent));
+                } catch (const std::exception& e) {
+                    diags.push_back({true, L"解码失败", L"无法读取图片：" + Utf8ToWide(e.what())});
+                    return;
+                }
+            }
+            if (!edit.decodedImage) {
+                diags.push_back({true, L"无素材", L"未加载替换图片像素"});
+                return;
+            }
+            if (!ii.sourceImage) {
+                PrepareEmptyLayerImport(ii, *edit.decodedImage);
+                if (ii.emptyLayer) {
+                    diags.push_back({false, L"无原区域", L"空图层导入采用默认放置规则"});
+                }
+            }
+            ii.sourceImage = edit.decodedImage;
+            ii.replacementPath = edit.newContent;
+            ii.sourceWidth = edit.decodedImage->width;
+            ii.sourceHeight = edit.decodedImage->height;
+            // Default to Cover for ordinary unconfigured images; preserve existing mode if already configured.
+            if (edit.fitModeOverridden) {
+                ii.fitMode = edit.fitMode;
+            } else if (!ImageContentTransformChanged(ii) && ii.replacementPath.empty()) {
+                ii.fitMode = ImageFitMode::Cover;
+            } else if (!edit.transformOverridden) {
+                ii.fitMode = ImageFitMode::Cover;
+            }
+        } else if (edit.fitModeOverridden) {
+            ii.fitMode = edit.fitMode;
+        }
+        if (edit.transformOverridden) {
+            ii.userScale = std::clamp(edit.userScale, 0.25, 4.0);
+            ii.offsetX = edit.offsetX;
+            ii.offsetY = edit.offsetY;
+            ii.imageRotation = edit.imageRotation;
+        }
+        ii.pendingRaster.reset();
+        ii.dirty = true;
+
+        // Analyze crop ratio & upscaling warnings.
+        const double targetW = ii.currentContainer.width > 0.5 ? ii.currentContainer.width
+            : static_cast<double>(std::max(0, ii.right - ii.left));
+        const double targetH = ii.currentContainer.height > 0.5 ? ii.currentContainer.height
+            : static_cast<double>(std::max(0, ii.bottom - ii.top));
+        if (ii.sourceWidth > 0 && ii.sourceHeight > 0 && targetW > 0.5 && targetH > 0.5) {
+            const ImagePlacement placed = ResolveImagePlacement(
+                ii.sourceWidth, ii.sourceHeight, targetW, targetH,
+                ii.fitMode, ii.userScale, ii.offsetX, ii.offsetY);
+            if (placed.width > ii.sourceWidth + 0.5 || placed.height > ii.sourceHeight + 0.5) {
+                diags.push_back({false, L"素材需放大", L"素材像素小于目标区域，可能会变糊"});
+            }
+            if (ii.hasPixelMask || ii.hasVectorMask) {
+                diags.push_back({false, L"检查蒙版", L"请检查蒙版内构图"});
+            } else {
+                const double cropFrac = qiewer::psdbatch::EstimateImageCropFraction(
+                    ii.sourceWidth, ii.sourceHeight, targetW, targetH,
+                    placed.width, placed.height, ii.offsetX, ii.offsetY, ii.imageRotation);
+                if (cropFrac >= 0.25) {
+                    const int pct = static_cast<int>(std::lround(cropFrac * 100.0));
+                    diags.push_back({false, L"裁切较多",
+                        L"约 " + std::to_wstring(pct) + L"% 内容超出当前容器区域"});
+                }
+            }
+        }
+
+        // Shared embedded Smart Object propagation (source only; transforms stay instance-local).
+        if (replacingSource && ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
+            size_t siblingCount = 1;
+            for (size_t j = 0; j < working.imageLayerCount(); ++j) {
+                if (j == edit.sourceIndex) continue;
+                auto& other = working.imageInfo(j);
+                if (!other.smartObjectEmbedded || other.smartObjectId != ii.smartObjectId) continue;
+                other.sourceImage = ii.sourceImage;
+                other.replacementPath = ii.replacementPath;
+                other.sourceWidth = ii.sourceWidth;
+                other.sourceHeight = ii.sourceHeight;
+                other.pendingRaster.reset();
+                other.dirty = true;
+                ++siblingCount;
+            }
+            if (siblingCount > 1) {
+                diags.push_back({false, L"共享 " + std::to_wstring(siblingCount) + L" 实例",
+                    L"同时影响 " + std::to_wstring(siblingCount) + L" 个引用实例"});
+            }
+        }
+    }
+}
+
+void BuildAndQueueBatchTrial(bool keepCompareMode = true) {
+    if (!g_doc) return;
+    if (!BatchHasDraft()) {
+        ClearBatchDraftState(true);
+        UpdateBatchFooterAndHeaderUi();
+        return;
+    }
+    EnsureBatchBaseline();
+    g_batchSession.diagnostics.clear();
+    if (!keepCompareMode) g_batchSession.compareBefore = false;
+
+    auto working = g_batchSession.baselineDoc ? g_batchSession.baselineDoc->snapshot() : SnapshotPsdDocument(-1);
+    if (!working) {
+        g_batchSession.statusHint = L"无法创建试排快照。";
+        UpdateBatchFooterAndHeaderUi();
+        return;
+    }
+
+    // Check shared embedded Smart Object conflicts across enabled image edits.
+    std::unordered_map<std::wstring, std::pair<std::wstring, size_t>> smartSources;
+    std::unordered_set<size_t> conflictedKeys;
+    for (const auto& [key, edit] : g_batchPending) {
+        if (!edit.enabled || edit.kind != UnifiedLayerKind::Image || !edit.contentOverridden || edit.newContent.empty()) continue;
+        if (edit.sourceIndex >= working->imageLayerCount()) continue;
+        const auto& ii = working->imageInfo(edit.sourceIndex);
+        if (!ii.smartObjectEmbedded || ii.smartObjectId.empty()) continue;
+        const std::wstring normalized = std::filesystem::path(edit.newContent).lexically_normal().wstring();
+        auto [it, inserted] = smartSources.emplace(ii.smartObjectId, std::make_pair(normalized, key));
+        if (!inserted && _wcsicmp(it->second.first.c_str(), normalized.c_str()) != 0) {
+            conflictedKeys.insert(key);
+            conflictedKeys.insert(it->second.second);
+        }
+    }
+    for (size_t ck : conflictedKeys) {
+        g_batchSession.diagnostics[ck].push_back({true, L"源冲突",
+            L"同一个嵌入智能对象的多个实例指定了不同替换图"});
+    }
+
+    bool anyApplied = false;
+    std::vector<BatchImageDecode> imageDecodes;
+    for (auto& [key, edit] : g_batchPending) {
+        if (!edit.enabled) continue;
+        if (g_batchSession.layoutChangedWarning) {
+            g_batchSession.diagnostics[key].push_back({false, L"版面变化", L"版面有变化，请检查试排"});
+        }
+        if (conflictedKeys.count(key)) continue;
+        if (edit.kind == UnifiedLayerKind::Image && edit.contentOverridden &&
+            !edit.newContent.empty() && !edit.decodedImage && edit.importError.empty()) {
+            BatchImageDecode request;
+            request.key = key;
+            request.path = edit.newContent;
+            imageDecodes.push_back(std::move(request));
+            continue;
+        }
+        ApplySingleEditToWorkingDoc(*working, key, edit, g_batchSession.diagnostics[key], false);
+        anyApplied = true;
+    }
+
+    const uint64_t seq = ++g_batchSession.draftSequence;
+    g_batchSession.trialDoc = working;
+    g_batchSession.trialPreviewReady = false;
+    if (anyApplied || !imageDecodes.empty()) {
+        g_batchSession.statusHint = L"正在更新试排…";
+        QueueBatchTrialPreviewAsync(working, seq, std::move(imageDecodes));
+    } else {
+        g_batchSession.trialBusy = false;
+        g_batchSession.trialReadySequence = seq;
+        g_batchSession.trialPreviewReady = true;
+        g_batchSession.trialBgra.clear();
+        g_batchSession.trialViewportScene.reset();
+        g_batchSession.statusHint.clear();
+    }
+    UpdateBatchFooterAndHeaderUi();
+    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+}
+
+void ScheduleBatchTrialPreview() {
+    if (!g_hwnd) return;
+    ++g_batchSession.draftSequence;
+    g_batchSession.trialPreviewReady = false;
+    g_batchSession.trialBusy = true;
+    g_batchSession.statusHint = L"正在更新试排…";
+    KillTimer(g_hwnd, IDT_BATCH_TRIAL_DEBOUNCE);
+    SetTimer(g_hwnd, IDT_BATCH_TRIAL_DEBOUNCE, BATCH_TRIAL_DEBOUNCE_MS, nullptr);
+    UpdateBatchFooterAndHeaderUi();
+}
+
+void PopulateBatchList(bool preserveScrollAndSelection = true) {
+    if (!g_batchList || !g_doc) return;
+    RebuildBatchGroupPaths();
+    const int prevTop = preserveScrollAndSelection ? ListView_GetTopIndex(g_batchList) : 0;
+    std::optional<size_t> topKey;
+    RECT oldTopRect{};
+    if (preserveScrollAndSelection && prevTop >= 0 && static_cast<size_t>(prevTop) < g_batchSession.visibleKeys.size()) {
+        topKey = g_batchSession.visibleKeys[static_cast<size_t>(prevTop)];
+        ListView_GetItemRect(g_batchList, prevTop, &oldTopRect, LVIR_BOUNDS);
+    }
+    const std::optional<size_t> prevActive = g_batchSession.activeKey;
+    const std::unordered_set<size_t> prevSelected = g_batchSession.selectedKeys;
+
+    const std::wstring query = g_batchSearchEdit ? Lower(GetWindowTextString(g_batchSearchEdit)) : std::wstring{};
+    const int typeFilter = g_batchSession.typeFilter; // 0=文案, 1=图片, 2=全部
+    const int reviewFilter = BatchHasDraft() ? g_batchSession.reviewFilter : 0; // 0=全部, 1=已修改, 2=仅问题
+
+    struct CandidateRow {
+        size_t key = 0;
+        UnifiedLayerKind kind = UnifiedLayerKind::Text;
+        size_t sourceIndex = 0;
+        int sortRank = 3; // 0=error, 1=warning, 2=modified, 3=unmodified
+        size_t originalOrder = 0;
+    };
+    std::vector<CandidateRow> rows;
+    size_t order = 0;
+    for (const auto& ref : g_allUnifiedLayers) {
+        if (ref.kind != UnifiedLayerKind::Text && ref.kind != UnifiedLayerKind::Image) continue;
+        if (typeFilter == 0 && ref.kind != UnifiedLayerKind::Text) continue;
+        if (typeFilter == 1 && ref.kind != UnifiedLayerKind::Image) continue;
+        const size_t key = BatchKey(ref.kind, ref.sourceIndex);
+        const auto pit = g_batchPending.find(key);
+        const bool isModified = (pit != g_batchPending.end());
+        bool hasErr = false, hasWarn = false;
+        BatchKeySeverity(key, hasErr, hasWarn);
+        if (reviewFilter == 1 && !isModified) continue;
+        if (reviewFilter == 2 && !hasErr && !hasWarn) continue;
+
+        const std::wstring layerName = BatchLayerName(ref.kind, ref.sourceIndex);
+        const std::wstring groupPath = BatchGroupPath(ref.kind, ref.sourceIndex);
+        const std::wstring current = BatchCurrentContent(ref.kind, ref.sourceIndex);
+        const std::wstring nextText = (pit != g_batchPending.end()) ? pit->second.newContent : std::wstring{};
+        if (!query.empty()) {
+            const std::wstring haystack = Lower(layerName + L" " + groupPath + L" " + current + L" " + nextText);
+            if (haystack.find(query) == std::wstring::npos && g_batchSession.inlineEditKey != std::optional<size_t>(key)) continue;
+        }
+        int rank = 3;
+        if (hasErr) rank = 0;
+        else if (hasWarn) rank = 1;
+        else if (isModified) rank = 2;
+        rows.push_back({key, ref.kind, ref.sourceIndex, rank, order++});
+    }
+
+    // Review list sorts Error > Warning > Modified, stable within rank.
+    // Prepare/live-editing keeps exact PSD order.
+    if (reviewFilter > 0) {
+        std::stable_sort(rows.begin(), rows.end(), [](const CandidateRow& a, const CandidateRow& b) {
+            return a.sortRank < b.sortRank;
+        });
+    }
+
+    g_batchSession.applyingListSelection = true;
+    SendMessageW(g_batchList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g_batchList);
+    g_batchSession.visibleKeys.clear();
+    g_batchSession.visibleKeys.reserve(rows.size());
+    int restoredFocusIdx = -1;
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        const auto& r = rows[static_cast<size_t>(i)];
+        g_batchSession.visibleKeys.push_back(r.key);
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.iItem = i;
+        std::wstring title = BatchRowPrimaryText(r.kind, r.sourceIndex);
+        item.pszText = title.data();
+        item.lParam = static_cast<LPARAM>(r.key);
+        ListView_InsertItem(g_batchList, &item);
+        const bool selected = prevSelected.count(r.key) != 0 || (prevActive && *prevActive == r.key);
+        if (selected) {
+            ListView_SetItemState(g_batchList, i, LVIS_SELECTED, LVIS_SELECTED);
+        }
+        if (prevActive && *prevActive == r.key) {
+            ListView_SetItemState(g_batchList, i, LVIS_FOCUSED, LVIS_FOCUSED);
+            restoredFocusIdx = i;
+        }
+    }
+    if (restoredFocusIdx < 0 && !rows.empty() && !prevActive) {
+        ListView_SetItemState(g_batchList, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        g_batchSession.activeKey = rows.front().key;
+        g_batchSession.selectedKeys = {rows.front().key};
+    }
+    if (preserveScrollAndSelection && !rows.empty()) {
+        int anchor = std::min(prevTop, static_cast<int>(rows.size()) - 1);
+        if (topKey) {
+            const auto found = std::find(g_batchSession.visibleKeys.begin(), g_batchSession.visibleKeys.end(), *topKey);
+            if (found != g_batchSession.visibleKeys.end())
+                anchor = static_cast<int>(found - g_batchSession.visibleKeys.begin());
+        }
+        ListView_EnsureVisible(g_batchList, anchor, FALSE);
+        RECT rect{};
+        if (ListView_GetItemRect(g_batchList, anchor, &rect, LVIR_BOUNDS))
+            ListView_Scroll(g_batchList, 0, rect.top - oldTopRect.top);
+    }
+    SendMessageW(g_batchList, WM_SETREDRAW, TRUE, 0);
+    g_batchSession.applyingListSelection = false;
+    InvalidateRect(g_batchList, nullptr, FALSE);
+    UpdateBatchPropertyControls();
+    UpdateBatchFooterAndHeaderUi();
+    PositionBatchInlineEditor();
+}
+
 std::optional<std::pair<UnifiedLayerKind,size_t>> SelectedBatchRef() {
+    if (g_batchSession.activeKey) {
+        UnifiedLayerKind kind{};
+        size_t index = 0;
+        if (DecodeBatchKey(*g_batchSession.activeKey, kind, index)) {
+            return std::make_pair(kind, index);
+        }
+    }
     if (!g_batchList) return std::nullopt;
     const int row = ListView_GetNextItem(g_batchList, -1, LVNI_SELECTED);
     if (row < 0) return std::nullopt;
@@ -2473,35 +3177,200 @@ std::optional<std::pair<UnifiedLayerKind,size_t>> SelectedBatchRef() {
     return std::make_pair(kind,index);
 }
 
+void StageBatchTextDraft(size_t key, const std::wstring& value) {
+    UnifiedLayerKind kind{};
+    size_t index = 0;
+    if (!DecodeBatchKey(key, kind, index) || kind != UnifiedLayerKind::Text || !g_doc || index >= g_doc->layerCount()) return;
+    if (!TextVisualEditCapability(*g_doc, index)) return;
+    const auto& li = g_doc->info(index);
+    auto it = g_batchPending.find(key);
+    if ((it == g_batchPending.end() && value == li.editedText) ||
+        (it != g_batchPending.end() && it->second.contentOverridden && it->second.newContent == value)) return;
+    EnsureBatchBaseline();
+    if (value == li.editedText && (it == g_batchPending.end() || (!it->second.fontSizeOverridden && !it->second.autoFitEnabled))) {
+        if (it != g_batchPending.end()) {
+            g_batchPending.erase(it);
+            g_batchSession.diagnostics.erase(key);
+        }
+    } else {
+        auto& edit = g_batchPending[key];
+        edit.kind = UnifiedLayerKind::Text;
+        edit.sourceIndex = index;
+        edit.newContent = value;
+        edit.contentOverridden = true;
+        edit.explicitClear = value.empty();
+        edit.enabled = true;
+        edit.importError.clear();
+    }
+    if (!BatchHasDraft()) {
+        ClearBatchDraftState(true);
+    } else {
+        ScheduleBatchTrialPreview();
+    }
+    if (g_batchList) {
+        const auto visible = std::find(g_batchSession.visibleKeys.begin(), g_batchSession.visibleKeys.end(), key);
+        if (visible != g_batchSession.visibleKeys.end()) {
+            std::wstring title = BatchRowPrimaryText(kind, index);
+            ListView_SetItemText(g_batchList, static_cast<int>(visible - g_batchSession.visibleKeys.begin()), 0, title.data());
+        }
+        InvalidateRect(g_batchList, nullptr, FALSE);
+    }
+    UpdateBatchFooterAndHeaderUi();
+}
+
+void StageBatchImageFile(size_t key, const std::wstring& path) {
+    UnifiedLayerKind kind{};
+    size_t index = 0;
+    if (!DecodeBatchKey(key, kind, index) || kind != UnifiedLayerKind::Image || !g_doc || index >= g_doc->imageLayerCount()) return;
+    if (path.empty() || !g_doc->imageSourceReplacementCapability(index)) return;
+    EnsureBatchBaseline();
+    auto& edit = g_batchPending[key];
+    edit.kind = UnifiedLayerKind::Image;
+    edit.sourceIndex = index;
+    edit.newContent = path;
+    edit.contentOverridden = true;
+    edit.decodedImage.reset();
+    edit.decodedThumbnail.reset();
+    edit.enabled = true;
+    edit.importError.clear();
+    ScheduleBatchTrialPreview();
+    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+    UpdateBatchFooterAndHeaderUi();
+}
+
 void StageBatchCurrentRow() {
     const auto selected = SelectedBatchRef();
     if (!selected) return;
-    const std::wstring value = GetWindowTextString(g_batchNewContentEdit);
-    if (value.empty()) return;
+    const std::wstring value = g_batchNewContentEdit ? GetWindowTextString(g_batchNewContentEdit) : std::wstring{};
     const size_t key = BatchKey(selected->first, selected->second);
-    g_batchPending[key] = BatchPendingEdit{selected->first, selected->second, value};
-    PopulateBatchList();
+    if (selected->first == UnifiedLayerKind::Text) {
+        StageBatchTextDraft(key, value);
+    } else if (selected->first == UnifiedLayerKind::Image) {
+        StageBatchImageFile(key, value);
+    }
+}
+
+void ResetBatchRow(size_t key) {
+    g_batchPending.erase(key);
+    g_batchSession.diagnostics.erase(key);
+    if (!BatchHasDraft()) {
+        ClearBatchDraftState(true);
+    } else {
+        BuildAndQueueBatchTrial();
+    }
+    UpdateBatchPropertyControls();
+    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+    UpdateBatchFooterAndHeaderUi();
 }
 
 void ChooseBatchImage() {
     const auto selected = SelectedBatchRef();
     if (!selected || selected->first != UnifiedLayerKind::Image) return;
     wchar_t fileBuf[32768]{};
-    const wchar_t* filter = L"图片 (*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0\0";
-    OPENFILENAMEW ofn{}; ofn.lStructSize=sizeof(ofn); ofn.hwndOwner=g_hwnd; ofn.lpstrFilter=filter;
+    std::wstring filter = L"图片";
+    filter.push_back(L'\0');
+    for (const auto& ext : BatchSupportedImageExts()) {
+        if (filter.back() != L'\0') filter.push_back(L';');
+        filter += L"*" + ext;
+    }
+    filter.append(2u, L'\0');
+    OPENFILENAMEW ofn{}; ofn.lStructSize=sizeof(ofn); ofn.hwndOwner=g_hwnd; ofn.lpstrFilter=filter.c_str();
     ofn.lpstrFile=fileBuf; ofn.nMaxFile=static_cast<DWORD>(std::size(fileBuf));
     ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) SetWindowTextW(g_batchNewContentEdit, fileBuf);
+    if (GetOpenFileNameW(&ofn)) {
+        const size_t key = BatchKey(selected->first, selected->second);
+        StageBatchImageFile(key, fileBuf);
+        if (g_batchNewContentEdit) {
+            g_loadingUi = true;
+            SetWindowTextW(g_batchNewContentEdit, fileBuf);
+            g_loadingUi = false;
+        }
+    }
+}
+
+void JumpToNextBatchIssue() {
+    if (g_batchSession.visibleKeys.empty()) return;
+    size_t startIdx = 0;
+    if (g_batchSession.activeKey) {
+        for (size_t i = 0; i < g_batchSession.visibleKeys.size(); ++i) {
+            if (g_batchSession.visibleKeys[i] == *g_batchSession.activeKey) {
+                startIdx = (i + 1) % g_batchSession.visibleKeys.size();
+                break;
+            }
+        }
+    }
+    for (size_t step = 0; step < g_batchSession.visibleKeys.size(); ++step) {
+        const size_t idx = (startIdx + step) % g_batchSession.visibleKeys.size();
+        const size_t key = g_batchSession.visibleKeys[idx];
+        const auto pit = g_batchPending.find(key);
+        if (pit != g_batchPending.end() && !pit->second.enabled) continue;
+        bool hasErr = false, hasWarn = false;
+        BatchKeySeverity(key, hasErr, hasWarn);
+        if (!hasErr && !hasWarn) continue;
+        g_batchSession.activeKey = key;
+        g_batchSession.selectedKeys = {key};
+        if (g_batchList) {
+            g_batchSession.applyingListSelection = true;
+            ListView_SetItemState(g_batchList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(g_batchList, static_cast<int>(idx), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(g_batchList, static_cast<int>(idx), FALSE);
+            g_batchSession.applyingListSelection = false;
+        }
+        UnifiedLayerKind k{}; size_t si = 0;
+        if (DecodeBatchKey(key, k, si) && g_doc) {
+            if (auto rect = BatchLayerDocRect(*g_doc, k, si)) PanCanvasToShowDocRect(*rect, false);
+        }
+        UpdateBatchPropertyControls();
+        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+        return;
+    }
+}
+
+void ShowAllBatchIssues() {
+    g_batchSession.typeFilter = 2; // 全部
+    g_batchSession.reviewFilter = 2; // 仅问题
+    if (g_batchSearchEdit) {
+        g_loadingUi = true;
+        SetWindowTextW(g_batchSearchEdit, L"");
+        g_loadingUi = false;
+    }
+    if (g_batchReviewFilterCombo) SendMessageW(g_batchReviewFilterCombo, CB_SETCURSEL, 2, 0);
+    PopulateBatchList(false);
+    JumpToNextBatchIssue();
 }
 
 void ConfirmBatchEdits() {
+    CommitBatchInlineText();
     if (!g_doc || g_batchPending.empty()) return;
+    if (g_batchSession.compareBefore) {
+        g_batchSession.compareBefore = false;
+        if (!g_batchSession.trialPreviewReady || g_batchSession.trialReadySequence != g_batchSession.draftSequence) {
+            BuildAndQueueBatchTrial(true);
+        }
+        SetPsdOperationStatus(L"已切换到「改后」视图，请确认试排效果后再次点击「应用」。");
+        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+        UpdateBatchFooterAndHeaderUi();
+        return;
+    }
+    if (g_batchSession.trialBusy || g_batchSession.trialReadySequence != g_batchSession.draftSequence) {
+        SetPsdOperationStatus(L"正在更新精确试排，请稍候完成后再应用。");
+        return;
+    }
+    size_t errCount = 0, warnCount = 0;
+    BatchIssueCounts(errCount, warnCount);
+    if (errCount > 0) {
+        SetPsdOperationStatus(L"有 " + std::to_wstring(errCount) + L" 项错误需处理，请修复或取消勾选后再应用。");
+        return;
+    }
     if (!g_fontCatalogReady && std::any_of(g_batchPending.begin(), g_batchPending.end(), [](const auto& item) {
-        return item.second.kind == UnifiedLayerKind::Text;
-    })) { SetPsdOperationStatus(L"系统字体尚未就绪，暂不能批量修改文字。"); return; }
+        return item.second.enabled && item.second.kind == UnifiedLayerKind::Text;
+    })) {
+        SetPsdOperationStatus(L"系统字体尚未就绪，暂不能批量修改文字。");
+        return;
+    }
     for (const auto& [key, edit] : g_batchPending) {
         (void)key;
-        if (edit.kind != UnifiedLayerKind::Text) continue;
+        if (!edit.enabled || edit.kind != UnifiedLayerKind::Text) continue;
         const auto capability = TextVisualEditCapability(*g_doc, edit.sourceIndex);
         if (!capability) {
             SetPsdOperationStatus(L"未执行批量修改：" + capability.reason);
@@ -2521,7 +3390,8 @@ void ConfirmBatchEdits() {
     std::unordered_map<std::wstring, std::wstring> stagedSmartSources;
     for (const auto& [key, edit] : g_batchPending) {
         (void)key;
-        if (edit.kind != UnifiedLayerKind::Image || edit.sourceIndex >= working->imageLayerCount()) continue;
+        if (!edit.enabled || edit.kind != UnifiedLayerKind::Image || !edit.contentOverridden || edit.newContent.empty()) continue;
+        if (edit.sourceIndex >= working->imageLayerCount()) continue;
         const auto& ii = working->imageInfo(edit.sourceIndex);
         if (!ii.smartObjectEmbedded || ii.smartObjectId.empty()) continue;
         const std::wstring normalized = std::filesystem::path(edit.newContent).lexically_normal().wstring();
@@ -2535,44 +3405,401 @@ void ConfirmBatchEdits() {
         }
     }
 
+    size_t appliedCount = 0;
     try {
-        for (const auto& [key, edit] : g_batchPending) {
-            if (edit.kind == UnifiedLayerKind::Text && edit.sourceIndex < working->layerCount()) {
-                auto& li = working->info(edit.sourceIndex);
-                li.editedText = edit.newContent;
-                RecomputeTextLayerDirty(li);
-            } else if (edit.kind == UnifiedLayerKind::Image && edit.sourceIndex < working->imageLayerCount()) {
-                auto& ii = working->imageInfo(edit.sourceIndex);
-                if (!working->imageSourceReplacementCapability(edit.sourceIndex)) continue;
-                auto decoded = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(std::filesystem::path(edit.newContent)));
-                if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
-                ii.sourceImage = std::move(decoded); ii.replacementPath = edit.newContent;
-                ii.sourceWidth = ii.sourceImage->width; ii.sourceHeight = ii.sourceImage->height;
-                ii.fitMode = ImageFitMode::Cover; ii.userScale = 1.0; ii.offsetX = ii.offsetY = 0.0; ii.imageRotation = 0.0;
-                ii.pendingRaster.reset(); ii.dirty = true;
-                if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
-                    for (size_t j = 0; j < working->imageLayerCount(); ++j) {
-                        if (j == edit.sourceIndex) continue;
-                        auto& other = working->imageInfo(j);
-                        if (!other.smartObjectEmbedded || other.smartObjectId != ii.smartObjectId) continue;
-                        // Shared source only; placement/container transforms stay instance-local.
-                        other.sourceImage = ii.sourceImage;
-                        other.replacementPath = ii.replacementPath;
-                        other.sourceWidth = ii.sourceWidth;
-                        other.sourceHeight = ii.sourceHeight;
-                        other.pendingRaster.reset();
-                        other.dirty = true;
-                    }
+        for (auto& [key, edit] : g_batchPending) {
+            if (!edit.enabled) continue;
+            std::vector<BatchRowDiagnostic> applyDiags;
+            ApplySingleEditToWorkingDoc(*working, key, edit, applyDiags, true);
+            for (const auto& d : applyDiags) {
+                if (d.isError) {
+                    throw std::runtime_error(WideToUtf8(d.message));
+                }
+            }
+            ++appliedCount;
+        }
+    } catch (const std::exception& e) {
+        MessageBoxW(g_hwnd, (L"批量修改失败，未提交：\n" + Utf8ToWide(e.what())).c_str(), L"批量修改", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (appliedCount == 0) {
+        ClearBatchDraftState(true);
+        PopulateBatchList(true);
+        SetPsdOperationStatus(L"没有需要应用的修改。");
+        return;
+    }
+
+    g_doc = std::move(working);
+    const bool committed = CommitOperationFromBaseline(std::move(baseline), L"批量修改");
+    ClearBatchDraftState(true);
+    ReloadWorkspaceAfterSnapshot(g_editorMode, g_selectedLayer, g_selectedImageLayer);
+    PopulateBatchList(true);
+    if (committed) {
+        SetPsdOperationStatus(L"已应用 " + std::to_wstring(appliedCount) + L" 项批量修改");
+    }
+}
+
+struct BatchImportAsyncResult {
+    uint64_t importGeneration = 0;
+    uint64_t sessionGeneration = 0;
+    uint64_t documentGeneration = 0;
+    std::filesystem::path packageDir;
+    bool ok = false;
+    std::wstring error;
+    bool layoutChanged = false;
+    std::wstring layoutMessage;
+    std::unordered_map<size_t, BatchPendingEdit> stagedEdits;
+    std::vector<std::wstring> globalWarnings;
+};
+
+void ExportBatchPackageInteractive(HWND hwnd) {
+    if (!g_doc) return;
+    const int scopeAnswer = PsdSaveMessageBox(
+        hwnd,
+        L"请选择导出范围：\n\n是 = 仅导出当前可见且可替换图层（推荐）\n否 = 纳入隐藏图层一起导出\n取消 = 取消导出",
+        L"导出替换包",
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
+    if (scopeAnswer == IDCANCEL) return;
+    const bool includeHidden = (scopeAnswer == IDNO);
+    g_batchSession.exportIncludeHidden = includeHidden;
+
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg) {
+        SetPsdOperationStatus(L"无法打开文件夹选择对话框。");
+        return;
+    }
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"选择替换包输出位置");
+    if (FAILED(dlg->Show(hwnd))) return;
+    ComPtr<IShellItem> item;
+    if (FAILED(dlg->GetResult(&item)) || !item) return;
+    PWSTR rawPath = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) || !rawPath) return;
+    std::filesystem::path parentDir(rawPath);
+    CoTaskMemFree(rawPath);
+
+    RebuildBatchGroupPaths();
+    std::wstring psdStem = std::filesystem::path(g_openPath).stem().wstring();
+    const std::filesystem::path packageDir = qiewer::psdbatch::SuggestUniqueBatchPackageDir(parentDir, psdStem);
+    std::error_code ec;
+    std::filesystem::create_directories(packageDir / qiewer::psdbatch::kImagesFolderName, ec);
+    if (ec) {
+        MessageBoxW(hwnd, (L"无法创建替换包目录：\n" + packageDir.wstring()).c_str(), L"导出替换包", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // Count Photoshop ID uniqueness across all raw layers.
+    std::unordered_map<uint32_t, size_t> psIdCounts;
+    for (size_t i = 0; i < g_doc->rawLayerCount(); ++i) {
+        const auto raw = g_doc->rawLayerInfo(i);
+        if (raw.photoshop_id && *raw.photoshop_id != 0u) ++psIdCounts[*raw.photoshop_id];
+    }
+
+    qiewer::psdbatch::BatchExportRequest req;
+    req.workbookPath = packageDir / qiewer::psdbatch::kWorkbookFileName;
+    req.source = qiewer::psdbatch::MakeBatchSourceIdentity(
+        g_openIdentity, g_openPath, g_doc->documentWidth(), g_doc->documentHeight());
+
+    const bool useExplicitSelection = !g_batchSession.checkedForExport.empty();
+    size_t imgSeq = 1;
+    for (const auto& ref : g_allUnifiedLayers) {
+        if (ref.kind != UnifiedLayerKind::Text && ref.kind != UnifiedLayerKind::Image) continue;
+        const size_t key = BatchKey(ref.kind, ref.sourceIndex);
+        if (useExplicitSelection && !g_batchSession.checkedForExport.count(key)) continue;
+        if (!includeHidden && !BatchLayerVisible(ref.kind, ref.sourceIndex)) continue;
+
+        const size_t stackIdx = BatchLayerStackIndex(ref.kind, ref.sourceIndex);
+        const auto raw = g_doc->rawLayerInfo(stackIdx);
+        const bool psUnique = raw.photoshop_id && *raw.photoshop_id != 0u && psIdCounts[*raw.photoshop_id] == 1;
+        const auto keyInfo = qiewer::psdbatch::MakeBatchLayerKey(
+            raw.photoshop_id, psUnique, raw.stable_id, req.source.exportSessionToken);
+
+        if (ref.kind == UnifiedLayerKind::Text) {
+            if (!TextVisualEditCapability(*g_doc, ref.sourceIndex)) continue;
+            const auto& li = g_doc->info(ref.sourceIndex);
+            qiewer::psdbatch::BatchExportTextRow row;
+            row.layerKey = keyInfo.key;
+            row.groupPath = BatchGroupPath(ref.kind, ref.sourceIndex);
+            row.layerName = li.editedName;
+            row.currentText = li.editedText;
+            if (li.paragraphText && li.hasTextBox && li.textBoxDocWidth > 0 && li.textBoxDocHeight > 0) {
+                row.referenceBox = qiewer::psdbatch::FormatBatchDim(li.textBoxDocWidth, li.textBoxDocHeight);
+            } else if (li.originalBounds) {
+                const auto& b = *li.originalBounds;
+                row.referenceBox = L"点文字 " + qiewer::psdbatch::FormatBatchDim(
+                    static_cast<double>(b[3] - b[1]), static_cast<double>(b[2] - b[0]));
+            } else {
+                row.referenceBox = L"点文字";
+            }
+            row.currentFontSize = qiewer::psdbatch::FormatBatchFontSize(li.editedFontSize);
+            req.textRows.push_back(std::move(row));
+            req.targets.push_back({keyInfo.key, L"text", keyInfo.fallbackKey});
+        } else {
+            if (!g_doc->imageSourceReplacementCapability(ref.sourceIndex)) continue;
+            const auto& ii = g_doc->imageInfo(ref.sourceIndex);
+            qiewer::psdbatch::BatchExportImageRow row;
+            row.layerKey = keyInfo.key;
+            row.groupPath = BatchGroupPath(ref.kind, ref.sourceIndex);
+            row.layerName = ii.editedName;
+            const double tw = ii.currentContainer.width > 0.5 ? ii.currentContainer.width : std::max(0, ii.right - ii.left);
+            const double th = ii.currentContainer.height > 0.5 ? ii.currentContainer.height : std::max(0, ii.bottom - ii.top);
+            row.targetArea = (tw > 0.5 && th > 0.5) ? qiewer::psdbatch::FormatBatchDim(tw, th) : L"无原区域";
+            row.matchStem = qiewer::psdbatch::SanitizeBatchAssetStem(imgSeq++, ii.editedName);
+            req.imageRows.push_back(std::move(row));
+            req.targets.push_back({keyInfo.key, L"image", keyInfo.fallbackKey});
+        }
+    }
+
+    std::wstring err;
+    if (!qiewer::psdbatch::ExportBatchPackageXlsx(req, err)) {
+        MessageBoxW(hwnd, (L"导出替换包失败：\n" + err).c_str(), L"导出替换包", MB_OK | MB_ICONERROR);
+        return;
+    }
+    g_batchSession.lastPackageDir = packageDir;
+    g_batchSession.statusHint = L"已导出 " + std::to_wstring(req.textRows.size()) + L" 条文字、" +
+        std::to_wstring(req.imageRows.size()) + L" 张图片到 " + packageDir.filename().wstring();
+    SetPsdOperationStatus(g_batchSession.statusHint);
+    UpdateBatchFooterAndHeaderUi();
+    if (PsdSaveMessageBox(hwnd,
+            (g_batchSession.statusHint + L"\n\n是否现在打开该文件夹？").c_str(),
+            L"导出完成", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        ShellExecuteW(hwnd, L"open", packageDir.c_str(), nullptr, nullptr, SW_SHOW);
+    }
+}
+
+void StartBatchPackageImport(HWND hwnd, const std::filesystem::path& droppedOrPicked) {
+    if (!g_doc) return;
+    std::error_code ec;
+    std::filesystem::path packageDir;
+    std::filesystem::path workbookPath;
+    if (std::filesystem::is_directory(droppedOrPicked, ec)) {
+        packageDir = droppedOrPicked;
+        workbookPath = packageDir / qiewer::psdbatch::kWorkbookFileName;
+        if (!std::filesystem::is_regular_file(workbookPath, ec)) {
+            // Fallback: pick first .xlsx in directory if renamed.
+            for (const auto& entry : std::filesystem::directory_iterator(packageDir, ec)) {
+                if (entry.is_regular_file(ec) && Lower(entry.path().extension().wstring()) == L".xlsx") {
+                    workbookPath = entry.path();
+                    break;
                 }
             }
         }
-    } catch (const std::exception& e) {
-        MessageBoxW(g_hwnd, (L"批量修改失败，未提交：\n" + Utf8ToWide(e.what())).c_str(), L"批量修改", MB_OK|MB_ICONERROR);
+    } else {
+        workbookPath = droppedOrPicked;
+        packageDir = workbookPath.parent_path();
+    }
+    if (!std::filesystem::is_regular_file(workbookPath, ec)) {
+        MessageBoxW(hwnd, L"未找到替换清单（.xlsx）。", L"导入替换包", MB_OK | MB_ICONWARNING);
         return;
     }
-    g_doc = std::move(working);
-    g_batchPending.clear();
-    CommitOperationFromBaseline(std::move(baseline), L"批量修改");
-    ReloadWorkspaceAfterSnapshot(g_editorMode, g_selectedLayer, g_selectedImageLayer);
-    PopulateBatchList();
+    if (BatchHasDraft()) {
+        const int ans = PsdSaveMessageBox(
+            hwnd,
+            L"当前已有批量草稿，是否替换为新导入的替换包？\n\n是 = 替换当前草稿\n否 = 取消并保留当前草稿",
+            L"导入替换包",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (ans != IDYES) return;
+    }
+
+    // Build snapshot of current layer key lookup table on UI thread.
+    struct LayerLookup {
+        size_t batchKey = 0;
+        UnifiedLayerKind kind = UnifiedLayerKind::Text;
+        size_t sourceIndex = 0;
+        std::optional<uint32_t> psId;
+        bool psIdUnique = false;
+        uint64_t stableId = 0;
+    };
+    std::unordered_map<uint32_t, size_t> psIdCounts;
+    for (size_t i = 0; i < g_doc->rawLayerCount(); ++i) {
+        const auto raw = g_doc->rawLayerInfo(i);
+        if (raw.photoshop_id && *raw.photoshop_id != 0u) ++psIdCounts[*raw.photoshop_id];
+    }
+    std::vector<LayerLookup> lookups;
+    for (const auto& ref : g_allUnifiedLayers) {
+        if (ref.kind != UnifiedLayerKind::Text && ref.kind != UnifiedLayerKind::Image) continue;
+        const auto raw = g_doc->rawLayerInfo(BatchLayerStackIndex(ref.kind, ref.sourceIndex));
+        const bool unique = raw.photoshop_id && *raw.photoshop_id != 0u && psIdCounts[*raw.photoshop_id] == 1;
+        lookups.push_back({BatchKey(ref.kind, ref.sourceIndex), ref.kind, ref.sourceIndex,
+                           raw.photoshop_id, unique, raw.stable_id});
+    }
+    const auto currentSource = qiewer::psdbatch::MakeBatchSourceIdentity(
+        g_openIdentity, g_openPath, g_doc->documentWidth(), g_doc->documentHeight());
+
+    if (g_batchSession.importWorker.joinable()) g_batchSession.importWorker.detach();
+    const uint64_t gen = g_batchSession.importGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t sessGen = g_sessionGeneration;
+    const uint64_t docGen = g_documentGeneration;
+    g_batchSession.importBusy = true;
+    g_batchSession.statusHint = L"正在解析替换包…";
+    UpdateBatchFooterAndHeaderUi();
+
+    g_batchSession.importWorker = std::thread([hwnd, gen, sessGen, docGen, packageDir, workbookPath,
+                                               currentSource, lookups = std::move(lookups)]() {
+        auto out = std::make_unique<BatchImportAsyncResult>();
+        out->importGeneration = gen;
+        out->sessionGeneration = sessGen;
+        out->documentGeneration = docGen;
+        out->packageDir = packageDir;
+
+        const auto parsed = qiewer::psdbatch::ImportBatchPackageXlsx(workbookPath);
+        if (!parsed.ok) {
+            out->ok = false;
+            out->error = parsed.error;
+            PostMessageW(hwnd, WM_APP_PSD_BATCH_IMPORT_READY, 0, reinterpret_cast<LPARAM>(out.release()));
+            return;
+        }
+        std::wstring matchMsg;
+        const auto match = qiewer::psdbatch::CompareBatchSourceIdentity(parsed.source, currentSource, &matchMsg);
+        if (match == qiewer::psdbatch::SourceMatchStatus::Mismatch) {
+            out->ok = false;
+            out->error = matchMsg;
+            PostMessageW(hwnd, WM_APP_PSD_BATCH_IMPORT_READY, 0, reinterpret_cast<LPARAM>(out.release()));
+            return;
+        }
+        if (match == qiewer::psdbatch::SourceMatchStatus::LayoutChanged) {
+            out->layoutChanged = true;
+            out->layoutMessage = matchMsg;
+        }
+
+        // Index lookup by native key and fallback key.
+        std::unordered_map<std::wstring, const LayerLookup*> byKey;
+        for (const auto& lk : lookups) {
+            const auto nativeKey = qiewer::psdbatch::MakeBatchLayerKey(
+                lk.psId, lk.psIdUnique, lk.stableId, parsed.source.exportSessionToken);
+            byKey[nativeKey.key] = &lk;
+            if (!nativeKey.fallbackKey) {
+                const auto fb = L"fb:" + parsed.source.exportSessionToken + L":" + std::to_wstring(lk.stableId);
+                byKey[fb] = &lk;
+            }
+        }
+
+        const std::filesystem::path imagesDir = packageDir / qiewer::psdbatch::kImagesFolderName;
+        for (const auto& tr : parsed.textRows) {
+            if (g_batchSession.importGeneration.load(std::memory_order_relaxed) != gen) return;
+            if (!tr.hasError && tr.action == qiewer::psdbatch::TextRowAction::Keep) continue;
+            auto it = byKey.find(tr.layerKey);
+            if (it == byKey.end() || it->second->kind != UnifiedLayerKind::Text) {
+                out->globalWarnings.push_back(L"文字表第 " + std::to_wstring(tr.excelRow) + L" 行：未找到对应图层（" + tr.layerName + L"）");
+                continue;
+            }
+            if (out->layoutChanged && tr.layerKey.rfind(L"fb:", 0) == 0) {
+                BatchPendingEdit e;
+                e.kind = UnifiedLayerKind::Text;
+                e.sourceIndex = it->second->sourceIndex;
+                e.fromPackage = true;
+                e.excelRow = tr.excelRow;
+                e.importError = L"版面变化且该层无唯一 Photoshop 图层 ID，请重新导出该层";
+                out->stagedEdits[it->second->batchKey] = std::move(e);
+                continue;
+            }
+            BatchPendingEdit e;
+            e.kind = UnifiedLayerKind::Text;
+            e.sourceIndex = it->second->sourceIndex;
+            e.fromPackage = true;
+            e.excelRow = tr.excelRow;
+            e.enabled = true;
+            if (tr.hasError) {
+                e.importError = tr.error;
+            } else if (tr.action == qiewer::psdbatch::TextRowAction::Clear) {
+                e.explicitClear = true;
+                e.contentOverridden = true;
+                e.newContent.clear();
+            } else if (tr.action == qiewer::psdbatch::TextRowAction::Replace) {
+                e.contentOverridden = true;
+                e.newContent = tr.newText;
+            }
+            out->stagedEdits[it->second->batchKey] = std::move(e);
+        }
+
+        for (const auto& ir : parsed.imageRows) {
+            if (g_batchSession.importGeneration.load(std::memory_order_relaxed) != gen) return;
+            std::filesystem::path resolvedImg;
+            std::wstring pathErr;
+            bool hasChange = ir.hasError || ir.fit != qiewer::psdbatch::ImageRowFit::Inherit;
+            if (!ir.hasError) {
+                if (!ir.imageFile.empty()) {
+                    hasChange = true;
+                    qiewer::psdbatch::ResolveSafePackageAssetPath(imagesDir, ir.imageFile, resolvedImg, pathErr);
+                } else if (!ir.matchStem.empty()) {
+                    if (!qiewer::psdbatch::AutoMatchImageInDir(imagesDir, ir.matchStem, BatchSupportedImageExts(), resolvedImg, pathErr)) {
+                        hasChange = true;
+                    } else if (!resolvedImg.empty()) {
+                        hasChange = true;
+                    }
+                }
+            }
+            if (!hasChange) continue;
+            auto it = byKey.find(ir.layerKey);
+            if (it == byKey.end() || it->second->kind != UnifiedLayerKind::Image) {
+                out->globalWarnings.push_back(L"图片表第 " + std::to_wstring(ir.excelRow) + L" 行：未找到对应图层（" + ir.layerName + L"）");
+                continue;
+            }
+            if (out->layoutChanged && ir.layerKey.rfind(L"fb:", 0) == 0) {
+                BatchPendingEdit e;
+                e.kind = UnifiedLayerKind::Image;
+                e.sourceIndex = it->second->sourceIndex;
+                e.fromPackage = true;
+                e.excelRow = ir.excelRow;
+                e.importError = L"版面变化且该层无唯一 Photoshop 图层 ID，请重新导出该层";
+                out->stagedEdits[it->second->batchKey] = std::move(e);
+                continue;
+            }
+            BatchPendingEdit e;
+            e.kind = UnifiedLayerKind::Image;
+            e.sourceIndex = it->second->sourceIndex;
+            e.fromPackage = true;
+            e.excelRow = ir.excelRow;
+            e.packageMatchStem = ir.matchStem;
+            e.enabled = true;
+            if (ir.hasError) {
+                e.importError = ir.error;
+            } else if (!pathErr.empty()) {
+                e.importError = pathErr;
+            } else {
+                if (!resolvedImg.empty()) {
+                    e.contentOverridden = true;
+                    e.newContent = resolvedImg.wstring();
+                    try {
+                        e.decodedImage = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(resolvedImg));
+                    } catch (const std::exception& ex) {
+                        e.importError = L"解码失败：" + Utf8ToWide(ex.what());
+                    }
+                }
+                if (ir.fit == qiewer::psdbatch::ImageRowFit::Cover) {
+                    e.fitModeOverridden = true;
+                    e.fitMode = ImageFitMode::Cover;
+                } else if (ir.fit == qiewer::psdbatch::ImageRowFit::Contain) {
+                    e.fitModeOverridden = true;
+                    e.fitMode = ImageFitMode::Contain;
+                }
+            }
+            out->stagedEdits[it->second->batchKey] = std::move(e);
+        }
+
+        out->ok = true;
+        if (g_batchSession.importGeneration.load(std::memory_order_relaxed) != gen) return;
+        PostMessageW(hwnd, WM_APP_PSD_BATCH_IMPORT_READY, 0, reinterpret_cast<LPARAM>(out.release()));
+    });
+}
+
+void ImportBatchPackageInteractive(HWND hwnd) {
+    if (!g_doc) return;
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg) return;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"选择替换包文件夹");
+    if (FAILED(dlg->Show(hwnd))) return;
+    ComPtr<IShellItem> item;
+    if (FAILED(dlg->GetResult(&item)) || !item) return;
+    PWSTR rawPath = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) || !rawPath) return;
+    std::filesystem::path dir(rawPath);
+    CoTaskMemFree(rawPath);
+    StartBatchPackageImport(hwnd, dir);
 }

@@ -7,6 +7,9 @@
 #include <string>
 
 namespace psdtext { struct RgbRaster; }
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+struct IDropTarget;
+#endif
 
 namespace qiewer::psdedit {
 
@@ -102,6 +105,10 @@ struct ControlledCanvasMeasurement {
     std::uint64_t viewportUploads = 0;
 };
 bool ReadControlledCanvasMeasurement(HWND workspace, ControlledCanvasMeasurement& out) noexcept;
+// Controlled tests may call the registered target on its owning UI thread.
+// The caller owns one reference and must Release it before closing the workspace.
+IDropTarget* AcquireControlledBatchDropTarget(HWND workspace) noexcept;
+bool ReadControlledBatchDropHover(HWND workspace, std::size_t& key) noexcept;
 // Overrides logical workspace DPI during controlled multi-DPI layout tests.
 void SetControlledWorkspaceDpiOverride(UINT dpi) noexcept;
 // Exercises target and device loss on the controlled workspace's own resources.

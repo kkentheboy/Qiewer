@@ -1724,6 +1724,56 @@
             const auto afterWheel = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), 80u);
             check(expectedAnchor == 0u || afterWheel.firstItem <= expectedAnchor + static_cast<std::size_t>(afterWheel.columns),
                 L"thumbnail size change preserves scroll anchor neighborhood");
+            // High-precision wheel accumulation: 4 x 30 equals 1 x 120 for zoom and scroll.
+            {
+                thumbnailSizeWheelRemainder_ = 0;
+                const int zoomBaselineDip = settings_.thumbnailCustomCellDip;
+                check(HandleNormalThumbnailBrowserWheel(wheelX, wheelY, WHEEL_DELTA, true),
+                    L"single 120 Ctrl+wheel step applies");
+                const int singleZoomDelta = settings_.thumbnailCustomCellDip - zoomBaselineDip;
+                check(singleZoomDelta > 0, L"single 120 Ctrl+wheel step increases cell size");
+                ApplyThumbnailSizeChange(ClassifyThumbnailSizePresetFromDip(zoomBaselineDip), zoomBaselineDip);
+                thumbnailSizeWheelRemainder_ = 0;
+                for (int i = 0; i < 3; ++i) {
+                    HandleNormalThumbnailBrowserWheel(wheelX, wheelY, 30, true);
+                }
+                check(settings_.thumbnailCustomCellDip == zoomBaselineDip && thumbnailSizeWheelRemainder_ == 90,
+                    L"sub-notch Ctrl+wheel deltas accumulate without premature zoom");
+                HandleNormalThumbnailBrowserWheel(wheelX, wheelY, 30, true);
+                check(settings_.thumbnailCustomCellDip - zoomBaselineDip == singleZoomDelta &&
+                    thumbnailSizeWheelRemainder_ == 0,
+                    L"four 30 Ctrl+wheel deltas match one 120 zoom step");
+
+                const auto savedFiles = files_;
+                const auto savedIndex = currentIndex_;
+                files_.clear();
+                for (int i = 0; i < 80; ++i) {
+                    files_.push_back((root / (L"wheel_" + std::to_wstring(i) + L".png")).wstring());
+                }
+                currentIndex_ = 0u;
+                normalThumbnailBrowseOverrideActive_ = false;
+                InvalidateNormalThumbnailBrowserCandidateCache();
+                normalThumbnailBrowserState_.scrollWheelRemainder = 0;
+                normalThumbnailBrowserState_.scrollRow = 0;
+                HandleNormalThumbnailBrowserWheel(wheelX, wheelY, -WHEEL_DELTA, false);
+                const int singleScrollRow = normalThumbnailBrowserState_.scrollRow;
+                check(singleScrollRow == 1, L"single -120 scroll delta advances one row");
+                normalThumbnailBrowserState_.scrollRow = 0;
+                normalThumbnailBrowserState_.scrollWheelRemainder = 0;
+                for (int i = 0; i < 3; ++i) {
+                    HandleNormalThumbnailBrowserWheel(wheelX, wheelY, -30, false);
+                }
+                check(normalThumbnailBrowserState_.scrollRow == 0 &&
+                    normalThumbnailBrowserState_.scrollWheelRemainder == -90,
+                    L"sub-notch scroll deltas accumulate without premature row jump");
+                HandleNormalThumbnailBrowserWheel(wheelX, wheelY, -30, false);
+                check(normalThumbnailBrowserState_.scrollRow == singleScrollRow &&
+                    normalThumbnailBrowserState_.scrollWheelRemainder == 0,
+                    L"four -30 scroll deltas match one -120 scroll step");
+                files_ = savedFiles;
+                currentIndex_ = savedIndex;
+                InvalidateNormalThumbnailBrowserCandidateCache();
+            }
             ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Medium), 0);
         }
 
@@ -1835,6 +1885,41 @@
                 L"custom similarity reference overrides current viewed path");
             folderBrowse_.SetThumbnailSimilarityReferencePath({});
             SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::Explorer);
+
+            // Sort with subfolder preserves grid-index anchor/focus so Shift-extend stays accurate.
+            {
+                const auto savedFolders = normalThumbnailBrowseFolders_;
+                const auto savedFiles = files_;
+                const auto savedIndex = currentIndex_;
+                const std::wstring sub = (root / L"sub").wstring();
+                const std::wstring imgA = (root / L"A.png").wstring();
+                const std::wstring imgB = (root / L"B.png").wstring();
+                const std::wstring imgC = (root / L"C.png").wstring();
+                const std::wstring imgD = (root / L"D.png").wstring();
+                normalThumbnailBrowseFolders_ = {sub};
+                files_ = {imgA, imgB, imgC, imgD};
+                currentIndex_ = 0u;
+                normalThumbnailBrowseOverrideActive_ = false;
+                normalThumbnailBrowseCommittedDirectory_ = root.wstring();
+                RebuildNavigationIndex();
+                SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::NameAscending);
+                normalThumbnailFocusedItem_ = 2u; // [sub, A, B, C, D] -> B
+                SetNormalThumbnailSingleSelection(2u);
+                SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::NameDescending);
+                // [sub, D, C, B, A] -> B moved to 3, A is 4.
+                check(normalThumbnailSelectionAnchor_ == 3u && normalThumbnailFocusedItem_ == 3u,
+                    L"sorting descending with subfolder remaps anchor and focus by path with folder offset");
+                ExtendNormalThumbnailSelection(4u);
+                check(normalThumbnailSelection_.size() == 2u &&
+                    SamePath(normalThumbnailSelection_[0], imgB) &&
+                    SamePath(normalThumbnailSelection_[1], imgA),
+                    L"Shift-extending A after descending sort selects only B and A");
+                normalThumbnailBrowseFolders_ = savedFolders;
+                files_ = savedFiles;
+                currentIndex_ = savedIndex;
+                RebuildNavigationIndex();
+                SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::Explorer);
+            }
 
             // Quick filter pills (Time/Size/Resolution K-tiers), jump links, draft+apply/cancel, exclude keywords, exact extensions, 3D/PDF
             normal();

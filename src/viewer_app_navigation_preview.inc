@@ -524,9 +524,24 @@
             }
             // Non-Fit quality replacement remains demand-driven. Explicit
             // 100%/detail requests use delay=0 and bypass the Fit idle gate.
-            if (CurrentSettledProxyNeedsNativeUpgrade() &&
-                !ScheduleCurrentNativeCacheHitIfAvailable()) {
-                ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u);
+            if (CurrentSettledProxyNeedsNativeUpgrade()) {
+                const UINT decodedEdge = currentImage_
+                    ? std::max(currentImage_->width, currentImage_->height) : 0u;
+                const auto outputDims = ResolveDisplayedOutputDimensions();
+                const UINT sourceEdge = std::max(outputDims.first, outputDims.second);
+                const bool rawPreview = currentImage_ && currentImage_->fromRawPreview &&
+                    IsRawExtension(path) && !RawFullDecodeKnownUnavailable(path);
+                const float neededEdgeF = static_cast<float>(decodedEdge) * std::max(0.01f, zoomTarget_);
+                if (!rawPreview && decodedEdge > 0u && sourceEdge > decodedEdge &&
+                    neededEdgeF < static_cast<float>(sourceEdge) * 0.90f) {
+                    if (neededEdgeF > static_cast<float>(decodedEdge) * 1.02f) {
+                        RequestZoomDetailForTarget(zoomTarget_);
+                    }
+                    return;
+                }
+                if (!ScheduleCurrentNativeCacheHitIfAvailable()) {
+                    ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u);
+                }
             }
             return;
         }
@@ -1197,6 +1212,13 @@
         ctx.chromaActive = IsChromaMode();
         ctx.chromaHasPendingAction = HasPendingChromaAction();
 
+        ctx.thumbnailBrowserActive = (workspaceMode_ == WorkspaceMode::Normal) &&
+            normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing &&
+            !pdfRuntime_.DocumentActive() && !ocrBoxSelectionActive_ && !colorSamplerActive_ &&
+            !ocrOverlay_.UsesSplitWorkspace() &&
+            !advancedPreviewHost_.AdvancedActive() && !advancedPreviewHost_.Browse2DActive();
+        ctx.thumbnailPopupExpanded = AnyThumbnailPopupExpanded();
+
         ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal) &&
             !pdfRuntime_.DocumentActive() && !ThumbnailInputActive() &&
             !ocrBoxSelectionActive_ && !colorSamplerActive_ &&
@@ -1358,6 +1380,9 @@
                 if (GetFocus() == collageRowsEdit_ || GetFocus() == collageColsEdit_) ApplyCollageGridDimensionInputs();
                 else if (GetFocus() == collageOutputWidthEdit_) CommitCollageOutputDimension(true);
                 else if (GetFocus() == collageOutputHeightEdit_) CommitCollageOutputDimension(false);
+                return true;
+            case fasticc::EnterActionTarget::ThumbnailBrowserOpen:
+                HandleThumbnailKey(VK_RETURN);
                 return true;
             case fasticc::EnterActionTarget::PdfDocumentOpen: {
                 const std::wstring path = CurrentSourcePath();
@@ -5634,6 +5659,7 @@
         currentBitmapPayload_ = result->image;
         currentImage_ = result->image;
         currentImageMatchesSource_ = true;
+        ClearDecodeFailure();
         // Native residency is independent from the retained browse proxy. Ordinary
         // static raster detail now stays reusable for A -> B -> A instead of being
         // treated as current-image-only state. Special document/RAW paths keep
@@ -5973,6 +5999,7 @@
                 L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) + L" path=" + result->path);
             zoomDetailUpgradeInFlight_ = false;
             zoomDetailUpgradeGeneration_ = 0u;
+            zoomDetailUpgradeRequestedEdge_ = 0u;
             zoomDetailUpgradePath_.clear();
             return;
         }
@@ -5993,6 +6020,7 @@
                 if (zoomDemandResult) {
                     zoomDetailUpgradeInFlight_ = false;
                     zoomDetailUpgradeGeneration_ = 0u;
+                    zoomDetailUpgradeRequestedEdge_ = 0u;
                     zoomDetailUpgradePath_.clear();
                 }
                 // A RAW decode is still an embedded/camera preview even when we
@@ -6029,7 +6057,9 @@
                             if (viewportUpgrade && !pendingForeground_.qualityResult) {
                                 PromoteSettledBrowsePreviewIfNeeded();
                             }
-                            RequestZoomDetailForTarget(zoomTarget_);
+                            if (!(pendingForeground_.active && pendingForeground_.qualityResult)) {
+                                RequestZoomDetailForTarget(zoomTarget_);
+                            }
                         }
                     }
                     ResumeDeferredExpandedBrowsePrefetchIfReady();
@@ -6055,11 +6085,13 @@
                     return;
                 }
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
-                CommitZoomDetailUpgradeAtomic(std::move(result));
+                const bool committed = CommitZoomDetailUpgradeAtomic(std::move(result));
                 if (replacingProxy && browsingBaselineBeforeDetail) {
                     diskBaselineImage_ = browsingBaselineBeforeDetail;
                 }
-                RequestZoomDetailForTarget(zoomTarget_);
+                if (committed && !(pendingForeground_.active && pendingForeground_.qualityResult)) {
+                    RequestZoomDetailForTarget(zoomTarget_);
+                }
                 ResumeDeferredExpandedBrowsePrefetchIfReady();
                 fasticc::AppendDiagnosticLog(L"UPGRADE", L"detail ready generation=" +
                     std::to_wstring(currentGeneration) + L" path=" + files_[currentIndex_]);
@@ -6129,6 +6161,7 @@
                     !zoomDetailUpgradePath_.empty() && SamePath(result->path, zoomDetailUpgradePath_)) {
                     zoomDetailUpgradeInFlight_ = false;
                     zoomDetailUpgradeGeneration_ = 0u;
+                    zoomDetailUpgradeRequestedEdge_ = 0u;
                     zoomDetailUpgradePath_.clear();
                 }
                 if (rawActualSizeRequest) {
@@ -6179,9 +6212,11 @@
                 startupToolbarPreferencePending_ = false;
                 SetToolbarAutoHideStateImmediate(false, false);
             }
-            SetErrorTitle(IsRawExtension(result->path) ? L"RAW 预览解码失败或超时" :
+            const std::wstring failureMessage = IsRawExtension(result->path) ? L"RAW 预览解码失败或超时" :
                 IsAiExtension(result->path) ? L"此 AI 文件未包含可用预览，可使用 Illustrator 编辑" :
-                L"无法解码此图片");
+                L"无法解码此图片";
+            SetDecodeFailure(result->path, result->generation, failureMessage);
+            SetErrorTitle(failureMessage);
             FinalizeNormalThumbnailBrowserCloseIfReady(false);
             UpdateToolbarState(); InvalidateImageViewport();
         }
@@ -11644,6 +11679,25 @@
         return true;
     }
 
+    void ClearDecodeFailure() {
+        decodeFailurePath_.clear();
+        decodeFailureMessage_.clear();
+        decodeFailureGeneration_ = 0u;
+    }
+
+    void SetDecodeFailure(const std::wstring& path, uint64_t generation, const std::wstring& message) {
+        decodeFailurePath_ = path;
+        decodeFailureGeneration_ = generation;
+        decodeFailureMessage_ = message;
+    }
+
+    bool HasCurrentDecodeFailure() const {
+        if (decodeFailureMessage_.empty() || decodeFailurePath_.empty() ||
+            files_.empty() || currentIndex_ >= files_.size()) return false;
+        return decodeFailureGeneration_ == imageLoad_.CurrentGeneration() &&
+            SamePath(decodeFailurePath_, files_[currentIndex_]);
+    }
+
     void LoadCurrent(
         bool finalTargetFastFallback = false,
         bool allowPrefetchHandoff = true,
@@ -11651,6 +11705,7 @@
         bool allowPathologicalJpegTapDeferral = false) {
         NavigationUiTrace uiTrace(L"LoadCurrent", navigationActiveSerial_, imageLoad_.CurrentGeneration());
         pendingContextExport_ = {};
+        ClearDecodeFailure();
         if (!navigationState_.fast) SyncNormalViewLockIfZoomModified();
         if (advancedPreviewHost_.Browse2DActive() &&
             (temporaryGroupRightTracking_ || edgeComparePreviewStartedAt_ != 0u)) {

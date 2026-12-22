@@ -13279,21 +13279,43 @@
         if (destinationWidth == 0.0f || destinationHeight == 0.0f) return;
         const float scaleX = destinationWidth / static_cast<float>(presentation.width);
         const float scaleY = destinationHeight / static_cast<float>(presentation.height);
+
+        D2D1_MATRIX_3X2_F savedTransform{};
+        renderTarget_->GetTransform(&savedTransform);
+        const D2D1_ANTIALIAS_MODE savedAntialiasMode = renderTarget_->GetAntialiasMode();
+        // Use a single shared transform and aliased coverage so adjacent tiles
+        // share exact mathematical edges without per-primitive alpha seams.
+        const D2D1_MATRIX_3X2_F sharedTransform =
+            D2D1::Matrix3x2F::Scale(scaleX, scaleY) *
+            D2D1::Matrix3x2F::Translation(destination.left, destination.top) *
+            savedTransform;
+        renderTarget_->SetTransform(sharedTransform);
+        renderTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+
+        const bool hdrDrawImage = d2dDeviceContext_ && usingFlipModelPipeline_ && swapChainIsHdr16F_;
         for (const auto& resource : presentation.resources) {
             if (!resource.bitmap) continue;
             const auto& tile = resource.tile;
             const D2D1_RECT_F tileDestination = D2D1::RectF(
-                destination.left + static_cast<float>(tile.x) * scaleX,
-                destination.top + static_cast<float>(tile.y) * scaleY,
-                destination.left + static_cast<float>(tile.x + tile.width) * scaleX,
-                destination.top + static_cast<float>(tile.y + tile.height) * scaleY);
+                static_cast<float>(tile.x),
+                static_cast<float>(tile.y),
+                static_cast<float>(tile.x + tile.width),
+                static_cast<float>(tile.y + tile.height));
             const D2D1_RECT_F tileSource = D2D1::RectF(
                 static_cast<float>(tile.sourceOffsetX),
                 static_cast<float>(tile.sourceOffsetY),
                 static_cast<float>(tile.sourceOffsetX + tile.width),
                 static_cast<float>(tile.sourceOffsetY + tile.height));
-            DrawBitmapScaled(resource.bitmap, tileDestination, opacity, interpolation, &tileSource);
+            if (hdrDrawImage) {
+                renderTarget_->PushAxisAlignedClip(tileDestination, D2D1_ANTIALIAS_MODE_ALIASED);
+                DrawBitmapScaled(resource.bitmap, tileDestination, opacity, interpolation, &tileSource);
+                renderTarget_->PopAxisAlignedClip();
+            } else {
+                DrawBitmapScaled(resource.bitmap, tileDestination, opacity, interpolation, &tileSource);
+            }
         }
+        renderTarget_->SetTransform(savedTransform);
+        renderTarget_->SetAntialiasMode(savedAntialiasMode);
     }
 
     void DrawTiledD2dPresentation(

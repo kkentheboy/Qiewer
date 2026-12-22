@@ -452,22 +452,669 @@ void SetImageContentAdjustMode(bool active, bool commitPendingInteraction) {
     if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
 }
 
+std::optional<size_t> BatchRowKey(int row) {
+    LVITEMW item{};
+    item.mask = LVIF_PARAM;
+    item.iItem = row;
+    if (row < 0 || !ListView_GetItem(g_batchList, &item)) return std::nullopt;
+    return static_cast<size_t>(item.lParam);
+}
+
+int BatchRowForKey(size_t key) {
+    const auto it = std::find(g_batchSession.visibleKeys.begin(), g_batchSession.visibleKeys.end(), key);
+    return it == g_batchSession.visibleKeys.end() ? -1
+        : static_cast<int>(it - g_batchSession.visibleKeys.begin());
+}
+
+RECT BatchRowAdjustRect(const RECT& row) {
+    return RECT{row.right - PsdUiPx(g_batchList, 30),
+        row.top + PsdUiPx(g_batchList, 6), row.right - PsdUiPx(g_batchList, 6),
+        row.bottom - PsdUiPx(g_batchList, 6)};
+}
+
+RECT BatchRowChooseRect(const RECT& row) {
+    const RECT adjust = BatchRowAdjustRect(row);
+    return RECT{adjust.left - PsdUiPx(g_batchList, 70), adjust.top,
+        adjust.left - PsdUiPx(g_batchList, 4), adjust.bottom};
+}
+
+void CommitBatchInlineText() {
+    if (!g_batchSession.inlineEditKey || !g_batchNewContentEdit || g_loadingUi) return;
+    const size_t key = *g_batchSession.inlineEditKey;
+    if (g_batchSession.imeComposing) {
+        if (HIMC context = ImmGetContext(g_batchNewContentEdit)) {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            ImmReleaseContext(g_batchNewContentEdit, context);
+        }
+        g_batchSession.imeComposing = false;
+    }
+    StageBatchTextDraft(key, GetWindowTextString(g_batchNewContentEdit));
+}
+
+void EndBatchInlineEdit(bool commit) {
+    if (commit) CommitBatchInlineText();
+    g_batchSession.inlineEditKey.reset();
+    g_batchSession.imeComposing = false;
+    if (g_batchNewContentEdit) ShowWindow(g_batchNewContentEdit, SW_HIDE);
+}
+
+void PositionBatchInlineEditor() {
+    if (g_batchSession.positioningEditor || !g_batchNewContentEdit) return;
+    g_batchSession.positioningEditor = true;
+    if (g_workspaceTool != PsdWorkspaceTool::Batch || !g_batchSession.inlineEditKey) {
+        ShowWindow(g_batchNewContentEdit, SW_HIDE);
+    } else if (g_batchSession.propertyViewExpanded && PsdPanelRectVisible(g_batchSession.layout.propCard)) {
+        SendMessageW(g_batchNewContentEdit, EM_SETRECTNP, 0, 0);
+        ShowWindow(g_batchNewContentEdit, SW_SHOWNA);
+    } else {
+        const int row = BatchRowForKey(*g_batchSession.inlineEditKey);
+        RECT rect{}, client{};
+        GetClientRect(g_batchList, &client);
+        if (row < 0 || !ListView_GetItemRect(g_batchList, row, &rect, LVIR_BOUNDS) ||
+            rect.top < client.top || rect.bottom > client.bottom) {
+            EndBatchInlineEdit(true);
+        } else {
+            rect.left += PsdUiPx(g_batchList, 30);
+            rect.right = BatchRowAdjustRect(rect).left - PsdUiPx(g_batchList, 4);
+            rect.top += PsdUiPx(g_batchList, 1);
+            rect.bottom = rect.top + PsdUiPx(g_batchList, 38);
+            MapWindowPoints(g_batchList, g_hwnd, reinterpret_cast<POINT*>(&rect), 2);
+            SetWindowPos(g_batchNewContentEdit, HWND_TOP, rect.left, rect.top,
+                std::max(1L, rect.right - rect.left), rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            RECT textRect{};
+            GetClientRect(g_batchNewContentEdit, &textRect);
+            HDC dc = GetDC(g_batchNewContentEdit);
+            HGDIOBJ oldFont = g_uiFont ? SelectObject(dc, g_uiFont) : nullptr;
+            TEXTMETRICW metrics{};
+            GetTextMetricsW(dc, &metrics);
+            if (oldFont) SelectObject(dc, oldFont);
+            ReleaseDC(g_batchNewContentEdit, dc);
+            textRect.top = std::max(0L, (textRect.bottom - metrics.tmHeight) / 2);
+            SendMessageW(g_batchNewContentEdit, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&textRect));
+        }
+    }
+    g_batchSession.positioningEditor = false;
+}
+
+void SelectBatchRow(int row) {
+    const auto key = BatchRowKey(row);
+    if (!key) return;
+    const bool changed = g_batchSession.activeKey != key;
+    if (changed) EndBatchInlineEdit(true);
+    if (changed) g_batchSession.propertyViewExpanded = false;
+    g_batchSession.applyingListSelection = true;
+    ListView_SetItemState(g_batchList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemState(g_batchList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    g_batchSession.activeKey = key;
+    g_batchSession.selectedKeys = {*key};
+    g_batchSession.applyingListSelection = false;
+    if (changed && g_doc) {
+        UnifiedLayerKind kind{}; size_t index = 0;
+        if (DecodeBatchKey(*key, kind, index)) {
+            if (auto rect = BatchLayerDocRect(*g_doc, kind, index)) PanCanvasToShowDocRect(*rect, false);
+        }
+        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    }
+    UpdateBatchPropertyControls();
+    Layout(g_hwnd);
+}
+
+bool BeginBatchInlineEdit(int row) {
+    const auto key = BatchRowKey(row);
+    UnifiedLayerKind kind{}; size_t index = 0;
+    if (!key || !PsdCanMutate() || !g_doc || !DecodeBatchKey(*key, kind, index) ||
+        kind != UnifiedLayerKind::Text || index >= g_doc->layerCount() ||
+        !TextVisualEditCapability(*g_doc, index)) return false;
+    const bool entering = g_batchSession.inlineEditKey != key;
+    const bool wasExpanded = g_batchSession.propertyViewExpanded;
+    g_batchSession.propertyViewExpanded = false;
+    if (entering) {
+        EndBatchInlineEdit(true);
+        SelectBatchRow(row);
+        g_batchSession.inlineEditKey = key;
+        const auto it = g_batchPending.find(*key);
+        const std::wstring text = it != g_batchPending.end() && it->second.contentOverridden
+            ? it->second.newContent : g_doc->info(index).editedText;
+        const bool loading = g_loadingUi;
+        g_loadingUi = true;
+        SetWindowTextW(g_batchNewContentEdit, text.c_str());
+        g_loadingUi = loading;
+    } else if (wasExpanded) {
+        Layout(g_hwnd);
+    }
+    PositionBatchInlineEditor();
+    if (g_batchSession.inlineEditKey != key) return false;
+    EnableWindow(g_batchNewContentEdit, TRUE);
+    SetFocus(g_batchNewContentEdit);
+    if (entering) SendMessageW(g_batchNewContentEdit, EM_SETSEL, 0, -1);
+    return true;
+}
+
+bool BeginBatchTextEditAtCanvasPoint(double x, double y) {
+    const auto hit = HitTestWorkspaceLayerImpl(x, y, {}, nullptr);
+    if (!hit || hit->kind != UnifiedLayerKind::Text || !g_doc || !PsdCanMutate() ||
+        !TextVisualEditCapability(*g_doc, hit->sourceIndex)) return false;
+    const size_t key = BatchKey(hit->kind, hit->sourceIndex);
+    EndBatchInlineEdit(true);
+    if (BatchRowForKey(key) < 0) {
+        g_batchSession.typeFilter = 0;
+        g_batchSession.reviewFilter = 0;
+        const bool loading = g_loadingUi;
+        g_loadingUi = true;
+        SetWindowTextW(g_batchSearchEdit, L"");
+        SendMessageW(g_batchReviewFilterCombo, CB_SETCURSEL, 0, 0);
+        g_loadingUi = loading;
+        PopulateBatchList(false);
+    }
+    const int row = BatchRowForKey(key);
+    if (row < 0) return false;
+    ListView_EnsureVisible(g_batchList, row, FALSE);
+    return BeginBatchInlineEdit(row);
+}
+
+void AdvanceBatchInlineEdit() {
+    if (!g_batchSession.inlineEditKey || g_batchSession.imeComposing) return;
+    CommitBatchInlineText();
+    const int current = BatchRowForKey(*g_batchSession.inlineEditKey);
+    for (int row = current + 1; row < ListView_GetItemCount(g_batchList); ++row) {
+        const auto key = BatchRowKey(row);
+        UnifiedLayerKind kind{}; size_t index = 0;
+        if (key && DecodeBatchKey(*key, kind, index) && kind == UnifiedLayerKind::Text &&
+            g_doc && index < g_doc->layerCount() && TextVisualEditCapability(*g_doc, index)) {
+            ListView_EnsureVisible(g_batchList, row, FALSE);
+            BeginBatchInlineEdit(row);
+            return;
+        }
+    }
+}
+
+LRESULT CALLBACK BatchNewContentEditSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    if (msg == WM_IME_STARTCOMPOSITION) {
+        g_batchSession.imeComposing = true;
+    } else if (msg == WM_IME_ENDCOMPOSITION) {
+        g_batchSession.imeComposing = false;
+        if (!g_loadingUi && g_workspaceTool == PsdWorkspaceTool::Batch) CommitBatchInlineText();
+    } else if (msg == WM_KEYDOWN && wParam == VK_RETURN &&
+               (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+        AdvanceBatchInlineEdit();
+        return 0;
+    } else if (msg == WM_CHAR && (wParam == 10 ||
+               (wParam == 13 && (GetKeyState(VK_CONTROL) & 0x8000) != 0))) {
+        return 0;
+    } else if (msg == WM_GETDLGCODE) {
+        return DefSubclassProc(hwnd, msg, wParam, lParam) | DLGC_WANTALLKEYS;
+    } else if (msg == WM_KILLFOCUS && !g_batchSession.positioningEditor) {
+        CommitBatchInlineText();
+        PostMessageW(g_hwnd, WM_APP_PSD_BATCH_EDITOR_BLUR,
+            static_cast<WPARAM>(g_documentGeneration), static_cast<LPARAM>(g_sessionGeneration));
+    } else if (msg == WM_CHAR && wParam == 1) {
+        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, BatchNewContentEditSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void ToggleBatchRowChecked(size_t key) {
+    if (BatchHasDraft()) {
+        auto it = g_batchPending.find(key);
+        if (it != g_batchPending.end()) {
+            it->second.enabled = !it->second.enabled;
+            BuildAndQueueBatchTrial(true);
+        }
+    } else {
+        if (g_batchSession.checkedForExport.count(key)) g_batchSession.checkedForExport.erase(key);
+        else g_batchSession.checkedForExport.insert(key);
+    }
+    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+    UpdateBatchFooterAndHeaderUi();
+}
+
+LRESULT CALLBACK BatchListSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    switch (msg) {
+        case WM_LBUTTONDOWN: {
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            LVHITTESTINFO hti{}; hti.pt = pt;
+            const int row = ListView_HitTest(hwnd, &hti);
+            if (row >= 0 && pt.x <= PsdUiPx(hwnd, 26)) {
+                LVITEMW item{}; item.mask = LVIF_PARAM; item.iItem = row;
+                if (ListView_GetItem(hwnd, &item)) {
+                    ToggleBatchRowChecked(static_cast<size_t>(item.lParam));
+                    return 0;
+                }
+            }
+            if (row >= 0) {
+                RECT rect{};
+                ListView_GetItemRect(hwnd, row, &rect, LVIR_BOUNDS);
+                const RECT adjust = BatchRowAdjustRect(rect);
+                const auto key = BatchRowKey(row);
+                UnifiedLayerKind kind{}; size_t index = 0;
+                if (key && DecodeBatchKey(*key, kind, index)) {
+                    if (PtInRect(&adjust, pt)) {
+                        SelectBatchRow(row);
+                        if (kind == UnifiedLayerKind::Text) BeginBatchInlineEdit(row);
+                        g_batchSession.propertyViewExpanded = true;
+                        Layout(g_hwnd);
+                        UpdateBatchPropertyControls();
+                        return 0;
+                    }
+                    const RECT choose = BatchRowChooseRect(rect);
+                    if (kind == UnifiedLayerKind::Image && PtInRect(&choose, pt)) {
+                        SelectBatchRow(row);
+                        ChooseBatchImage();
+                        return 0;
+                    }
+                    if (kind == UnifiedLayerKind::Text &&
+                        !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
+                        BeginBatchInlineEdit(row)) return 0;
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONDBLCLK: {
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            LVHITTESTINFO hti{}; hti.pt = pt;
+            const int row = ListView_HitTest(hwnd, &hti);
+            if (row >= 0 && g_doc) {
+                LVITEMW item{}; item.mask = LVIF_PARAM; item.iItem = row;
+                if (ListView_GetItem(hwnd, &item)) {
+                    UnifiedLayerKind k{}; size_t idx = 0;
+                    if (DecodeBatchKey(static_cast<size_t>(item.lParam), k, idx)) {
+                        if (auto docRc = BatchLayerDocRect(*g_doc, k, idx)) {
+                            PanCanvasToShowDocRect(*docRc, true);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_KEYDOWN: {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (wParam == VK_F2) {
+                BeginBatchInlineEdit(ListView_GetNextItem(hwnd, -1, LVNI_FOCUSED));
+                return 0;
+            }
+            if (ctrl && wParam == 'A') {
+                g_batchSession.applyingListSelection = true;
+                ListView_SetItemState(hwnd, -1, LVIS_SELECTED, LVIS_SELECTED);
+                g_batchSession.selectedKeys.clear();
+                for (size_t k : g_batchSession.visibleKeys) g_batchSession.selectedKeys.insert(k);
+                g_batchSession.applyingListSelection = false;
+                UpdateBatchPropertyControls();
+                return 0;
+            }
+            if (wParam == VK_SPACE) {
+                if (!g_batchSession.selectedKeys.empty()) {
+                    for (size_t k : g_batchSession.selectedKeys) ToggleBatchRowChecked(k);
+                } else if (g_batchSession.activeKey) {
+                    ToggleBatchRowChecked(*g_batchSession.activeKey);
+                }
+                return 0;
+            }
+            if (wParam == VK_RETURN && g_batchSession.activeKey && g_doc) {
+                UnifiedLayerKind k{}; size_t idx = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, k, idx)) {
+                    if (auto docRc = BatchLayerDocRect(*g_doc, k, idx)) PanCanvasToShowDocRect(*docRc, true);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_MOUSEWHEEL:
+        case WM_VSCROLL:
+        case WM_HSCROLL:
+        case WM_SIZE: {
+            ClearBatchDropHover();
+            const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+            PositionBatchInlineEditor();
+            return result;
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, BatchListSubclassProc, subclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void ClearBatchDropHover() {
+    if (!g_batchSession.dropHoverKey) return;
+    g_batchSession.dropHoverKey.reset();
+    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+}
+
+bool BatchImagePathSupported(const std::filesystem::path& path) {
+    const auto ext = Lower(path.extension().wstring());
+    const auto& supported = BatchSupportedImageExts();
+    return std::find(supported.begin(), supported.end(), ext) != supported.end();
+}
+
+std::optional<size_t> BatchImageDropKey(POINT workspacePoint) {
+    if (!g_doc || !PsdCanMutate() || g_workspaceTool != PsdWorkspaceTool::Batch ||
+        !g_batchList || !(GetWindowLongPtrW(g_batchList, GWL_STYLE) & WS_VISIBLE)) return std::nullopt;
+    MapWindowPoints(g_hwnd, g_batchList, &workspacePoint, 1);
+    RECT client{};
+    GetClientRect(g_batchList, &client);
+    if (!PtInRect(&client, workspacePoint)) return std::nullopt;
+    LVHITTESTINFO hit{}; hit.pt = workspacePoint;
+    const auto key = BatchRowKey(ListView_HitTest(g_batchList, &hit));
+    UnifiedLayerKind kind{}; size_t index = 0;
+    if (!key || !DecodeBatchKey(*key, kind, index) || kind != UnifiedLayerKind::Image ||
+        index >= g_doc->imageLayerCount() || !g_doc->imageSourceReplacementCapability(index))
+        return std::nullopt;
+    return key;
+}
+
+std::vector<std::wstring> BatchDropPaths(HDROP drop) {
+    std::vector<std::wstring> paths;
+    // Two entries suffice to reject a multi-file input without an unbounded copy.
+    const UINT count = std::min(2u, DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0));
+    for (UINT i = 0; i < count; ++i) {
+        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        if (!length || length >= 32768u) return {};
+        std::wstring path(length + 1u, L'\0');
+        if (DragQueryFileW(drop, i, path.data(), length + 1u) != length) return {};
+        path.resize(length);
+        paths.push_back(std::move(path));
+    }
+    return paths;
+}
+
+bool BatchDropIsPackage(const std::vector<std::wstring>& paths) {
+    if (paths.size() != 1u) return false;
+    std::error_code error;
+    return Lower(std::filesystem::path(paths.front()).extension().wstring()) == L".xlsx" ||
+        std::filesystem::is_directory(paths.front(), error);
+}
+
+bool HandleBatchFileDrop(const std::vector<std::wstring>& paths, POINT point) {
+    ClearBatchDropHover();
+    if (!PsdCanMutate() || g_workspaceTool != PsdWorkspaceTool::Batch) return false;
+    if (paths.size() != 1u) {
+        g_batchSession.statusHint = L"请逐列拖入单张图片，或使用替换包。";
+    } else if (BatchDropIsPackage(paths)) {
+        StartBatchPackageImport(g_hwnd, paths.front());
+        return true;
+    } else {
+        const auto key = BatchImageDropKey(point); // Recheck the live row on release.
+        std::error_code error;
+        if (key && BatchImagePathSupported(paths.front()) &&
+            std::filesystem::is_regular_file(paths.front(), error)) {
+            StageBatchImageFile(*key, paths.front());
+            return true;
+        }
+        g_batchSession.statusHint = L"请将支持的单张图片拖到可替换的图片行。";
+    }
+    UpdateBatchFooterAndHeaderUi();
+    return false;
+}
+
+class BatchRowDropTarget final : public IDropTarget {
+    ULONG references_ = 1;
+    HWND workspace_;
+    std::vector<std::wstring> paths_;
+
+    static std::vector<std::wstring> ReadPaths(IDataObject* object) {
+        FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM medium{};
+        if (!object || FAILED(object->GetData(&format, &medium))) return {};
+        struct Release { STGMEDIUM* value; ~Release() { ReleaseStgMedium(value); } } release{&medium};
+        if (medium.tymed != TYMED_HGLOBAL || !medium.hGlobal) return {};
+        return BatchDropPaths(reinterpret_cast<HDROP>(medium.hGlobal));
+    }
+    HRESULT Hover(POINTL point, DWORD* effect) {
+        if (!effect) return E_POINTER;
+        const DWORD allowed = *effect;
+        *effect = DROPEFFECT_NONE;
+        POINT local{point.x, point.y};
+        ScreenToClient(workspace_, &local);
+        const auto key = paths_.size() == 1u && BatchImagePathSupported(paths_.front())
+            ? BatchImageDropKey(local) : std::nullopt;
+        if (g_batchSession.dropHoverKey != key) {
+            g_batchSession.dropHoverKey = key;
+            if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+        }
+        if ((allowed & DROPEFFECT_COPY) && (key ||
+            (PsdCanMutate() && g_workspaceTool == PsdWorkspaceTool::Batch && BatchDropIsPackage(paths_))))
+            *effect = DROPEFFECT_COPY;
+        return S_OK;
+    }
+public:
+    explicit BatchRowDropTarget(HWND workspace) : workspace_(workspace) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IDropTarget) return E_NOINTERFACE;
+        *object = static_cast<IDropTarget*>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* object, DWORD, POINTL point, DWORD* effect) override {
+        try {
+            paths_ = ReadPaths(object);
+            if (paths_.size() > 1u) {
+                g_batchSession.statusHint = L"请逐列拖入单张图片，或使用替换包。";
+                UpdateBatchFooterAndHeaderUi();
+            }
+            return Hover(point, effect);
+        }
+        catch (...) { ClearBatchDropHover(); if (effect) *effect = DROPEFFECT_NONE; return E_FAIL; }
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL point, DWORD* effect) override {
+        try { return Hover(point, effect); }
+        catch (...) { ClearBatchDropHover(); if (effect) *effect = DROPEFFECT_NONE; return E_FAIL; }
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        paths_.clear(); ClearBatchDropHover(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* object, DWORD, POINTL point, DWORD* effect) override {
+        if (!effect) return E_POINTER;
+        const DWORD allowed = *effect;
+        *effect = DROPEFFECT_NONE;
+        try {
+            POINT local{point.x, point.y}; ScreenToClient(workspace_, &local);
+            if ((allowed & DROPEFFECT_COPY) && HandleBatchFileDrop(ReadPaths(object), local))
+                *effect = DROPEFFECT_COPY;
+        } catch (...) { ClearBatchDropHover(); }
+        paths_.clear();
+        ClearBatchDropHover();
+        return S_OK;
+    }
+};
+
+void UpdateBatchRowHeight(HWND hwnd) {
+    if (!g_batchList) return;
+    const int height = PsdUiPx(hwnd, 40);
+    int previousWidth = 0, previousHeight = 0;
+    if (g_batchRowImageList && ImageList_GetIconSize(g_batchRowImageList, &previousWidth, &previousHeight) &&
+        previousHeight == height) return;
+    HIMAGELIST images = ImageList_Create(1, height, ILC_COLOR32 | ILC_MASK, 1, 1);
+    if (!images) return;
+    HBITMAP blank = CreateBitmap(1, height, 1, 1, nullptr);
+    if (!blank || ImageList_AddMasked(images, blank, RGB(0, 0, 0)) < 0) {
+        if (blank) DeleteObject(blank);
+        ImageList_Destroy(images);
+        return;
+    }
+    DeleteObject(blank);
+    ListView_SetImageList(g_batchList, images, LVSIL_SMALL);
+    if (g_batchRowImageList) ImageList_Destroy(g_batchRowImageList);
+    g_batchRowImageList = images;
+}
+
+void UpdateBatchFooterAndHeaderUi() {
+    if (g_workspaceTool != PsdWorkspaceTool::Batch) return;
+    const bool hasDraft = BatchHasDraft();
+    // Both transitions are real layout changes, without waiting for WM_SIZE.
+    // Their space is reserved even while the buttons are hidden.
+    if (g_hwnd && (g_batchSession.layout.showCompare != hasDraft ||
+        g_batchSession.layout.showFooterActions != hasDraft)) Layout(g_hwnd);
+    const size_t enabledCnt = BatchEnabledCount();
+    size_t errCnt = 0, warnCnt = 0;
+    BatchIssueCounts(errCnt, warnCnt);
+    const bool canMutate = PsdCanMutate();
+    if (g_batchConfirmButton) {
+        const std::wstring label = enabledCnt > 0
+            ? (L"应用 " + std::to_wstring(enabledCnt) + L" 项")
+            : L"应用";
+        if (GetWindowTextString(g_batchConfirmButton) != label) {
+            SetWindowTextW(g_batchConfirmButton, label.c_str());
+        }
+        const bool ready = hasDraft && canMutate && !g_batchSession.trialBusy &&
+            !g_batchSession.importBusy && errCnt == 0 && enabledCnt > 0 &&
+            g_batchSession.trialPreviewReady &&
+            g_batchSession.trialReadySequence == g_batchSession.draftSequence;
+        EnableWindow(g_batchConfirmButton, ready ? TRUE : FALSE);
+        InvalidateOwnerDrawButton(g_batchConfirmButton);
+    }
+    if (g_batchCancelButton) {
+        EnableWindow(g_batchCancelButton, hasDraft ? TRUE : FALSE);
+        InvalidateOwnerDrawButton(g_batchCancelButton);
+    }
+    if (g_batchCompareBeforeButton) InvalidateOwnerDrawButton(g_batchCompareBeforeButton);
+    if (g_batchCompareAfterButton) InvalidateOwnerDrawButton(g_batchCompareAfterButton);
+    if (g_batchTypeTextButton) InvalidateOwnerDrawButton(g_batchTypeTextButton);
+    if (g_batchTypeImageButton) InvalidateOwnerDrawButton(g_batchTypeImageButton);
+    if (g_batchTypeAllButton) InvalidateOwnerDrawButton(g_batchTypeAllButton);
+    if (g_batchNextIssueButton) {
+        EnableWindow(g_batchNextIssueButton, (errCnt + warnCnt > 0) ? TRUE : FALSE);
+    }
+    if (g_batchShowIssuesButton) {
+        size_t totalIssues = errCnt + warnCnt;
+        size_t visibleIssues = 0;
+        for (size_t k : g_batchSession.visibleKeys) {
+            const auto pit = g_batchPending.find(k);
+            if (pit != g_batchPending.end() && !pit->second.enabled) continue;
+            bool e = false, w = false;
+            BatchKeySeverity(k, e, w);
+            if (e || w) ++visibleIssues;
+        }
+        const size_t hidden = totalIssues > visibleIssues ? (totalIssues - visibleIssues) : 0;
+        if (hidden > 0) {
+            SetWindowTextW(g_batchShowIssuesButton, (L"查看 " + std::to_wstring(hidden) + L" 个问题").c_str());
+        }
+    }
+    if (g_imagePreview && PsdPanelRectVisible(g_batchSession.layout.panel)) {
+        InvalidateRect(g_imagePreview, &g_batchSession.layout.panel, FALSE);
+    }
+}
+
+void UpdateBatchPropertyControls() {
+    if (g_workspaceTool != PsdWorkspaceTool::Batch || !g_doc) return;
+    g_loadingUi = true;
+    const size_t selCount = g_batchSession.selectedKeys.size();
+    const bool multiSelect = selCount > 1;
+    std::optional<size_t> activeKey = g_batchSession.activeKey;
+    bool allText = selCount > 0;
+    bool allImage = selCount > 0;
+    for (size_t k : g_batchSession.selectedKeys) {
+        UnifiedLayerKind kind{}; size_t idx = 0;
+        if (!DecodeBatchKey(k, kind, idx)) { allText = allImage = false; continue; }
+        if (kind != UnifiedLayerKind::Text) allText = false;
+        if (kind != UnifiedLayerKind::Image) allImage = false;
+    }
+    if (!multiSelect && activeKey) {
+        UnifiedLayerKind kind{}; size_t idx = 0;
+        if (DecodeBatchKey(*activeKey, kind, idx)) {
+            const auto pit = g_batchPending.find(*activeKey);
+            if (kind == UnifiedLayerKind::Text && idx < g_doc->layerCount()) {
+                const auto& li = g_doc->info(idx);
+                const std::wstring textVal = (pit != g_batchPending.end() && pit->second.contentOverridden)
+                    ? pit->second.newContent : li.editedText;
+                if (g_batchNewContentEdit && !g_batchSession.inlineEditKey) {
+                    SetWindowTextW(g_batchNewContentEdit, textVal.c_str());
+                }
+                const double curPt = (pit != g_batchPending.end() && pit->second.fontSizeOverridden)
+                    ? pit->second.fontSize : li.editedFontSize;
+                if (g_batchFontSizeEdit && GetFocus() != g_batchFontSizeEdit) {
+                    SetWindowTextW(g_batchFontSizeEdit, qiewer::psdbatch::FormatBatchFontSize(curPt).c_str());
+                }
+                const bool canAutoFit = li.paragraphText && li.hasTextBox && PsdTextGeometryScaleEnabled(*g_doc, idx);
+                if (g_batchAutoFitCheck) {
+                    EnableWindow(g_batchAutoFitCheck, canAutoFit ? TRUE : FALSE);
+                    SendMessageW(g_batchAutoFitCheck, BM_SETCHECK,
+                        (pit != g_batchPending.end() && pit->second.autoFitEnabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+                }
+                if (g_batchMinFontSizeEdit && GetFocus() != g_batchMinFontSizeEdit) {
+                    const double minPt = (pit != g_batchPending.end() && pit->second.autoFitMinFontSize >= 6.0)
+                        ? pit->second.autoFitMinFontSize : std::max(6.0, std::floor(curPt * 0.85));
+                    SetWindowTextW(g_batchMinFontSizeEdit, qiewer::psdbatch::FormatBatchFontSize(minPt).c_str());
+                    EnableWindow(g_batchMinFontSizeEdit, canAutoFit ? TRUE : FALSE);
+                }
+                if (g_batchFontSizeEdit) EnableWindow(g_batchFontSizeEdit, PsdTextGeometryScaleEnabled(*g_doc, idx) ? TRUE : FALSE);
+                if (g_batchNewContentEdit) EnableWindow(g_batchNewContentEdit, TextVisualEditCapability(*g_doc, idx).supported ? TRUE : FALSE);
+                if (g_batchChooseImageButton) EnableWindow(g_batchChooseImageButton, FALSE);
+            } else if (kind == UnifiedLayerKind::Image && idx < g_doc->imageLayerCount()) {
+                const auto& ii = g_doc->imageInfo(idx);
+                if (g_batchChooseImageButton) EnableWindow(g_batchChooseImageButton, g_doc->imageSourceReplacementCapability(idx).supported ? TRUE : FALSE);
+                const ImageFitMode mode = (pit != g_batchPending.end() && pit->second.fitModeOverridden) ? pit->second.fitMode : ii.fitMode;
+                if (g_batchImgFitCombo) {
+                    int csel = 0; // 0=沿用, 1=填满, 2=完整显示
+                    if (pit != g_batchPending.end() && pit->second.fitModeOverridden) {
+                        csel = (mode == ImageFitMode::Cover) ? 1 : (mode == ImageFitMode::Contain ? 2 : 0);
+                    }
+                    SendMessageW(g_batchImgFitCombo, CB_SETCURSEL, csel, 0);
+                }
+                const double scalePct = ((pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.userScale : ii.userScale) * 100.0;
+                const double offX = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetX : ii.offsetX;
+                const double offY = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetY : ii.offsetY;
+                const double rot = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.imageRotation : ii.imageRotation;
+                if (g_batchImgScaleTrack) SendMessageW(g_batchImgScaleTrack, TBM_SETPOS, TRUE, static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(scalePct)), 25, 400)));
+                if (g_batchImgScaleEdit && GetFocus() != g_batchImgScaleEdit) SetWindowTextW(g_batchImgScaleEdit, (std::to_wstring(static_cast<int>(std::lround(scalePct))) + L"%").c_str());
+                if (g_batchImgOffsetXEdit && GetFocus() != g_batchImgOffsetXEdit) SetDoubleControl(g_batchImgOffsetXEdit, offX);
+                if (g_batchImgOffsetYEdit && GetFocus() != g_batchImgOffsetYEdit) SetDoubleControl(g_batchImgOffsetYEdit, offY);
+                if (g_batchImgRotationEdit && GetFocus() != g_batchImgRotationEdit) SetDoubleControl(g_batchImgRotationEdit, rot);
+            }
+            if (g_batchPropResetRowButton) EnableWindow(g_batchPropResetRowButton, pit != g_batchPending.end() ? TRUE : FALSE);
+        }
+    } else if (multiSelect) {
+        if (g_batchFontSizeEdit) EnableWindow(g_batchFontSizeEdit, allText ? TRUE : FALSE);
+        if (g_batchAutoFitCheck) EnableWindow(g_batchAutoFitCheck, allText ? TRUE : FALSE);
+        if (g_batchMinFontSizeEdit) EnableWindow(g_batchMinFontSizeEdit, allText ? TRUE : FALSE);
+        if (g_batchImgFitCombo) EnableWindow(g_batchImgFitCombo, allImage ? TRUE : FALSE);
+        if (g_batchImgResetFrameButton) EnableWindow(g_batchImgResetFrameButton, allImage ? TRUE : FALSE);
+        if (g_batchPropResetRowButton) EnableWindow(g_batchPropResetRowButton, FALSE);
+    }
+    if (g_batchPropToggleButton) {
+        SetWindowTextW(g_batchPropToggleButton, g_batchSession.propertyViewExpanded ? L"返回列表" : L"调整");
+    }
+    g_loadingUi = false;
+}
+
 void SetWorkspaceTool(PsdWorkspaceTool tool) {
     if (tool == g_workspaceTool) return;
     if (g_textEditPending && tool != PsdWorkspaceTool::SelectMove) {
         SetFocus(g_textEdit);
         return;
     }
+    if (g_workspaceTool == PsdWorkspaceTool::Batch && tool != PsdWorkspaceTool::Batch) {
+        EndBatchInlineEdit(true);
+        ClearBatchDropHover();
+        if (!ConfirmLeaveBatchWithDraft(g_hwnd, L"退出批量模式")) return;
+    }
     FinishPsdImageInteraction();
     g_imageContentAdjustMode = false;
     if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
     g_propertyScroll = 0;
     g_workspaceTool = tool;
-    if (tool == PsdWorkspaceTool::Batch) PopulateBatchList();
+    if (tool == PsdWorkspaceTool::Batch) PopulateBatchList(false);
     const BOOL batchReady = (tool == PsdWorkspaceTool::Batch && PsdCanMutate()) ? TRUE : FALSE;
     for (HWND control : {g_batchSearchEdit, g_batchFilterCombo, g_batchNewContentEdit,
                          g_batchStageButton, g_batchCancelButton, g_batchConfirmButton,
-                         g_batchList}) {
+                         g_batchList, g_batchPackageButton, g_batchCompareBeforeButton,
+                         g_batchCompareAfterButton, g_batchTypeTextButton, g_batchTypeImageButton,
+                         g_batchTypeAllButton, g_batchReviewFilterCombo, g_batchShowIssuesButton,
+                         g_batchNextIssueButton, g_batchPropToggleButton, g_batchLocateButton}) {
         if (control) EnableWindow(control, batchReady);
     }
     if (g_batchChooseImageButton) {
@@ -476,6 +1123,10 @@ void SetWorkspaceTool(PsdWorkspaceTool tool) {
             batchReady && selectedBatch && selectedBatch->first == UnifiedLayerKind::Image);
     }
     Layout(g_hwnd);
+    if (tool == PsdWorkspaceTool::Batch) {
+        UpdateBatchPropertyControls();
+        UpdateBatchFooterAndHeaderUi();
+    }
     // Layout repaints the preview/chrome and the affected child controls. Do not
     // invalidate the full workspace on a tool switch: that erased canvas causes
     // the visible whole-window flash on rapid PSD editing clicks.
@@ -1194,6 +1845,72 @@ std::wstring FormatMaskSummary(const ImageLayerUiInfo& ii) {
         L" px · 框外值 " + std::to_wstring(ii.maskDefaultValue);
 }
 
+LRESULT CALLBACK PropertyScrollBarSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR dragOffset) {
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_LBUTTONDOWN ||
+        msg == WM_LBUTTONDBLCLK || msg == WM_MOUSEMOVE) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        GetScrollInfo(hwnd, SB_CTL, &scroll);
+        const int range = std::max(1, scroll.nMax - scroll.nMin + 1);
+        const int thumbHeight = std::min(static_cast<int>(client.bottom),
+            std::max(PsdUiPx(hwnd, 18), MulDiv(client.bottom, static_cast<int>(scroll.nPage), range)));
+        const int travel = std::max(0L, client.bottom - thumbHeight);
+        const int maximum = std::max(0, range - static_cast<int>(scroll.nPage));
+        const int thumbTop = maximum > 0 ? MulDiv(scroll.nPos - scroll.nMin, travel, maximum) : 0;
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+            const int y = GET_Y_LPARAM(lParam);
+            if (y >= thumbTop && y < thumbTop + thumbHeight) {
+                SetWindowSubclass(hwnd, PropertyScrollBarSubclassProc, subclassId, static_cast<DWORD_PTR>(y - thumbTop + 1));
+                SetCapture(hwnd);
+            } else {
+                SendMessageW(GetParent(hwnd), WM_VSCROLL, y < thumbTop ? SB_PAGEUP : SB_PAGEDOWN,
+                    reinterpret_cast<LPARAM>(hwnd));
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            if (dragOffset && GetCapture() == hwnd) {
+                const int top = std::clamp(GET_Y_LPARAM(lParam) - static_cast<int>(dragOffset - 1), 0, travel);
+                g_propertyScroll = travel > 0 ? MulDiv(top, maximum, travel) : 0;
+                Layout(GetParent(hwnd));
+            }
+            return 0;
+        }
+        if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+            PAINTSTRUCT paint{};
+            HDC dc = msg == WM_PAINT ? BeginPaint(hwnd, &paint) : reinterpret_cast<HDC>(wParam);
+            HBRUSH background = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
+            FillRect(dc, &client, background);
+            DeleteObject(background);
+            if (maximum > 0 && thumbHeight > 0) {
+                const int width = std::max(3, PsdUiPx(hwnd, 3));
+                const int x = (client.right - width) / 2;
+                const RECT thumb{x, thumbTop, x + width, thumbTop + thumbHeight};
+                qiewer::editorshell::PaintSmoothRoundRect(dc, thumb, width / 2.0f,
+                    qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kNeutralIcon,
+                    false, qiewer::editorshell::kNeutralIcon, 0.0f);
+            }
+            if (msg == WM_PAINT) EndPaint(hwnd, &paint);
+            return 0;
+        }
+    }
+    if (msg == WM_LBUTTONUP) {
+        SetWindowSubclass(hwnd, PropertyScrollBarSubclassProc, subclassId, 0);
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+    }
+    if (msg == WM_CAPTURECHANGED) SetWindowSubclass(hwnd, PropertyScrollBarSubclassProc, subclassId, 0);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, PropertyScrollBarSubclassProc, subclassId);
+    const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+    if (msg == SBM_SETSCROLLINFO || msg == SBM_SETPOS || msg == SBM_SETRANGE || msg == WM_KEYDOWN) {
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+    return result;
+}
+
 bool ScrollPropertyWheel(WPARAM wParam, LPARAM lParam) {
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     if (!g_hwnd || !g_propertyScrollBar || g_propertyScrollMaximum <= 0 ||
@@ -1268,28 +1985,32 @@ void Layout(HWND hwnd) {
         if (panel) setVisible(panel, false);
     }
     const int margin = qiewer::editorshell::kMargin;
+    (void)margin;
     const int toolW = qiewer::editorshell::kRailWidth;
     const int toolButtonH = qiewer::editorshell::kToolButtonHeight;
     const int toolGap = qiewer::editorshell::kControlGap;
     const int bottomH = qiewer::editorshell::kBottomPanelHeight;
     const int bottomY = std::max(0, h - bottomH);
-    const int rightW = std::min(qiewer::editorshell::kInspectorWidth,
-        std::max(220, w - toolW - 1));
+    const bool batch = g_workspaceTool == PsdWorkspaceTool::Batch;
+    const int rightW = batch
+        ? std::min(w >= 820 ? 320 : 286, std::max(220, w - toolW - 1))
+        : std::min(qiewer::editorshell::kInspectorWidth, std::max(220, w - toolW - 1));
     SyncLayerListItemHeights(hwnd);
     const int canvasLeft = toolW;
     const int rightX = std::max(canvasLeft + 1, w - rightW);
     const int canvasRight = rightX;
     const int rightTop = 0;
     const auto split = qiewer::editorshell::BuildInspectorSplit(RECT{rightX,rightTop,rightX+rightW,bottomY},
-        g_historyHeight,g_historyCollapsed);
-    g_inspectorSplit = {makeRect(split.upper.left,split.upper.top,split.upper.right,split.upper.bottom),
-        makeRect(split.divider.left,split.divider.top,split.divider.right,split.divider.bottom),
-        makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
-        makeRect(split.history.left,split.history.top,split.history.right,split.history.bottom)};
-    const int rightBottom = split.upper.bottom;
+        g_historyHeight, batch ? true : g_historyCollapsed);
+    g_inspectorSplit = batch
+        ? qiewer::editorshell::InspectorSplit{}
+        : qiewer::editorshell::InspectorSplit{makeRect(split.upper.left,split.upper.top,split.upper.right,split.upper.bottom),
+            makeRect(split.divider.left,split.divider.top,split.divider.right,split.divider.bottom),
+            makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
+            makeRect(split.history.left,split.history.top,split.history.right,split.history.bottom)};
+    const int rightBottom = batch ? bottomY : split.upper.bottom;
     const int rightH = std::max(1,rightBottom-rightTop);
     g_canvasRect = makeRect(canvasLeft, 0, canvasRight, bottomY);
-    const bool batch = g_workspaceTool == PsdWorkspaceTool::Batch;
 
     // The PSD preview remains the same full Qiewer surface. The docked shell is
     // painted by that surface while the hollow middle retains the document
@@ -1343,7 +2064,13 @@ void Layout(HWND hwnd) {
     setVisible(g_undoButton, !batch);
     setVisible(g_redoButton, !batch);
     ApplyLayerSearchEditMargins(g_layerSearchEdit);
-    const int layersH = std::min(std::max(180, rightH * 58 / 100), std::max(180, rightH - 210));
+    int layersH = std::min(std::max(180, rightH * 58 / 100), std::max(180, rightH - 210));
+    if (!batch && g_doc && ResolveInspectorState() == PsdInspectorState::NoSelection) {
+        // Four summary rows should fit without needing a nested scroll area.
+        const int overviewReserve = g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos
+            ? 238 : 192;
+        layersH = std::min(layersH, std::max(100, rightH - overviewReserve));
+    }
     const int layerListTop = rightTop + 46;
     const int layerListH = std::max(36, layersH - 54);
     setVisible(g_layerFilterButton, !batch);
@@ -1374,16 +2101,12 @@ void Layout(HWND hwnd) {
     setVisible(g_layerList, !batch);
     for (HWND control : {g_textContentLabel, g_textEdit, g_textCancelButton, g_textConfirmButton}) setVisible(control, false);
 
-    // Batch options remain an optional overlay inside the hollow center. They
-    // are sized from the middle region so they never claim the fixed rails.
+    // Batch mode lives inside the fixed right inspector dock so the center
+    // canvas stays 100% unobstructed. Leave g_topPanelRect/g_batchPanelRect empty.
     constexpr int topH = qiewer::editorshell::kTopPanelHeight;
-    const int preferredTopW = batch ? 420 : 0;
-    const int availableTopW = std::max(0, canvasRight - canvasLeft - margin * 2);
-    const int topW = std::min(preferredTopW, availableTopW);
-    const bool showTop = topW >= 320 && batch;
-    const int topX = canvasLeft + std::max(margin, (canvasRight - canvasLeft - topW) / 2);
-    const int topY = margin;
-    g_topPanelRect = showTop ? makeRect(topX, topY, topX + topW, topY + topH) : RECT{};
+    (void)topH;
+    const bool showTop = false;
+    g_topPanelRect = RECT{};
 
     // Hide every option control first, then expose the active tool's compact set.
     for (HWND hnd : {g_textNameLabel, g_layerNameEdit, g_textFontLabel, g_fontCombo, g_fontSizeLabel,
@@ -1402,6 +2125,7 @@ void Layout(HWND hwnd) {
     if (!g_propertyScrollBar || !IsWindow(g_propertyScrollBar)) {
         g_propertyScrollBar = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
             0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROPERTY_SCROLL)), GetModuleHandleW(nullptr), nullptr);
+        SetWindowSubclass(g_propertyScrollBar, PropertyScrollBarSubclassProc, 1, 0);
         // Layout creates this after the preview's one-time HWND_BOTTOM pass.
         // Keep its painted track and its actual mouse target above that surface.
         SetWindowPos(g_propertyScrollBar, HWND_TOP, 0, 0, 0, 0,
@@ -1644,7 +2368,6 @@ void Layout(HWND hwnd) {
                     addOverviewRow(L"图层总数 / 可编辑", std::to_wstring(g_allUnifiedLayers.size()) +
                         L" / " + std::to_wstring(editableCount));
                     addOverviewRow(L"当前缩放", std::to_wstring(static_cast<int>(std::lround(g_canvasZoom * 100.0))) + L"%");
-                    addHint(L"在画布或右侧图层树中选择图层即可查看与编辑参数。");
                 } else {
                     addHint(L"把 PSD / PSB 文件拖入窗口即可开始编辑。");
                 }
@@ -1941,48 +2664,304 @@ void Layout(HWND hwnd) {
     propertyScrollInfo.nPage = propertyViewportHeight; propertyScrollInfo.nPos = g_propertyScroll;
     SetScrollInfo(g_propertyScrollBar, SB_CTL, &propertyScrollInfo, TRUE);
     if (showTop) {
-        move(g_batchSearchEdit, topX + 12, topY + 11, std::max(140, topW - 154), 28, TRUE); setVisible(g_batchSearchEdit, true);
-        move(g_batchFilterCombo, topX + topW - 132, topY + 11, 120, 180, TRUE); setVisible(g_batchFilterCombo, true);
+        (void)showTop;
     }
 
-    // Batch owns the content area while active. Keep its overlay inside the
-    // hollow middle above the footer; the right inspector remains a fixed dock
-    // even while its layer controls are hidden for batch mode.
-    const int batchLeft = canvasLeft + margin;
-    const int batchW = std::min(920, std::max(1, canvasRight - batchLeft - margin));
-    const int batchX = batchLeft;
-    const int batchTop = 72;
-    const int batchBottomLimit = std::max(batchTop + 260, bottomY - margin - 12);
-    const int batchH = std::min(560, std::max(260, batchBottomLimit - batchTop));
-    const int batchY = batchTop;
-    g_batchPanelRect = batch ? makeRect(batchX, batchY, batchX + batchW, batchY + batchH) : RECT{};
-    for (HWND hnd : {g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
-                     g_batchCancelButton, g_batchConfirmButton}) if (hnd) setVisible(hnd, batch);
+    // Right-docked Batch inspector layout (Section 3.2, 96 DPI logical pixels).
+    g_batchPanelRect = RECT{};
+    const auto hideAllBatch = [&]() {
+        for (HWND hnd : {g_batchList, g_batchSearchEdit, g_batchFilterCombo,
+                         g_batchChooseImageButton, g_batchStageButton, g_batchCancelButton,
+                         g_batchConfirmButton, g_batchPackageButton, g_batchCancelImportButton,
+                         g_batchCompareBeforeButton, g_batchCompareAfterButton,
+                         g_batchTypeTextButton, g_batchTypeImageButton, g_batchTypeAllButton,
+                         g_batchReviewFilterCombo, g_batchShowIssuesButton, g_batchNextIssueButton,
+                         g_batchPropToggleButton, g_batchPropResetRowButton, g_batchLocateButton,
+                         g_batchFontSizeEdit, g_batchAutoFitCheck, g_batchMinFontSizeEdit,
+                         g_batchImgFitCombo, g_batchImgScaleTrack, g_batchImgScaleEdit,
+                         g_batchImgOffsetXEdit, g_batchImgOffsetYEdit, g_batchImgRotationEdit,
+                         g_batchImgResetFrameButton, g_batchPropScrollBar}) {
+            if (hnd) setVisible(hnd, false);
+        }
+    };
+    hideAllBatch();
+    g_batchSession.layout = BatchUiLayout{};
     if (batch) {
-        const bool compactBatch = batchW < 500;
-        const int actionW = compactBatch ? 72 : 92;
-        const int actionGap = 6;
-        const int listBottomReserve = compactBatch ? 144 : 112;
-        move(g_batchList, batchX + 16, batchY + 16, batchW - 32,
-             std::max(80, batchH - listBottomReserve), TRUE);
-        if (compactBatch) {
-            // Two-row footer keeps every batch action reachable without creating
-            // negative edit widths on narrow/DPI-scaled windows.
-            move(g_batchNewContentEdit, batchX + 16, batchY + batchH - 116,
-                 std::max(80, batchW - 32), 30, TRUE);
-            int rowX = batchX + 16;
-            move(g_batchChooseImageButton, rowX, batchY + batchH - 80, actionW, 30, TRUE); rowX += actionW + actionGap;
-            move(g_batchStageButton, rowX, batchY + batchH - 80, actionW, 30, TRUE);
-            move(g_batchCancelButton, batchX + batchW - 16 - actionW * 2 - actionGap,
-                 batchY + batchH - 44, actionW, 28, TRUE);
-            move(g_batchConfirmButton, batchX + batchW - 16 - actionW,
-                 batchY + batchH - 44, actionW, 28, TRUE);
-        } else {
-            move(g_batchNewContentEdit, batchX + 16, batchY + batchH - 84, batchW - 330, 30, TRUE);
-            move(g_batchChooseImageButton, batchX + batchW - 306, batchY + batchH - 86, 92, 32, TRUE);
-            move(g_batchStageButton, batchX + batchW - 208, batchY + batchH - 86, 92, 32, TRUE);
-            move(g_batchCancelButton, batchX + batchW - 208, batchY + batchH - 46, 92, 30, TRUE);
-            move(g_batchConfirmButton, batchX + batchW - 110, batchY + batchH - 46, 94, 30, TRUE);
+        const bool hasDraft = BatchHasDraft();
+        const int padX = 12;
+        const int padY = 10;
+        const int groupGap = 8;
+        const int ctrlGap = 6;
+        const int contentX = rightX + padX;
+        const int contentW = std::max(120, rightW - padX * 2);
+        auto& L = g_batchSession.layout;
+        L.panel = makeRect(rightX, rightTop, rightX + rightW, bottomY);
+
+        int y = rightTop + padY;
+        // Row 1: Title "批量" + "待应用 N" (chrome-painted) + [替换包▾] (w 76, h 28)
+        L.header = makeRect(contentX, y, contentX + contentW, y + 28);
+        if (g_batchPackageButton) {
+            move(g_batchPackageButton, contentX + contentW - 76, y, 76, 28, TRUE);
+            setVisible(g_batchPackageButton, true);
+        }
+        y += 28;
+
+        y += groupGap;
+
+        // Keep asynchronous feedback below the list, so typing never moves rows.
+        const int footerSummaryH = 18;
+        const int footerBtnH = 30;
+        const int footerTotalH = padY + 20 + ctrlGap + 28 + ctrlGap + footerSummaryH + ctrlGap + footerBtnH;
+        const int footerTop = std::max(y + 60, bottomY - footerTotalH);
+        L.footer = makeRect(contentX, footerTop, contentX + contentW, bottomY);
+        L.showHint = true;
+        const int cancelImportW = g_batchSession.importBusy ? 46 : 0;
+        L.hint = makeRect(contentX, footerTop, contentX + contentW - (cancelImportW ? cancelImportW + ctrlGap : 0), footerTop + 20);
+        if (cancelImportW && g_batchCancelImportButton) {
+            move(g_batchCancelImportButton, contentX + contentW - cancelImportW, footerTop, cancelImportW, 20, TRUE);
+            setVisible(g_batchCancelImportButton, true);
+        }
+        const int compareY = footerTop + 20 + ctrlGap;
+        const int reviewW = 78;
+        const int compareW = (contentW - reviewW - ctrlGap * 2) / 2;
+        L.showCompare = hasDraft;
+        L.compareRow = makeRect(contentX, compareY, contentX + compareW * 2 + ctrlGap, compareY + 28);
+        for (int i = 0; i < 2; ++i) {
+            HWND button = i == 0 ? g_batchCompareBeforeButton : g_batchCompareAfterButton;
+            if (button) {
+                move(button, contentX + i * (compareW + ctrlGap), compareY, compareW, 28, TRUE);
+                setVisible(button, hasDraft);
+            }
+        }
+        if (g_batchReviewFilterCombo) {
+            move(g_batchReviewFilterCombo, contentX + contentW - reviewW, compareY, reviewW, 180, TRUE);
+            setVisible(g_batchReviewFilterCombo, hasDraft);
+        }
+        const int summaryY = compareY + 28 + ctrlGap;
+        L.footerSummary = makeRect(contentX, summaryY, contentX + contentW, summaryY + footerSummaryH);
+        L.showFooterActions = hasDraft;
+        if (hasDraft) {
+            const int btnY = summaryY + footerSummaryH + ctrlGap;
+            const int confirmW = std::min(120, std::max(102, contentW * 40 / 100));
+            const int cancelW = 88;
+            const int confirmX = contentX + contentW - confirmW;
+            const int cancelX = confirmX - ctrlGap - cancelW;
+            if (g_batchConfirmButton) {
+                move(g_batchConfirmButton, confirmX, btnY, confirmW, footerBtnH, TRUE);
+                setVisible(g_batchConfirmButton, true);
+            }
+            if (g_batchCancelButton) {
+                move(g_batchCancelButton, cancelX, btnY, cancelW, footerBtnH, TRUE);
+                setVisible(g_batchCancelButton, true);
+            }
+            size_t eCnt = 0, wCnt = 0;
+            BatchIssueCounts(eCnt, wCnt);
+            if (eCnt + wCnt > 0 && g_batchNextIssueButton && cancelX - contentX >= 68 + ctrlGap) {
+                move(g_batchNextIssueButton, contentX, btnY, std::min(76, cancelX - contentX - ctrlGap), footerBtnH, TRUE);
+                setVisible(g_batchNextIssueButton, true);
+            }
+        }
+
+        // Determine short-window property collapse (h < 580)
+        const bool shortWindow = h < 580;
+        L.propCollapsed = !g_batchSession.propertyViewExpanded;
+        L.propExpandedView = shortWindow && g_batchSession.propertyViewExpanded;
+
+        int listBottom = footerTop - groupGap;
+        if (!L.propCollapsed) {
+            // Card rect (either docked bottom h=178 or expanded full panel)
+            int bCardTop = footerTop - groupGap - 178;
+            if (L.propExpandedView) {
+                bCardTop = y + 28 + groupGap;
+            }
+            if (g_batchPropToggleButton) {
+                const int toggleY = L.propExpandedView ? y : bCardTop - 28 - groupGap;
+                move(g_batchPropToggleButton, contentX, toggleY, contentW, 28, TRUE);
+                setVisible(g_batchPropToggleButton, true);
+            }
+            const int bCardBottom = footerTop - groupGap;
+            L.propCard = makeRect(contentX, bCardTop, contentX + contentW, std::max(bCardTop + 40, bCardBottom));
+            listBottom = L.propExpandedView ? y : (bCardTop - 28 - groupGap * 2);
+
+            // Layout controls inside property card
+            const int cx = contentX + 10;
+            const int cw = std::max(80, contentW - 20);
+            int cy = bCardTop + 8;
+            const size_t selCount = g_batchSession.selectedKeys.size();
+            const bool multiSel = selCount > 1;
+            UnifiedLayerKind activeKind = UnifiedLayerKind::Text;
+            size_t activeIdx = 0;
+            bool hasActive = false;
+            if (g_batchSession.activeKey) {
+                hasActive = DecodeBatchKey(*g_batchSession.activeKey, activeKind, activeIdx);
+            }
+            if (!multiSel && hasActive && activeKind == UnifiedLayerKind::Text) {
+                if (g_batchNewContentEdit) {
+                    move(g_batchNewContentEdit, cx, cy, cw, 72, TRUE);
+                    setVisible(g_batchNewContentEdit, true);
+                }
+                cy += 72 + ctrlGap;
+                const int ptW = 54;
+                const int minW = 54;
+                const int fitW = std::max(60, cw - ptW - minW - ctrlGap * 2);
+                if (g_batchFontSizeEdit) {
+                    move(g_batchFontSizeEdit, cx, cy, ptW, 26, TRUE);
+                    setVisible(g_batchFontSizeEdit, true);
+                }
+                if (g_batchAutoFitCheck) {
+                    move(g_batchAutoFitCheck, cx + ptW + ctrlGap, cy + 2, fitW, 22, TRUE);
+                    setVisible(g_batchAutoFitCheck, true);
+                }
+                if (g_batchMinFontSizeEdit) {
+                    move(g_batchMinFontSizeEdit, cx + cw - minW, cy, minW, 26, TRUE);
+                    setVisible(g_batchMinFontSizeEdit, true);
+                }
+                cy += 26 + ctrlGap;
+                const int halfW = (cw - ctrlGap) / 2;
+                if (g_batchLocateButton) {
+                    move(g_batchLocateButton, cx, cy, halfW, 26, TRUE);
+                    setVisible(g_batchLocateButton, true);
+                }
+                if (g_batchPropResetRowButton) {
+                    move(g_batchPropResetRowButton, cx + halfW + ctrlGap, cy, cw - halfW - ctrlGap, 26, TRUE);
+                    setVisible(g_batchPropResetRowButton, true);
+                }
+            } else if (!multiSel && hasActive && activeKind == UnifiedLayerKind::Image) {
+                const int halfW = (cw - ctrlGap) / 2;
+                if (g_batchChooseImageButton) {
+                    move(g_batchChooseImageButton, cx, cy, halfW, 28, TRUE);
+                    setVisible(g_batchChooseImageButton, true);
+                }
+                if (g_batchImgFitCombo) {
+                    move(g_batchImgFitCombo, cx + halfW + ctrlGap, cy, cw - halfW - ctrlGap, 160, TRUE);
+                    setVisible(g_batchImgFitCombo, true);
+                }
+                cy += 28 + ctrlGap;
+                const int scaleEditW = 54;
+                if (g_batchImgScaleTrack) {
+                    move(g_batchImgScaleTrack, cx, cy, std::max(40, cw - scaleEditW - ctrlGap), 24, TRUE);
+                    setVisible(g_batchImgScaleTrack, true);
+                }
+                if (g_batchImgScaleEdit) {
+                    move(g_batchImgScaleEdit, cx + cw - scaleEditW, cy, scaleEditW, 24, TRUE);
+                    setVisible(g_batchImgScaleEdit, true);
+                }
+                cy += 24 + ctrlGap;
+                const int cellW = std::max(36, (cw - ctrlGap * 2) / 3);
+                if (g_batchImgOffsetXEdit) {
+                    move(g_batchImgOffsetXEdit, cx, cy, cellW, 26, TRUE);
+                    setVisible(g_batchImgOffsetXEdit, true);
+                }
+                if (g_batchImgOffsetYEdit) {
+                    move(g_batchImgOffsetYEdit, cx + cellW + ctrlGap, cy, cellW, 26, TRUE);
+                    setVisible(g_batchImgOffsetYEdit, true);
+                }
+                if (g_batchImgRotationEdit) {
+                    move(g_batchImgRotationEdit, cx + (cellW + ctrlGap) * 2, cy, cw - (cellW + ctrlGap) * 2, 26, TRUE);
+                    setVisible(g_batchImgRotationEdit, true);
+                }
+                cy += 26 + ctrlGap;
+                const int b3 = std::max(40, (cw - ctrlGap * 2) / 3);
+                if (g_batchImgResetFrameButton) {
+                    move(g_batchImgResetFrameButton, cx, cy, b3, 26, TRUE);
+                    setVisible(g_batchImgResetFrameButton, true);
+                }
+                if (g_batchLocateButton) {
+                    move(g_batchLocateButton, cx + b3 + ctrlGap, cy, b3, 26, TRUE);
+                    setVisible(g_batchLocateButton, true);
+                }
+                if (g_batchPropResetRowButton) {
+                    move(g_batchPropResetRowButton, cx + (b3 + ctrlGap) * 2, cy, cw - (b3 + ctrlGap) * 2, 26, TRUE);
+                    setVisible(g_batchPropResetRowButton, true);
+                }
+            } else if (multiSel) {
+                // Multi-select common actions
+                bool allText = true, allImage = true;
+                for (size_t k : g_batchSession.selectedKeys) {
+                    UnifiedLayerKind mk{}; size_t mi = 0;
+                    if (!DecodeBatchKey(k, mk, mi)) { allText = allImage = false; continue; }
+                    if (mk != UnifiedLayerKind::Text) allText = false;
+                    if (mk != UnifiedLayerKind::Image) allImage = false;
+                }
+                if (allText) {
+                    if (g_batchFontSizeEdit) {
+                        move(g_batchFontSizeEdit, cx, cy, 72, 28, TRUE);
+                        setVisible(g_batchFontSizeEdit, true);
+                    }
+                    if (g_batchAutoFitCheck) {
+                        move(g_batchAutoFitCheck, cx + 78, cy + 3, std::max(60, cw - 138), 22, TRUE);
+                        setVisible(g_batchAutoFitCheck, true);
+                    }
+                    if (g_batchMinFontSizeEdit) {
+                        move(g_batchMinFontSizeEdit, cx + cw - 54, cy, 54, 28, TRUE);
+                        setVisible(g_batchMinFontSizeEdit, true);
+                    }
+                } else if (allImage) {
+                    if (g_batchImgFitCombo) {
+                        move(g_batchImgFitCombo, cx, cy, cw, 160, TRUE);
+                        setVisible(g_batchImgFitCombo, true);
+                    }
+                    cy += 34;
+                    if (g_batchImgResetFrameButton) {
+                        move(g_batchImgResetFrameButton, cx, cy, cw, 28, TRUE);
+                        setVisible(g_batchImgResetFrameButton, true);
+                    }
+                }
+            }
+        }
+
+        // Type filter segment row + Search + List (hidden only in expanded short-window property view)
+        if (!L.propExpandedView) {
+            const int segW = (contentW - ctrlGap * 2) / 3;
+            L.typeRow = makeRect(contentX, y, contentX + contentW, y + 28);
+            if (g_batchTypeTextButton) {
+                move(g_batchTypeTextButton, contentX, y, segW, 28, TRUE);
+                setVisible(g_batchTypeTextButton, true);
+            }
+            if (g_batchTypeImageButton) {
+                move(g_batchTypeImageButton, contentX + segW + ctrlGap, y, segW, 28, TRUE);
+                setVisible(g_batchTypeImageButton, true);
+            }
+            if (g_batchTypeAllButton) {
+                move(g_batchTypeAllButton, contentX + (segW + ctrlGap) * 2, y, contentW - (segW + ctrlGap) * 2, 28, TRUE);
+                setVisible(g_batchTypeAllButton, true);
+            }
+            y += 28 + ctrlGap;
+
+            L.searchRow = makeRect(contentX, y, contentX + contentW, y + 28);
+            const int searchW = contentW;
+            if (g_batchSearchEdit) {
+                move(g_batchSearchEdit, contentX, y, searchW, 28, TRUE);
+                setVisible(g_batchSearchEdit, true);
+            }
+            y += 28 + ctrlGap;
+
+            // Optional issue banner when active filters hide issues
+            size_t eCnt = 0, wCnt = 0;
+            BatchIssueCounts(eCnt, wCnt);
+            size_t visibleIssues = 0;
+            for (size_t k : g_batchSession.visibleKeys) {
+                const auto pit = g_batchPending.find(k);
+                if (pit != g_batchPending.end() && !pit->second.enabled) continue;
+                bool eFlag = false, wFlag = false;
+                BatchKeySeverity(k, eFlag, wFlag);
+                if (eFlag || wFlag) ++visibleIssues;
+            }
+            if (eCnt + wCnt > visibleIssues && g_batchShowIssuesButton) {
+                L.showIssueBanner = true;
+                L.issueBanner = L.hint;
+                L.showHint = false;
+                move(g_batchShowIssuesButton, contentX, footerTop, contentW - (cancelImportW ? cancelImportW + ctrlGap : 0), 20, TRUE);
+                setVisible(g_batchShowIssuesButton, true);
+            }
+
+            const int listH = std::max(40, listBottom - y);
+            L.list = makeRect(contentX, y, contentX + contentW, y + listH);
+            if (g_batchList) {
+                move(g_batchList, contentX, y, contentW, listH, TRUE);
+                setVisible(g_batchList, true);
+                ListView_SetColumnWidth(g_batchList, 0, std::max(100, px(contentW - 18)));
+            }
         }
     }
 
@@ -1999,7 +2978,7 @@ void Layout(HWND hwnd) {
     SendMessageW(g_fitViewButton,WM_SETFONT,reinterpret_cast<WPARAM>(g_uiFont),FALSE);
     // Mirror image edit mode bottom-left rail plus Export Image:
     // Save PSD, Save Copy, Export Image, Fit View, Exit.
-    const HWND actions[]{g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton};
+    const HWND actions[]{g_moreCommandsButton,g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton};
     int actionY=bottomY-8-static_cast<int>(std::size(actions))*(toolButtonH+toolGap)+toolGap;
     for (HWND control : actions) {
         move(control,6,actionY,toolW-12,toolButtonH,TRUE);
@@ -2023,6 +3002,7 @@ void Layout(HWND hwnd) {
         if (!visible && GetFocus() == control) SetFocus(hwnd);
         ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
     }
+    PositionBatchInlineEditor();
 
     // Keep obsolete form controls absent from the unified surface.
     for (HWND obsolete : {g_pathLabel, g_replaceEdit, g_replaceCurrentButton, g_replaceAllButton,
@@ -2087,11 +3067,56 @@ void PreparePsdCloseInteraction(HWND hwnd) {
     // font polling alive until the user accepts close; Cancel keeps editing.
 }
 
+bool ConfirmDiscardOrSaveCurrentPsd(HWND hwnd, bool replacingDocument) {
+    const wchar_t* caption = replacingDocument ? L"打开新 PSD" : L"退出 PSD 编辑";
+    const wchar_t* unrecoverableText = replacingDocument
+        ? L"当前 PSD 预览不可用，无法安全保存。\n\n确定 = 放弃未保存修改并打开新文件\n取消 = 保留当前工作区"
+        : L"当前 PSD 预览不可用，无法安全保存。\n\n确定 = 放弃未保存修改并退出\n取消 = 保留当前工作区";
+    const wchar_t* dirtyText = replacingDocument
+        ? L"PSD 有未保存修改。\n\n是 = 保存并打开新文件\n否 = 放弃并打开新文件\n取消 = 继续编辑"
+        : L"PSD 有未保存修改。\n\n是 = 保存并退出\n否 = 放弃并退出\n取消 = 继续编辑";
+    if (!PsdCanMutate()) {
+        // An exact-preview failure can leave a dirty, read-only
+        // workspace. Never bypass the save gate and never trap the user.
+        if (SessionDirty()) {
+            const int answer = PsdSaveMessageBox(hwnd, unrecoverableText,
+                caption, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (answer != IDOK) return false;
+        }
+        return true;
+    }
+    if (!ConfirmLeaveBatchWithDraft(hwnd, caption)) return false;
+    PreparePsdCloseInteraction(hwnd);
+    StoreCurrentLayerEdits();
+    StoreCurrentImageEdits();
+    if (g_textEditPending) {
+        SetFocus(g_textEdit);
+        PsdSaveMessageBox(hwnd, L"当前文字修改还没有确定。请先点“确定”或“取消”。",
+            L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    if (SessionDirty()) {
+        const int answer = PsdSaveMessageBox(hwnd, dirtyText,
+            caption, MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+        if (answer != IDYES && answer != IDNO) return false;
+        if (answer == IDYES) {
+            SaveOriginalDocument();
+            if (SessionDirty()) return false;
+        }
+    }
+    return true;
+}
+
 void DiscardPsdAsyncMessage(UINT msg, LPARAM lParam) noexcept {
     switch (msg) {
         case WM_APP_PSD_OPEN_READY:
             delete reinterpret_cast<PsdOpenAsyncResult*>(lParam);
             break;
+        case WM_APP_PSD_BATCH_IMPORT_READY: {
+            std::unique_ptr<BatchImportAsyncResult> staleImport(
+                reinterpret_cast<BatchImportAsyncResult*>(lParam));
+            return;
+        }
         case WM_APP_PSD_PREVIEW_READY:
             delete reinterpret_cast<PsdInitialPreviewAsyncResult*>(lParam);
             break;
@@ -2263,6 +3288,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HDC dc = reinterpret_cast<HDC>(wParam);
             HWND child = reinterpret_cast<HWND>(lParam);
             SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+            if (child == g_batchNewContentEdit && g_batchSession.inlineEditKey && !g_batchSession.propertyViewExpanded) {
+                SetBkColor(dc, qiewer::editorshell::kBrandLightFill);
+                SetDCBrushColor(dc, qiewer::editorshell::kBrandLightFill);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
             if (msg == WM_CTLCOLORLISTBOX && child == g_layerList) {
                 SetBkColor(dc, qiewer::editorshell::kPanelColor);
                 return reinterpret_cast<LRESULT>(g_panelBrush);
@@ -2756,6 +3786,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (id == IDC_TEXT_ALIGN_LEFT) active = CurrentSelectedTextJustification() == 0;
             else if (id == IDC_TEXT_ALIGN_CENTER) active = CurrentSelectedTextJustification() == 2;
             else if (id == IDC_TEXT_ALIGN_RIGHT) active = CurrentSelectedTextJustification() == 1;
+            else if (id == IDC_BATCH_COMPARE_BEFORE) active = g_batchSession.compareBefore;
+            else if (id == IDC_BATCH_COMPARE_AFTER) active = !g_batchSession.compareBefore;
+            else if (id == IDC_BATCH_TYPE_TEXT) active = g_batchSession.typeFilter == 0;
+            else if (id == IDC_BATCH_TYPE_IMAGE) active = g_batchSession.typeFilter == 1;
+            else if (id == IDC_BATCH_TYPE_ALL) active = g_batchSession.typeFilter == 2;
             const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
             const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
             const bool hovered = !disabled &&
@@ -2795,7 +3830,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
 
-            const bool isSegment = (id == IDC_CLIPPING_MOVE_INDEPENDENT || id == IDC_CLIPPING_MOVE_LINKED || IsTextAlignSegmentId(id));
+            const bool isSegment = (id == IDC_CLIPPING_MOVE_INDEPENDENT || id == IDC_CLIPPING_MOVE_LINKED || IsTextAlignSegmentId(id) ||
+                id == IDC_BATCH_COMPARE_BEFORE || id == IDC_BATCH_COMPARE_AFTER ||
+                id == IDC_BATCH_TYPE_TEXT || id == IDC_BATCH_TYPE_IMAGE || id == IDC_BATCH_TYPE_ALL);
             const bool isPrimaryCta = (id == IDC_TEXT_CONFIRM || id == IDC_BATCH_CONFIRM ||
                 (id == IDC_CONTAINER_ADJUST && g_imageContentAdjustMode));
             const bool isSoftEmphasis = (id == IDC_IMAGE_CHOOSE_BUTTON);
@@ -3213,6 +4250,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             };
             createToolButton(g_toolSelectMoveButton, IDC_TOOL_SELECT_MOVE, L"选择");
             createToolButton(g_toolBatchButton, IDC_TOOL_BATCH, L"批量");
+            createToolButton(g_moreCommandsButton, IDC_MORE_COMMANDS, L"更多操作");
             createToolButton(g_textCancelButton, IDC_TEXT_CANCEL, L"取消");
             createToolButton(g_textConfirmButton, IDC_TEXT_CONFIRM, L"应用修改");
             createToolButton(g_undoButton, IDC_UNDO, L"撤回");
@@ -3271,7 +4309,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_batchSearchEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_SEARCH)), nullptr, nullptr);
-            SendMessageW(g_batchSearchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索图层"));
+            SendMessageW(g_batchSearchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索画面中的文字"));
             fasticc::EnableCenteredEditRoundedBorder(g_batchSearchEdit, qiewer::editorshell::kPanelColor);
             g_batchFilterCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
                 WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
@@ -3281,31 +4319,98 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SendMessageW(g_batchFilterCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
             SendMessageW(g_batchFilterCombo, CB_SETCURSEL, 0, 0);
             g_batchList = CreateWindowExW(0, WC_LISTVIEWW, nullptr,
-                WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_VSCROLL,
+                WS_CHILD | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS | WS_VSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_LIST)), nullptr, nullptr);
             ListView_SetExtendedListViewStyle(g_batchList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
             ListView_SetBkColor(g_batchList, qiewer::editorshell::kSurfaceCard);
             ListView_SetTextBkColor(g_batchList, qiewer::editorshell::kSurfaceCard);
             ListView_SetTextColor(g_batchList, qiewer::editorshell::kTextPrimary);
-            g_batchRowImageList = ImageList_Create(48, 48, ILC_COLOR32 | ILC_MASK, 1, 1);
+            g_batchRowImageList = ImageList_Create(1, std::max(36, PsdUiPx(hwnd, 40)), ILC_COLOR32 | ILC_MASK, 1, 1);
             if (g_batchRowImageList) {
-                HBITMAP blank = CreateBitmap(48, 48, 1, 1, nullptr);
+                HBITMAP blank = CreateBitmap(1, std::max(36, PsdUiPx(hwnd, 40)), 1, 1, nullptr);
                 ImageList_AddMasked(g_batchRowImageList, blank, RGB(0,0,0));
                 DeleteObject(blank);
                 ListView_SetImageList(g_batchList, g_batchRowImageList, LVSIL_SMALL);
             }
-            const wchar_t* cols[] = {L"编号", L"缩略图", L"图层名", L"当前内容", L"新内容"};
-            const int widths[] = {54, 72, 180, 260, 260};
-            for (int ci = 0; ci < 5; ++ci) {
-                LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = const_cast<wchar_t*>(cols[ci]); col.cx = widths[ci];
-                ListView_InsertColumn(g_batchList, ci, &col);
+            {
+                LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = const_cast<wchar_t*>(L"内容"); col.cx = 280;
+                ListView_InsertColumn(g_batchList, 0, &col);
             }
-            createCompactEdit(g_batchNewContentEdit, IDC_BATCH_NEW_CONTENT, L"当前行的新内容 / 图片路径", false);
-            fasticc::EnableCenteredEditRoundedBorder(g_batchNewContentEdit, qiewer::editorshell::kPanelColor);
+            SetWindowSubclass(g_batchList, BatchListSubclassProc, 1, 0);
+            g_batchOleInitialized = SUCCEEDED(OleInitialize(nullptr));
+            if (g_batchOleInitialized) {
+                g_batchDropTarget = new BatchRowDropTarget(hwnd);
+                if (FAILED(RegisterDragDrop(g_batchList, g_batchDropTarget))) {
+                    g_batchDropTarget->Release();
+                    g_batchDropTarget = nullptr;
+                }
+            }
+            g_batchTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+                CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, nullptr, nullptr);
+            if (g_batchTooltip) {
+                TOOLINFOW tool{}; tool.cbSize = sizeof(tool);
+                tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+                tool.hwnd = hwnd; tool.uId = reinterpret_cast<UINT_PTR>(g_batchList);
+                tool.lpszText = LPSTR_TEXTCALLBACKW;
+                SendMessageW(g_batchTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+            }
+
+            g_batchNewContentEdit = CreateWindowExW(0, L"EDIT", L"",
+                WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_NEW_CONTENT)), nullptr, nullptr);
+            SendMessageW(g_batchNewContentEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入新文案（实时试排）"));
+            SetWindowSubclass(g_batchNewContentEdit, BatchNewContentEditSubclassProc, 1, 0);
+
             createToolButton(g_batchChooseImageButton, IDC_BATCH_CHOOSE_IMAGE, L"选择图片");
             createToolButton(g_batchStageButton, IDC_BATCH_STAGE, L"写入当前行");
             createToolButton(g_batchCancelButton, IDC_BATCH_CANCEL, L"取消批量");
-            createToolButton(g_batchConfirmButton, IDC_BATCH_CONFIRM, L"确认批量修改");
+            createToolButton(g_batchConfirmButton, IDC_BATCH_CONFIRM, L"应用");
+            createToolButton(g_batchPackageButton, IDC_BATCH_PACKAGE_MENU, L"替换包 ▾");
+            createToolButton(g_batchCancelImportButton, IDC_BATCH_CANCEL_IMPORT, L"取消");
+            createToolButton(g_batchCompareBeforeButton, IDC_BATCH_COMPARE_BEFORE, L"改前");
+            createToolButton(g_batchCompareAfterButton, IDC_BATCH_COMPARE_AFTER, L"改后");
+            createToolButton(g_batchTypeTextButton, IDC_BATCH_TYPE_TEXT, L"文案");
+            createToolButton(g_batchTypeImageButton, IDC_BATCH_TYPE_IMAGE, L"图片");
+            createToolButton(g_batchTypeAllButton, IDC_BATCH_TYPE_ALL, L"全部");
+            createToolButton(g_batchShowIssuesButton, IDC_BATCH_SHOW_ISSUES, L"查看问题");
+            createToolButton(g_batchNextIssueButton, IDC_BATCH_NEXT_ISSUE, L"下一问题");
+            createToolButton(g_batchPropToggleButton, IDC_BATCH_PROP_TOGGLE, L"调整");
+            createToolButton(g_batchPropResetRowButton, IDC_BATCH_PROP_RESET_ROW, L"恢复本行");
+            createToolButton(g_batchLocateButton, IDC_BATCH_LOCATE_LAYER, L"定位图层");
+            createToolButton(g_batchImgResetFrameButton, IDC_BATCH_IMG_RESET_FRAME, L"重置构图");
+
+            g_batchReviewFilterCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_REVIEW_FILTER)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_batchReviewFilterCombo);
+            for (const wchar_t* item : {L"全部条目", L"已修改", L"仅问题"})
+                SendMessageW(g_batchReviewFilterCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+            SendMessageW(g_batchReviewFilterCombo, CB_SETCURSEL, 0, 0);
+
+            createCompactEdit(g_batchFontSizeEdit, IDC_BATCH_FONT_SIZE, L"字号", false);
+            g_batchAutoFitCheck = CreateWindowExW(0, L"BUTTON", L"缩字以放入",
+                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_AUTOFIT)), nullptr, nullptr);
+            createCompactEdit(g_batchMinFontSizeEdit, IDC_BATCH_MIN_FONT_SIZE, L"最小", false);
+
+            g_batchImgFitCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_IMG_FIT)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_batchImgFitCombo);
+            for (const wchar_t* item : {L"沿用", L"填满", L"完整显示"})
+                SendMessageW(g_batchImgFitCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+            SendMessageW(g_batchImgFitCombo, CB_SETCURSEL, 0, 0);
+
+            g_batchImgScaleTrack = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_IMG_SCALE_TRACK)), nullptr, nullptr);
+            SendMessageW(g_batchImgScaleTrack, TBM_SETRANGE, TRUE, MAKELONG(25, 400));
+            SendMessageW(g_batchImgScaleTrack, TBM_SETPOS, TRUE, 100);
+            createCompactEdit(g_batchImgScaleEdit, IDC_BATCH_IMG_SCALE_EDIT, L"100%", false);
+            createCompactEdit(g_batchImgOffsetXEdit, IDC_BATCH_IMG_OFFSET_X, L"X", false);
+            createCompactEdit(g_batchImgOffsetYEdit, IDC_BATCH_IMG_OFFSET_Y, L"Y", false);
+            createCompactEdit(g_batchImgRotationEdit, IDC_BATCH_IMG_ROTATION, L"旋转°", false);
 
             // Old form-only helpers are retained internally for parser/backend
             // compatibility but are not part of the unified workspace surface.
@@ -3334,7 +4439,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                            g_containerLockButton, g_textColorButton, g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_batchSearchEdit, g_batchFilterCombo,
                            g_clippingIndependentButton, g_clippingLinkedButton, g_clippingCancelButton,
                            g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
-                           g_batchCancelButton, g_batchConfirmButton}) {
+                           g_batchCancelButton, g_batchConfirmButton, g_batchPackageButton, g_batchCancelImportButton,
+                           g_batchCompareBeforeButton, g_batchCompareAfterButton, g_batchTypeTextButton,
+                           g_batchTypeImageButton, g_batchTypeAllButton, g_batchReviewFilterCombo,
+                           g_batchShowIssuesButton, g_batchNextIssueButton, g_batchPropToggleButton,
+                           g_batchPropResetRowButton, g_batchLocateButton, g_batchFontSizeEdit,
+                           g_batchAutoFitCheck, g_batchMinFontSizeEdit, g_batchImgFitCombo,
+                           g_batchImgScaleEdit, g_batchImgOffsetXEdit, g_batchImgOffsetYEdit,
+                           g_batchImgRotationEdit, g_batchImgResetFrameButton}) {
                 SetUiFont(c);
             }
 
@@ -3357,6 +4469,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED_AFTERPARENT:
             RecreatePsdUiFont(hwnd);
             UpdateOwnerDrawComboItemHeights(hwnd);
+            UpdateBatchRowHeight(hwnd);
             // Layout() repositions/redraws visible controls and invalidates the
             // backing preview when DPI changes its panel geometry. Avoid a second
             // full workspace erase/repaint here.
@@ -3364,6 +4477,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             QueueViewportRefinement();
             return 0;
 #endif
+
+        case WM_APP_PSD_BATCH_EDITOR_BLUR:
+            if (static_cast<uint64_t>(wParam) == g_documentGeneration &&
+                static_cast<uint64_t>(lParam) == g_sessionGeneration &&
+                g_workspaceTool == PsdWorkspaceTool::Batch) {
+                if (GetFocus() == g_batchNewContentEdit) return 0;
+                if (!g_batchSession.propertyViewExpanded)
+                    EndBatchInlineEdit(true);
+                PopulateBatchList(true);
+            }
+            return 0;
 
         case WM_APP_PSD_OPEN_READY: {
             std::unique_ptr<PsdOpenAsyncResult> result(
@@ -3605,7 +4729,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             {
                 std::lock_guard lock(g_layerThumbMutex);
                 g_layerThumbPending.erase(ready->key);
-                if (!stale && !ready->interactionSourceOnly && ready->bitmap)
+                // An empty thumbnail is a completed attempt for this key too.
+                // Otherwise repaint immediately requests it again and can starve
+                // the batch debounce timer on documents with empty layers.
+                if (!stale && !ready->interactionSourceOnly)
                     g_layerThumbCache[ready->key] = ready->bitmap;
                 if (g_layerThumbCache.size() > 256) g_layerThumbCache.clear();
             }
@@ -3695,10 +4822,105 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_APP_PSD_BATCH_IMPORT_READY: {
+            std::unique_ptr<BatchImportAsyncResult> res(reinterpret_cast<BatchImportAsyncResult*>(lParam));
+            if (!res) return 0;
+            if (g_closing || hwnd != g_hwnd || !IsWindow(hwnd) ||
+                res->sessionGeneration != g_sessionGeneration ||
+                res->documentGeneration != g_documentGeneration ||
+                res->importGeneration != g_batchSession.importGeneration.load(std::memory_order_relaxed)) {
+                return 0;
+            }
+            g_batchSession.importBusy = false;
+            if (!res->ok) {
+                g_batchSession.statusHint = res->error;
+                MessageBoxW(hwnd, res->error.c_str(), L"导入替换包", MB_OK | MB_ICONWARNING);
+                UpdateBatchFooterAndHeaderUi();
+                Layout(hwnd);
+                return 0;
+            }
+            ClearBatchDraftState(true);
+            g_batchSession.lastPackageDir = res->packageDir;
+            g_batchSession.layoutChangedWarning = res->layoutChanged;
+            g_batchPending = std::move(res->stagedEdits);
+            if (g_batchPending.empty()) {
+                g_batchSession.statusHint = res->globalWarnings.empty()
+                    ? L"替换包中没有需要应用的新内容。"
+                    : res->globalWarnings.front();
+                PopulateBatchList(false);
+                Layout(hwnd);
+                return 0;
+            }
+            g_batchSession.compareBefore = false;
+            g_batchSession.typeFilter = 2; // 全部
+            g_batchSession.reviewFilter = 1; // 已修改
+            if (g_batchReviewFilterCombo) SendMessageW(g_batchReviewFilterCombo, CB_SETCURSEL, 1, 0);
+            if (g_batchSearchEdit) {
+                g_loadingUi = true;
+                SetWindowTextW(g_batchSearchEdit, L"");
+                g_loadingUi = false;
+            }
+            g_batchSession.activeKey.reset();
+            g_batchSession.selectedKeys.clear();
+            BuildAndQueueBatchTrial(false);
+            PopulateBatchList(false);
+            Layout(hwnd);
+            if (res->layoutChanged && !res->layoutMessage.empty()) {
+                g_batchSession.statusHint = res->layoutMessage;
+            }
+            SetPsdOperationStatus(L"已导入 " + std::to_wstring(g_batchPending.size()) + L" 项修改，正在生成试排预览…");
+            return 0;
+        }
+
         case WM_APP_IMAGE_PREVIEW_READY: {
             std::unique_ptr<PreviewAsyncResult> result(
                 reinterpret_cast<PreviewAsyncResult*>(lParam));
             if (!result) return 0;
+            if (result->isBatchTrial) {
+                const auto previewGeneration = g_previewGeneration.load(std::memory_order_relaxed);
+                const bool staleTrial = g_closing || hwnd != g_hwnd || !IsWindow(hwnd) ||
+                    result->sessionGeneration != g_sessionGeneration ||
+                    result->documentGeneration != g_documentGeneration ||
+                    result->revision != g_currentRevision ||
+                    result->generation != previewGeneration ||
+                    g_workspaceTool != PsdWorkspaceTool::Batch ||
+                    result->batchDraftSequence != g_batchSession.draftSequence;
+                if (staleTrial) return 0;
+                g_previewAsyncPending = false;
+                if (!result->batchImageDecodes.empty()) {
+                    for (auto& asset : result->batchImageDecodes) {
+                        const auto found = g_batchPending.find(asset.key);
+                        if (found == g_batchPending.end() || found->second.newContent != asset.path ||
+                            found->second.kind != UnifiedLayerKind::Image) continue;
+                        found->second.decodedImage = std::move(asset.image);
+                        found->second.decodedThumbnail = std::move(asset.thumbnail);
+                        found->second.importError = std::move(asset.error);
+                    }
+                    BuildAndQueueBatchTrial(true);
+                    return 0;
+                }
+                if (!g_readyNotificationPending && !g_psdOpenBusy && !PsdPreviewPending())
+                    KillTimer(hwnd, IDT_PSD_ASYNC_RECOVERY);
+                if (result->exactReady) {
+                    g_batchSession.trialBgra = std::move(result->exactBgra);
+                    g_batchSession.trialWidth = result->exactPreview.width;
+                    g_batchSession.trialHeight = result->exactPreview.height;
+                    g_batchSession.trialOverflowWarnings = std::move(result->overflowWarnings);
+                    g_batchSession.trialViewportScene = std::move(result->viewportScene);
+                    g_batchSession.trialReadySequence = result->batchDraftSequence;
+                    g_batchSession.trialPreviewReady = true;
+                    g_batchSession.trialBusy = false;
+                    g_batchSession.statusHint.clear();
+                    EvaluateBatchOverflowWarningsAgainstBaseline();
+                    if (g_batchList) InvalidateRect(g_batchList, nullptr, FALSE);
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                    UpdateBatchFooterAndHeaderUi();
+                } else if (result->viewportScene) {
+                    g_batchSession.trialViewportScene = std::move(result->viewportScene);
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                }
+                return 0;
+            }
             const auto metricsContext = PsdMetricsContext(
                 result->sessionGeneration,
                 result->documentGeneration,
@@ -3805,6 +5027,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_TIMER:
+            if (wParam == IDT_BATCH_TRIAL_DEBOUNCE) {
+                KillTimer(hwnd, IDT_BATCH_TRIAL_DEBOUNCE);
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    BuildAndQueueBatchTrial(true);
+                }
+                return 0;
+            }
             if (wParam == IDT_PSD_TEXT_FONT_STATUS) {
                 KillTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS);
                 // Read the current Inspector layer: selection, Undo and Cancel
@@ -3858,22 +5087,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DragFinish(drop);
                 return 0;
             }
+            const auto paths = BatchDropPaths(drop);
+            const auto firstExt = paths.size() == 1u
+                ? Lower(std::filesystem::path(paths.front()).extension().wstring()) : std::wstring{};
+            if (g_workspaceTool == PsdWorkspaceTool::Batch && firstExt != L".psd" && firstExt != L".psb") {
+                POINT point{};
+                const bool clientPoint = DragQueryPoint(drop, &point) != FALSE;
+                DragFinish(drop);
+                if (!clientPoint) point = POINT{-1, -1};
+                HandleBatchFileDrop(paths, point);
+                return 0;
+            }
             wchar_t path[32768]{};
             if (DragQueryFileW(drop, 0, path, static_cast<UINT>(std::size(path))) > 0) {
                 std::filesystem::path p(path);
                 auto ext = Lower(p.extension().wstring());
-                if (PsdCanMutate() && g_workspaceTool == PsdWorkspaceTool::Batch &&
-                    (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".tif" || ext == L".tiff")) {
-                    const auto selected = SelectedBatchRef();
-                    if (selected && selected->first == UnifiedLayerKind::Image) {
-                        SetWindowTextW(g_batchNewContentEdit, path);
-                        StageBatchCurrentRow();
-                    }
-                } else if (ext == L".psd" || ext == L".psb") {
-                    OpenPsd(path);
+                if (ext == L".psd" || ext == L".psb") {
+                    const std::wstring droppedPath(path);
+                    DragFinish(drop);
+                    if (!ConfirmDiscardOrSaveCurrentPsd(hwnd, true)) return 0;
+                    if (!IsWindow(hwnd) || g_closing) return 0;
+                    OpenPsd(droppedPath);
+                    return 0;
                 } else if (PsdCanMutate() && g_editorMode == 1 && g_doc && g_selectedImageLayer >= 0 &&
-                           (ext == L".png" || ext == L".jpg" || ext == L".jpeg" ||
-                            ext == L".bmp" || ext == L".tif" || ext == L".tiff")) {
+                           BatchImagePathSupported(p)) {
                     PrepareReplacementForCurrentImage(path);
                 } else {
                     MessageBoxW(hwnd,
@@ -3913,6 +5150,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_HSCROLL: {
             if (!PsdCanMutate()) return 0;
             const HWND trackHwnd = reinterpret_cast<HWND>(lParam);
+            if (trackHwnd == g_batchImgScaleTrack && !g_loadingUi && g_doc && g_batchSession.activeKey) {
+                const int pct = std::clamp(static_cast<int>(SendMessageW(g_batchImgScaleTrack, TBM_GETPOS, 0, 0)), 25, 400);
+                UnifiedLayerKind k{}; size_t idx = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, k, idx) && k == UnifiedLayerKind::Image && idx < g_doc->imageLayerCount()) {
+                    EnsureBatchBaseline();
+                    auto& edit = g_batchPending[*g_batchSession.activeKey];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    edit.transformOverridden = true;
+                    if (!edit.fitModeOverridden) edit.fitMode = g_doc->imageInfo(idx).fitMode;
+                    edit.userScale = static_cast<double>(pct) / 100.0;
+                    if (g_batchImgScaleEdit) {
+                        g_loadingUi = true;
+                        SetWindowTextW(g_batchImgScaleEdit, (std::to_wstring(pct) + L"%").c_str());
+                        g_loadingUi = false;
+                    }
+                    ScheduleBatchTrialPreview();
+                }
+                return 0;
+            }
             if (trackHwnd == g_fontSizeTrack && !g_loadingUi && g_doc && g_selectedLayer >= 0) {
                 const int pt = static_cast<int>(SendMessageW(g_fontSizeTrack, TBM_GETPOS, 0, 0));
                 ApplySelectedFontSize(static_cast<double>(pt), true);
@@ -4018,7 +5276,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 id == IDC_LAYER_SEARCH_EDIT || id == IDC_LAYER_LIST ||
                 id == IDC_LAYER_VIEW_FILTER || id == IDC_LAYER_FILTER_BUTTON || id == IDC_LAYER_TARGET_MENU || id == IDC_LAYER_ALIAS_EDIT ||
                 id == IDC_TOOL_SELECT_MOVE || id == IDC_TOOL_BATCH || id == IDC_FONT_WEB_BUTTON ||
-                id == IDC_FIT_VIEW_BUTTON;
+                id == IDC_FIT_VIEW_BUTTON || id == IDC_BATCH_TYPE_TEXT || id == IDC_BATCH_TYPE_IMAGE ||
+                id == IDC_BATCH_TYPE_ALL || id == IDC_BATCH_SEARCH || id == IDC_BATCH_REVIEW_FILTER ||
+                id == IDC_BATCH_PROP_TOGGLE || id == IDC_BATCH_LOCATE_LAYER || id == IDC_BATCH_CANCEL_IMPORT ||
+                id == IDC_BATCH_COMPARE_BEFORE || id == IDC_BATCH_COMPARE_AFTER ||
+                id == IDC_BATCH_SHOW_ISSUES || id == IDC_BATCH_NEXT_ISSUE;
             const bool recoveryCommand = (id == IDC_UNDO && CanRecoverFailedPreview()) ||
                 (id == IDC_TEXT_CANCEL && CanCancelFailedTextEdit());
             if (!PsdCanMutate() && !browseCommand && !recoveryCommand) return 0;
@@ -4093,8 +5355,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (id == IDC_TEXT_CANCEL) { CancelPendingTextEdit(); return 0; }
                 if (id == IDC_TEXT_CONFIRM) { ConfirmPendingTextEdit(); return 0; }
-                if (id == IDC_UNDO) { UndoPsdOperation(); return 0; }
-                if (id == IDC_REDO) { RedoPsdOperation(); return 0; }
+                if (id == IDC_UNDO) {
+                    if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                        SetPsdOperationStatus(L"请先应用或取消批量修改");
+                        return 0;
+                    }
+                    UndoPsdOperation();
+                    return 0;
+                }
+                if (id == IDC_REDO) {
+                    if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                        SetPsdOperationStatus(L"请先应用或取消批量修改");
+                        return 0;
+                    }
+                    RedoPsdOperation();
+                    return 0;
+                }
                 if (id == IDC_RENDER_TO_IMAGE) { RenderAsImageAndEdit(); return 0; }
                 if (id == IDC_CONTAINER_ADJUST) { SetImageContentAdjustMode(!g_imageContentAdjustMode); return 0; }
                 if (id == IDC_CONTAINER_REMOVE) { RemoveCurrentContainer(); Layout(hwnd); return 0; }
@@ -4188,13 +5464,225 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            if (id == IDC_BATCH_SEARCH && code == EN_CHANGE && !g_loadingUi) { PopulateBatchList(); return 0; }
-            if (id == IDC_BATCH_FILTER && code == CBN_SELCHANGE && !g_loadingUi) { PopulateBatchList(); return 0; }
+            if (id == IDC_BATCH_SEARCH && code == EN_CHANGE && !g_loadingUi) { EndBatchInlineEdit(true); PopulateBatchList(true); return 0; }
+            if (id == IDC_BATCH_FILTER && code == CBN_SELCHANGE && !g_loadingUi) { PopulateBatchList(false); return 0; }
+            if (id == IDC_BATCH_REVIEW_FILTER && code == CBN_SELCHANGE && !g_loadingUi) {
+                g_batchSession.reviewFilter = std::clamp(static_cast<int>(SendMessageW(g_batchReviewFilterCombo, CB_GETCURSEL, 0, 0)), 0, 2);
+                PopulateBatchList(false);
+                return 0;
+            }
+            if (id == IDC_BATCH_NEW_CONTENT && code == EN_CHANGE && !g_loadingUi && !g_batchSession.imeComposing) {
+                CommitBatchInlineText();
+                return 0;
+            }
+            if (id == IDC_BATCH_FONT_SIZE && (code == EN_KILLFOCUS || code == EN_CHANGE) && !g_loadingUi && code == EN_KILLFOCUS) {
+                const std::wstring s = GetWindowTextString(g_batchFontSizeEdit);
+                const double pt = _wtof(s.c_str());
+                if (pt >= 6.0 && pt <= 200.0 && g_doc) {
+                    EnsureBatchBaseline();
+                    const auto targets = g_batchSession.selectedKeys.empty() && g_batchSession.activeKey
+                        ? std::unordered_set<size_t>{*g_batchSession.activeKey} : g_batchSession.selectedKeys;
+                    for (size_t k : targets) {
+                        UnifiedLayerKind kind{}; size_t idx = 0;
+                        if (!DecodeBatchKey(k, kind, idx) || kind != UnifiedLayerKind::Text) continue;
+                        auto& edit = g_batchPending[k];
+                        edit.kind = UnifiedLayerKind::Text;
+                        edit.sourceIndex = idx;
+                        edit.enabled = true;
+                        edit.fontSizeOverridden = true;
+                        edit.fontSize = std::clamp(pt, 6.0, 200.0);
+                    }
+                    BuildAndQueueBatchTrial(true);
+                }
+                return 0;
+            }
+            if (id == IDC_BATCH_AUTOFIT && code == BN_CLICKED && g_doc) {
+                const bool on = (SendMessageW(g_batchAutoFitCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                const double minPt = g_batchMinFontSizeEdit ? _wtof(GetWindowTextString(g_batchMinFontSizeEdit).c_str()) : 0.0;
+                EnsureBatchBaseline();
+                const auto targets = g_batchSession.selectedKeys.empty() && g_batchSession.activeKey
+                    ? std::unordered_set<size_t>{*g_batchSession.activeKey} : g_batchSession.selectedKeys;
+                for (size_t k : targets) {
+                    UnifiedLayerKind kind{}; size_t idx = 0;
+                    if (!DecodeBatchKey(k, kind, idx) || kind != UnifiedLayerKind::Text) continue;
+                    const auto& li = g_doc->info(idx);
+                    if (!li.paragraphText || !li.hasTextBox || !PsdTextGeometryScaleEnabled(*g_doc, idx)) continue;
+                    auto& edit = g_batchPending[k];
+                    edit.kind = UnifiedLayerKind::Text;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    edit.autoFitEnabled = on;
+                    edit.autoFitMinFontSize = minPt >= 6.0 ? minPt : std::max(6.0, std::floor(li.editedFontSize * 0.85));
+                }
+                BuildAndQueueBatchTrial(true);
+                return 0;
+            }
+            if (id == IDC_BATCH_MIN_FONT_SIZE && code == EN_KILLFOCUS && !g_loadingUi && g_doc) {
+                const double minPt = _wtof(GetWindowTextString(g_batchMinFontSizeEdit).c_str());
+                if (minPt >= 6.0 && minPt <= 200.0) {
+                    const auto targets = g_batchSession.selectedKeys.empty() && g_batchSession.activeKey
+                        ? std::unordered_set<size_t>{*g_batchSession.activeKey} : g_batchSession.selectedKeys;
+                    bool any = false;
+                    for (size_t k : targets) {
+                        auto it = g_batchPending.find(k);
+                        if (it != g_batchPending.end() && it->second.autoFitEnabled) {
+                            it->second.autoFitMinFontSize = minPt;
+                            any = true;
+                        }
+                    }
+                    if (any) BuildAndQueueBatchTrial(true);
+                }
+                return 0;
+            }
+            if (id == IDC_BATCH_IMG_FIT && code == CBN_SELCHANGE && !g_loadingUi && g_doc) {
+                const int sel = static_cast<int>(SendMessageW(g_batchImgFitCombo, CB_GETCURSEL, 0, 0));
+                EnsureBatchBaseline();
+                const auto targets = g_batchSession.selectedKeys.empty() && g_batchSession.activeKey
+                    ? std::unordered_set<size_t>{*g_batchSession.activeKey} : g_batchSession.selectedKeys;
+                for (size_t k : targets) {
+                    UnifiedLayerKind kind{}; size_t idx = 0;
+                    if (!DecodeBatchKey(k, kind, idx) || kind != UnifiedLayerKind::Image) continue;
+                    auto& edit = g_batchPending[k];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    if (sel == 0) {
+                        edit.fitModeOverridden = false;
+                    } else {
+                        edit.fitModeOverridden = true;
+                        edit.fitMode = (sel == 1) ? ImageFitMode::Cover : ImageFitMode::Contain;
+                    }
+                }
+                BuildAndQueueBatchTrial(true);
+                return 0;
+            }
+            if ((id == IDC_BATCH_IMG_SCALE_EDIT || id == IDC_BATCH_IMG_OFFSET_X ||
+                 id == IDC_BATCH_IMG_OFFSET_Y || id == IDC_BATCH_IMG_ROTATION) &&
+                code == EN_KILLFOCUS && !g_loadingUi && g_batchSession.activeKey && g_doc) {
+                UnifiedLayerKind kind{}; size_t idx = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, kind, idx) && kind == UnifiedLayerKind::Image && idx < g_doc->imageLayerCount()) {
+                    EnsureBatchBaseline();
+                    auto& edit = g_batchPending[*g_batchSession.activeKey];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    edit.transformOverridden = true;
+                    if (!edit.fitModeOverridden) edit.fitMode = g_doc->imageInfo(idx).fitMode;
+                    if (g_batchImgScaleEdit) {
+                        std::wstring ss = GetWindowTextString(g_batchImgScaleEdit);
+                        const double pct = _wtof(ss.c_str());
+                        if (pct >= 25.0 && pct <= 400.0) edit.userScale = pct / 100.0;
+                    }
+                    if (g_batchImgOffsetXEdit) edit.offsetX = _wtof(GetWindowTextString(g_batchImgOffsetXEdit).c_str());
+                    if (g_batchImgOffsetYEdit) edit.offsetY = _wtof(GetWindowTextString(g_batchImgOffsetYEdit).c_str());
+                    if (g_batchImgRotationEdit) edit.imageRotation = _wtof(GetWindowTextString(g_batchImgRotationEdit).c_str());
+                    BuildAndQueueBatchTrial(true);
+                }
+                return 0;
+            }
+            if (id == IDC_BATCH_IMG_RESET_FRAME && code == BN_CLICKED && g_doc) {
+                EnsureBatchBaseline();
+                const auto targets = g_batchSession.selectedKeys.empty() && g_batchSession.activeKey
+                    ? std::unordered_set<size_t>{*g_batchSession.activeKey} : g_batchSession.selectedKeys;
+                for (size_t k : targets) {
+                    UnifiedLayerKind kind{}; size_t idx = 0;
+                    if (!DecodeBatchKey(k, kind, idx) || kind != UnifiedLayerKind::Image) continue;
+                    auto& edit = g_batchPending[k];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = idx;
+                    edit.enabled = true;
+                    edit.transformOverridden = true;
+                    edit.userScale = 1.0;
+                    edit.offsetX = 0.0;
+                    edit.offsetY = 0.0;
+                    edit.imageRotation = 0.0;
+                }
+                BuildAndQueueBatchTrial(true);
+                UpdateBatchPropertyControls();
+                return 0;
+            }
+            if (id == IDC_BATCH_PACKAGE_MENU && code == BN_CLICKED) {
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                AppendMenuW(menu, MF_STRING, 1, L"导出替换包…");
+                AppendMenuW(menu, MF_STRING, 2, L"导入替换包…");
+                if (!g_batchSession.lastPackageDir.empty()) {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, 3, L"打开文件夹");
+                }
+                RECT r{}; GetWindowRect(g_batchPackageButton, &r);
+                const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
+                    r.right, r.bottom, hwnd, nullptr));
+                DestroyMenu(menu);
+                if (cmd == 1) ExportBatchPackageInteractive(hwnd);
+                else if (cmd == 2) ImportBatchPackageInteractive(hwnd);
+                else if (cmd == 3 && !g_batchSession.lastPackageDir.empty()) {
+                    ShellExecuteW(hwnd, L"open", g_batchSession.lastPackageDir.c_str(), nullptr, nullptr, SW_SHOW);
+                }
+                return 0;
+            }
+            if (id == IDC_BATCH_CANCEL_IMPORT && code == BN_CLICKED) {
+                g_batchSession.importGeneration.fetch_add(1, std::memory_order_relaxed);
+                g_batchSession.importBusy = false;
+                g_batchSession.statusHint = L"已取消导入";
+                UpdateBatchFooterAndHeaderUi();
+                Layout(hwnd);
+                return 0;
+            }
+            if (id == IDC_BATCH_COMPARE_BEFORE && code == BN_CLICKED) {
+                g_batchSession.compareBefore = true;
+                UpdateBatchFooterAndHeaderUi();
+                if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                return 0;
+            }
+            if (id == IDC_BATCH_COMPARE_AFTER && code == BN_CLICKED) {
+                g_batchSession.compareBefore = false;
+                if (BatchHasDraft() && !g_batchSession.trialPreviewReady) BuildAndQueueBatchTrial(true);
+                UpdateBatchFooterAndHeaderUi();
+                if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                return 0;
+            }
+            if ((id == IDC_BATCH_TYPE_TEXT || id == IDC_BATCH_TYPE_IMAGE || id == IDC_BATCH_TYPE_ALL) && code == BN_CLICKED) {
+                EndBatchInlineEdit(true);
+                ClearBatchDropHover();
+                g_batchSession.typeFilter = (id == IDC_BATCH_TYPE_TEXT) ? 0 : (id == IDC_BATCH_TYPE_IMAGE ? 1 : 2);
+                PopulateBatchList(false);
+                Layout(hwnd);
+                return 0;
+            }
+            if (id == IDC_BATCH_SHOW_ISSUES && code == BN_CLICKED) { ShowAllBatchIssues(); return 0; }
+            if (id == IDC_BATCH_NEXT_ISSUE && code == BN_CLICKED) { JumpToNextBatchIssue(); return 0; }
+            if (id == IDC_BATCH_PROP_TOGGLE && code == BN_CLICKED) {
+                const bool expand = !g_batchSession.propertyViewExpanded;
+                if (expand && g_batchSession.activeKey && !g_batchSession.inlineEditKey)
+                    BeginBatchInlineEdit(BatchRowForKey(*g_batchSession.activeKey));
+                g_batchSession.propertyViewExpanded = expand;
+                Layout(hwnd);
+                UpdateBatchPropertyControls();
+                return 0;
+            }
+            if (id == IDC_BATCH_PROP_RESET_ROW && code == BN_CLICKED && g_batchSession.activeKey) {
+                ResetBatchRow(*g_batchSession.activeKey);
+                return 0;
+            }
+            if (id == IDC_BATCH_LOCATE_LAYER && code == BN_CLICKED && g_batchSession.activeKey && g_doc) {
+                UnifiedLayerKind k{}; size_t idx = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, k, idx)) {
+                    if (auto rect = BatchLayerDocRect(*g_doc, k, idx)) PanCanvasToShowDocRect(*rect, true);
+                }
+                return 0;
+            }
             if (id == IDC_BATCH_CHOOSE_IMAGE && code == BN_CLICKED) { ChooseBatchImage(); return 0; }
             if (id == IDC_BATCH_STAGE && code == BN_CLICKED) { StageBatchCurrentRow(); return 0; }
             if (id == IDC_BATCH_CANCEL && code == BN_CLICKED) {
-                g_batchPending.clear(); SetWindowTextW(g_batchNewContentEdit, L""); PopulateBatchList();
-                SetWorkspaceTool(PsdWorkspaceTool::SelectMove); return 0;
+                EndBatchInlineEdit(false);
+                ClearBatchDraftState(true);
+                g_batchSession.reviewFilter = 0;
+                if (g_batchReviewFilterCombo) SendMessageW(g_batchReviewFilterCombo, CB_SETCURSEL, 0, 0);
+                PopulateBatchList(true);
+                Layout(hwnd);
+                SetPsdOperationStatus(L"已取消批量草稿");
+                return 0;
             }
             if (id == IDC_BATCH_CONFIRM && code == BN_CLICKED) { ConfirmBatchEdits(); return 0; }
 
@@ -4598,8 +6086,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (id == IDC_FIT_VIEW_BUTTON && code == BN_CLICKED) {
-                if (std::fabs(g_canvasZoom - 1.0) > 1e-9) {
+                if (std::fabs(g_canvasZoom - 1.0) > 1e-9 || std::fabs(g_canvasPanX) > 0.01 || std::fabs(g_canvasPanY) > 0.01) {
                     g_canvasZoom = 1.0;
+                    g_canvasPanX = 0.0;
+                    g_canvasPanY = 0.0;
                     QueueViewportRefinement();
                     if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
                 }
@@ -4607,11 +6097,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (id == IDC_IMAGE_EXPORT_BUTTON && code == BN_CLICKED) {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 ExportImageModulePreview();
                 return 0;
             }
 
             if (id == IDC_SAVE_ORIGINAL_BUTTON && code == BN_CLICKED) {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 SaveOriginalDocument();
                 return 0;
             }
@@ -4619,6 +6117,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(reinterpret_cast<HWND>(lParam), nullptr, FALSE);
             }
             if (id == IDC_SAVE_BUTTON && code == BN_CLICKED) {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 SaveDocument();
                 return 0;
             }
@@ -4627,6 +6129,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_NOTIFY: {
             auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+            if (hdr && hdr->hwndFrom == g_batchTooltip && hdr->code == TTN_NEEDTEXTW) {
+                auto* display = reinterpret_cast<NMTTDISPINFOW*>(lParam);
+                display->lpszText = const_cast<LPWSTR>(L"点击文案直接编辑；F2 编辑；Ctrl+Enter 下一行。行尾可选择图片或调整此行。");
+                return 0;
+            }
             if (hdr && hdr->code == NM_CUSTOMDRAW &&
                 (hdr->hwndFrom == g_imageScaleTrack || hdr->hwndFrom == g_fontSizeTrack ||
                  hdr->hwndFrom == g_imageRotationTrack || hdr->hwndFrom == g_containerRotationTrack)) {
@@ -4658,51 +6165,173 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (hdr && hdr->hwndFrom == g_batchList && hdr->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
-                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM) && cd->iSubItem == 1) {
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                     const int row = static_cast<int>(cd->nmcd.dwItemSpec);
                     LVITEMW item{}; item.mask = LVIF_PARAM; item.iItem = row;
-                    if (ListView_GetItem(g_batchList, &item)) {
-                        UnifiedLayerKind kind{}; size_t index=0;
-                        if (DecodeBatchKey(static_cast<size_t>(item.lParam), kind, index)) {
-                            UnifiedLayerRef ref{}; ref.kind=kind; ref.sourceIndex=index;
-                            if (kind == UnifiedLayerKind::Text && index < g_doc->layerCount()) ref.stackIndex=g_doc->info(index).stackIndex;
-                            else if (kind == UnifiedLayerKind::Image && index < g_doc->imageLayerCount()) ref.stackIndex=g_doc->imageInfo(index).stackIndex;
-                            auto thumb = CachedLayerThumb(ref);
-                            if (!thumb) RequestLayerThumbAsync(ref);
-                            RECT cell{}; ListView_GetSubItemRect(g_batchList, row, 1, LVIR_BOUNDS, &cell);
-                            HBRUSH bg = CreateSolidBrush((cd->nmcd.uItemState & CDIS_SELECTED) ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard);
-                            FillRect(cd->nmcd.hdc, &cell, bg); DeleteObject(bg);
-                            if (thumb && thumb->width && thumb->height && !thumb->bgra.empty()) {
-                                const int cellHeight = static_cast<int>(cell.bottom - cell.top);
-                                const int cellWidth = static_cast<int>(cell.right - cell.left);
-                                const int maxSide = std::max(16, std::min(cellHeight - 6, cellWidth - 8));
-                                const double scale = std::min(static_cast<double>(maxSide)/thumb->width, static_cast<double>(maxSide)/thumb->height);
-                                const int dw = std::max(1, static_cast<int>(std::lround(thumb->width*scale)));
-                                const int dh = std::max(1, static_cast<int>(std::lround(thumb->height*scale)));
-                                const int dx = cell.left + (cell.right-cell.left-dw)/2;
-                                const int dy = cell.top + (cell.bottom-cell.top-dh)/2;
-                                BITMAPINFO bmi{}; bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                                bmi.bmiHeader.biWidth=static_cast<LONG>(thumb->width); bmi.bmiHeader.biHeight=-static_cast<LONG>(thumb->height);
-                                bmi.bmiHeader.biPlanes=1; bmi.bmiHeader.biBitCount=32; bmi.bmiHeader.biCompression=BI_RGB;
-                                SetStretchBltMode(cd->nmcd.hdc, HALFTONE);
-                                StretchDIBits(cd->nmcd.hdc, dx,dy,dw,dh, 0,0,thumb->width,thumb->height, thumb->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
-                            }
-                            return CDRF_SKIPDEFAULT;
+                    if (!ListView_GetItem(g_batchList, &item) || !g_doc) return CDRF_DODEFAULT;
+                    const size_t key = static_cast<size_t>(item.lParam);
+                    UnifiedLayerKind kind{}; size_t index = 0;
+                    if (!DecodeBatchKey(key, kind, index)) return CDRF_DODEFAULT;
+                    RECT cell{}; ListView_GetItemRect(g_batchList, row, &cell, LVIR_BOUNDS);
+                    const int cellHeight = static_cast<int>(cell.bottom - cell.top);
+                    const int cellWidth = static_cast<int>(cell.right - cell.left);
+                    if (cellHeight <= 0 || cellWidth <= 0) return CDRF_SKIPDEFAULT;
+                    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+                    const auto px = [scale](int v) { return static_cast<int>(std::lround(v * scale)); };
+                    const bool selected = (ListView_GetItemState(g_batchList, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                    const bool dropTarget = g_batchSession.dropHoverKey == std::optional<size_t>(key);
+                    const COLORREF rowBg = (selected || dropTarget) ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard;
+                    HDC dc = cd->nmcd.hdc;
+                    HBRUSH bg = CreateSolidBrush(rowBg);
+                    FillRect(dc, &cell, bg);
+                    DeleteObject(bg);
+                    if (dropTarget) {
+                        HBRUSH border = CreateSolidBrush(qiewer::editorshell::kPrimarySubmit);
+                        FrameRect(dc, &cell, border);
+                        DeleteObject(border);
+                    }
+
+                    // Checkbox hit zone (left 24px)
+                    const bool checked = BatchHasDraft()
+                        ? (g_batchPending.count(key) && g_batchPending[key].enabled)
+                        : (g_batchSession.checkedForExport.count(key) != 0);
+                    const int boxSz = px(14);
+                    const int boxX = cell.left + px(5);
+                    const int boxY = cell.top + (cellHeight - boxSz) / 2;
+                    RECT boxRc{boxX, boxY, boxX + boxSz, boxY + boxSz};
+                    qiewer::editorshell::PaintSmoothRoundRect(dc, boxRc, 3.0f * scale, rowBg,
+                        true, checked ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kSurfaceCard,
+                        true, checked ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kControlBorder,
+                        std::max(1.0f, scale));
+                    if (checked) {
+                        HPEN ckPen = CreatePen(PS_SOLID, std::max(1, px(2)), qiewer::editorshell::kSurfaceCard);
+                        if (ckPen) {
+                            HGDIOBJ op = SelectObject(dc, ckPen);
+                            const int cx0 = boxX + px(3);
+                            const int cy0 = boxY + boxSz / 2;
+                            const int cx1 = boxX + boxSz * 4 / 10;
+                            const int cy1 = boxY + boxSz - px(3);
+                            const int cx2 = boxRc.right - px(3);
+                            const int cy2 = boxY + px(3);
+                            MoveToEx(dc, cx0, cy0, nullptr);
+                            LineTo(dc, cx1, cy1);
+                            LineTo(dc, cx2, cy2);
+                            SelectObject(dc, op);
+                            DeleteObject(ckPen);
                         }
                     }
+
+                    // Text content starts directly after the checkbox; images retain thumbnails.
+                    const int iconSz = px(32);
+                    const int iconX = cell.left + px(24 + 6);
+                    const int iconY = cell.top + (cellHeight - iconSz) / 2;
+                    if (kind == UnifiedLayerKind::Image) {
+                        UnifiedLayerRef ref{}; ref.kind = kind; ref.sourceIndex = index;
+                        ref.stackIndex = BatchLayerStackIndex(kind, index);
+                        auto thumb = CachedLayerThumb(ref);
+                        const auto draft = g_batchPending.find(key);
+                        if (draft != g_batchPending.end() && draft->second.decodedThumbnail)
+                            thumb = draft->second.decodedThumbnail;
+                        if (!thumb) RequestLayerThumbAsync(ref);
+                        if (thumb && thumb->width && thumb->height && !thumb->bgra.empty() && kind == UnifiedLayerKind::Image) {
+                            const int maxSide = std::max(16, std::min(cellHeight - 6, iconSz));
+                            const double sc = std::min(static_cast<double>(maxSide) / thumb->width, static_cast<double>(maxSide) / thumb->height);
+                            const int dw = std::max(1, static_cast<int>(std::lround(thumb->width * sc)));
+                            const int dh = std::max(1, static_cast<int>(std::lround(thumb->height * sc)));
+                            const int dx = iconX + (iconSz - dw) / 2;
+                            const int dy = iconY + (iconSz - dh) / 2;
+                            BITMAPINFO bmi{}; bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            bmi.bmiHeader.biWidth = static_cast<LONG>(thumb->width);
+                            bmi.bmiHeader.biHeight = -static_cast<LONG>(thumb->height);
+                            bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+                            SetStretchBltMode(dc, HALFTONE);
+                            StretchDIBits(dc, dx, dy, dw, dh, 0, 0, thumb->width, thumb->height, thumb->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                        } else {
+                            qiewer::lucide::Draw(dc, RECT{iconX, iconY, iconX + iconSz, iconY + iconSz},
+                                kind == UnifiedLayerKind::Text ? qiewer::lucide::Icon::Type : qiewer::lucide::Icon::Image,
+                                qiewer::editorshell::kNeutralIcon, qiewer::lucide::kDefaultStrokeWidth);
+                        }
+                    }
+
+                    const std::wstring statusTag = BatchShortStatusTag(key);
+                    const int tagW = statusTag.empty() ? 0 : px(44);
+                    const int textLeft = kind == UnifiedLayerKind::Text ? cell.left + px(30) : iconX + iconSz + px(6);
+                    const RECT adjustRect = BatchRowAdjustRect(cell);
+                    const RECT chooseRect = BatchRowChooseRect(cell);
+                    const int actionsLeft = kind == UnifiedLayerKind::Image ? chooseRect.left : adjustRect.left;
+                    const int textRight = std::max(textLeft + 20, actionsLeft - px(4) - tagW);
+
+                    std::wstring line1 = BatchRowPrimaryText(kind, index);
+                    if (dropTarget) line1 = L"替换：" + BatchLayerName(kind, index);
+                    const std::wstring line2 = kind == UnifiedLayerKind::Image ? BatchGroupPath(kind, index) : L"";
+
+                    SetBkMode(dc, TRANSPARENT);
+                    HFONT oldF = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiFont)) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+                    RECT r1{textLeft, line2.empty() ? cell.top : cell.top + px(4), textRight,
+                        line2.empty() ? cell.bottom : cell.top + cellHeight / 2 + px(1)};
+                    DrawTextW(dc, line1.c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (g_uiSmallFont) SelectObject(dc, g_uiSmallFont);
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                    RECT r2{textLeft, cell.top + cellHeight / 2 + px(1), textRight, cell.bottom - px(4)};
+                    DrawTextW(dc, line2.c_str(), -1, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    if (!statusTag.empty()) {
+                        bool hasErr = false, hasWarn = false;
+                        BatchKeySeverity(key, hasErr, hasWarn);
+                        SetTextColor(dc, hasErr ? qiewer::editorshell::kFeedbackError
+                            : (hasWarn ? qiewer::editorshell::kBrandLightText : qiewer::editorshell::kPrimarySubmit));
+                        RECT tr{textRight + px(2), cell.top, actionsLeft - px(4), cell.bottom};
+                        DrawTextW(dc, statusTag.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+                    if (kind == UnifiedLayerKind::Image) {
+                        SetTextColor(dc, qiewer::editorshell::kPrimarySubmit);
+                        RECT choose = chooseRect;
+                        DrawTextW(dc, L"选择图片", -1, &choose, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                    qiewer::lucide::Draw(dc, adjustRect, qiewer::lucide::Icon::SlidersHorizontal,
+                        qiewer::editorshell::kNeutralIcon, qiewer::lucide::kDefaultStrokeWidth);
+                    if (oldF) SelectObject(dc, oldF);
+
+                    // Subtle row divider
+                    HPEN divP = CreatePen(PS_SOLID, 1, qiewer::editorshell::kDividerColor);
+                    if (divP) {
+                        HGDIOBJ op = SelectObject(dc, divP);
+                        MoveToEx(dc, cell.left + px(24), cell.bottom - 1, nullptr);
+                        LineTo(dc, cell.right, cell.bottom - 1);
+                        SelectObject(dc, op);
+                        DeleteObject(divP);
+                    }
+                    return CDRF_SKIPDEFAULT;
                 }
             }
             if (hdr && hdr->hwndFrom == g_batchList && hdr->code == LVN_ITEMCHANGED) {
-                const auto selected = SelectedBatchRef();
-                if (selected) {
-                    const size_t key = BatchKey(selected->first, selected->second);
-                    const auto it = g_batchPending.find(key);
-                    const std::wstring value = it == g_batchPending.end() ? L"" : it->second.newContent;
-                    g_loadingUi = true;
-                    SetWindowTextW(g_batchNewContentEdit, value.c_str());
-                    g_loadingUi = false;
-                    EnableWindow(g_batchChooseImageButton, selected->first == UnifiedLayerKind::Image ? TRUE : FALSE);
+                if (g_batchSession.applyingListSelection) return 0;
+                auto* nm = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if (!nm || !(nm->uChanged & LVIF_STATE)) return 0;
+                g_batchSession.selectedKeys.clear();
+                int idx = -1;
+                while ((idx = ListView_GetNextItem(g_batchList, idx, LVNI_SELECTED)) >= 0) {
+                    LVITEMW it{}; it.mask = LVIF_PARAM; it.iItem = idx;
+                    if (ListView_GetItem(g_batchList, &it)) g_batchSession.selectedKeys.insert(static_cast<size_t>(it.lParam));
+                }
+                const int focused = ListView_GetNextItem(g_batchList, -1, LVNI_FOCUSED);
+                if (focused >= 0) {
+                    LVITEMW it{}; it.mask = LVIF_PARAM; it.iItem = focused;
+                    if (ListView_GetItem(g_batchList, &it)) {
+                        const size_t newKey = static_cast<size_t>(it.lParam);
+                        if (!g_batchSession.activeKey || *g_batchSession.activeKey != newKey) {
+                            EndBatchInlineEdit(true);
+                            g_batchSession.activeKey = newKey;
+                            UnifiedLayerKind k{}; size_t si = 0;
+                            if (DecodeBatchKey(newKey, k, si) && g_doc) {
+                                if (auto rect = BatchLayerDocRect(*g_doc, k, si)) PanCanvasToShowDocRect(*rect, false);
+                            }
+                            Layout(hwnd);
+                            UpdateBatchPropertyControls();
+                            if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                        }
+                    }
                 }
                 return 0;
             }
@@ -4739,24 +6368,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (g_workspaceTool == PsdWorkspaceTool::Batch) {
-                    g_batchPending.clear();
-                    if (g_batchNewContentEdit) SetWindowTextW(g_batchNewContentEdit, L"");
-                    PopulateBatchList();
-                    SetWorkspaceTool(PsdWorkspaceTool::SelectMove);
+                    if (BatchHasDraft()) {
+                        ClearBatchDraftState(true);
+                        PopulateBatchList(true);
+                        Layout(hwnd);
+                    } else {
+                        SetWorkspaceTool(PsdWorkspaceTool::SelectMove);
+                    }
                     return 0;
                 }
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
+            if (ctrl && wParam == 'F' && g_workspaceTool == PsdWorkspaceTool::Batch && g_batchSearchEdit) {
+                SetFocus(g_batchSearchEdit);
+                SendMessageW(g_batchSearchEdit, EM_SETSEL, 0, -1);
+                return 0;
+            }
             if (ctrl && ((shift && wParam == 'Z') || wParam == 'Y')) {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 RedoPsdOperation();
                 return 0;
             }
             if (ctrl && wParam == 'Z') {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 UndoPsdOperation();
                 return 0;
             }
             if (ctrl && wParam == 'S') {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
                 if (!g_textEditPending) {
                     if (shift) SaveDocument();
                     else SaveOriginalDocument();
@@ -4774,44 +6423,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (g_closing) return 0;
-            if (!PsdCanMutate()) {
-                // An exact-preview failure can leave a dirty, read-only
-                // workspace. Never bypass the save gate and never trap the user.
-                if (SessionDirty()) {
-                    const int answer = PsdSaveMessageBox(hwnd,
-                        L"当前 PSD 预览不可用，无法安全保存。\n\n确定 = 放弃未保存修改并退出\n取消 = 保留当前工作区",
-                        L"退出 PSD 编辑", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
-                    if (answer != IDOK) return 0;
-                }
-                BeginPsdExitAnimation(hwnd);
-                return 0;
-            }
-            PreparePsdCloseInteraction(hwnd);
-            StoreCurrentLayerEdits();
-            StoreCurrentImageEdits();
-            if (g_textEditPending) {
-                SetFocus(g_textEdit);
-                PsdSaveMessageBox(hwnd, L"当前文字修改还没有确定。请先点“确定”或“取消”。",
-                            L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
-                return 0;
-            }
-            if (SessionDirty()) {
-                const int answer = PsdSaveMessageBox(hwnd,
-                    L"PSD 有未保存修改。\n\n是 = 保存并退出\n否 = 放弃并退出\n取消 = 继续编辑",
-                    L"退出 PSD 编辑", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
-                if (answer == IDCANCEL) return 0;
-                if (answer == IDYES) {
-                    SaveOriginalDocument();
-                    if (SessionDirty()) return 0;
-                }
-            }
+            if (!ConfirmDiscardOrSaveCurrentPsd(hwnd, false)) return 0;
             BeginPsdExitAnimation(hwnd);
             return 0;
 
         case WM_DESTROY: {
+            EndBatchInlineEdit(false);
+            ClearBatchDropHover();
+            if (g_batchDropTarget) {
+                RevokeDragDrop(g_batchList);
+                g_batchDropTarget->Release();
+                g_batchDropTarget = nullptr;
+            }
+            if (g_batchOleInitialized) { OleUninitialize(); g_batchOleInitialized = false; }
+            g_batchTooltip = nullptr;
             SaveLayerViewPreferences();
             KillTimer(hwnd, IDT_PSD_FONT_CATALOG);
             KillTimer(hwnd, IDT_PSD_TEXT_FONT_STATUS);
+            KillTimer(hwnd, IDT_BATCH_TRIAL_DEBOUNCE);
+            g_batchSession.importGeneration.fetch_add(1, std::memory_order_relaxed);
+            if (g_batchSession.importWorker.joinable()) g_batchSession.importWorker.detach();
             g_psdReadiness = PsdWorkspaceReadiness::Closing;
             CancelPsdImageInteraction();
             const std::uint64_t closingGeneration = g_sessionGeneration;
