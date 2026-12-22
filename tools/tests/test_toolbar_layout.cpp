@@ -1484,12 +1484,28 @@ void TestNumericScrubMessageLifecycle() {
             0, 0, 120, 28, host, nullptr, instance, nullptr);
         CHECK(field != nullptr);
         if (field) {
-            int commitRequests = 0;
+            int commitRequests = 0, resets = 0;
             NumericScrubCallbacks cb{};
             cb.onCommitRequested = [&] { ++commitRequests; };
+            cb.onReset = [&] { ++resets; SetWindowTextW(field, L"0"); };
+            cb.unfocusTarget = host;
             CHECK(AttachNumericScrubEdit(field, std::move(cb)));
+            SetFocus(field);
+            CHECK(GetFocus() == field);
+            SendMessageW(field, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(5, 5));
+            SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+            DWORD start = 0, end = 0;
+            SendMessageW(field, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            CHECK(start == 0 && end == 4 && resets == 0);
+            SetWindowTextW(field, L"8");
+            SendMessageW(field, WM_KEYDOWN, VK_ESCAPE, 0);
+            CHECK(GetFocus() == host && GetWindowTextLengthW(field) == 4 && commitRequests == 0);
+            SetFocus(field);
             SendMessageW(field, WM_KEYDOWN, VK_RETURN, 0);
-            CHECK(commitRequests == 1);
+            CHECK(commitRequests == 1 && GetFocus() == host);
+            SetFocus(field);
+            BlurNumericScrubOnOutsideClick(host);
+            CHECK(GetFocus() == host && resets == 0);
             DestroyWindow(field);
         }
     }

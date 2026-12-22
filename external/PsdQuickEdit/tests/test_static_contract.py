@@ -23,7 +23,7 @@ check('qiewer::editorshell::BuildInspectorSplit' in ui and 'DrawHistoryPane' in 
 check('g_saveOriginalButton,g_saveButton,g_imageExportButton' in ui and 'MF_POPUP' in ui,
       'PSD save/export actions are not reachable through the file submenu')
 check('kBottomPanelHeight = 0' in theme and 'kToolButtonHeight' in ui and
-      'g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton' in ui,
+      'g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton' in ui,
       'PSD session actions are not aligned at the bottom of the shared icon rail')
 check('kInspectorWidth' in ui and 'g_rightPropertiesRect' in ui and 'g_propertyScrollMaximum' in ui,
       'PSD right-panel width is not bound to shared Editor Shell metrics')
@@ -77,8 +77,11 @@ check('g_documentGeneration' in ui and
       'documentGeneration = g_documentGeneration' in ui and
       'ready->documentGeneration != g_documentGeneration' in ui and
       'ready->sessionGeneration != g_sessionGeneration' in ui and
-      'LayerThumbKey(ref, revision, documentGeneration)' in ui,
-      'PSD layer thumbnails are not protected against stale results after document replacement')
+      'LayerThumbKey(ref, revision, documentGeneration)' in ui and
+      'LayerThumbRevision(' in ui and
+      'if (!includeInteractionSource && ref.kind == UnifiedLayerKind::Image) return 0;' in ui and
+      '(ready->revisionBound && ready->revision != g_currentRevision)' in ui,
+      'PSD layer thumbnails must stay document-scoped for immutable image layers and generation-guarded across documents')
 
 catalog_start = ui.index('std::vector<InstalledFont> EnumerateInstalledFonts()')
 catalog_end = ui.index('std::optional<std::wstring> FindInstalledPostScript', catalog_start)
@@ -244,8 +247,9 @@ check('SetPsdOperationStatus(L"渲染导出完成：" + exportPath.wstring());' 
 check('NotifyQuickEditSaved(false);' in ui and
       'PsdSaveMessageBox(g_hwnd, L"PSD 副本已保存。原文件未修改。"' not in ui,
       'PSD save-copy success still opens a second blocking information dialog')
-check('row(g_infoLabel,' in ui,
-      'PSD operation status is not placed on the existing workspace status surface')
+check('ResolveInspectorSyncStatus' in ui and 'g_inspectorStatusRect' in ui and
+      'SetPsdDynamicLabelText(g_infoLabel,' in ui,
+      'PSD operation status is not wired to the fixed inspector status surface')
 
 # The controlled GUI sequence must enter the same production render-export and
 # Save Copy callers as the user-facing buttons. Its file destinations are
@@ -315,7 +319,7 @@ check('case WM_CAPTURECHANGED:' in image_input and
       'case WM_CANCELMODE:' in image_input and
       'CancelPsdImageInteraction();' in image_input,
       'PSD image interaction must cancel capture loss and roll back cancel mode')
-check('if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction)' in ui and
+check('if (g_previewDragging || g_imageInteractionBaseline)' in ui and
       'CancelPsdImageInteraction();' in ui,
       'Esc does not cancel an active PSD image transaction before closing the workspace')
 select_start = ui.index('void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {')
@@ -408,10 +412,18 @@ check('PreviewHashDouble(ii.imageRotation)' in ui and
       'PreviewHashDouble(ii.currentContainer.rotation)' in ui and
       'PreviewHashDouble(target.originalContainer.width)' in ui,
       'PSD compositor caches do not include image/container transform geometry')
-check('if (!sourceIdentity || (!selected.originalRaster && !selected.interactionSourcePreview)) return false;' in ui and
-      'if (!effectiveSource && useInteractionSourcePreview)' in ui and
-      'if (useInteractionSourcePreview) return nullptr;' in ui,
-      'PSD fast preview can decode a full original layer synchronously on the UI thread')
+# S4 retired the S0 CPU fast-interaction backdrop in favor of S3 ViewportCompositor.
+check('BuildFastInteractionBackdrop' not in ui and
+      'g_imageFastBackdropPreview' not in ui and
+      'g_previewFastInteraction' not in ui and
+      'FastImageOverlayOccludedByUpperLayer' not in ui,
+      'Legacy S0 BuildFastInteractionBackdrop path must be completely removed in S4')
+check('HitTestViewportScene(' in ui[ui.index('std::optional<UnifiedLayerRef> HitTestWorkspaceLayer'):ui.index('void PopulateLayerList(')],
+      'HitTestWorkspaceLayer must consume S3 ViewportScene real Alpha hit-testing')
+check('TransformViewportLayers(' in ui and 'UpdateViewportDragPreview' in ui,
+      'PSD live interaction preview must use S3 TransformViewportLayers')
+check('GroupScaleCapability' in ui and 'ScaleGroupDescendantsFromBaseline' in ui,
+      'PSD group scale capability and baseline scaling must be wired')
 check('目标图层位于组内，或当前 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
       '目标图层位于组内，或 PSD 可见合成结构含不支持的蒙版、效果、剪贴或混合模式' not in ui and
       'imageSourceReplacementCapability(size_t i) const override' in ui and
@@ -450,18 +462,11 @@ check('kMaxOverlappingSourcePrefetch = 8' in ui and
       'cachedOverlappingSources >= 8' in ui,
       'PSD interactive source proxy cache is not bounded to the selected overlap region')
 check('RequestImageInteractionSourcesForRegion(static_cast<size_t>(idx));' in ui and
-      'g_previewFastSuppressedLayers' in ui and
-      'selected.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked' in ui,
-      'PSD linked-move fast overlay must prefetch overlap sources and suppress attached clipped layers')
-check('InvalidateFastInteractionBackdrop();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
-      'PSD rebuild can reuse a stale fast backdrop after a document transform changes')
-check('if (!composed)' in ui and 'g_imageFastBackdropPreview = baseCanvas;' in ui and
-      'CompositeImageEditsInto(' in ui,
-      'PSD fast backdrop must keep drawing live pixels when the delta compositor reports approximation')
-check('bool FastImageOverlayOccludedByUpperLayer()' in ui and
-      'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
-      'UpdateFastImageOverlayOcclusionState();' in ui,
-      'PSD D2D fast overlay must use current upper-layer bounds to preserve occlusion')
+      'ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked' in ui,
+      'PSD linked-move must keep interaction source prefetching and clipping-move mode gating')
+check('UpdateViewportDragPreview();' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')] or
+      'g_originalViewportScene' in ui[ui.index('void RebuildImagePreviewCache() {'):ui.index('void UpdateImagePreviewHint() {')],
+      'PSD rebuild must restore or keep the S3 viewport scene instead of a stale fast backdrop')
 drag_frame_start = ui.index('void ApplyPendingImageDragFrame(HWND hwnd) {')
 drag_frame_end = ui.index('void FinishPsdImageInteraction() {', drag_frame_start)
 scale_frame_start = ui.index('void ApplyPendingImageScaleFrame(bool deferExactPreview = false) {')
@@ -525,7 +530,7 @@ check(strict_save.index('staging.emplace(*this)') < strict_save.index('out = sta
       'retryPreview->rgb==moved->rgb' in core_selftest and 'secondMerged->rgb==second->rgb' in core_selftest,
       'PSD failed serialization can mutate the live core or leave a stale retry baseline')
 check('verifiedTextTranslationSource(index, note)' in core and 'prepareTextTranslationProxy' in core and
-      'ready->textMoveProxyOnly' in ui and 'g_textMoveProxyLive = true;' in ui and
+      'ready->textMoveProxyOnly' in ui and 'g_textMoveProxyLive =' in ui and
       'DrawPreviewBitmapD2D(g_textMoveGlyphBitmap.Get()' in ui and
       'worker-verified text move proxy did not become ready' in core_selftest,
       'PSD text move lacks worker-proved pixel proxy or controlled regression')
@@ -538,20 +543,16 @@ check('LoadLayerViewPreferences();' in ui and 'SaveLayerViewPreferences();' in u
 check(ui.find('row(g_fontStatus,') < ui.find('pairControlsRow(g_textCancelButton, g_textConfirmButton') and
       'pairControlsRow(g_textCancelButton, g_textConfirmButton' in ui,
       'PSD text Confirm/Cancel actions must remain the final Inspector rows')
-check('row(g_textNameLabel, 18); row(g_layerNameEdit);' in ui and
-      ui.find('row(g_textNameLabel, 18); row(g_layerNameEdit);') <
-      ui.find('row(g_imagePreviewHint, 40);'),
+text_case_start = layout.index('switch (inspectorState)')
+text_case = layout[layout.index('case PsdInspectorState::TextLayer:', text_case_start):]
+check('row(g_layerNameEdit, 26);' in text_case and
+      text_case.find('row(g_layerNameEdit, 26);') <
+      text_case.find('if (showEmbeddedHint) row(g_imagePreviewHint, 40);'),
       'PSD text layer-name field is not prioritized above transient inspector rows')
 
-check('g_previewFastOccluderBounds' in ui and 'FastImageOverlayOccludedByUpperLayer()' in ui and
-      'PreviewLayerBoundsOverlap(targetBounds, upper)' in ui and
-      'const bool canDrawFast = g_previewDragging || !FastImageOverlayOccludedByUpperLayer();' in ui and
-      ui.count('UpdateFastImageOverlayOcclusionState();') >= 4 and
-      'fastOverlayStillExact' in ui and
-      'selected.right <= selected.left || selected.bottom <= selected.top' in ui and
-      ui.find('if (raw.text_index)') < ui.find('if (raw.image_index)') and
-      'testPreviewOcclusionGeometry();' in core_selftest,
-      'PSD live image overlay must keep drawing pixels during drag even over upper-layer bounds')
+check('testPreviewOcclusionGeometry();' in core_selftest and
+      'ResolveActiveViewportScene()' in ui,
+      'PSD preview occlusion geometry test must remain intact while S4 uses S3 ViewportCompositor')
 
 workspace_wndproc_start = ui.index('LRESULT CALLBACK WndProc(')
 workspace_wheel_start = ui.index('case WM_MOUSEWHEEL:', workspace_wndproc_start)
@@ -580,8 +581,8 @@ check('PsdClippingMoveMode::Independent' in ui and 'PsdClippingMoveMode::Linked'
       'IDC_CLIPPING_MOVE_INDEPENDENT' in ui and 'IDC_CLIPPING_MOVE_LINKED' in ui and
       'IDC_CLIPPING_MOVE_CANCEL' in ui and 'AttachedChildrenCanTransform' in ui and
       'TranslateAttachedChildrenFromBaseline' in ui and
-      'g_imageBasePreview' in ui[ui.index('bool BuildFastInteractionBackdrop()'):ui.index('bool FastImageOverlayOccludedByUpperLayer()')],
-      'PSD clipping move policy, shared transaction and atomic fast backdrop contract is missing')
+      'ResolveActiveViewportScene()' in ui[ui.index('bool PrepareViewportDragPreviewBase(bool scaling) {'):ui.index('void UpdateViewportDragPreview() {')],
+      'PSD clipping move policy, shared transaction and S3 viewport drag base contract is missing')
 check('working.validateTextCompositeForSave(*refreshedComposite, textNote);' in ui and
       'prevalidatedTextComposite = *refreshedComposite;' in ui and
       'prevalidatedTextComposite ? &*prevalidatedTextComposite : nullptr' in ui and
@@ -624,6 +625,86 @@ check(all(x in ui for x in ('g_imageOffsetXLabel', 'g_imageOffsetYLabel', 'g_ima
                              'L"X 偏移"', 'L"Y 偏移"', 'L"旋转 (°)"')) and
       'pairLabeledRow' in ui and 'measureLabelH' in ui,
       'PSD inspector transform inputs do not expose aligned labels or measured label heights')
+# S5-1 full-resolution writeback, capability matrix, refusal redlines and cleanup contracts.
+core_h = read(ROOT / 'src' / 'psd_text_core.h')
+comp_h = read(ROOT / 'src' / 'psd_viewport_compositor.h')
+check('RenderViewportSceneFullResolution' in comp_h and 'RenderViewportSceneFullResolution' in ui,
+      'S5-1 full-resolution unified compositor renderer is missing from header or save/export path')
+check('setLayerPixelMaskBounds' in core_h and 'setLayerPixelMaskBounds' in core and
+      'working.setLayerPixelMaskBounds(' in ui,
+      'S5-1 pixel mask bounds synchronization is missing')
+check('textSaveCapability' in core_h and 'textSaveCapability' in core and
+      'ValidateWritebackCapabilitiesBeforeSave' in ui and
+      'if (!g_doc || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;' in ui and
+      'if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave() || !ValidateWritebackCapabilitiesBeforeSave()) return;' in ui,
+      'S5-1 save-time writeback capability matrix / missing-font refusal gate is incomplete')
+check('Saved PSD merged composite pixel verification failed.' in core and
+      'Saved PSD structure verification failed before commit.' in core,
+      'S5-1 post-parse structure and merged-pixel verification before writeAll is missing')
+check('published.recoveryPath.empty() && !published.publicationUnknown' in ui,
+      'S5-1 unconsumed stage cleanup on non-uncertain publish failure is missing')
+
+# T1: single SelectMove editing tool + Batch view toggle + session-only imageContentAdjustMode.
+tool_enum_start = ui.index('enum class PsdWorkspaceTool')
+tool_enum = ui[tool_enum_start:ui.index('};', tool_enum_start) + 2]
+check('SelectMove = 0' in tool_enum and 'Batch = 1' in tool_enum and
+      all(x not in tool_enum for x in ('Text', 'ImageReplace', 'Transform')),
+      'T1 PsdWorkspaceTool must contain only SelectMove and Batch')
+check(all(x not in ui for x in ('IDC_TOOL_TEXT', 'IDC_TOOL_IMAGE', 'IDC_TOOL_TRANSFORM',
+                                'g_toolTextButton', 'g_toolImageButton', 'g_toolTransformButton')),
+      'T1 removed legacy left-rail tool IDs or HWNDs still exist')
+dblclk_block = image_input[image_input.index('case WM_LBUTTONDBLCLK:'):image_input.index('case WM_KEYDOWN:')]
+wnd_keydown = ui[ui.index('case WM_KEYDOWN:', wndproc):ui.index('case WM_CLOSE:', wndproc)]
+check('bool g_imageContentAdjustMode = false;' in ui and
+      'SetImageContentAdjustMode(true);' in dblclk_block and
+      'SetImageContentAdjustMode(false);' in dblclk_block and
+      'SetImageContentAdjustMode(!g_imageContentAdjustMode);' in ui and
+      'if (wParam == VK_RETURN && PsdImageContentAdjustActive())' in wnd_keydown and
+      'if (PsdImageContentAdjustActive())' in wnd_keydown[wnd_keydown.index('if (wParam == VK_ESCAPE)'):],
+      'T1 g_imageContentAdjustMode entry/exit wiring is incomplete')
+# T2: full UI v2.1 control unification (zero Win32 legacy styles / dialogs).
+check('WS_EX_CLIENTEDGE' not in ui and 'ChooseColorW' not in ui and 'TBS_AUTOTICKS' not in ui,
+      'T2 legacy Win32 control styles or dialogs (WS_EX_CLIENTEDGE/ChooseColorW/TBS_AUTOTICKS) remain')
+check(all(sym in ui for sym in (
+          'EnableCenteredEditRoundedBorder(', 'ShowHslColorPicker(',
+          'DrawPropertyTrackbar(', 'TrackOwnerDrawCombo(', 'TBS_NOTICKS')) and
+      ui.count('CBS_OWNERDRAWFIXED') >= 5 and
+      ui.count('CBS_OWNERDRAWFIXED') == ui.count('L"COMBOBOX"'),
+      'T2 UI v2.1 shared Edit/Combo/Trackbar/ColorPicker reuse is incomplete')
+# T3: compact variable-height layer list + target menu popup.
+check('LBS_OWNERDRAWVARIABLE' in ui and 'LBS_OWNERDRAWFIXED' not in ui and
+      'case WM_MEASUREITEM:' in ui and 'DesiredLayerRowHeightPx(' in ui and
+      'SyncLayerListItemHeights(' in ui and 'IDC_LAYER_TARGET_MENU' in ui and
+      'kLayerRowHeightLogical = 42' in ui and 'kLayerRowSelectedHeightLogical = 76' in ui,
+      'T3 variable-height compact layer list or target menu contract is incomplete')
+# T4: three-part dynamic inspector white card, 8 selection states, zero post-hoc force-hide.
+check('g_inspectorMetaRect' in ui and 'g_propertyCardRect' in ui and 'g_inspectorStatusRect' in ui and
+      'DrawPsdInspectorChromeD2D' in ui and 'DrawPsdInspectorChromeGdi' in ui and
+      'IDC_TEXT_ALIGN_LEFT' in ui and 'IDC_TEXT_ALIGN_CENTER' in ui and 'IDC_TEXT_ALIGN_RIGHT' in ui and
+      'for (HWND control : {g_textNameLabel' not in ui and
+      all(s in ui for s in (
+          'PsdInspectorState::NoSelection', 'PsdInspectorState::TextLayer',
+          'PsdInspectorState::PixelContainer', 'PsdInspectorState::ImageContentAdjust',
+          'PsdInspectorState::SmartObject', 'PsdInspectorState::GroupLayer',
+          'PsdInspectorState::AdjustmentLayer', 'PsdInspectorState::ProtectedLayer',
+          'PsdInspectorState::EmptyLayer')),
+      'T4 dynamic inspector white card or 8-state matrix is incomplete')
+# T5: warm amber selection frame, 8 resize handles, layer capsule, and UiPalette history pane.
+history_d2d = ui[ui.index('void DrawPsdHistoryD2D('):ui.index('void ResolveInspectorSyncStatus(')]
+check(all(legacy not in ui for legacy in (
+          'RGB(255, 186, 0)', 'RGB(255,186,0)',
+          '1.0f, 186.0f / 255.0f, 0.0f', '1.0f, 186.0f/255.0f, 0.0f',
+          '232.0f / 255.0f, 226.0f / 255.0f, 218.0f / 255.0f',
+          '232.0f/255,226.0f/255,218.0f/255')),
+      'T5 legacy hardcoded selection/history RGB colors remain in PsdQuickEdit')
+check(all(sym in ui for sym in (
+          'BuildPsdSelectionOverlay', 'DrawPsdSelectionOverlayD2D', 'DrawPsdSelectionOverlayGdi',
+          'HitTestPsdResizeHandle', 'ComputeResizedContainer',
+          'IDC_SIZENWSE', 'IDC_SIZENESW', 'IDC_SIZENS', 'IDC_SIZEWE')),
+      'T5 unified selection overlay or 8-handle resize wiring is incomplete')
+check(all(tok in history_d2d for tok in (
+          'UiPalette::kBrandLightFill', 'UiPalette::kBrandLightBorder', 'UiPalette::kBrandLightText')),
+      'T5 DrawPsdHistoryD2D is not aligned with UiPalette brand-light roles')
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

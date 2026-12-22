@@ -2630,6 +2630,7 @@ void CreateControls(DialogState& state) {
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kQualitySlider)), state.instance, nullptr);
     if (state.qualitySlider) {
+        qiewer::editorshell::AttachPropertyTrackbarFullRepaint(state.qualitySlider);
         SendMessageW(state.qualitySlider, TBM_SETRANGE, FALSE, MAKELPARAM(1, 100));
         SendMessageW(state.qualitySlider, TBM_SETPOS, TRUE, 95);
     }
@@ -3424,6 +3425,7 @@ bool ShowBatchConversionDialog(
             break;
         }
         if (result < 0) break;
+        if (numeric_scrub::RouteNumericScrubMessage(message)) continue;
         if (message.hwnd == state.fileList && message.message == WM_KEYDOWN &&
             message.wParam == VK_RETURN) {
             const int focused = ListView_GetNextItem(state.fileList, -1, LVNI_FOCUSED);

@@ -5,14 +5,19 @@
 #include <d2d1effectauthor.h>
 #include <d2d1effecthelpers.h>
 #include <d2d1effects.h>
+#include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfloat>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,7 +25,7 @@ namespace qiewer::psdedit {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-constexpr size_t kSourceByteBudget = 128u * 1024u * 1024u;
+constexpr size_t kSourceByteBudget = 512u * 1024u * 1024u;
 constexpr size_t kMaximumGroupDepth = 64;
 
 std::optional<ViewportBlend> ParseBlend(const std::string& mode) {
@@ -96,6 +101,7 @@ float4 Composite(float4 position : SV_POSITION, float4 scene : SCENE_POSITION,
         source = ToPhotoshopTextGamma(source);
     }
     float3 mixed = Blend(base, source, blendMode);
+    if (operation == 3) return lerp(dst, src, amount);
     if (operation == 2) return float4(lerp(dst.rgb, mixed * dst.a, amount), dst.a);
     src *= amount;
     if (operation == 1) return float4(lerp(dst.rgb, mixed * dst.a, src.a), dst.a);
@@ -211,6 +217,151 @@ HRESULT RegisterBlendEffect(ID2D1Factory1* factory) {
     return factory->RegisterEffectFromString(kViewportEffect, xml, &binding, 1, &BlendEffect::Create);
 }
 
+    const auto rotatedBounds = [](const ViewportRect& rect, float degrees) -> ViewportRect {
+        if (std::fabs(degrees) <= 1e-4f) return rect;
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        const float rad = degrees * 3.14159265358979323846f / 180.0f;
+        const float c = std::cos(rad), s = std::sin(rad);
+        ViewportRect out{FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+        for (float px : {rect.left, rect.right}) {
+            for (float py : {rect.top, rect.bottom}) {
+                const float rx = cx + (px - cx) * c - (py - cy) * s;
+                const float ry = cy + (px - cx) * s + (py - cy) * c;
+                out.left = std::min(out.left, rx);
+                out.right = std::max(out.right, rx);
+                out.top = std::min(out.top, ry);
+                out.bottom = std::max(out.bottom, ry);
+            }
+        }
+        return out;
+    };
+    std::optional<psdtext::AlphaMaskRaster> RasterizeVectorMask(
+        const psdtext::VectorMaskInfo& vm, uint32_t docW, uint32_t docH,
+        const std::optional<psdtext::LayerRasterRequest>& sampling, size_t maxPixels) {
+        if (!vm.valid || vm.disabled || !docW || !docH) return std::nullopt;
+        if (vm.feather && *vm.feather != 0.0) return std::nullopt;
+        const uint8_t density = vm.density.value_or(255u);
+        const auto applyFlags = [&](uint8_t coverage) -> uint8_t {
+            uint8_t v = vm.inverted ? static_cast<uint8_t>(255u - coverage) : coverage;
+            if (density < 255u)
+                v = static_cast<uint8_t>(255u - ((255u - v) * static_cast<unsigned>(density) + 127u) / 255u);
+            return v;
+        };
+        const uint8_t bgCoverage = vm.initial_fill ? 255u : 0u;
+        const uint8_t outsideValue = applyFlags(bgCoverage);
+
+        struct Pt { double x, y; };
+        std::vector<std::vector<Pt>> contours;
+        double minX = docW, minY = docH, maxX = 0.0, maxY = 0.0;
+        const auto evalCubic = [](double p0, double p1, double p2, double p3, double t) {
+            const double u = 1.0 - t;
+            return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3;
+        };
+        for (const auto& path : vm.paths) {
+            if (path.knots.size() < 2) continue;
+            std::vector<Pt> poly;
+            const size_t n = path.knots.size();
+            const size_t segs = path.closed ? n : (n - 1);
+            for (size_t i = 0; i < segs; ++i) {
+                const auto& a = path.knots[i];
+                const auto& b = path.knots[(i + 1) % n];
+                // PSD vmsk knot coordinates: [0]=prevY,[1]=prevX,[2]=anchorY,[3]=anchorX,[4]=nextY,[5]=nextX
+                const double ax = a.coordinates[3] * docW, ay = a.coordinates[2] * docH;
+                const double c1x = a.coordinates[5] * docW, c1y = a.coordinates[4] * docH;
+                const double c2x = b.coordinates[1] * docW, c2y = b.coordinates[0] * docH;
+                const double bx = b.coordinates[3] * docW, by = b.coordinates[2] * docH;
+                const bool straight = (std::fabs(c1x - ax) < 1e-4 && std::fabs(c1y - ay) < 1e-4 &&
+                                       std::fabs(c2x - bx) < 1e-4 && std::fabs(c2y - by) < 1e-4);
+                const int steps = straight ? 1 : 12;
+                for (int s = 0; s < steps; ++s) {
+                    const double t = static_cast<double>(s) / steps;
+                    const double px = evalCubic(ax, c1x, c2x, bx, t);
+                    const double py = evalCubic(ay, c1y, c2y, by, t);
+                    poly.push_back({px, py});
+                    minX = std::min(minX, px); maxX = std::max(maxX, px);
+                    minY = std::min(minY, py); maxY = std::max(maxY, py);
+                }
+            }
+            if (!poly.empty()) {
+                if (!path.closed) {
+                    const auto& last = path.knots.back();
+                    const double px = last.coordinates[3] * docW, py = last.coordinates[2] * docH;
+                    poly.push_back({px, py});
+                    minX = std::min(minX, px); maxX = std::max(maxX, px);
+                    minY = std::min(minY, py); maxY = std::max(maxY, py);
+                }
+                if (poly.size() >= 3) contours.push_back(std::move(poly));
+            }
+        }
+        psdtext::AlphaMaskRaster out;
+        out.default_value = outsideValue;
+        if (contours.empty() || maxX <= minX || maxY <= minY) return out;
+        int32_t left = static_cast<int32_t>(std::floor(minX)) - 1;
+        int32_t top = static_cast<int32_t>(std::floor(minY)) - 1;
+        int32_t right = static_cast<int32_t>(std::ceil(maxX)) + 1;
+        int32_t bottom = static_cast<int32_t>(std::ceil(maxY)) + 1;
+        left = std::clamp<int32_t>(left, 0, static_cast<int32_t>(docW));
+        top = std::clamp<int32_t>(top, 0, static_cast<int32_t>(docH));
+        right = std::clamp<int32_t>(right, 0, static_cast<int32_t>(docW));
+        bottom = std::clamp<int32_t>(bottom, 0, static_cast<int32_t>(docH));
+        if (sampling && sampling->area.valid()) {
+            left = std::max(left, sampling->area.left);
+            top = std::max(top, sampling->area.top);
+            right = std::min(right, sampling->area.right);
+            bottom = std::min(bottom, sampling->area.bottom);
+        }
+        if (right <= left || bottom <= top) return out;
+        const uint32_t step = (sampling && sampling->step > 1) ? sampling->step : 1u;
+        const uint32_t w = 1u + static_cast<uint32_t>(right - left - 1) / step;
+        const uint32_t h = 1u + static_cast<uint32_t>(bottom - top - 1) / step;
+        if (w > 16384u || h > 16384u || static_cast<size_t>(w) * h > maxPixels) return std::nullopt;
+        out.left = left; out.top = top; out.right = right; out.bottom = bottom;
+        out.sample_width = w; out.sample_height = h;
+        out.alpha.assign(static_cast<size_t>(w) * h, outsideValue);
+        const uint8_t insideCoverage = static_cast<uint8_t>(255u - bgCoverage);
+        constexpr int kSub = 4;
+        std::vector<double> xs;
+        for (uint32_t row = 0; row < h; ++row) {
+            const double py0 = top + static_cast<double>(row) * step;
+            for (int sy = 0; sy < kSub; ++sy) {
+                const double y = py0 + (sy + 0.5) * step / kSub;
+                xs.clear();
+                for (const auto& poly : contours) {
+                    const size_t m = poly.size();
+                    for (size_t i = 0, j = m - 1; i < m; j = i++) {
+                        const double y0 = poly[j].y, y1 = poly[i].y;
+                        if ((y0 > y) != (y1 > y)) {
+                            xs.push_back(poly[j].x + (y - y0) * (poly[i].x - poly[j].x) / (y1 - y0));
+                        }
+                    }
+                }
+                std::sort(xs.begin(), xs.end());
+                for (size_t k = 0; k + 1 < xs.size(); k += 2) {
+                    const double xStart = std::max(static_cast<double>(left), xs[k]);
+                    const double xEnd = std::min(static_cast<double>(right), xs[k + 1]);
+                    if (xEnd <= xStart) continue;
+                    const uint32_t c0 = static_cast<uint32_t>(std::max(0.0, std::floor((xStart - left) / step)));
+                    const uint32_t c1 = std::min(w, static_cast<uint32_t>(std::ceil((xEnd - left) / step)));
+                    for (uint32_t col = c0; col < c1; ++col) {
+                        const double px0 = left + static_cast<double>(col) * step;
+                        int hits = 0;
+                        for (int sx = 0; sx < kSub; ++sx) {
+                            const double x = px0 + (sx + 0.5) * step / kSub;
+                            if (x >= xStart && x < xEnd) ++hits;
+                        }
+                        if (hits == 0) continue;
+                        const size_t idx = static_cast<size_t>(row) * w + col;
+                        const int cur = out.alpha[idx];
+                        const int delta = (static_cast<int>(applyFlags(insideCoverage)) - static_cast<int>(outsideValue)) * hits / (kSub * kSub);
+                        out.alpha[idx] = static_cast<uint8_t>(std::clamp(cur + delta, 0, 255));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
 } // namespace
 
 ViewportPixels PremultiplyViewportPixels(psdtext::ImageRaster raster) {
@@ -252,63 +403,260 @@ psdtext::LayerRasterRequest SelectLayerRasterRequest(uint32_t width, uint32_t he
         upper(viewport.right, document.left, scaleX, width)}, step};
 }
 
-std::shared_ptr<const ViewportScene> TranslateViewportLayer(
-    const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, int64_t x, int64_t y) {
-    if (!scene || scene->sampling || x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) return {};
-    auto moved = std::make_shared<ViewportScene>(*scene);
-    const auto visit = [&](auto&& self, std::vector<ViewportLayer>& layers) -> bool {
-        for (auto& layer : layers) {
-            if (layer.recordIndex != recordIndex) {
-                if (self(self, layer.children)) return true;
-                continue;
-            }
-            if (layer.kind != ViewportLayer::Kind::Pixels || !layer.pixels ||
-                layer.mask || layer.overlay || !layer.bounds.valid()) return false;
-            const int64_t left = layer.bounds.left + x, top = layer.bounds.top + y;
-            const int64_t right = layer.bounds.right + x, bottom = layer.bounds.bottom + y;
-            if (left < INT32_MIN || top < INT32_MIN || right > INT32_MAX || bottom > INT32_MAX) return false;
-            layer.bounds = {static_cast<int32_t>(top), static_cast<int32_t>(left),
-                static_cast<int32_t>(bottom), static_cast<int32_t>(right)};
-            if (layer.placement) {
-                const auto move = [x, y](ViewportRect& rect) {
-                    rect.left += static_cast<float>(x); rect.right += static_cast<float>(x);
-                    rect.top += static_cast<float>(y); rect.bottom += static_cast<float>(y);
-                };
-                move(layer.placement->destination);
-                if (layer.placement->clip) move(*layer.placement->clip);
-            }
-            return true;
-        }
-        return false;
-    };
-    return visit(visit, moved->layers) ? moved : nullptr;
-}
-
-std::shared_ptr<const ViewportScene> PlaceViewportLayer(
-    const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, const ViewportPlacement& placement) {
+std::shared_ptr<const ViewportScene> TransformViewportLayers(
+    const std::shared_ptr<const ViewportScene>& scene,
+    std::span<const ViewportLayerUpdate> updates) {
+    if (!scene || updates.empty()) return scene;
     const auto valid = [](const ViewportRect& r) {
         return std::isfinite(r.left) && std::isfinite(r.top) && std::isfinite(r.right) &&
             std::isfinite(r.bottom) && r.right > r.left && r.bottom > r.top;
     };
-    if (!scene || scene->sampling || !valid(placement.destination) ||
-        (placement.clip && !valid(*placement.clip))) return {};
-    auto placed = std::make_shared<ViewportScene>(*scene);
+    std::unordered_map<size_t, const ViewportLayerUpdate*> map;
+    map.reserve(updates.size());
+    for (const auto& u : updates) {
+        if (u.dx < INT32_MIN || u.dx > INT32_MAX || u.dy < INT32_MIN || u.dy > INT32_MAX) return {};
+        if (u.placement && (!valid(u.placement->destination) ||
+                            (u.placement->clip && !valid(*u.placement->clip)) ||
+                            !std::isfinite(u.placement->rotationDegrees))) return {};
+        if (u.maskBounds && !valid(*u.maskBounds)) return {};
+        if (u.vectorMaskBounds && !valid(*u.vectorMaskBounds)) return {};
+        map[u.recordIndex] = &u;
+    }
+    auto updated = std::make_shared<ViewportScene>(*scene);
+    size_t applied = 0;
     const auto visit = [&](auto&& self, std::vector<ViewportLayer>& layers) -> bool {
         for (auto& layer : layers) {
-            if (layer.recordIndex != recordIndex) {
-                if (self(self, layer.children)) return true;
+            const auto found = map.find(layer.recordIndex);
+            if (found != map.end()) {
+                const auto& u = *found->second;
+                if (layer.kind == ViewportLayer::Kind::Curves) {
+                    if (u.maskBounds) {
+                        layer.maskBounds = u.maskBounds;
+                    } else if (layer.mask && (u.dx || u.dy) && (layer.maskLinked || u.moveUnlinkedMask)) {
+                        ViewportRect r = layer.maskBounds.value_or(ViewportRect{
+                            static_cast<float>(layer.mask->left), static_cast<float>(layer.mask->top),
+                            static_cast<float>(layer.mask->right), static_cast<float>(layer.mask->bottom)});
+                        r.left += static_cast<float>(u.dx); r.right += static_cast<float>(u.dx);
+                        r.top += static_cast<float>(u.dy); r.bottom += static_cast<float>(u.dy);
+                        layer.maskBounds = r;
+                    }
+                    if (u.vectorMaskBounds) {
+                        layer.vectorMaskBounds = u.vectorMaskBounds;
+                    } else if (layer.vectorMask && (u.dx || u.dy) && (layer.vectorMaskLinked || u.moveUnlinkedMask)) {
+                        ViewportRect r = layer.vectorMaskBounds.value_or(ViewportRect{
+                            static_cast<float>(layer.vectorMask->left), static_cast<float>(layer.vectorMask->top),
+                            static_cast<float>(layer.vectorMask->right), static_cast<float>(layer.vectorMask->bottom)});
+                        r.left += static_cast<float>(u.dx); r.right += static_cast<float>(u.dx);
+                        r.top += static_cast<float>(u.dy); r.bottom += static_cast<float>(u.dy);
+                        layer.vectorMaskBounds = r;
+                    }
+                    ++applied;
+                } else if (layer.kind == ViewportLayer::Kind::Pixels && layer.pixels && layer.bounds.valid()) {
+                    if (u.placement) {
+                        layer.placement = u.placement;
+                    } else if (u.dx || u.dy) {
+                        const int64_t left = layer.bounds.left + u.dx, top = layer.bounds.top + u.dy;
+                        const int64_t right = layer.bounds.right + u.dx, bottom = layer.bounds.bottom + u.dy;
+                        if (left < INT32_MIN || top < INT32_MIN || right > INT32_MAX || bottom > INT32_MAX)
+                            return false;
+                        layer.bounds = {static_cast<int32_t>(top), static_cast<int32_t>(left),
+                            static_cast<int32_t>(bottom), static_cast<int32_t>(right)};
+                        if (layer.placement) {
+                            const auto move = [&u](ViewportRect& rect) {
+                                rect.left += static_cast<float>(u.dx); rect.right += static_cast<float>(u.dx);
+                                rect.top += static_cast<float>(u.dy); rect.bottom += static_cast<float>(u.dy);
+                            };
+                            move(layer.placement->destination);
+                            if (layer.placement->clip) move(*layer.placement->clip);
+                        }
+                    }
+                    if (u.maskBounds) {
+                        layer.maskBounds = u.maskBounds;
+                    } else if (layer.mask && layer.maskLinked && (u.dx || u.dy)) {
+                        ViewportRect r = layer.maskBounds.value_or(ViewportRect{
+                            static_cast<float>(layer.mask->left), static_cast<float>(layer.mask->top),
+                            static_cast<float>(layer.mask->right), static_cast<float>(layer.mask->bottom)});
+                        r.left += static_cast<float>(u.dx); r.right += static_cast<float>(u.dx);
+                        r.top += static_cast<float>(u.dy); r.bottom += static_cast<float>(u.dy);
+                        layer.maskBounds = r;
+                    }
+                    if (u.vectorMaskBounds) {
+                        layer.vectorMaskBounds = u.vectorMaskBounds;
+                    } else if (layer.vectorMask && layer.vectorMaskLinked && (u.dx || u.dy)) {
+                        ViewportRect r = layer.vectorMaskBounds.value_or(ViewportRect{
+                            static_cast<float>(layer.vectorMask->left), static_cast<float>(layer.vectorMask->top),
+                            static_cast<float>(layer.vectorMask->right), static_cast<float>(layer.vectorMask->bottom)});
+                        r.left += static_cast<float>(u.dx); r.right += static_cast<float>(u.dx);
+                        r.top += static_cast<float>(u.dy); r.bottom += static_cast<float>(u.dy);
+                        layer.vectorMaskBounds = r;
+                    }
+                    ++applied;
+                } else {
+                    return false;
+                }
+            }
+            if (!self(self, layer.children)) return false;
+        }
+        return true;
+    };
+    return (visit(visit, updated->layers) && applied == map.size()) ? updated : nullptr;
+}
+
+std::shared_ptr<const ViewportScene> TranslateViewportLayer(
+    const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, int64_t x, int64_t y) {
+    if (!scene || scene->sampling) return {};
+    const ViewportLayerUpdate update{recordIndex, x, y, std::nullopt, std::nullopt, std::nullopt, true};
+    return TransformViewportLayers(scene, std::span<const ViewportLayerUpdate>(&update, 1));
+}
+
+std::shared_ptr<const ViewportScene> PlaceViewportLayer(
+    const std::shared_ptr<const ViewportScene>& scene, size_t recordIndex, const ViewportPlacement& placement) {
+    if (!scene || scene->sampling) return {};
+    const ViewportLayerUpdate update{recordIndex, 0, 0, placement, std::nullopt, std::nullopt, false};
+    return TransformViewportLayers(scene, std::span<const ViewportLayerUpdate>(&update, 1));
+}
+
+std::optional<size_t> HitTestViewportScene(
+    const ViewportScene& scene,
+    double docX,
+    double docY,
+    const ViewportHitTestOptions& options) {
+    if (options.outHitTextBoxGap) *options.outHitTextBoxGap = false;
+    if (!scene.width || !scene.height) return std::nullopt;
+    const auto isSkipped = [&](size_t recordIndex) -> bool {
+        return std::ranges::find(options.skipRecordIndices, recordIndex) != options.skipRecordIndices.end();
+    };
+    const auto maskRect = [](const psdtext::AlphaMaskRaster& mask) {
+        return ViewportRect{static_cast<float>(mask.left), static_cast<float>(mask.top),
+            static_cast<float>(mask.right), static_cast<float>(mask.bottom)};
+    };
+    const auto sampleMask = [&](const psdtext::AlphaMaskRaster* mask,
+                                const std::optional<ViewportRect>& overrideRect,
+                                double x, double y) -> uint8_t {
+        if (!mask) return 255;
+        const ViewportRect rect = overrideRect ? *overrideRect : maskRect(*mask);
+        if (!(rect.right > rect.left && rect.bottom > rect.top)) return mask->default_value;
+        if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom)
+            return mask->default_value;
+        const uint32_t mw = mask->sample_width ? mask->sample_width
+            : static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(mask->right) - mask->left));
+        const uint32_t mh = mask->sample_height ? mask->sample_height
+            : static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(mask->bottom) - mask->top));
+        if (!mw || !mh || mask->alpha.size() != static_cast<size_t>(mw) * mh)
+            return mask->default_value;
+        const double u = (x - rect.left) / (rect.right - rect.left);
+        const double v = (y - rect.top) / (rect.bottom - rect.top);
+        const uint32_t mx = std::min(mw - 1u, static_cast<uint32_t>(std::max(0.0, std::floor(u * mw))));
+        const uint32_t my = std::min(mh - 1u, static_cast<uint32_t>(std::max(0.0, std::floor(v * mh))));
+        return mask->alpha[static_cast<size_t>(my) * mw + mx];
+    };
+    const auto maskFactor = [&](const ViewportLayer& layer, double x, double y) -> double {
+        double f = static_cast<double>(layer.opacity) * layer.fillOpacity;
+        if (f <= 0.0) return 0.0;
+        if (layer.mask) f *= sampleMask(layer.mask.get(), layer.maskBounds, x, y) / 255.0;
+        if (f <= 0.0) return 0.0;
+        if (layer.vectorMask) f *= sampleMask(layer.vectorMask.get(), layer.vectorMaskBounds, x, y) / 255.0;
+        return f;
+    };
+    const auto layerBoundsRect = [](const ViewportLayer& layer) -> ViewportRect {
+        if (layer.placement) return layer.placement->destination;
+        return {static_cast<float>(layer.bounds.left), static_cast<float>(layer.bounds.top),
+            static_cast<float>(layer.bounds.right), static_cast<float>(layer.bounds.bottom)};
+    };
+    const auto pointInLayer = [&](const ViewportLayer& layer, double x, double y,
+                                  double& localU, double& localV) -> bool {
+        if (layer.placement && layer.placement->clip) {
+            const auto& c = *layer.placement->clip;
+            if (x < c.left || x >= c.right || y < c.top || y >= c.bottom) return false;
+        }
+        const ViewportRect dest = layerBoundsRect(layer);
+        const double dw = static_cast<double>(dest.right) - dest.left;
+        const double dh = static_cast<double>(dest.bottom) - dest.top;
+        if (!(dw > 0.0 && dh > 0.0)) return false;
+        double lx = x, ly = y;
+        if (layer.placement && std::fabs(layer.placement->rotationDegrees) > 1e-4f) {
+            const double cx = (dest.left + dest.right) * 0.5;
+            const double cy = (dest.top + dest.bottom) * 0.5;
+            const double rad = -static_cast<double>(layer.placement->rotationDegrees) * 3.14159265358979323846 / 180.0;
+            const double cs = std::cos(rad), sn = std::sin(rad);
+            const double dx = x - cx, dy = y - cy;
+            lx = cx + dx * cs - dy * sn;
+            ly = cy + dx * sn + dy * cs;
+        }
+        if (lx < dest.left || lx >= dest.right || ly < dest.top || ly >= dest.bottom) return false;
+        localU = (lx - dest.left) / dw;
+        localV = (ly - dest.top) / dh;
+        return true;
+    };
+    const auto pixelAlpha = [&](const ViewportLayer& layer, double groupAlpha) -> uint8_t {
+        if (layer.kind != ViewportLayer::Kind::Pixels || !layer.pixels) return 0;
+        const double mf = maskFactor(layer, docX, docY) * groupAlpha;
+        if (mf <= 0.0) return 0;
+        double u = 0.0, v = 0.0;
+        if (!pointInLayer(layer, docX, docY, u, v)) return 0;
+        const auto& px = *layer.pixels;
+        if (!px.width || !px.height) return 0;
+        const uint32_t sx = std::min(px.width - 1u, static_cast<uint32_t>(std::max(0.0, std::floor(u * px.width))));
+        const uint32_t sy = std::min(px.height - 1u, static_cast<uint32_t>(std::max(0.0, std::floor(v * px.height))));
+        const size_t idx = (static_cast<size_t>(sy) * px.width + sx) * 4u + 3u;
+        double a = 0.0;
+        if (scene.sourceDepth == 16 && idx < px.rgbaFloat.size()) a = std::clamp(static_cast<double>(px.rgbaFloat[idx]), 0.0, 1.0) * 255.0;
+        else if (idx < px.bgra.size()) a = px.bgra[idx];
+        return static_cast<uint8_t>(std::clamp(std::lround(a * mf), 0L, 255L));
+    };
+    const auto textBoxGapHit = [&](const ViewportLayer& layer, double groupAlpha) -> bool {
+        if (layer.kind != ViewportLayer::Kind::Pixels) return false;
+        const bool selectedText = options.selectedTextRecordIndex &&
+            layer.recordIndex == *options.selectedTextRecordIndex;
+        if (!layer.isText && !selectedText) return false;
+        const double mf = maskFactor(layer, docX, docY) * groupAlpha;
+        if (mf * 255.0 < options.alphaThreshold) return false;
+        double u = 0.0, v = 0.0;
+        return pointInLayer(layer, docX, docY, u, v);
+    };
+
+    const auto visit = [&](auto&& self, std::span<const ViewportLayer> layers,
+                           double groupAlpha) -> std::optional<size_t> {
+        size_t end = layers.size();
+        while (end > 0) {
+            size_t baseIdx = end - 1;
+            while (baseIdx > 0 && layers[baseIdx].clipped) --baseIdx;
+            const auto& base = layers[baseIdx];
+            const size_t chainEnd = end;
+            end = baseIdx;
+            if (base.kind == ViewportLayer::Kind::Curves) continue;
+            if (base.kind == ViewportLayer::Kind::PassThroughGroup ||
+                base.kind == ViewportLayer::Kind::IsolatedGroup) {
+                if (isSkipped(base.recordIndex)) continue;
+                const double gAlpha = groupAlpha * maskFactor(base, docX, docY);
+                if (gAlpha * 255.0 < options.alphaThreshold) continue;
+                if (auto hit = self(self, base.children, gAlpha)) return hit;
                 continue;
             }
-            // Masks and effects have their own document-space geometry. Keep
-            // those layers on the exact path until their placement is supported.
-            if (layer.kind != ViewportLayer::Kind::Pixels || !layer.pixels ||
-                layer.mask || layer.overlay || !layer.bounds.valid()) return false;
-            layer.placement = placement;
-            return true;
+            if (isSkipped(base.recordIndex)) continue;
+            const bool baseRealHit = pixelAlpha(base, groupAlpha) >= options.alphaThreshold;
+            const bool baseGapHit = !baseRealHit && textBoxGapHit(base, groupAlpha);
+            if (!baseRealHit && !baseGapHit) continue;
+            // Base is hit; test clipped children above it top-to-bottom.
+            if (baseRealHit) {
+                for (size_t ci = chainEnd; ci-- > baseIdx + 1;) {
+                    const auto& child = layers[ci];
+                    if (child.kind == ViewportLayer::Kind::Curves) continue;
+                    if (isSkipped(child.recordIndex)) continue;
+                    const bool childRealHit = pixelAlpha(child, groupAlpha) >= options.alphaThreshold;
+                    const bool childGapHit = !childRealHit && textBoxGapHit(child, groupAlpha);
+                    if (childRealHit || childGapHit) {
+                        if (options.outHitTextBoxGap) *options.outHitTextBoxGap = childGapHit;
+                        return child.recordIndex;
+                    }
+                }
+            }
+            if (options.outHitTextBoxGap) *options.outHitTextBoxGap = baseGapHit;
+            return base.recordIndex;
         }
-        return false;
+        return std::nullopt;
     };
-    return visit(visit, placed->layers) ? placed : nullptr;
+    return visit(visit, scene.layers, 1.0);
 }
 
 struct ViewportResources::State {
@@ -318,6 +666,7 @@ struct ViewportResources::State {
         std::unordered_map<std::string, std::shared_ptr<const ViewportPixels>> embeddedPixels;
         std::unordered_map<size_t, psdtext::LayerBounds> pixelBounds;
         std::unordered_map<size_t, std::shared_ptr<const psdtext::AlphaMaskRaster>> masks;
+        std::unordered_map<size_t, std::shared_ptr<const psdtext::AlphaMaskRaster>> vectorMasks;
         std::unordered_map<size_t, std::shared_ptr<const psdtext::CurvesAdjustmentInfo>> curves;
         size_t bytes = 0;
         std::optional<psdtext::LayerRasterRequest> sampling;
@@ -352,7 +701,8 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
     std::span<const size_t> changedText, std::span<const ViewportTranslation> translations,
     const TextRaster& rasterizeText,
     const std::function<bool()>& canceled, std::string& reason,
-    std::optional<psdtext::LayerRasterRequest> sampling, bool warmShader) {
+    std::optional<psdtext::LayerRasterRequest> sampling, bool warmShader,
+    std::span<const ViewportLayerOverride> overrides) {
     reason.clear();
     if (canceled && canceled()) return {};
     if (state_->owner.lock() != doc) {
@@ -375,7 +725,10 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
             return {};
         }
     }
-    const bool original = changedText.empty() && translations.empty();
+    const bool original = changedText.empty() && translations.empty() && overrides.empty();
+    std::unordered_map<size_t, const ViewportLayerOverride*> overrideMap;
+    overrideMap.reserve(overrides.size());
+    for (const auto& ov : overrides) overrideMap[ov.recordIndex] = &ov;
     const auto* settled = state_->active && state_->active->sampling == sampling ? &*state_->active :
         state_->previous && state_->previous->sampling == sampling ? &*state_->previous : nullptr;
     if (original && settled && settled->original) {
@@ -419,9 +772,14 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
         std::optional<size_t> base;
         for (size_t index : lists[parent]) {
             const auto& record = records[index];
-            if (!record.clipping) base = record.visible && record.kind != psdtext::LayerKind::Empty
+            const auto ovIt = overrideMap.find(index);
+            const ViewportLayerOverride* ov = ovIt != overrideMap.end() ? ovIt->second : nullptr;
+            const bool effectiveVisible = (ov && ov->visible.has_value()) ? *ov->visible : record.visible;
+            const bool effectiveEmpty = record.kind == psdtext::LayerKind::Empty &&
+                !(ov && ov->forceVisibleEmpty && ov->pixels);
+            if (!record.clipping) base = effectiveVisible && !effectiveEmpty
                 ? std::optional<size_t>(index) : std::nullopt;
-            if (!record.visible || record.kind == psdtext::LayerKind::Empty) continue;
+            if (!effectiveVisible || effectiveEmpty) continue;
             if (record.clipping && !base) continue;
             if (canceled && canceled()) return false;
             const auto blend = ParseBlend(record.blend_mode);
@@ -435,6 +793,7 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
             layer.blend = *blend;
             layer.clipped = record.clipping != 0;
             layer.textGamma = !wide && record.text_index.has_value() && scene->embeddedIcc.empty();
+            layer.isText = record.text_index.has_value();
             layer.opacity = record.opacity / 255.0f;
             layer.fillOpacity = record.fill_opacity / 255.0f;
             layer.bounds = record.bounds;
@@ -462,15 +821,39 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
                         [](const auto& block) { return block.key == "SoCo"; });
                 }
                 if (record.has_vector_mask && !cachedVectorShape &&
-                    (!metadata.vector_mask || !metadata.vector_mask->valid || !metadata.vector_mask->disabled)) {
+                    (!metadata.vector_mask || !metadata.vector_mask->valid)) {
                     reason = "Unsupported vector mask in PSD layer " + std::to_string(index);
                     return false;
+                }
+                if (record.has_vector_mask && !cachedVectorShape &&
+                    metadata.vector_mask && metadata.vector_mask->valid && !metadata.vector_mask->disabled) {
+                    if (wide) {
+                        reason = "Unsupported RGB16 vector mask in PSD layer " + std::to_string(index);
+                        return false;
+                    }
+                    auto cached = level.vectorMasks.find(index);
+                    if (cached == level.vectorMasks.end()) {
+                        const size_t available = kSourceByteBudget - level.bytes - editedBytes;
+                        auto vmRaster = RasterizeVectorMask(*metadata.vector_mask, doc->width(), doc->height(),
+                            sampling, available / 4u);
+                        if (!vmRaster) {
+                            reason = "Unsupported vector mask in PSD layer " + std::to_string(index);
+                            return false;
+                        }
+                        auto resource = std::make_shared<const psdtext::AlphaMaskRaster>(std::move(*vmRaster));
+                        level.bytes += resource->alpha.size() * 4u;
+                        cached = level.vectorMasks.emplace(index, std::move(resource)).first;
+                    }
+                    layer.vectorMask = cached->second;
+                    layer.vectorMaskLinked = metadata.vector_mask->linked_to_layer;
                 }
                 if (record.has_pixel_mask) {
                     if (wide) {
                         reason = "Unsupported RGB16 pixel mask in PSD layer " + std::to_string(index);
                         return false;
                     }
+                    const auto& maskMeta = metadata.user_mask ? metadata.user_mask : metadata.real_mask;
+                    layer.maskLinked = maskMeta && maskMeta->relative_to_layer;
                     auto cached = level.masks.find(index);
                     if (cached == level.masks.end()) {
                         const size_t available = kSourceByteBudget - level.bytes - editedBytes;
@@ -497,103 +880,109 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
                         level.bytes += sizeof(metadata.curves);
                     }
                     layer.curves = cached;
+                    if (ov && ov->maskBounds) layer.maskBounds = ov->maskBounds;
+                    if (ov && ov->vectorMaskBounds) layer.vectorMaskBounds = ov->vectorMaskBounds;
                 }
             }
             if (record.kind == psdtext::LayerKind::Group) {
                 const bool pass = record.blend_mode == "pass";
-                if (pass && (layer.opacity != 1.0f || layer.fillOpacity != 1.0f ||
-                            layer.mask || layer.clipped)) return false;
+                if (pass && layer.clipped) return false;
                 layer.kind = pass ? ViewportLayer::Kind::PassThroughGroup : ViewportLayer::Kind::IsolatedGroup;
                 if (!self(self, index, depth + 1, layer.children)) return false;
             } else if (layer.kind == ViewportLayer::Kind::Pixels) {
-                if (record.kind != psdtext::LayerKind::Raster && record.kind != psdtext::LayerKind::Text &&
-                    record.kind != psdtext::LayerKind::SmartObject && !cachedVectorShape) return false;
+                const bool importedEmpty = record.kind == psdtext::LayerKind::Empty && ov && ov->forceVisibleEmpty && ov->pixels;
+                if (!importedEmpty && record.kind != psdtext::LayerKind::Raster &&
+                    record.kind != psdtext::LayerKind::Text && record.kind != psdtext::LayerKind::SmartObject &&
+                    !cachedVectorShape) return false;
                 const bool changed = record.text_index &&
                     std::ranges::find(changedText, *record.text_index) != changedText.end();
                 const auto translation = std::ranges::find(translations, index, &ViewportTranslation::recordIndex);
                 const bool translated = translation != translations.end();
-                const bool requestPixels = sampling && (wide || !record.text_index);
-                // A moved cropped image requires a differently positioned source
-                // region. Leave it on the full/exact image path until its source
-                // placement can be reused across viewport requests.
-                if (requestPixels && translated) return false;
-                auto& cached = level.pixels[index];
-                if (wide && !level.pixelBounds.contains(index)) {
-                    const size_t available = kSourceByteBudget - level.bytes;
-                    auto raster = doc->previewLayerRaster16(index, sampling ? &*sampling : nullptr,
-                        available / (4u * sizeof(float)));
-                    if (!raster) return false;
-                    layer.bounds = raster->bounds;
-                    if (layer.bounds.valid()) {
-                        level.bytes += raster->rgba.size() * sizeof(float);
-                        cached = std::make_shared<const ViewportPixels>(ViewportPixels{
-                            raster->width, raster->height, {}, std::move(raster->rgba)});
-                    }
-                    level.pixelBounds.emplace(index, layer.bounds);
-                } else if (!level.pixelBounds.contains(index) || changed) {
-                    const size_t available = kSourceByteBudget - level.bytes - editedBytes;
-                    std::optional<psdtext::ImageRaster> raster;
-                    if (requestPixels && record.image_index) {
-                        auto sampled = doc->previewImageLayerRaster(*record.image_index, *sampling, available / 4u);
-                        if (!sampled) return false;
-                        layer.bounds = {sampled->top, sampled->left, sampled->bottom, sampled->right};
-                        raster = std::move(sampled->raster);
-                    } else if (!WithinSourceBudget(record.bounds, available)) {
-                        return false;
-                    } else if (record.text_index) {
-                        auto text = changed ? rasterizeText(*record.text_index)
-                                            : doc->textLayerRaster(*record.text_index, true);
-                        if (!text) return false;
-                        layer.bounds = {text->top, text->left, text->bottom, text->right};
-                        raster = std::move(text->raster);
-                    } else if (record.image_index) {
-                        raster = doc->imageLayerRawRaster(*record.image_index);
-                    }
-                    if (!raster || (!requestPixels && !WithinSourceBudget(layer.bounds, available)) ||
-                        raster->rgba.size() > available) return false;
-                    if (changed) {
-                        editedBytes += raster->rgba.size();
-                        layer.pixels = std::make_shared<const ViewportPixels>(PremultiplyViewportPixels(std::move(*raster)));
-                    } else {
+                const bool requestPixels = sampling && !translated && (wide || !record.text_index) && !(ov && ov->pixels);
+                if (ov && ov->pixels) {
+                    layer.pixels = ov->pixels;
+                    if (ov->bounds) layer.bounds = *ov->bounds;
+                } else {
+                    auto& cached = level.pixels[index];
+                    if (wide && !level.pixelBounds.contains(index)) {
+                        const size_t available = kSourceByteBudget - level.bytes;
+                        auto raster = doc->previewLayerRaster16(index, sampling ? &*sampling : nullptr,
+                            available / (4u * sizeof(float)));
+                        if (!raster) return false;
+                        layer.bounds = raster->bounds;
                         if (layer.bounds.valid()) {
-                            auto instance = PremultiplyViewportPixels(std::move(*raster));
-                            if (!requestPixels && record.kind == psdtext::LayerKind::SmartObject &&
-                                record.image_index) {
-                                const auto imageIndex = *record.image_index;
-                                const auto& id = doc->imageLayer(imageIndex).smart_object_id;
-                                if (!id.empty()) {
-                                    auto source = level.embeddedPixels.find(id);
-                                    const auto matches = [&](const ViewportPixels& pixels) {
-                                        return pixels.width == instance.width && pixels.height == instance.height &&
-                                            pixels.bgra == instance.bgra;
-                                    };
-                                    if (source != level.embeddedPixels.end()) {
-                                        if (matches(*source->second)) cached = source->second;
-                                    } else if (auto embedded = doc->previewEmbeddedSmartObjectRaster(
-                                                   imageIndex, available / 4u)) {
-                                        auto pixels = PremultiplyViewportPixels(std::move(*embedded));
-                                        if (matches(pixels)) {
-                                            cached = std::make_shared<const ViewportPixels>(std::move(pixels));
-                                            level.bytes += cached->bgra.size();
-                                            level.embeddedPixels.emplace(id, cached);
+                            level.bytes += raster->rgba.size() * sizeof(float);
+                            cached = std::make_shared<const ViewportPixels>(ViewportPixels{
+                                raster->width, raster->height, {}, std::move(raster->rgba)});
+                        }
+                        level.pixelBounds.emplace(index, layer.bounds);
+                    } else if (!level.pixelBounds.contains(index) || changed) {
+                        const size_t available = kSourceByteBudget - level.bytes - editedBytes;
+                        std::optional<psdtext::ImageRaster> raster;
+                        if (requestPixels && record.image_index) {
+                            auto sampled = doc->previewImageLayerRaster(*record.image_index, *sampling, available / 4u);
+                            if (!sampled) return false;
+                            layer.bounds = {sampled->top, sampled->left, sampled->bottom, sampled->right};
+                            raster = std::move(sampled->raster);
+                        } else if (!WithinSourceBudget(record.bounds, available)) {
+                            return false;
+                        } else if (record.text_index) {
+                            auto text = changed ? rasterizeText(*record.text_index)
+                                                : doc->textLayerRaster(*record.text_index, true);
+                            if (!text) return false;
+                            layer.bounds = {text->top, text->left, text->bottom, text->right};
+                            raster = std::move(text->raster);
+                        } else if (record.image_index) {
+                            raster = doc->imageLayerRawRaster(*record.image_index);
+                        }
+                        if (!raster || (!requestPixels && !WithinSourceBudget(layer.bounds, available)) ||
+                            raster->rgba.size() > available) return false;
+                        if (changed) {
+                            editedBytes += raster->rgba.size();
+                            layer.pixels = std::make_shared<const ViewportPixels>(PremultiplyViewportPixels(std::move(*raster)));
+                        } else {
+                            if (layer.bounds.valid()) {
+                                auto instance = PremultiplyViewportPixels(std::move(*raster));
+                                if (!requestPixels && record.kind == psdtext::LayerKind::SmartObject &&
+                                    record.image_index) {
+                                    const auto imageIndex = *record.image_index;
+                                    const auto& id = doc->imageLayer(imageIndex).smart_object_id;
+                                    if (!id.empty()) {
+                                        auto source = level.embeddedPixels.find(id);
+                                        const auto matches = [&](const ViewportPixels& pixels) {
+                                            return pixels.width == instance.width && pixels.height == instance.height &&
+                                                pixels.bgra == instance.bgra;
+                                        };
+                                        if (source != level.embeddedPixels.end()) {
+                                            if (matches(*source->second)) cached = source->second;
+                                        } else if (auto embedded = doc->previewEmbeddedSmartObjectRaster(
+                                                       imageIndex, available / 4u)) {
+                                            auto pixels = PremultiplyViewportPixels(std::move(*embedded));
+                                            if (matches(pixels)) {
+                                                cached = std::make_shared<const ViewportPixels>(std::move(pixels));
+                                                level.bytes += cached->bgra.size();
+                                                level.embeddedPixels.emplace(id, cached);
+                                            }
                                         }
                                     }
                                 }
+                                if (!cached) {
+                                    level.bytes += instance.bgra.size();
+                                    cached = std::make_shared<const ViewportPixels>(std::move(instance));
+                                }
                             }
-                            if (!cached) {
-                                level.bytes += instance.bgra.size();
-                                cached = std::make_shared<const ViewportPixels>(std::move(instance));
-                            }
+                            level.pixelBounds.emplace(index, layer.bounds);
                         }
-                        level.pixelBounds.emplace(index, layer.bounds);
+                    }
+                    if (!layer.pixels) {
+                        layer.pixels = cached;
+                        layer.bounds = level.pixelBounds.at(index);
                     }
                 }
-                if (!layer.pixels) {
-                    layer.pixels = cached;
-                    layer.bounds = level.pixelBounds.at(index);
-                }
+                if (ov && ov->placement) layer.placement = ov->placement;
+                if (ov && ov->maskBounds) layer.maskBounds = ov->maskBounds;
+                if (ov && ov->vectorMaskBounds) layer.vectorMaskBounds = ov->vectorMaskBounds;
                 if (translated) {
-                    if (layer.mask || record.has_vector_mask) return false;
                     const auto& bounds = layer.bounds;
                     const int64_t left = bounds.left + translation->x, right = bounds.right + translation->x;
                     const int64_t top = bounds.top + translation->y, bottom = bounds.bottom + translation->y;
@@ -601,6 +990,39 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
                         return false;
                     layer.bounds = {static_cast<int32_t>(top), static_cast<int32_t>(left),
                         static_cast<int32_t>(bottom), static_cast<int32_t>(right)};
+                    if (layer.mask && layer.maskLinked && !layer.maskBounds) {
+                        layer.maskBounds = ViewportRect{
+                            static_cast<float>(layer.mask->left + translation->x),
+                            static_cast<float>(layer.mask->top + translation->y),
+                            static_cast<float>(layer.mask->right + translation->x),
+                            static_cast<float>(layer.mask->bottom + translation->y)};
+                    }
+                    if (layer.vectorMask && layer.vectorMaskLinked && !layer.vectorMaskBounds) {
+                        layer.vectorMaskBounds = ViewportRect{
+                            static_cast<float>(layer.vectorMask->left + translation->x),
+                            static_cast<float>(layer.vectorMask->top + translation->y),
+                            static_cast<float>(layer.vectorMask->right + translation->x),
+                            static_cast<float>(layer.vectorMask->bottom + translation->y)};
+                    }
+                }
+            }
+            if (layer.kind == ViewportLayer::Kind::Curves) {
+                const auto translation = std::ranges::find(translations, index, &ViewportTranslation::recordIndex);
+                if (translation != translations.end()) {
+                    if (layer.mask && !layer.maskBounds) {
+                        layer.maskBounds = ViewportRect{
+                            static_cast<float>(layer.mask->left + translation->x),
+                            static_cast<float>(layer.mask->top + translation->y),
+                            static_cast<float>(layer.mask->right + translation->x),
+                            static_cast<float>(layer.mask->bottom + translation->y)};
+                    }
+                    if (layer.vectorMask && !layer.vectorMaskBounds) {
+                        layer.vectorMaskBounds = ViewportRect{
+                            static_cast<float>(layer.vectorMask->left + translation->x),
+                            static_cast<float>(layer.vectorMask->top + translation->y),
+                            static_cast<float>(layer.vectorMask->right + translation->x),
+                            static_cast<float>(layer.vectorMask->bottom + translation->y)};
+                    }
                 }
             }
             output.push_back(std::move(layer));
@@ -621,7 +1043,7 @@ std::shared_ptr<const ViewportScene> ViewportResources::Prepare(
 struct ViewportCompositor::State {
     // Bound uploaded bitmaps and reserve space for retained D2D outputs.
     // Direct2D manages temporary execution surfaces.
-    static constexpr size_t kUploadBudget = 192u * 1024u * 1024u;
+    static constexpr size_t kUploadBudget = 512u * 1024u * 1024u;
     static constexpr size_t kSurfaceBudget = 64u * 1024u * 1024u;
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
     uint64_t uploads = 0;
@@ -721,7 +1143,8 @@ struct ViewportCompositor::State {
     }
 
     static ViewportRect EffectiveRect(const ViewportLayer& layer) {
-        auto r = layer.placement ? layer.placement->destination : Rect(layer.bounds);
+        auto r = layer.placement ? rotatedBounds(layer.placement->destination, layer.placement->rotationDegrees)
+                                 : Rect(layer.bounds);
         if (layer.placement && layer.placement->clip) {
             const auto& clip = *layer.placement->clip;
             r = {std::max(r.left, clip.left), std::max(r.top, clip.top),
@@ -730,15 +1153,21 @@ struct ViewportCompositor::State {
         return r;
     }
 
-    ComPtr<ID2D1Image> Place(ID2D1Bitmap1* bitmap, const ViewportRect& bounds) {
+    ComPtr<ID2D1Image> Place(ID2D1Bitmap1* bitmap, const ViewportRect& bounds, float rotationDegrees = 0.0f) {
         if (FAILED(status)) return {};
         const auto size = bitmap->GetPixelSize();
         const float scaleX = (document.right - document.left) / scene->width;
         const float scaleY = (document.bottom - document.top) / scene->height;
-        const auto matrix = D2D1::Matrix3x2F(
+        auto matrix = D2D1::Matrix3x2F(
             (bounds.right - bounds.left) * scaleX / size.width, 0,
             0, (bounds.bottom - bounds.top) * scaleY / size.height,
             document.left + bounds.left * scaleX, document.top + bounds.top * scaleY);
+        if (std::fabs(rotationDegrees) > 1e-4f) {
+            const D2D1_POINT_2F center = D2D1::Point2F(
+                document.left + (bounds.left + bounds.right) * 0.5f * scaleX,
+                document.top + (bounds.top + bounds.bottom) * 0.5f * scaleY);
+            matrix = matrix * D2D1::Matrix3x2F::Rotation(rotationDegrees, center);
+        }
         auto effect = Effect(CLSID_D2D12DAffineTransform);
         if (effect) effect->SetInput(0, bitmap);
         Property(effect.Get(), D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, matrix);
@@ -792,11 +1221,14 @@ struct ViewportCompositor::State {
     static bool SameLayerProperties(const ViewportLayer& a, const ViewportLayer& b) {
         return a.recordIndex == b.recordIndex && a.kind == b.kind && a.blend == b.blend &&
             a.clipped == b.clipped && a.opacity == b.opacity && a.fillOpacity == b.fillOpacity &&
-            a.textGamma == b.textGamma && a.mask == b.mask && a.curves == b.curves && a.overlay == b.overlay;
+            a.textGamma == b.textGamma && a.mask == b.mask && a.maskLinked == b.maskLinked &&
+            a.vectorMask == b.vectorMask && a.vectorMaskLinked == b.vectorMaskLinked &&
+            a.curves == b.curves && a.overlay == b.overlay;
     }
 
     static bool SameLayerGeometry(const ViewportLayer& a, const ViewportLayer& b) {
-        return a.pixels == b.pixels && a.placement == b.placement && a.bounds == b.bounds;
+        return a.pixels == b.pixels && a.placement == b.placement && a.bounds == b.bounds &&
+            a.maskBounds == b.maskBounds && a.vectorMaskBounds == b.vectorMaskBounds;
     }
 
     static bool SameLayer(const ViewportLayer& a, const ViewportLayer& b) {
@@ -805,7 +1237,7 @@ struct ViewportCompositor::State {
     }
 
     static bool SameBindings(const ViewportLayer& a, const ViewportLayer& b) {
-        return a.pixels == b.pixels && a.mask == b.mask &&
+        return a.pixels == b.pixels && a.mask == b.mask && a.vectorMask == b.vectorMask &&
             std::ranges::equal(a.children, b.children, SameBindings);
     }
 
@@ -817,12 +1249,21 @@ struct ViewportCompositor::State {
             const auto& b = after[i];
             if (!SameLayerProperties(a, b)) return false;
             if (a.kind != ViewportLayer::Kind::Pixels) {
+                if (a.maskBounds != b.maskBounds || a.vectorMaskBounds != b.vectorMaskBounds) return false;
                 if (!DirtyRegions(a.children, b.children, regions)) return false;
                 continue;
             }
             if (!SameLayerGeometry(a, b)) {
                 regions.push_back(Footprint(EffectiveRect(a)));
                 regions.push_back(Footprint(EffectiveRect(b)));
+                if (a.maskBounds != b.maskBounds) {
+                    if (a.maskBounds) regions.push_back(Footprint(*a.maskBounds));
+                    if (b.maskBounds) regions.push_back(Footprint(*b.maskBounds));
+                }
+                if (a.vectorMaskBounds != b.vectorMaskBounds) {
+                    if (a.vectorMaskBounds) regions.push_back(Footprint(*a.vectorMaskBounds));
+                    if (b.vectorMaskBounds) regions.push_back(Footprint(*b.vectorMaskBounds));
+                }
             }
         }
         return true;
@@ -875,7 +1316,7 @@ struct ViewportCompositor::State {
                     tile.backdropCount = 0;
                 }
                 tile.nextBackdropCount = prefix < after.size() ? prefix : 0;
-                if (!localized || droppedGroup || droppedBackdrop ||
+                if (!localized || droppedGroup ||
                     std::ranges::any_of(changed, [&](auto rect) { return Intersects(tile.rect, rect); }))
                     Drop(tile.output);
             }
@@ -905,9 +1346,15 @@ struct ViewportCompositor::State {
                 if (layer.pixels && Visible(EffectiveRect(layer), visibleViewport))
                     activePixels.insert(layer.pixels.get());
                 if (layer.mask) {
-                    const psdtext::LayerBounds bounds{layer.mask->top, layer.mask->left,
-                        layer.mask->bottom, layer.mask->right};
-                    if (Visible(Rect(bounds), visibleViewport)) activeMasks.insert(layer.mask.get());
+                    const ViewportRect bounds = layer.maskBounds.value_or(Rect(psdtext::LayerBounds{
+                        layer.mask->top, layer.mask->left, layer.mask->bottom, layer.mask->right}));
+                    if (Visible(bounds, visibleViewport)) activeMasks.insert(layer.mask.get());
+                }
+                if (layer.vectorMask) {
+                    const ViewportRect bounds = layer.vectorMaskBounds.value_or(Rect(psdtext::LayerBounds{
+                        layer.vectorMask->top, layer.vectorMask->left,
+                        layer.vectorMask->bottom, layer.vectorMask->right}));
+                    if (Visible(bounds, visibleViewport)) activeMasks.insert(layer.vectorMask.get());
                 }
                 self(self, layer.children);
             }
@@ -987,7 +1434,9 @@ struct ViewportCompositor::State {
         const auto* data = wide ? reinterpret_cast<const uint8_t*>(pixels.rgbaFloat.data()) : pixels.bgra.data();
         auto* bitmap = Upload(textures, layer.pixels, pixels.width, pixels.height, data,
             pixels.width * (wide ? 16u : 4u), wide ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM);
-        auto image = layer.placement ? Place(bitmap, layer.placement->destination) : Place(bitmap, layer.bounds);
+        auto image = layer.placement
+            ? Place(bitmap, layer.placement->destination, layer.placement->rotationDegrees)
+            : Place(bitmap, layer.bounds);
         if (layer.placement && layer.placement->clip && SUCCEEDED(status))
             image = Clip(image.Get(), *layer.placement->clip);
         if (!layer.overlay || FAILED(status)) return image;
@@ -1001,38 +1450,65 @@ struct ViewportCompositor::State {
         return Composite(image.Get(), color.Get(), blank, layer, *mode, 2, overlay.opacity);
     }
 
+    ComPtr<ID2D1Image> BuildMaskCoverage(const std::shared_ptr<const psdtext::AlphaMaskRaster>& mask,
+        const std::optional<ViewportRect>& boundsOverride, ID2D1Image* blank, float& maskMode) {
+        if (!mask) {
+            maskMode = -1;
+            return blank;
+        }
+        const psdtext::LayerBounds rawBounds{mask->top, mask->left, mask->bottom, mask->right};
+        const ViewportRect bounds = boundsOverride.value_or(Rect(rawBounds));
+        maskMode = mask->default_value / 255.0f;
+        if (!Visible(bounds) || !rawBounds.valid()) return blank;
+        const uint32_t width = mask->sample_width ? mask->sample_width
+            : static_cast<uint32_t>(static_cast<int64_t>(rawBounds.right) - rawBounds.left);
+        const uint32_t height = mask->sample_height ? mask->sample_height
+            : static_cast<uint32_t>(static_cast<int64_t>(rawBounds.bottom) - rawBounds.top);
+        if (!width || !height || width > context->GetMaximumBitmapSize() ||
+            height > context->GetMaximumBitmapSize() ||
+            mask->alpha.size() != static_cast<size_t>(width) * height) {
+            status = E_INVALIDARG;
+            return {};
+        }
+        const auto found = masks.find(mask.get());
+        if (found != masks.end() && found->second.source.lock() == mask && found->second.bitmap)
+            return Place(found->second.bitmap.Get(), bounds);
+        std::vector<uint8_t> coveragePixels(mask->alpha.size() * 4u);
+        for (size_t i = 0; i < mask->alpha.size(); ++i) {
+            coveragePixels[i * 4u + 2u] = mask->alpha[i];
+            coveragePixels[i * 4u + 3u] = 255;
+        }
+        return Place(Upload(masks, mask, width, height, coveragePixels.data(), width * 4u,
+            DXGI_FORMAT_B8G8R8A8_UNORM), bounds);
+    }
+
     ComPtr<ID2D1Image> Composite(ID2D1Image* backdrop, ID2D1Image* source,
         ID2D1Image* blank, const ViewportLayer& layer, ViewportBlend blend, float operation, float opacity) {
-        const auto& mask = layer.mask;
-        ComPtr<ID2D1Image> coverage = blank;
         float maskMode = -1;
-        if (mask) {
-            const psdtext::LayerBounds bounds{mask->top, mask->left, mask->bottom, mask->right};
-            maskMode = mask->default_value / 255.0f;
-            if (Visible(bounds)) {
-                const uint32_t width = mask->sample_width ? mask->sample_width
-                    : static_cast<uint32_t>(static_cast<int64_t>(bounds.right) - bounds.left);
-                const uint32_t height = mask->sample_height ? mask->sample_height
-                    : static_cast<uint32_t>(static_cast<int64_t>(bounds.bottom) - bounds.top);
-                if (!bounds.valid() || width > context->GetMaximumBitmapSize() ||
-                    height > context->GetMaximumBitmapSize() ||
-                    mask->alpha.size() != static_cast<size_t>(width) * height) {
-                    status = E_INVALIDARG;
-                    return {};
-                }
-                const auto found = masks.find(mask.get());
-                if (found != masks.end() && found->second.source.lock() == mask && found->second.bitmap) {
-                    coverage = Place(found->second.bitmap.Get(), bounds);
-                } else {
-                    std::vector<uint8_t> coveragePixels(mask->alpha.size() * 4u);
-                    for (size_t i = 0; i < mask->alpha.size(); ++i) {
-                        coveragePixels[i * 4u + 2u] = mask->alpha[i];
-                        coveragePixels[i * 4u + 3u] = 255;
-                    }
-                    coverage = Place(Upload(masks, mask, width, height, coveragePixels.data(), width * 4u,
-                        DXGI_FORMAT_B8G8R8A8_UNORM), bounds);
-                }
+        ComPtr<ID2D1Image> coverage = BuildMaskCoverage(layer.mask, layer.maskBounds, blank, maskMode);
+        if (FAILED(status)) return {};
+        if (layer.vectorMask) {
+            float vecMode = -1;
+            ComPtr<ID2D1Image> vecCoverage = BuildMaskCoverage(
+                layer.vectorMask, layer.vectorMaskBounds, blank, vecMode);
+            if (FAILED(status)) return {};
+            auto effect = Effect(kViewportEffect);
+            if (effect) {
+                effect->SetInput(0, backdrop);
+                effect->SetInput(1, source);
+                effect->SetInput(2, coverage.Get());
             }
+            const float mode = static_cast<float>(blend) + (layer.textGamma ? 4.0f : 0.0f);
+            Property(effect.Get(), 0, D2D1_VECTOR_4F{mode, operation, opacity, maskMode});
+            auto first = Output(effect.Get());
+            auto secondEffect = Effect(kViewportEffect);
+            if (secondEffect) {
+                secondEffect->SetInput(0, backdrop);
+                secondEffect->SetInput(1, first.Get());
+                secondEffect->SetInput(2, vecCoverage.Get());
+            }
+            Property(secondEffect.Get(), 0, D2D1_VECTOR_4F{0.0f, 3.0f, 1.0f, vecMode});
+            return Output(secondEffect.Get());
         }
         auto effect = Effect(kViewportEffect);
         if (effect) {
@@ -1078,7 +1554,12 @@ struct ViewportCompositor::State {
             const auto& layer = layers[i];
             if (layer.clipped) { status = E_INVALIDARG; break; }
             if (layer.kind == ViewportLayer::Kind::PassThroughGroup) {
-                result = Stack(layer.children, result.Get(), blank, tile);
+                auto through = Stack(layer.children, result.Get(), blank, tile);
+                if (layer.opacity < 1.0f || layer.fillOpacity < 1.0f || layer.mask || layer.vectorMask)
+                    result = Composite(result.Get(), through.Get(), blank, layer, ViewportBlend::Normal, 3,
+                        layer.opacity * layer.fillOpacity);
+                else
+                    result = std::move(through);
             } else if (layer.kind == ViewportLayer::Kind::Curves) {
                 result = ApplyCurves(layer, result.Get(), blank);
             } else {
@@ -1217,6 +1698,201 @@ HRESULT ViewportCompositor::Draw(ID2D1DeviceContext* context, std::shared_ptr<co
 } catch (const std::bad_alloc&) {
     Reset();
     return E_OUTOFMEMORY;
+}
+
+std::optional<psdtext::RgbRaster> RenderViewportSceneFullResolution(
+    const std::shared_ptr<const ViewportScene>& scene,
+    std::string& note,
+    bool applyDisplayIcc,
+    bool flattenOpaqueWhite,
+    const std::function<bool()>& canceled) {
+    note.clear();
+    if (!scene || scene->width == 0 || scene->height == 0) {
+        note = "Viewport scene is empty.";
+        return std::nullopt;
+    }
+    const uint64_t totalPixels = static_cast<uint64_t>(scene->width) * scene->height;
+    if (totalPixels > 134217728ull) {
+        note = "Document exceeds the 128 MP full-resolution compositor budget.";
+        return std::nullopt;
+    }
+    if (canceled && canceled()) {
+        note = "Full-resolution render canceled.";
+        return std::nullopt;
+    }
+
+    auto formatHr = [](const char* step, HRESULT hr) {
+        std::ostringstream oss;
+        oss << step << " (HRESULT=0x" << std::hex << std::uppercase << static_cast<uint32_t>(hr) << ")";
+        return oss.str();
+    };
+
+    std::shared_ptr<const ViewportScene> effectiveScene = scene;
+    if (!applyDisplayIcc && !scene->embeddedIcc.empty()) {
+        auto copy = std::make_shared<ViewportScene>(*scene);
+        copy->embeddedIcc.clear();
+        effectiveScene = std::move(copy);
+    }
+
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID3D11DeviceContext> immediate;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+        d3d.GetAddressOf(), nullptr, immediate.GetAddressOf());
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+            d3d.GetAddressOf(), nullptr, immediate.GetAddressOf());
+    }
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D3D11 device for full-resolution PSD render", hr);
+        return std::nullopt;
+    }
+    ComPtr<IDXGIDevice> dxgi;
+    hr = d3d.As(&dxgi);
+    if (FAILED(hr)) {
+        note = formatHr("Failed to query DXGI device", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1Factory1> factory;
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 factory", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1Device> d2dDevice;
+    hr = factory->CreateDevice(dxgi.Get(), d2dDevice.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 device", hr);
+        return std::nullopt;
+    }
+    ComPtr<ID2D1DeviceContext> context;
+    hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, context.GetAddressOf());
+    if (FAILED(hr)) {
+        note = formatHr("Failed to create D2D1 device context", hr);
+        return std::nullopt;
+    }
+    context->SetDpi(96.0f, 96.0f);
+
+    psdtext::RgbRaster out;
+    out.width = scene->width;
+    out.height = scene->height;
+    out.rgb.resize(static_cast<size_t>(totalPixels) * 3u);
+    if (!flattenOpaqueWhite) {
+        out.alpha.resize(static_cast<size_t>(totalPixels));
+    }
+
+    ViewportCompositor compositor;
+    constexpr uint32_t kChunk = 2048u;
+    ComPtr<ID2D1Bitmap1> target;
+    ComPtr<ID2D1Bitmap1> readable;
+    uint32_t cachedW = 0, cachedH = 0;
+
+    for (uint32_t ty = 0; ty < scene->height; ty += kChunk) {
+        const uint32_t ch = std::min(kChunk, scene->height - ty);
+        for (uint32_t tx = 0; tx < scene->width; tx += kChunk) {
+            if (canceled && canceled()) {
+                note = "Full-resolution render canceled.";
+                return std::nullopt;
+            }
+            const uint32_t cw = std::min(kChunk, scene->width - tx);
+            if (!target || !readable || cachedW != cw || cachedH != ch) {
+                context->SetTarget(nullptr);
+                target.Reset();
+                readable.Reset();
+                const auto targetProps = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                hr = context->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &targetProps, target.GetAddressOf());
+                if (FAILED(hr)) {
+                    note = formatHr("Failed to create D2D1 tile render target", hr);
+                    return std::nullopt;
+                }
+                const auto readProps = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                hr = context->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &readProps, readable.GetAddressOf());
+                if (FAILED(hr)) {
+                    note = formatHr("Failed to create D2D1 tile readback bitmap", hr);
+                    return std::nullopt;
+                }
+                cachedW = cw;
+                cachedH = ch;
+            }
+
+            context->SetTarget(target.Get());
+            context->BeginDraw();
+            context->Clear(flattenOpaqueWhite
+                ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            const D2D1_RECT_F docRect{
+                -static_cast<float>(tx),
+                -static_cast<float>(ty),
+                static_cast<float>(scene->width) - static_cast<float>(tx),
+                static_cast<float>(scene->height) - static_cast<float>(ty)};
+            const D2D1_RECT_F viewRect{0.0f, 0.0f, static_cast<float>(cw), static_cast<float>(ch)};
+            const HRESULT drawHr = compositor.Draw(context.Get(), effectiveScene, docRect, viewRect, false);
+            const HRESULT endHr = context->EndDraw();
+            if (FAILED(drawHr) || drawHr == S_FALSE) {
+                note = formatHr("Full-resolution ViewportCompositor Draw failed", drawHr);
+                return std::nullopt;
+            }
+            if (FAILED(endHr)) {
+                note = formatHr("Full-resolution D2D1 EndDraw failed", endHr);
+                return std::nullopt;
+            }
+
+            context->SetTarget(nullptr);
+            hr = readable->CopyFromBitmap(nullptr, target.Get(), nullptr);
+            if (FAILED(hr)) {
+                note = formatHr("Failed to copy D2D1 tile for readback", hr);
+                return std::nullopt;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            hr = readable->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+            if (FAILED(hr)) {
+                note = formatHr("Failed to map D2D1 tile for readback", hr);
+                return std::nullopt;
+            }
+            for (uint32_t y = 0; y < ch; ++y) {
+                const uint8_t* srcRow = mapped.bits + static_cast<size_t>(y) * mapped.pitch;
+                const size_t dstBase = static_cast<size_t>(ty + y) * scene->width + tx;
+                for (uint32_t x = 0; x < cw; ++x) {
+                    const uint8_t b = srcRow[x * 4u + 0u];
+                    const uint8_t g = srcRow[x * 4u + 1u];
+                    const uint8_t r = srcRow[x * 4u + 2u];
+                    const uint8_t a = srcRow[x * 4u + 3u];
+                    const size_t p3 = (dstBase + x) * 3u;
+                    if (flattenOpaqueWhite) {
+                        out.rgb[p3 + 0u] = r;
+                        out.rgb[p3 + 1u] = g;
+                        out.rgb[p3 + 2u] = b;
+                    } else {
+                        out.alpha[dstBase + x] = a;
+                        if (a == 255u) {
+                            out.rgb[p3 + 0u] = r;
+                            out.rgb[p3 + 1u] = g;
+                            out.rgb[p3 + 2u] = b;
+                        } else if (a == 0u) {
+                            out.rgb[p3 + 0u] = 0u;
+                            out.rgb[p3 + 1u] = 0u;
+                            out.rgb[p3 + 2u] = 0u;
+                        } else {
+                            out.rgb[p3 + 0u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(r) * 255u + a / 2u) / a));
+                            out.rgb[p3 + 1u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(g) * 255u + a / 2u) / a));
+                            out.rgb[p3 + 2u] = static_cast<uint8_t>(std::min(255u, (static_cast<unsigned>(b) * 255u + a / 2u) / a));
+                        }
+                    }
+                }
+            }
+            readable->Unmap();
+        }
+    }
+
+    note = "Full-resolution S3 ViewportCompositor render.";
+    return out;
 }
 
 } // namespace qiewer::psdedit

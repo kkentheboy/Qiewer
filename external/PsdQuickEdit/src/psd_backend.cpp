@@ -109,6 +109,8 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
     snapshot.colorMode = document.colorMode();
     snapshot.width = document.width();
     snapshot.height = document.height();
+    snapshot.negativeLayerCount = document.hasNegativeLayerCount();
+    snapshot.supportsCompositeRefresh = document.supportsCompositeRefresh();
     snapshot.capabilities = GetCapabilities();
     snapshot.layers.reserve(document.layerRecordCount());
 
@@ -172,6 +174,15 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
 psdtext::OperationCapability DocumentSnapshot::LayerOperationCapability(
     std::size_t index, psdtext::LayerOperation operation) const {
     if (native_) return native_->operationCapability(index, operation);
+    psdtext::OperationCapability capability;
+    capability.previewReason = capability.commitReason = capability.saveReason =
+        capability.exportReason = "No native PSD layer data is available.";
+    return capability;
+}
+
+psdtext::OperationCapability DocumentSnapshot::TextSaveCapability(
+    std::size_t index, bool fontAvailable, const std::string& missingFontName) const {
+    if (native_) return native_->textSaveCapability(index, fontAvailable, missingFontName);
     psdtext::OperationCapability capability;
     capability.previewReason = capability.commitReason = capability.saveReason =
         capability.exportReason = "No native PSD layer data is available.";

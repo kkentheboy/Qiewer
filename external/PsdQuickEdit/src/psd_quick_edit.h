@@ -102,6 +102,8 @@ struct ControlledCanvasMeasurement {
     std::uint64_t viewportUploads = 0;
 };
 bool ReadControlledCanvasMeasurement(HWND workspace, ControlledCanvasMeasurement& out) noexcept;
+// Overrides logical workspace DPI during controlled multi-DPI layout tests.
+void SetControlledWorkspaceDpiOverride(UINT dpi) noexcept;
 // Exercises target and device loss on the controlled workspace's own resources.
 LRESULT RunControlledDeviceRecovery(HWND workspace);
 // Exercises native render export and Save Copy for an admitted text edit.

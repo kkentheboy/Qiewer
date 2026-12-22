@@ -3302,7 +3302,10 @@
                 (basicLightingCard->headerHit.left + basicLightingCard->headerHit.right) * 0.5f));
             basicLightingHitY = static_cast<int>(std::lround(
                 (basicLightingCard->headerHit.top + basicLightingCard->headerHit.bottom) * 0.5f));
-            basicLightingHit = HitTestEditorCardHeader(
+            const auto resetBounds = fasticc::EditorCardResetBounds(*basicLightingCard);
+            basicLightingHitX = static_cast<int>(std::lround((resetBounds.left + resetBounds.right) * 0.5f));
+            basicLightingHitY = static_cast<int>(std::lround((resetBounds.top + resetBounds.bottom) * 0.5f));
+            basicLightingHit = HitTestEditorCardReset(
                 static_cast<float>(basicLightingHitX), static_cast<float>(basicLightingHitY));
         }
         check(basicLightingHit == fasticc::EditorCardId::BasicLighting,
@@ -3327,16 +3330,18 @@
                 // beyond the inclusive suppression deadline.
                 while (GetTickCount64() <= suppressViewportDoubleClickUntil_) Sleep(1u);
             }
-            SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON,
+            SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON,
+                MAKELPARAM(basicLightingHitX, basicLightingHitY));
+            SendMessageW(hwnd_, WM_LBUTTONUP, 0,
                 MAKELPARAM(basicLightingHitX, basicLightingHitY));
         }
         check(basicLightingHit == fasticc::EditorCardId::BasicLighting &&
             PersistentEquivalent(expectedBasicReset, groupedColorSession.State()) &&
             groupedColorSession.CurrentHistoryIndex() == historyBeforeHeaderReset + 1u,
-            L"card-header double click resets the layout-hit group in one normal Session checkpoint");
+            L"card reset link single click resets the layout-hit group in one normal Session checkpoint");
         UndoEditSessionState();
         check(HistoryEquivalent(groupedColorState, groupedColorSession.State()),
-            L"card-header double-click reset is undoable through DocumentSession");
+            L"card reset link is undoable through DocumentSession");
         RedoEditSessionState();
         check(PersistentEquivalent(expectedBasicReset, groupedColorSession.State()) &&
             groupedColorSession.CurrentHistoryIndex() == historyBeforeHeaderReset + 1u,
@@ -5875,7 +5880,17 @@
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeCancelScrubHistory,
             L"Esc during value-EDIT scrub cancels drag and restores start value without history");
 
-        // Double-click on unfocused value-EDIT resets to default without altering expand state.
+        // Alt+click explicitly resets; double-click is text selection only.
+        const auto altReset = [&](HWND field) {
+            BYTE saved[256]{}, keys[256]{};
+            if (!GetKeyboardState(saved)) return;
+            std::copy(std::begin(saved), std::end(saved), std::begin(keys));
+            keys[VK_MENU] |= 0x80;
+            SetKeyboardState(keys);
+            SendMessageW(field, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+            SendMessageW(field, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+            SetKeyboardState(saved);
+        };
         const auto beforeEditResetHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
@@ -5884,10 +5899,24 @@
             L"single click on value-EDIT enters insert mode immediately without adding history");
         SendMessageW(exposureWidgets.value, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        DWORD selectionStart = 0, selectionEnd = 0;
+        SendMessageW(exposureWidgets.value, EM_GETSEL,
+            reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
+        check(GetFocus() == exposureWidgets.value && selectionStart == 0 &&
+            selectionEnd == static_cast<DWORD>(GetWindowTextLengthW(exposureWidgets.value)) &&
+            EditorParameterValue(EditorParameterKind::Exposure) == 3.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeEditResetHistory,
+            L"double-click selects the entire value without resetting or adding history");
+        SetWindowTextW(exposureWidgets.value, L"5");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(GetFocus() == hwnd_ && EditorParameterValue(EditorParameterKind::Exposure) == 3.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeEditResetHistory,
+            L"Escape cancels text edit without changing parameter history");
+        altReset(exposureWidgets.value);
         check(!exposureWidgets.expanded && GetFocus() == hwnd_ &&
             EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeEditResetHistory + 1u,
-            L"value-EDIT double-click resets once, unfocuses and preserves collapsed state");
+            L"value-EDIT Alt+click resets once, unfocuses and preserves collapsed state");
         const float afterLabel = EditorParameterValue(EditorParameterKind::Exposure);
 
         // Title buttons ONLY toggle slider expansion on click; title drag and title double-click
@@ -5914,17 +5943,14 @@
             EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory,
             L"double click on parameter title does not reset value");
-        // Double-click reset on expanded value-EDIT preserves expanded layout.
+        // Explicit reset on expanded value-EDIT preserves expanded layout.
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(exposureWidgets.expanded, L"title click re-expands slider");
-        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
-        SendMessageW(exposureWidgets.value, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        altReset(exposureWidgets.value);
         check(exposureWidgets.expanded && EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory + 1u,
-            L"value-EDIT double-click resets value while preserving expanded layout");
+            L"value-EDIT Alt+click resets value while preserving expanded layout");
 
         const auto beforeToolSwitchHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
@@ -6118,7 +6144,7 @@
             check(EditorParameterValue(entry.first) == oldValue,
                 L"parameter-specific history retains the existing Undo state semantics");
         }
-        // Transform expand edit supports scrub and double-click reset inside CropTransform.
+        // Transform expand edit supports scrub and Alt+click reset inside CropTransform.
         SelectEditTool(fasticc::EditTool::CropTransform);
         SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
         SetFocus(hwnd_);
@@ -6132,13 +6158,10 @@
             fasticc::CropStateEqual(expandDragStartCrop, CurrentEditSessionState().crop) &&
             editWorkspaceRuntime_.Session().StateVersion() == expandDragStartVersion,
             L"transform expand top EDIT horizontal drag updates only the draft");
-        SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
-        SendMessageW(transformExpandTopEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        altReset(transformExpandTopEdit_);
         check(editorTransformExpandTopPx_ == 0u && GetFocus() == hwnd_,
-            L"transform expand top EDIT double-click resets margin to zero");
-        // Mask tolerance EDIT in Full Editor supports scrub and double-click reset to 30.
+            L"transform expand top EDIT Alt+click resets margin to zero");
+        // Mask tolerance EDIT in Full Editor supports scrub and Alt+click reset to 30.
         const DWORD savedMaskDispatchDelay = controlledRestoreDelayMs_.exchange(220u);
         const ULONGLONG ordinaryMaskDispatchStarted = GetTickCount64();
         SelectEditTool(fasticc::EditTool::Mask);
@@ -6157,12 +6180,9 @@
         SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10 + chromaDragPx, 10));
         check(chromaTolerance_ > 30 && IsWindowVisible(chromaToleranceEdit_),
             L"mask tolerance EDIT horizontal drag adjusts tolerance live inside Full Editor");
-        SendMessageW(chromaToleranceEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
-        SendMessageW(chromaToleranceEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
-        SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        altReset(chromaToleranceEdit_);
         check(chromaTolerance_ == 30 && GetFocus() == hwnd_,
-            L"mask tolerance EDIT double-click resets tolerance to default 30");
+            L"mask tolerance EDIT Alt+click resets tolerance to default 30");
         SelectEditTool(fasticc::EditTool::ColorAdjustment);
         // The history panel auto-collapses in short Full Editor windows. This
         // fixture verifies tail-follow while the panel is visible; make that
@@ -6664,6 +6684,34 @@
                     transformApplyButton_ && IsWindowVisible(transformApplyButton_);
                 check(initialFixedExactOk,
                     L"FixedSize defaults to ratio-locked, hides fit/bg and retains confirmation");
+                // A drag must use the accepted texture, not launch a preview
+                // render per sample. Release still submits the exact draft.
+                const auto scrubFrame = currentImage_;
+                const auto scrubBitmap = bitmap_;
+                const auto scrubVersion = editWorkspaceRuntime_.Session().StateVersion();
+                const UINT scrubW = editorTransformResizeWidthPx_;
+                const UINT scrubH = editorTransformResizeHeightPx_;
+                BeginTransformEditScrub(kEditTransformResizeWidth);
+                UpdateTransformEditScrub(transformResizeWidthEdit_, kEditTransformResizeWidth,
+                    static_cast<double>(scrubW) * 2.0);
+                const auto scrubGeometry = CurrentCanvasScrubProjection();
+                check(scrubGeometry && scrubGeometry->width == scrubW * 2u && scrubGeometry->height == scrubH * 2u &&
+                    !editorTransformInstantApplyArmed_ && !pendingRestorePreviewToken_.generation &&
+                    currentImage_ == scrubFrame && bitmap_ == scrubBitmap &&
+                    editWorkspaceRuntime_.Session().StateVersion() == scrubVersion,
+                    L"FixedSize scrub projects the same GPU frame without pixel requests or history writes");
+                UpdateTransformEditScrub(transformResizeWidthEdit_, kEditTransformResizeWidth,
+                    static_cast<double>(scrubW) * 3.0);
+                check(CurrentCanvasScrubProjection() && !pendingRestorePreviewToken_.generation &&
+                    currentImage_ == scrubFrame && bitmap_ == scrubBitmap,
+                    L"Repeated FixedSize scrub samples still reuse the accepted GPU frame");
+                EndTransformEditScrub(kEditTransformResizeWidth, true, true);
+                check(waitRestoreIdleForEditTest(10000u) && !CurrentCanvasScrubProjection() &&
+                    currentImage_ && currentImage_->outputWidth == scrubW * 3u &&
+                    editWorkspaceRuntime_.Session().StateVersion() == scrubVersion,
+                    L"Scrub release installs one accurate draft without a history checkpoint");
+                ResetEditorCanvasTransformState();
+                waitRestoreIdleForEditTest(10000u);
                 const auto dpiTestW = editorTransformResizeWidthPx_;
                 const auto dpiTestH = editorTransformResizeHeightPx_;
                 const auto dpiTestOriginal = EffectiveEditDpi();

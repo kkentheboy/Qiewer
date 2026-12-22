@@ -6,6 +6,15 @@ void ClearDocumentUi() {
     CancelExactPreviewWork();
     g_canvasZoom = 1.0;
     g_clippingMoveMode = PsdClippingMoveMode::Independent;
+    g_imageContentAdjustMode = false;
+    g_leftRailDividerY = 0;
+    g_hasDocHeader = false;
+    g_inspectorCardItems.clear();
+    g_propertyCardFontSearchLinkRect = RECT{};
+    g_propertyCardStatusClickRect = RECT{};
+    g_inspectorMetaLeft.clear();
+    g_inspectorMetaRight.clear();
+    if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
     g_loadingUi = true;
     SendMessageW(g_layerList, LB_RESETCONTENT, 0, 0);
     g_unifiedLayers.clear();
@@ -24,17 +33,22 @@ void ClearDocumentUi() {
     SetWindowTextW(g_imageTransformStatus, L"缩放/位置：—");
     SendMessageW(g_imageFitCombo, CB_SETCURSEL, 0, 0);
     if (g_imageScaleTrack) SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, 100);
+    if (g_imageScaleEdit) SetWindowTextW(g_imageScaleEdit, L"");
+    if (g_imageRotationTrack) SendMessageW(g_imageRotationTrack, TBM_SETPOS, TRUE, 0);
+    if (g_containerRotationTrack) SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE, 0);
+    if (g_fontSizeTrack) SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, 16);
     g_imageNativeBasePreview = {};
     g_imageBasePreview = {};
     g_imageCompositedPreview = {};
     g_imagePreviewBgra.clear();
     g_imagePreviewSourceNote.clear();
     g_imageStackApproxNote.clear();
-    g_previewFastInteraction = false;
-    g_previewGpuLive = false;
     g_previewDragging = false;
+    g_gapCycle.Reset();
+    g_previewResizeHandle = PsdResizeHandle::None;
+    g_groupInteractionBaselineBounds.reset();
+    g_groupInteractionScaling = false;
     KillImagePreviewSettleTimer(g_hwnd);
-    InvalidateFastInteractionBackdrop();
     ReleasePreviewD2DTarget();
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, TRUE);
     g_fontSearchName.clear();
@@ -44,12 +58,16 @@ void ClearDocumentUi() {
     EnableWindow(g_textEdit, FALSE);
     EnableWindow(g_fontCombo, FALSE);
     if (g_fontSizeEdit) EnableWindow(g_fontSizeEdit, FALSE);
+    if (g_fontSizeTrack) EnableWindow(g_fontSizeTrack, FALSE);
     if (g_fontSizeMinusButton) EnableWindow(g_fontSizeMinusButton, FALSE);
     if (g_fontSizePlusButton) EnableWindow(g_fontSizePlusButton, FALSE);
     EnableWindow(g_imageNameEdit, FALSE);
     EnableWindow(g_imageChooseButton, FALSE);
     EnableWindow(g_imageFitCombo, FALSE);
     EnableWindow(g_imageScaleTrack, FALSE);
+    if (g_imageScaleEdit) EnableWindow(g_imageScaleEdit, FALSE);
+    if (g_imageRotationTrack) EnableWindow(g_imageRotationTrack, FALSE);
+    if (g_containerRotationTrack) EnableWindow(g_containerRotationTrack, FALSE);
     EnableWindow(g_imageResetButton, FALSE);
     EnableWindow(g_imageExportButton, FALSE);
     EnableWindow(g_saveButton, FALSE);
@@ -184,6 +202,12 @@ void ApplySelectedFontSize(double value, bool updateControl) {
         g_loadingUi = true;
         const auto text = FormatFontSize(value);
         SetWindowTextW(g_fontSizeEdit, text.c_str());
+        if (g_fontSizeTrack) {
+            const int minPt = std::min(6, static_cast<int>(std::floor(value)));
+            const int maxPt = std::max(200, static_cast<int>(std::ceil(value)));
+            SendMessageW(g_fontSizeTrack, TBM_SETRANGE, FALSE, MAKELPARAM(minPt, maxPt));
+            SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(value)), minPt, maxPt));
+        }
         g_loadingUi = false;
     }
     RefreshUnifiedLayerRow(UnifiedLayerKind::Text, static_cast<size_t>(g_selectedLayer));
@@ -397,6 +421,12 @@ void LoadLayerIntoUi(int idx) {
     if (g_fontSizeEdit) {
         const auto sizeText = FormatFontSize(li.editedFontSize);
         SetWindowTextW(g_fontSizeEdit, sizeText.c_str());
+        if (g_fontSizeTrack) {
+            const int minPt = std::min(6, static_cast<int>(std::floor(li.editedFontSize)));
+            const int maxPt = std::max(200, static_cast<int>(std::ceil(li.editedFontSize)));
+            SendMessageW(g_fontSizeTrack, TBM_SETRANGE, FALSE, MAKELPARAM(minPt, maxPt));
+            SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(li.editedFontSize)), minPt, maxPt));
+        }
     }
     if (li.originalBounds) {
         const auto& b = *li.originalBounds;
@@ -473,10 +503,20 @@ void LoadLayerIntoUi(int idx) {
     EnableWindow(g_fontSearchEdit, visualEdit);
     EnableWindow(g_fontCombo, visualEdit);
     if (g_fontSizeEdit) EnableWindow(g_fontSizeEdit, visualEdit);
+    if (g_fontSizeTrack) EnableWindow(g_fontSizeTrack, visualEdit);
     if (g_fontSizeMinusButton) EnableWindow(g_fontSizeMinusButton, visualEdit);
     if (g_fontSizePlusButton) EnableWindow(g_fontSizePlusButton, visualEdit);
-    if (g_textColorButton) EnableWindow(g_textColorButton, visualEdit);
+    if (g_textColorButton) {
+        EnableWindow(g_textColorButton, visualEdit);
+        InvalidateRect(g_textColorButton, nullptr, FALSE);
+    }
     if (g_textAlignCombo) EnableWindow(g_textAlignCombo, visualEdit);
+    for (HWND alignBtn : {g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton}) {
+        if (alignBtn) {
+            EnableWindow(alignBtn, visualEdit);
+            InvalidateRect(alignBtn, nullptr, FALSE);
+        }
+    }
     if (g_replaceEdit) EnableWindow(g_replaceEdit, visualEdit);
     if (g_replaceCurrentButton) EnableWindow(g_replaceCurrentButton, visualEdit);
     if (g_replaceAllButton) EnableWindow(g_replaceAllButton, visualEdit);
@@ -499,7 +539,7 @@ void RefreshTextOverflowWarningUi() {
     std::wstring label = L"原文字：" + originalPreview;
     if (CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) label += L"  ·  超出原框";
     SetPsdDynamicLabelText(g_textContentLabel, label);
-    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    if (g_imagePreview && g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
 }
 
 std::wstring BuildUnifiedLayerRow(const UnifiedLayerRef& ref) {
@@ -522,7 +562,9 @@ std::wstring BuildUnifiedLayerRow(const UnifiedLayerRef& ref) {
     } else if (ref.kind == UnifiedLayerKind::Image) {
         const auto& ii = g_doc->imageInfo(ref.sourceIndex);
         visible = ii.visible;
-        if (ii.smartObjectEmbedded && g_doc->imageSourceReplacementCapability(ref.sourceIndex)) {
+        if (ii.curvesAdjustment) {
+            row += L"[调整] ";
+        } else if (ii.smartObjectEmbedded && g_doc->imageSourceReplacementCapability(ref.sourceIndex)) {
             const size_t sharedCount = SharedEmbeddedSmartObjectInstanceCount(ii);
             row += sharedCount > 1
                 ? (L"[智能对象×" + std::to_wstring(sharedCount) + L"] ")
@@ -589,12 +631,35 @@ std::wstring UnifiedLayerPrimaryName(const UnifiedLayerRef& ref) {
     return name;
 }
 
+bool UnifiedLayerRowVisible(const UnifiedLayerRef& ref);
+
 std::wstring UnifiedLayerDetailLine(const UnifiedLayerRef& ref) {
     if (!g_doc) return {};
     std::wstring detail;
     if (ref.kind == UnifiedLayerKind::Text) {
         const auto& li = g_doc->info(ref.sourceIndex);
         detail = L"文字";
+        {
+            std::wstring preview = li.editedText;
+            std::replace(preview.begin(), preview.end(), L'\r', L' ');
+            std::replace(preview.begin(), preview.end(), L'\n', L' ');
+            std::wstring compact;
+            compact.reserve(preview.size());
+            bool prevSpace = false;
+            for (wchar_t ch : preview) {
+                const bool isSpace = (ch == L' ' || ch == L'\t');
+                if (isSpace) {
+                    if (!compact.empty() && !prevSpace) compact.push_back(L' ');
+                    prevSpace = true;
+                } else {
+                    compact.push_back(ch);
+                    prevSpace = false;
+                }
+            }
+            while (!compact.empty() && compact.back() == L' ') compact.pop_back();
+            if (compact.size() > 28) compact = compact.substr(0, 28) + L"…";
+            detail = compact.empty() ? L"文字：（空）" : (L"文字：" + compact);
+        }
         if (li.hasLayerEffects) detail += L" · fx";
         if (li.hasPixelMask) detail += L" · 像素蒙版";
         if (li.hasVectorMask) detail += L" · 矢量蒙版";
@@ -627,6 +692,7 @@ std::wstring UnifiedLayerDetailLine(const UnifiedLayerRef& ref) {
     }
     const auto target = g_quickTargetOverrides.find(ref.stackIndex);
     if (target != g_quickTargetOverrides.end()) detail += target->second ? L" · 常用" : L" · 已排除";
+    if (!UnifiedLayerRowVisible(ref)) detail += L" · 已隐藏";
     if (g_revealedLayerStack == ref.stackIndex) detail += L" · 定位";
     return detail;
 }
@@ -638,11 +704,75 @@ bool UnifiedLayerRowVisible(const UnifiedLayerRef& ref) {
     return g_doc->rawLayerInfo(ref.sourceIndex).visible;
 }
 
+bool UnifiedLayerHasHiddenAncestor(const UnifiedLayerRef& ref) {
+    if (!g_doc) return false;
+    size_t cur = ref.stackIndex;
+    for (size_t guard = 0; guard < 64 && cur < g_doc->rawLayerCount(); ++guard) {
+        const auto info = g_doc->rawLayerInfo(cur);
+        if (!info.parent_index || *info.parent_index >= g_doc->rawLayerCount()) return false;
+        cur = *info.parent_index;
+        if (!g_doc->rawLayerInfo(cur).visible) return true;
+    }
+    return false;
+}
+
 bool UnifiedLayerIsClippingChild(const UnifiedLayerRef& ref) {
     if (!g_doc) return false;
     if (ref.kind == UnifiedLayerKind::Text) return g_doc->info(ref.sourceIndex).clipping != 0;
     if (ref.kind == UnifiedLayerKind::Image) return g_doc->imageInfo(ref.sourceIndex).clipping != 0;
     return g_doc->rawLayerInfo(ref.sourceIndex).clipping != 0;
+}
+
+bool UnifiedLayerHasMask(const UnifiedLayerRef& ref) {
+    if (!g_doc) return false;
+    if (ref.kind == UnifiedLayerKind::Text) {
+        const auto& li = g_doc->info(ref.sourceIndex);
+        return li.hasPixelMask || li.hasVectorMask;
+    }
+    if (ref.kind == UnifiedLayerKind::Image) {
+        const auto& ii = g_doc->imageInfo(ref.sourceIndex);
+        return ii.hasPixelMask || ii.hasVectorMask;
+    }
+    const auto raw = g_doc->rawLayerInfo(ref.sourceIndex);
+    return raw.has_pixel_mask || raw.has_vector_mask;
+}
+
+bool UnifiedLayerHasEffects(const UnifiedLayerRef& ref) {
+    if (!g_doc) return false;
+    if (ref.kind == UnifiedLayerKind::Text) return g_doc->info(ref.sourceIndex).hasLayerEffects;
+    if (ref.kind == UnifiedLayerKind::Image) return g_doc->imageInfo(ref.sourceIndex).hasLayerEffects;
+    return g_doc->rawLayerInfo(ref.sourceIndex).has_layer_effects;
+}
+
+bool UnifiedLayerHasProtection(const UnifiedLayerRef& ref) {
+    if (!g_doc) return false;
+    if (ref.kind == UnifiedLayerKind::Text) return g_doc->info(ref.sourceIndex).protectionFlags != 0;
+    if (ref.kind == UnifiedLayerKind::Image) return g_doc->imageInfo(ref.sourceIndex).protectionFlags != 0;
+    return g_doc->rawLayerInfo(ref.sourceIndex).protection_flags != 0;
+}
+
+bool IsUnifiedLayerReadOnly(const UnifiedLayerRef& ref) {
+    if (!g_doc) return false;
+    if (ref.group) return false;
+    if (ref.kind == UnifiedLayerKind::Text) {
+        if (ref.sourceIndex >= g_doc->layerCount()) return true;
+        const auto& li = g_doc->info(ref.sourceIndex);
+        return (li.protectionFlags & 0x80000000u) != 0 ||
+            (!TextVisualEditCapability(*g_doc, ref.sourceIndex).supported &&
+             !g_doc->textContainerTransformCapability(ref.sourceIndex).supported);
+    }
+    if (ref.kind == UnifiedLayerKind::Image) {
+        if (ref.sourceIndex >= g_doc->imageLayerCount()) return true;
+        const auto& ii = g_doc->imageInfo(ref.sourceIndex);
+        if (ii.curvesAdjustment)
+            return !g_doc->imageContainerTransformCapability(ref.sourceIndex).supported;
+        if (ii.emptyLayer && !ii.sourceImage) return false;
+        return (ii.protectionFlags & 0x80000000u) != 0 ||
+            (!g_doc->imageSourceReplacementCapability(ref.sourceIndex).supported &&
+             !g_doc->imageContentTransformCapability(ref.sourceIndex).supported &&
+             !g_doc->imageContainerTransformCapability(ref.sourceIndex).supported);
+    }
+    return true;
 }
 
 bool UnifiedLayerRowRelatedToSelection(const UnifiedLayerRef& ref) {
@@ -680,8 +810,7 @@ enum class PsdLayerRowAction : uint8_t {
     EditContent,
     ReplaceContent,
     ReplaceSource,
-    Move,
-    Scale,
+    AdjustContent,
     Reset,
     Import,
 };
@@ -691,8 +820,7 @@ std::wstring PsdLayerActionLabel(PsdLayerRowAction action) {
         case PsdLayerRowAction::EditContent: return L"改内容";
         case PsdLayerRowAction::ReplaceContent: return L"替换";
         case PsdLayerRowAction::ReplaceSource: return L"替换源";
-        case PsdLayerRowAction::Move: return L"移动";
-        case PsdLayerRowAction::Scale: return L"缩放";
+        case PsdLayerRowAction::AdjustContent: return L"调内容";
         case PsdLayerRowAction::Reset: return L"复位";
         case PsdLayerRowAction::Import: return L"导入…";
         default: return {};
@@ -712,30 +840,14 @@ std::wstring PsdLayerActionDisabledReason(const UnifiedLayerRef& ref, PsdLayerRo
         const auto cap = g_doc->imageSourceReplacementCapability(ref.sourceIndex);
         return cap ? std::wstring{} : cap.reason;
     }
-    if (action == PsdLayerRowAction::Move) {
-        if (ref.group) return {}; // validated by the group transaction before any mutation
-        if (ref.kind == UnifiedLayerKind::Text) {
-            const auto cap = g_doc->textContainerTransformCapability(ref.sourceIndex);
-            return cap ? std::wstring{} : cap.reason;
-        }
-        if (ref.kind == UnifiedLayerKind::Image) {
-            const auto cap = g_doc->imageContainerTransformCapability(ref.sourceIndex);
-            return cap ? std::wstring{} : cap.reason;
-        }
-        return L"分组整体移动/缩放由 Part 2 扩展；当前请选择可编辑子图层";
-    }
-    if (action == PsdLayerRowAction::Scale) {
-        if (ref.group) return L"分组整体缩放需同时保持蒙版/剪贴/效果语义，留交 Part 2；本阶段仅接通整体移动事务。";
-        if (ref.kind == UnifiedLayerKind::Text) {
-            if (!PsdTextGeometryScaleEnabled(*g_doc, ref.sourceIndex))
-                return L"textGeometryScale 未开放：文字矢量几何缩放需原生非破坏性写回验证；当前缩放按钮与 W/H 只读，请使用改内容或移动。";
-            return L"当前阶段未实现文字几何缩放";
-        }
-        if (ref.kind == UnifiedLayerKind::Image) {
-            const auto cap = g_doc->imageContentTransformCapability(ref.sourceIndex);
-            return cap ? std::wstring{} : cap.reason;
-        }
-        return L"当前类型不支持缩放";
+    if (action == PsdLayerRowAction::AdjustContent) {
+        if (ref.kind != UnifiedLayerKind::Image) return L"只有图片图层支持调整容器内内容";
+        const auto& ii = g_doc->imageInfo(ref.sourceIndex);
+        if (ii.curvesAdjustment) return L"调整图层不支持内容裁切调整";
+        const auto cap = ii.containerMode == ContainerMode::Removed
+            ? g_doc->imageContainerTransformCapability(ref.sourceIndex)
+            : g_doc->imageContentTransformCapability(ref.sourceIndex);
+        return cap ? std::wstring{} : cap.reason;
     }
     if (action == PsdLayerRowAction::Reset) {
         if (ref.kind == UnifiedLayerKind::Text) {
@@ -750,24 +862,20 @@ std::wstring PsdLayerActionDisabledReason(const UnifiedLayerRef& ref, PsdLayerRo
         return L"当前类型不支持复位";
     }
     if (action == PsdLayerRowAction::Import) {
+        if (ref.kind == UnifiedLayerKind::Image && ref.sourceIndex < g_doc->imageLayerCount() &&
+            g_doc->imageInfo(ref.sourceIndex).emptyLayer) {
+            const auto cap = g_doc->imageSourceReplacementCapability(ref.sourceIndex);
+            return cap ? std::wstring{} : cap.reason;
+        }
         return L"空图层导入需要 Part 2 的图层创建/原生写回能力；当前不会伪造内容";
     }
     return {};
 }
 
-std::vector<PsdLayerRowAction> PsdLayerRowActionsFor(const UnifiedLayerRef& ref) {
-    if (ref.group) return {PsdLayerRowAction::Move, PsdLayerRowAction::Scale};
-    if (ref.kind == UnifiedLayerKind::Text)
-        return {PsdLayerRowAction::EditContent, PsdLayerRowAction::Move,
-                PsdLayerRowAction::Scale, PsdLayerRowAction::Reset};
-    if (ref.kind == UnifiedLayerKind::Image) {
-        const auto& ii = g_doc->imageInfo(ref.sourceIndex);
-        const bool source = ii.smartObjectEmbedded && !ii.smartObjectId.empty();
-        return {source ? PsdLayerRowAction::ReplaceSource : PsdLayerRowAction::ReplaceContent,
-                PsdLayerRowAction::Move, PsdLayerRowAction::Scale, PsdLayerRowAction::Reset};
-    }
-    if (ref.group) return {};
-    return {PsdLayerRowAction::Import};
+std::vector<PsdLayerRowAction> PsdLayerRowActionsFor(const UnifiedLayerRef&) {
+    // Actions already live in the inspector card below the layer list;
+    // keeping rows button-free avoids duplicate chrome and row-height jumps.
+    return {};
 }
 
 struct PsdLayerRowActionHit {
@@ -778,24 +886,90 @@ struct PsdLayerRowActionHit {
     std::wstring reason;
 };
 
+constexpr int kLayerRowHeightLogical = 42;
+constexpr int kLayerRowSelectedHeightLogical = 76;
+constexpr int kLayerRowEyeGutterRightLogical = 25;
+constexpr int kLayerRowContentLeftLogical = 38;
+
+RECT BuildPsdLayerRowEyeHitRect(HWND hwnd, const RECT& rowRect) noexcept {
+    const UINT dpi = PsdWorkspaceDpi(hwnd);
+    const auto px = [dpi](int logical) { return MulDiv(logical, static_cast<int>(dpi), 96); };
+    const int headerH = px(kLayerRowHeightLogical);
+    const int top = rowRect.top + px(1);
+    const int bottom = std::min(rowRect.bottom - px(1), rowRect.top + headerH - px(1));
+    return RECT{rowRect.left + px(1), top, rowRect.left + px(kLayerRowEyeGutterRightLogical), std::max(top + 1, bottom)};
+}
+
+int DesiredLayerRowHeightPx(HWND hwnd, int rowIndex, int selectedRow) noexcept {
+    bool expand = false;
+    if (rowIndex >= 0 && rowIndex == selectedRow && g_doc &&
+        static_cast<size_t>(rowIndex) < g_unifiedLayers.size()) {
+        expand = !PsdLayerRowActionsFor(g_unifiedLayers[static_cast<size_t>(rowIndex)]).empty();
+    }
+    return std::max(24, PsdUiPx(hwnd, expand ? kLayerRowSelectedHeightLogical : kLayerRowHeightLogical));
+}
+
+void SyncLayerListItemHeights(HWND hwnd) noexcept {
+    if (!g_layerList || !IsWindow(g_layerList)) return;
+    HWND dpiOwner = hwnd ? hwnd : g_hwnd;
+    const int selectedRow = static_cast<int>(SendMessageW(g_layerList, LB_GETCURSEL, 0, 0));
+    const int count = static_cast<int>(SendMessageW(g_layerList, LB_GETCOUNT, 0, 0));
+    bool changed = false;
+    for (int i = 0; i < count; ++i) {
+        const int desired = DesiredLayerRowHeightPx(dpiOwner, i, selectedRow);
+        const LRESULT current = SendMessageW(g_layerList, LB_GETITEMHEIGHT, static_cast<WPARAM>(i), 0);
+        if (current == LB_ERR || static_cast<int>(current) != desired) {
+            if (!changed) SendMessageW(g_layerList, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(g_layerList, LB_SETITEMHEIGHT, static_cast<WPARAM>(i), desired);
+            changed = true;
+        }
+    }
+    if (changed) {
+        SendMessageW(g_layerList, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(g_layerList, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    }
+}
+
+bool IsPrimaryPsdLayerRowAction(PsdLayerRowAction action) noexcept {
+    return action == PsdLayerRowAction::EditContent ||
+        action == PsdLayerRowAction::ReplaceContent ||
+        action == PsdLayerRowAction::ReplaceSource ||
+        action == PsdLayerRowAction::Import;
+}
+
 std::vector<PsdLayerRowActionHit> BuildPsdLayerRowActionHits(
     const UnifiedLayerRef& ref, const RECT& rowRect) {
     std::vector<PsdLayerRowActionHit> hits;
     if (!g_doc) return hits;
     const UINT dpi = PsdWorkspaceDpi(g_hwnd);
     const auto px = [dpi](int logical) { return MulDiv(logical, static_cast<int>(dpi), 96); };
-    int x = rowRect.left + px(8);
-    const int y = rowRect.top + px(45);
-    const int h = px(22);
-    const int gap = px(4);
+    const bool isClipping = UnifiedLayerIsClippingChild(ref);
+    const int indent = static_cast<int>(ref.depth) * px(12) + (isClipping ? px(10) : 0);
+    int x = rowRect.left + px(kLayerRowContentLeftLogical) + indent;
+    const int y = rowRect.top + px(46);
+    const int h = std::max(18, px(21));
+    const int gap = std::max(3, px(5));
+    HDC dc = g_layerList ? GetDC(g_layerList) : nullptr;
     for (const auto action : PsdLayerRowActionsFor(ref)) {
         const std::wstring label = PsdLayerActionLabel(action);
         const std::wstring reason = PsdLayerActionDisabledReason(ref, action);
-        const int width = px(static_cast<int>(label.size()) * 13 + 14);
-        if (x + width > rowRect.right - px(6)) break;
+        int textW = px(static_cast<int>(label.size()) * 12);
+        if (dc) {
+            HFONT measureFont = (IsPrimaryPsdLayerRowAction(action) && g_uiSmallBoldFont)
+                ? g_uiSmallBoldFont : (g_uiSmallFont ? g_uiSmallFont : g_uiFont);
+            HGDIOBJ oldFont = measureFont ? SelectObject(dc, measureFont) : nullptr;
+            SIZE sz{};
+            if (GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &sz)) {
+                textW = sz.cx;
+            }
+            if (oldFont) SelectObject(dc, oldFont);
+        }
+        const int width = std::max(px(40), textW + px(16));
+        if (x + width > rowRect.right - px(8)) break;
         hits.push_back({action, RECT{x, y, x + width, y + h}, reason.empty(), label, reason});
         x += width + gap;
     }
+    if (dc) ReleaseDC(g_layerList, dc);
     return hits;
 }
 
@@ -808,9 +982,17 @@ void RefreshUnifiedLayerRow(UnifiedLayerKind kind, size_t sourceIndex) {
         const auto& ref = g_unifiedLayers[rowIndex];
         if (ref.kind != kind || ref.sourceIndex != sourceIndex) continue;
         const std::wstring row = BuildUnifiedLayerRow(ref);
+        SendMessageW(g_layerList, WM_SETREDRAW, FALSE, 0);
         SendMessageW(g_layerList, LB_DELETESTRING, rowIndex, 0);
         SendMessageW(g_layerList, LB_INSERTSTRING, rowIndex, reinterpret_cast<LPARAM>(row.c_str()));
         if (selectedRow >= 0) SendMessageW(g_layerList, LB_SETCURSEL, selectedRow, 0);
+        SyncLayerListItemHeights(g_hwnd);
+        SendMessageW(g_layerList, WM_SETREDRAW, TRUE, 0);
+        RECT item{};
+        if (SendMessageW(g_layerList, LB_GETITEMRECT, rowIndex, reinterpret_cast<LPARAM>(&item)) != LB_ERR)
+            InvalidateRect(g_layerList, &item, FALSE);
+        else
+            InvalidateRect(g_layerList, nullptr, FALSE);
         return;
     }
 }
@@ -866,6 +1048,15 @@ void UpdateDirtyStatus() {
     if (g_textConfirmButton) EnableWindow(g_textConfirmButton, (allowActions && g_textEditPending) ? TRUE : FALSE);
     if (g_textCancelButton) EnableWindow(g_textCancelButton,
         ((allowActions && g_textEditPending) || CanCancelFailedTextEdit()) ? TRUE : FALSE);
+    if (g_imageResetButton && g_editorMode == 0) {
+        bool canResetText = false;
+        if (allowActions && g_doc && g_selectedLayer >= 0 &&
+            static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+            const auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
+            canResetText = HasTextTranslation(li);
+        }
+        EnableWindow(g_imageResetButton, canResetText ? TRUE : FALSE);
+    }
     if (g_imagePreview) InvalidateRect(g_imagePreview,&g_rightPanelRect,FALSE);
 }
 
@@ -876,13 +1067,16 @@ void UpdateDirtyStatus() {
 void UpdatePsdWorkspaceReadinessUiState() {
     const BOOL browseReady = PsdCanBrowse() ? TRUE : FALSE;
     const BOOL editReady = PsdCanMutate() ? TRUE : FALSE;
-    for (HWND control : {g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton,
-                         g_toolTransformButton, g_toolBatchButton, g_layerList,
-                         g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit,
+    for (HWND control : {g_toolSelectMoveButton, g_toolBatchButton, g_layerList,
+                         g_layerFilterButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit,
                          g_clippingIndependentButton, g_clippingLinkedButton, g_clippingCancelButton}) {
         if (control) EnableWindow(control, browseReady);
     }
     if (g_moreCommandsButton) EnableWindow(g_moreCommandsButton, editReady);
+    if (g_fitViewButton) EnableWindow(g_fitViewButton, browseReady);
+    if (g_saveOriginalButton) EnableWindow(g_saveOriginalButton, editReady);
+    if (g_saveButton) EnableWindow(g_saveButton, editReady);
+    if (g_imageExportButton) EnableWindow(g_imageExportButton, editReady);
 
     // Keep the document navigable while its first composite is being prepared,
     // but do not expose controls that could mutate the document before the
@@ -890,10 +1084,11 @@ void UpdatePsdWorkspaceReadinessUiState() {
     if (!editReady) {
         for (HWND control : {
                  g_layerNameEdit, g_textEdit, g_fontSearchEdit, g_fontCombo,
-                 g_fontSizeEdit, g_fontSizeMinusButton, g_fontSizePlusButton,
+                 g_fontSizeEdit, g_fontSizeTrack, g_fontSizeMinusButton, g_fontSizePlusButton,
                  g_textColorButton, g_textAlignCombo,
+                 g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton,
                  g_imageNameEdit, g_imagePathEdit, g_imageChooseButton,
-                 g_imageFitCombo, g_imageScaleTrack, g_imageResetButton,
+                 g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit, g_imageRotationTrack, g_containerRotationTrack, g_imageResetButton,
                  g_imageExportButton,
                  g_containerAdjustButton, g_containerRemoveButton,
                  g_containerRestoreButton, g_containerXEdit, g_containerYEdit,
@@ -930,7 +1125,12 @@ void SetPsdDynamicLabelText(HWND control, const std::wstring& text) {
     if (GetWindowTextString(control) == text) return;
     SetWindowTextW(control, text.c_str());
     InvalidateRect(control, nullptr, FALSE);
-    RefreshPsdInspectorLayout();
+    if (IsWindowVisible(control) || control == g_fontStatus) {
+        RefreshPsdInspectorLayout();
+    } else if (control == g_infoLabel && g_imagePreview &&
+               PsdPanelRectVisible(g_inspectorStatusRect)) {
+        InvalidateRect(g_imagePreview, &g_inspectorStatusRect, FALSE);
+    }
 }
 
 void SetPsdOperationStatus(const std::wstring& text) {
@@ -1071,6 +1271,10 @@ void ApplyLayerFilterPreserveSelection(bool activateFallback = true) {
         }
     }
     SendMessageW(g_layerList, LB_SETCURSEL, wanted, 0);
+    g_layerHoverRow = -1;
+    g_layerHoverActionIndex = -1;
+    g_layerHoverEyeRow = -1;
+    SyncLayerListItemHeights(g_hwnd);
     SendMessageW(g_layerList, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_layerList, nullptr, FALSE);
     if (activateFallback && !g_textEditPending) {
@@ -1292,6 +1496,7 @@ void ReplaceTextFromSearch(bool replaceAllLayers) {
 void RefreshUnifiedLayerRowsPreserveSelection() {
     if (!g_layerList || !g_doc) return;
     const int selectedRow = static_cast<int>(SendMessageW(g_layerList, LB_GETCURSEL, 0, 0));
+    SendMessageW(g_layerList, WM_SETREDRAW, FALSE, 0);
     for (size_t rowIndex = 0; rowIndex < g_unifiedLayers.size(); ++rowIndex) {
         const std::wstring row = BuildUnifiedLayerRow(g_unifiedLayers[rowIndex]);
         SendMessageW(g_layerList, LB_DELETESTRING, rowIndex, 0);
@@ -1300,6 +1505,9 @@ void RefreshUnifiedLayerRowsPreserveSelection() {
     if (selectedRow >= 0 && static_cast<size_t>(selectedRow) < g_unifiedLayers.size()) {
         SendMessageW(g_layerList, LB_SETCURSEL, selectedRow, 0);
     }
+    SyncLayerListItemHeights(g_hwnd);
+    SendMessageW(g_layerList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_layerList, nullptr, FALSE);
 }
 
 std::vector<UnifiedLayerRef> BuildUnifiedLayerRefs(const ITextDocument& document) {
@@ -1344,7 +1552,7 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
     if (actual == g_allUnifiedLayers.end()) return;
     const auto ref = *actual;
     if (g_previewDragging || g_previewDragFramePending || g_previewScaleFramePending ||
-        g_previewFastInteraction || g_imageInteractionBaseline)
+        g_imageInteractionBaseline)
         FinishPsdImageInteraction();
     auto findRow = [&]() {
         return std::find_if(g_unifiedLayers.begin(), g_unifiedLayers.end(),
@@ -1370,14 +1578,18 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
     g_editorMode = selectedText >= 0 ? 0 : (selectedImage >= 0 ? 1 : 2);
     g_selectedLayer = selectedText;
     g_selectedImageLayer = selectedImage;
+    if (outlineChanged || selectedImage < 0) {
+        g_imageContentAdjustMode = false;
+        if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
+    }
     if (outlineChanged && g_imagePreview) {
         // The list notification has already selected its native row. Present
         // the new outline before any list scrolling or inspector work.
         InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
-        UpdateWindow(g_imagePreview);
     }
     if (SendMessageW(g_layerList, LB_GETCURSEL, 0, 0) != static_cast<LRESULT>(rowIndex))
         SendMessageW(g_layerList, LB_SETCURSEL, rowIndex, 0);
+    SyncLayerListItemHeights(g_hwnd);
     const int top = static_cast<int>(SendMessageW(g_layerList, LB_GETTOPINDEX, 0, 0));
     RECT item{}, client{};
     if (static_cast<int>(rowIndex) < top ||
@@ -1395,11 +1607,13 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
             LoadLayerIntoUi(selectedText);
         } else if (selectedImage >= 0) {
             LoadImageLayerIntoUi(selectedImage);
+        } else if (ref.group) {
+            LoadGroupLayerIntoUi(ref);
         } else {
             const auto raw = g_doc->rawLayerInfo(ref.sourceIndex);
-            const std::wstring reason = ref.group ? L"分组结构：双击展开/折叠；选择组内图像/文字/形状层编辑，剪贴层与效果会联动跟随。" :
-                (raw.adjustment_or_fill ? L"调整/填充层：原样保留，请使用 Photoshop 修改。" :
-                 L"当前图层不支持安全快速编辑，原样保留；请使用 Photoshop 修改。");
+            const std::wstring reason = raw.adjustment_or_fill
+                ? L"调整/填充层：原样保留，请使用 Photoshop 修改。"
+                : L"当前图层不支持安全快速编辑，原样保留；请使用 Photoshop 修改。";
             SetPsdDynamicLabelText(g_layerFeatureStatus, reason);
         }
         if (g_layerAliasEdit) {
@@ -1411,16 +1625,70 @@ void SelectUnifiedLayerByRef(const UnifiedLayerRef& requested) {
         }
     }
     RefreshPsdInspectorLayout();
-    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    if (g_imagePreview) {
+        if (outlineChanged && g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top)
+            InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+        if (g_rightPropertiesRect.right > g_rightPropertiesRect.left && g_rightPropertiesRect.bottom > g_rightPropertiesRect.top)
+            InvalidateRect(g_imagePreview, &g_rightPropertiesRect, FALSE);
+    }
 }
 
 std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canvasY) {
+    return HitTestWorkspaceLayerImpl(canvasX, canvasY, {}, nullptr);
+}
+
+std::optional<UnifiedLayerRef> HitTestWorkspaceLayerImpl(
+    double canvasX, double canvasY,
+    std::span<const size_t> skipStackIndices,
+    bool* outTextBoxGap) {
+    if (outTextBoxGap) *outTextBoxGap = false;
     if (!g_doc) return std::nullopt;
+    // S1b: query the S3 ViewportScene real Alpha + mask + clipping stack first.
+    if (const auto scene = ResolveActiveViewportScene()) {
+        qiewer::psdedit::ViewportHitTestOptions options;
+        options.alphaThreshold = 10;
+        if (g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+            options.selectedTextRecordIndex = g_doc->info(static_cast<size_t>(g_selectedLayer)).stackIndex;
+        }
+        options.skipRecordIndices = skipStackIndices;
+        options.outHitTextBoxGap = outTextBoxGap;
+        const auto hitRecord = qiewer::psdedit::HitTestViewportScene(*scene, canvasX, canvasY, options);
+        if (!hitRecord) return std::nullopt;
+        for (const auto& ref : g_allUnifiedLayers) {
+            if (!ref.group && ref.kind != UnifiedLayerKind::Other && ref.stackIndex == *hitRecord)
+                return ref;
+        }
+        return std::nullopt;
+    }
+    const auto isSkipped = [&](size_t stackIndex) -> bool {
+        return std::ranges::find(skipStackIndices, stackIndex) != skipStackIndices.end();
+    };
+    const auto ancestorsVisible = [&](size_t stackIndex) -> bool {
+        if (stackIndex >= g_doc->rawLayerCount()) return false;
+        auto parent = g_doc->rawLayerInfo(stackIndex).parent_index;
+        while (parent && *parent < g_doc->rawLayerCount()) {
+            const auto pinfo = g_doc->rawLayerInfo(*parent);
+            if (!pinfo.visible) return false;
+            parent = pinfo.parent_index;
+        }
+        return true;
+    };
+    const auto ancestorSkipped = [&](size_t stackIndex) -> bool {
+        if (stackIndex >= g_doc->rawLayerCount()) return false;
+        auto parent = g_doc->rawLayerInfo(stackIndex).parent_index;
+        while (parent && *parent < g_doc->rawLayerCount()) {
+            if (isSkipped(*parent)) return true;
+            parent = g_doc->rawLayerInfo(*parent).parent_index;
+        }
+        return false;
+    };
     for (const auto& ref : g_allUnifiedLayers) {
+        if (isSkipped(ref.stackIndex) || ancestorSkipped(ref.stackIndex)) continue;
+        if (!ancestorsVisible(ref.stackIndex)) continue;
         if (ref.kind == UnifiedLayerKind::Image) {
             if (ref.sourceIndex >= g_doc->imageLayerCount()) continue;
             const auto& ii = g_doc->imageInfo(ref.sourceIndex);
-            if (!ii.visible) continue;
+            if (!ii.visible || ii.curvesAdjustment) continue;
             const RectD footprint = ExactLayerFootprint(ii);
             if (!footprint.contains(canvasX, canvasY)) continue;
 
@@ -1480,8 +1748,6 @@ std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canv
                             return ref;
                         }
                     }
-                } else {
-                    return ref;
                 }
             }
         } else if (ref.kind == UnifiedLayerKind::Text) {
@@ -1501,14 +1767,18 @@ std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canv
                     const auto x = std::min(proxy.glyphWidth-1u, static_cast<uint32_t>(px * proxy.glyphWidth / width));
                     const auto y = std::min(proxy.glyphHeight-1u, static_cast<uint32_t>(py * proxy.glyphHeight / height));
                     const size_t alpha = (static_cast<size_t>(y)*proxy.glyphWidth+x)*4u+3u;
-                    if (alpha < proxy.glyphBgra.size() && proxy.glyphBgra[alpha] >= 10u) return ref;
+                    const bool pixelHit = alpha < proxy.glyphBgra.size() && proxy.glyphBgra[alpha] >= 10u;
+                    if (outTextBoxGap) *outTextBoxGap = !pixelHit;
+                    return ref;
                 }
                 continue;
             }
+            bool insideTextBox = false;
             if (li.originalBounds && !HasTextRasterChange(li)) {
                 const auto& b = *li.originalBounds;
                 if (canvasX < b[1]+li.translationX || canvasX >= b[3]+li.translationX ||
                     canvasY < b[0]+li.translationY || canvasY >= b[2]+li.translationY) continue;
+                insideTextBox = true;
             }
             const auto textRaster = g_doc->currentTextRaster(ref.sourceIndex);
             if (textRaster.has_value()) {
@@ -1516,16 +1786,24 @@ std::optional<UnifiedLayerRef> HitTestWorkspaceLayer(double canvasX, double canv
                 const int iy = static_cast<int>(std::floor(canvasY));
                 if (ix >= textRaster->left && ix < textRaster->right &&
                     iy >= textRaster->top && iy < textRaster->bottom) {
+                    insideTextBox = true;
                     const int px = ix - textRaster->left;
                     const int py = iy - textRaster->top;
                     if (px >= 0 && px < static_cast<int>(textRaster->raster.width) &&
                         py >= 0 && py < static_cast<int>(textRaster->raster.height)) {
                         const size_t pidx = static_cast<size_t>(py * textRaster->raster.width + px) * 4;
                         if (pidx + 3 < textRaster->raster.rgba.size()) {
-                            if (textRaster->raster.rgba[pidx + 3] >= 10) return ref;
+                            if (textRaster->raster.rgba[pidx + 3] >= 10) {
+                                if (outTextBoxGap) *outTextBoxGap = false;
+                                return ref;
+                            }
                         }
                     }
                 }
+            }
+            if (insideTextBox) {
+                if (outTextBoxGap) *outTextBoxGap = true;
+                return ref;
             }
         }
     }
@@ -1550,9 +1828,14 @@ void PopulateLayerList(bool activateFallback = true) {
 }
 
 
-void ReloadWorkspaceAfterSnapshot(int preferredMode, int preferredText, int preferredImage) {
+void ReloadWorkspaceAfterSnapshot(int preferredMode, int preferredText, int preferredImage,
+    std::optional<size_t> preferredGroupStack = std::nullopt) {
     if (!g_doc) return;
     g_historyRestoreInProgress = true;
+    if (preferredMode != 1 || preferredImage < 0) {
+        g_imageContentAdjustMode = false;
+        if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
+    }
     CancelExactPreviewWork();
     PopulateLayerList();
     if (preferredMode == 0 && preferredText >= 0 &&
@@ -1563,6 +1846,11 @@ void ReloadWorkspaceAfterSnapshot(int preferredMode, int preferredText, int pref
                static_cast<size_t>(preferredImage) < g_doc->imageLayerCount()) {
         SelectUnifiedLayerByRef(UnifiedLayerRef{
             UnifiedLayerKind::Image, static_cast<size_t>(preferredImage)});
+    } else if (preferredMode == 2 && preferredGroupStack) {
+        const auto found = std::find_if(g_allUnifiedLayers.begin(), g_allUnifiedLayers.end(),
+            [&](const UnifiedLayerRef& r) { return r.group && r.stackIndex == *preferredGroupStack; });
+        if (found != g_allUnifiedLayers.end()) SelectUnifiedLayerByRef(*found);
+        else SetEditorMode(2);
     } else {
         SetEditorMode(2);
     }
@@ -1620,9 +1908,53 @@ bool PsdDocumentEditableStateEqual(const ITextDocument& a, const ITextDocument& 
             !SameContainerState(left.currentContainer, right.currentContainer) ||
             left.removedBaseValid != right.removedBaseValid ||
             !SameContainerState(left.removedBaseContainer, right.removedBaseContainer) ||
-            !SamePsdScalar(left.removedScale, right.removedScale)) return false;
+            !SamePsdScalar(left.removedScale, right.removedScale) ||
+            !SamePsdScalar(left.maskOffsetX, right.maskOffsetX) ||
+            !SamePsdScalar(left.maskOffsetY, right.maskOffsetY) ||
+            !SamePsdScalar(left.maskScaleX, right.maskScaleX) ||
+            !SamePsdScalar(left.maskScaleY, right.maskScaleY)) return false;
     }
+    if (a.visibilityOverrides() != b.visibilityOverrides()) return false;
     return true;
+}
+
+void ToggleUnifiedLayerVisibility(const UnifiedLayerRef& ref) {
+    if (!g_doc || !PsdCanMutate() || g_textEditPending || ref.stackIndex >= g_doc->rawLayerCount()) return;
+    auto baseline = SnapshotPsdDocument();
+    if (!baseline) {
+        SetPsdOperationStatus(L"无法创建图层显隐撤销快照。");
+        return;
+    }
+    const bool nextVisible = !g_doc->layerVisible(ref.stackIndex);
+    g_doc->setLayerVisible(ref.stackIndex, nextVisible);
+    const bool committed = CommitOperationFromBaseline(
+        std::move(baseline), nextVisible ? L"显示图层" : L"隐藏图层");
+    if (!committed) return;
+    if (g_layerList) {
+        bool invalidatedAny = false;
+        for (size_t ri = 0; ri < g_unifiedLayers.size(); ++ri) {
+            const auto& row = g_unifiedLayers[ri];
+            bool affected = row.stackIndex == ref.stackIndex;
+            if (!affected && ref.group) {
+                size_t cur = row.stackIndex;
+                for (size_t guard = 0; guard < 64 && cur < g_doc->rawLayerCount(); ++guard) {
+                    const auto info = g_doc->rawLayerInfo(cur);
+                    if (!info.parent_index || *info.parent_index >= g_doc->rawLayerCount()) break;
+                    cur = *info.parent_index;
+                    if (cur == ref.stackIndex) {
+                        affected = true;
+                        break;
+                    }
+                }
+            }
+            if (affected) {
+                InvalidateLayerListRow(g_layerList, static_cast<int>(ri));
+                invalidatedAny = true;
+            }
+        }
+        if (!invalidatedAny) InvalidateRect(g_layerList, nullptr, FALSE);
+    }
+    ScheduleExactPreviewAsync();
 }
 
 bool CommitOperationFromBaseline(std::shared_ptr<ITextDocument> baseline, const wchar_t* label) {
@@ -1665,6 +1997,8 @@ void UndoPsdOperation() {
     const int mode = g_editorMode;
     const int text = g_selectedLayer;
     const int image = g_selectedImageLayer;
+    const auto prevSel = CurrentUnifiedSelectionRef();
+    const std::optional<size_t> groupStack = (prevSel && prevSel->group) ? std::optional(prevSel->stackIndex) : std::nullopt;
     auto current = SnapshotPsdDocument();
     if (!current) return;
     PsdHistoryNode prev = std::move(g_undoHistory.back());
@@ -1673,7 +2007,7 @@ void UndoPsdOperation() {
     g_doc = std::move(prev.document);
     g_currentRevision = prev.revision;
     if (recoverPreview) RestoreReadinessForPreviewRecovery();
-    ReloadWorkspaceAfterSnapshot(mode, text, image);
+    ReloadWorkspaceAfterSnapshot(mode, text, image, groupStack);
     if (recoverPreview) {
         UpdateImagePreviewHint();
         UpdatePsdWorkspaceReadinessUiState();
@@ -1688,6 +2022,8 @@ void RedoPsdOperation() {
     const int mode = g_editorMode;
     const int text = g_selectedLayer;
     const int image = g_selectedImageLayer;
+    const auto prevSel = CurrentUnifiedSelectionRef();
+    const std::optional<size_t> groupStack = (prevSel && prevSel->group) ? std::optional(prevSel->stackIndex) : std::nullopt;
     auto current = SnapshotPsdDocument();
     if (!current) return;
     PsdHistoryNode next = std::move(g_redoHistory.back());
@@ -1696,7 +2032,7 @@ void RedoPsdOperation() {
     g_undoHistory.push_back(PsdHistoryNode{std::move(current), g_currentRevision, L"撤回"});
     g_doc = std::move(next.document);
     g_currentRevision = next.revision;
-    ReloadWorkspaceAfterSnapshot(mode, text, image);
+    ReloadWorkspaceAfterSnapshot(mode, text, image, groupStack);
 }
 
 bool BeginPendingTextEdit(bool visual) {
@@ -1761,8 +2097,25 @@ uint64_t LayerThumbKey(const UnifiedLayerRef& ref, uint64_t revision,
     return h;
 }
 
+uint64_t LayerThumbRevision(const UnifiedLayerRef& ref, uint64_t revision,
+                            bool includeInteractionSource) noexcept {
+    // Original image-layer rasters are immutable within a document generation.
+    // Do not key their cached thumbnails on document revision, or unrelated
+    // visibility toggles/renames/transforms invalidate them and flash icons.
+    if (!includeInteractionSource && ref.kind == UnifiedLayerKind::Image) return 0;
+    return revision;
+}
+
+bool LayerThumbRevisionBound(const UnifiedLayerRef& ref,
+                             bool includeInteractionSource) noexcept {
+    return includeInteractionSource
+        ? (ref.kind != UnifiedLayerKind::Text)
+        : (ref.kind != UnifiedLayerKind::Image);
+}
+
 uint64_t CurrentLayerThumbKey(const UnifiedLayerRef& ref) {
-    return LayerThumbKey(ref, g_currentRevision, g_documentGeneration);
+    return LayerThumbKey(ref, LayerThumbRevision(ref, g_currentRevision, false),
+                         g_documentGeneration);
 }
 
 std::shared_ptr<LayerThumbBitmap> BuildLayerThumb(
@@ -1850,6 +2203,7 @@ void LayerThumbWorkerMain() {
         ready->sessionGeneration = job.sessionGeneration;
         ready->documentGeneration = job.documentGeneration;
         ready->revision = job.revision;
+        ready->revisionBound = job.revisionBound;
         ready->sourceIndex = job.ref.sourceIndex;
         ready->interactionSourceOnly = job.includeInteractionSource;
         ready->textMoveProxyOnly = job.includeInteractionSource && job.ref.kind == UnifiedLayerKind::Text;
@@ -1957,7 +2311,8 @@ void ShutdownLayerThumbWorkers() {
 void RequestLayerThumbAsync(const UnifiedLayerRef& ref, bool includeInteractionSource = false) {
     if (!g_doc || ref.kind == UnifiedLayerKind::Other || !g_hwnd) return;
 
-    const uint64_t revision = g_currentRevision;
+    const uint64_t revision = LayerThumbRevision(ref, g_currentRevision, includeInteractionSource);
+    const bool revisionBound = LayerThumbRevisionBound(ref, includeInteractionSource);
     const uint64_t documentGeneration = g_documentGeneration;
     const uint64_t sessionGeneration = g_sessionGeneration;
     const uint64_t baseKey = LayerThumbKey(ref, revision, documentGeneration);
@@ -1986,6 +2341,7 @@ void RequestLayerThumbAsync(const UnifiedLayerRef& ref, bool includeInteractionS
     job.sessionGeneration = sessionGeneration;
     job.documentGeneration = documentGeneration;
     job.revision = revision;
+    job.revisionBound = revisionBound;
     job.epoch = g_layerThumbEpoch.load(std::memory_order_relaxed);
     job.includeInteractionSource = includeInteractionSource;
     {
@@ -1993,7 +2349,7 @@ void RequestLayerThumbAsync(const UnifiedLayerRef& ref, bool includeInteractionS
         // Prioritize newest visible requests. Scrolling rapidly should not make the
         // current viewport wait behind dozens of thumbnails that are no longer seen.
         g_layerThumbQueue.push_front(std::move(job));
-        constexpr size_t kMaximumQueuedThumbs = 24;
+        constexpr size_t kMaximumQueuedThumbs = 48;
         while (g_layerThumbQueue.size() > kMaximumQueuedThumbs) {
             const uint64_t dropped = g_layerThumbQueue.back().key;
             g_layerThumbQueue.pop_back();

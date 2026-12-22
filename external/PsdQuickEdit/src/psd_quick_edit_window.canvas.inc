@@ -20,6 +20,90 @@ void CapturePsdInteractionCoverage(size_t stackIndex, psdtext::LayerOperation op
     g_psdInteractionCoverage = {stackIndex, operation, g_doc->operationTargets(stackIndex, operation)};
 }
 
+bool PrepareViewportDragPreviewBaseFrom(
+    bool scaling, std::shared_ptr<const qiewer::psdedit::ViewportScene> base) {
+    if (g_viewportDragPreview.base && g_viewportDragPreview.revision == g_currentRevision) {
+        g_viewportDragPreview.scaling = g_viewportDragPreview.scaling || scaling;
+        return true;
+    }
+    if (!base || base->sampling || !g_imagePreview || !EnsurePreviewD2DTarget(g_imagePreview) ||
+        !g_previewD2dContext) {
+        return false;
+    }
+    g_viewportDragPreview.base = base;
+    g_viewportDragPreview.frame = std::move(base);
+    g_viewportDragPreview.revision = g_currentRevision;
+    g_viewportDragPreview.scaling = scaling;
+    return true;
+}
+
+bool PrepareViewportDragPreviewBase(bool scaling) {
+    return PrepareViewportDragPreviewBaseFrom(scaling, ResolveActiveViewportScene());
+}
+
+void UpdateViewportDragPreview() {
+    if (!g_doc || !g_imageInteractionBaseline || !g_viewportDragPreview.base) return;
+    std::vector<qiewer::psdedit::ViewportLayerUpdate> updates;
+    const size_t textCount = std::min(g_doc->layerCount(), g_imageInteractionBaseline->layerCount());
+    for (size_t i = 0; i < textCount; ++i) {
+        const auto& base = g_imageInteractionBaseline->info(i);
+        const auto& cur = g_doc->info(i);
+        const int64_t dx = static_cast<int64_t>(cur.translationX) - base.translationX;
+        const int64_t dy = static_cast<int64_t>(cur.translationY) - base.translationY;
+        if (dx == 0 && dy == 0) continue;
+        updates.push_back({cur.stackIndex, dx, dy, std::nullopt, std::nullopt, std::nullopt, false});
+    }
+    const size_t imgCount = std::min(g_doc->imageLayerCount(), g_imageInteractionBaseline->imageLayerCount());
+    for (size_t i = 0; i < imgCount; ++i) {
+        const auto& base = g_imageInteractionBaseline->imageInfo(i);
+        const auto& cur = g_doc->imageInfo(i);
+        const bool containerChanged =
+            std::fabs(cur.currentContainer.x - base.currentContainer.x) > 1e-6 ||
+            std::fabs(cur.currentContainer.y - base.currentContainer.y) > 1e-6 ||
+            std::fabs(cur.currentContainer.width - base.currentContainer.width) > 1e-6 ||
+            std::fabs(cur.currentContainer.height - base.currentContainer.height) > 1e-6 ||
+            std::fabs(cur.currentContainer.rotation - base.currentContainer.rotation) > 1e-6 ||
+            cur.containerMode != base.containerMode;
+        const bool contentChanged =
+            std::fabs(cur.userScale - base.userScale) > 1e-6 ||
+            std::fabs(cur.offsetX - base.offsetX) > 1e-6 ||
+            std::fabs(cur.offsetY - base.offsetY) > 1e-6 ||
+            std::fabs(cur.imageRotation - base.imageRotation) > 1e-6 ||
+            cur.fitMode != base.fitMode;
+        if (!containerChanged && !contentChanged) continue;
+        if (cur.curvesAdjustment) {
+            const int64_t dx = static_cast<int64_t>(std::llround(cur.currentContainer.x - base.currentContainer.x));
+            const int64_t dy = static_cast<int64_t>(std::llround(cur.currentContainer.y - base.currentContainer.y));
+            updates.push_back({cur.stackIndex, dx, dy, std::nullopt, ComputeImageMaskBounds(cur), std::nullopt, true});
+            continue;
+        }
+        const bool pureTranslation =
+            !contentChanged && cur.containerMode != ContainerMode::Removed &&
+            std::fabs(cur.currentContainer.width - base.currentContainer.width) <= 1e-6 &&
+            std::fabs(cur.currentContainer.height - base.currentContainer.height) <= 1e-6 &&
+            std::fabs(cur.currentContainer.rotation - base.currentContainer.rotation) <= 1e-6;
+        if (pureTranslation) {
+            const int64_t dx = static_cast<int64_t>(cur.left) - base.left;
+            const int64_t dy = static_cast<int64_t>(cur.top) - base.top;
+            updates.push_back({cur.stackIndex, dx, dy, std::nullopt, ComputeImageMaskBounds(cur), std::nullopt, false});
+        } else {
+            const auto placement = ViewportImagePlacement(cur);
+            if (!placement) {
+                g_viewportDragPreview.frame.reset();
+                return;
+            }
+            updates.push_back({cur.stackIndex, 0, 0, placement, ComputeImageMaskBounds(cur), std::nullopt, false});
+        }
+    }
+    if (updates.empty()) {
+        g_viewportDragPreview.frame = g_viewportDragPreview.base;
+    } else {
+        auto frame = qiewer::psdedit::TransformViewportLayers(g_viewportDragPreview.base, updates);
+        g_viewportDragPreview.frame = frame ? std::move(frame) : g_viewportDragPreview.base;
+    }
+    g_viewportDragPreview.revision = g_currentRevision;
+}
+
 bool CheckPsdInteractionCoverage(size_t stackIndex, psdtext::LayerOperation operation) {
     if (!g_doc || !g_imageInteractionBaseline || stackIndex >= g_doc->rawLayerCount()) return false;
     const auto& captured = g_psdInteractionCoverage;
@@ -33,28 +117,37 @@ bool CheckPsdInteractionCoverage(size_t stackIndex, psdtext::LayerOperation oper
     return false;
 }
 
-bool BeginPsdGroupMoveTransaction(const UnifiedLayerRef& group) {
+bool BeginPsdGroupInteractionTransaction(const UnifiedLayerRef& group, bool scaling = false) {
     if (!PsdCanMutate() || !g_doc || !group.group || g_textEditPending) return false;
     if (g_imageInteractionBaseline && g_imageInteractionLayer == GroupInteractionIdentity) {
         KillImagePreviewSettleTimer(g_hwnd);
         return CheckPsdInteractionCoverage(group.stackIndex, psdtext::LayerOperation::MoveGroup);
     }
     std::wstring reason;
-    if (!GroupMoveCapability(group, &reason)) {
+    const bool ok = scaling ? GroupScaleCapability(group, &reason) : GroupMoveCapability(group, &reason);
+    if (!ok) {
         SetPsdOperationStatus(reason);
         return false;
     }
     FinishPsdImageInteraction();
     auto baseline = SnapshotPsdDocument();
     if (!baseline) {
-        SetPsdOperationStatus(L"无法创建图层组移动快照，本次修改未应用。");
+        SetPsdOperationStatus(L"无法创建图层组操作快照，本次修改未应用。");
         return false;
     }
     g_imageInteractionBaseline = std::move(baseline);
     g_imageInteractionLayer = GroupInteractionIdentity;
+    g_groupInteractionBaselineBounds = ComputeGroupBounds(*g_imageInteractionBaseline, group);
+    g_groupInteractionScaling = scaling;
     CapturePsdInteractionCoverage(group.stackIndex, psdtext::LayerOperation::MoveGroup);
+    auto activeViewportScene = ResolveActiveViewportScene();
     CancelExactPreviewWork();
+    PrepareViewportDragPreviewBaseFrom(scaling, std::move(activeViewportScene));
     return true;
+}
+
+bool BeginPsdGroupMoveTransaction(const UnifiedLayerRef& group) {
+    return BeginPsdGroupInteractionTransaction(group, false);
 }
 
 bool BeginPsdTextMoveTransaction() {
@@ -70,18 +163,21 @@ bool BeginPsdTextMoveTransaction() {
             return false;
         }
     }
-    if (!TextMoveProxyPresentationEligible(*g_doc, index)) {
-        SetPsdOperationStatus(L"当前文档已有其他视觉编辑，文字移动只能使用精确预览。");
-        return false;
-    }
-    if (!TextMoveProxyCurrent(index)) {
-        RequestTextMoveProxy(index);
-        SetPsdOperationStatus(L"正在后台验证文字与背景合成；完成后可移动文字。");
-        return false;
-    }
-    if (!g_textMoveProxy) {
-        SetPsdOperationStatus(L"原始文字合成无法安全验证，请使用 Photoshop 移动。");
-        return false;
+    const bool hasViewportScene = static_cast<bool>(ResolveActiveViewportScene());
+    if (!hasViewportScene) {
+        if (!TextMoveProxyPresentationEligible(*g_doc, index)) {
+            SetPsdOperationStatus(L"当前文档已有其他视觉编辑，文字移动只能使用精确预览。");
+            return false;
+        }
+        if (!TextMoveProxyCurrent(index)) {
+            RequestTextMoveProxy(index);
+            SetPsdOperationStatus(L"正在后台验证文字与背景合成；完成后可移动文字。");
+            return false;
+        }
+        if (!g_textMoveProxy) {
+            SetPsdOperationStatus(L"原始文字合成无法安全验证，请使用 Photoshop 移动。");
+            return false;
+        }
     }
     const int identity = TextInteractionIdentity(g_selectedLayer);
     if (g_imageInteractionBaseline && g_imageInteractionLayer == identity) {
@@ -96,8 +192,11 @@ bool BeginPsdTextMoveTransaction() {
     g_imageInteractionLayer = identity;
     const auto stackIndex = g_doc->info(index).stackIndex;
     CapturePsdInteractionCoverage(stackIndex, PsdMoveOperation(*g_doc, stackIndex));
+    auto activeViewportScene = ResolveActiveViewportScene();
     CancelExactPreviewWork();
-    g_textMoveProxyLive = true;
+    const bool gpuReady = activeViewportScene && PrepareViewportDragPreviewBaseFrom(false, std::move(activeViewportScene));
+    g_textMoveProxyLive = !gpuReady && TextMoveProxyCurrent(index) && g_textMoveProxy &&
+        TextMoveProxyPresentationEligible(*g_doc, index);
     return true;
 }
 
@@ -107,18 +206,21 @@ void SetTextMoveDraft(LayerInfo& layer, double x, double y) {
     layer.dirty = layer.nameChanged || HasVisualTextChange(layer);
 }
 
-bool BeginPsdImageInteractionTransaction(std::optional<psdtext::LayerOperation> requested = {}) {
+bool BeginPsdImageInteractionTransaction(
+    std::optional<psdtext::LayerOperation> requested = {},
+    std::shared_ptr<const qiewer::psdedit::ViewportScene>* outActiveScene = nullptr) {
     if (!PsdCanMutate() || !g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
     const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
     const auto operation = requested.value_or(
-        g_workspaceTool == PsdWorkspaceTool::SelectMove || image.containerMode == ContainerMode::Removed
+        !PsdImageContentAdjustActive() || image.containerMode == ContainerMode::Removed
         ? PsdMoveOperation(*g_doc, image.stackIndex) : psdtext::LayerOperation::TransformContent);
     const auto cap = CommitCapability(g_doc->operationCapability(image.stackIndex, operation));
     if (!cap) {
         SetPsdOperationStatus(cap.reason);
         return false;
     }
+    if (g_hwnd) KillImagePreviewSettleTimer(g_hwnd);
     if (g_imageInteractionBaseline) {
         if (g_imageInteractionLayer == g_selectedImageLayer) return CheckPsdInteractionCoverage(image.stackIndex, operation);
         FinishPsdImageInteraction();
@@ -141,6 +243,8 @@ bool BeginPsdImageInteractionTransaction(std::optional<psdtext::LayerOperation> 
         }
         g_imageInteractionLayer = g_selectedImageLayer;
         CapturePsdInteractionCoverage(image.stackIndex, operation);
+        if (outActiveScene) *outActiveScene = ResolveActiveViewportScene();
+        CancelExactPreviewWork();
         return true;
     } catch (...) {
         g_imageInteractionBaseline.reset();
@@ -155,99 +259,59 @@ bool BeginFastImageInteraction(bool scaling = false) {
         static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
         g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).containerMode != ContainerMode::Removed)
         operation = psdtext::LayerOperation::TransformContent;
-    if (!BeginPsdImageInteractionTransaction(operation)) return false;
+    std::shared_ptr<const qiewer::psdedit::ViewportScene> activeViewportScene;
+    if (!BeginPsdImageInteractionTransaction(operation, &activeViewportScene)) return false;
     if (g_hwnd) KillImagePreviewSettleTimer(g_hwnd);
-    if (g_previewFastInteraction || (g_viewportDragPreview.base &&
-        g_viewportDragPreview.revision == g_currentRevision)) return true;
-    auto viewportBase = g_viewportSceneGeneration == g_previewGeneration.load(std::memory_order_relaxed)
-        ? g_viewportScene : nullptr;
-    if (!viewportBase && g_viewportDragPreview.revision == g_currentRevision)
-        viewportBase = g_viewportDragPreview.frame;
-    if (!viewportBase && !g_doc->hasVisualTextEdit() && !HasPendingImagePreviewEdit())
-        viewportBase = g_originalViewportScene;
-    CancelExactPreviewWork();
-    g_previewGpuLive = false;
-    if (!g_imagePreview || !EnsurePreviewD2DTarget(g_imagePreview)) {
-        InvalidateFastInteractionBackdrop();
-        return false;
-    }
-    const auto& image = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    if (scaling && viewportBase && g_previewD2dContext &&
-        g_clippingMoveMode == PsdClippingMoveMode::Independent) {
-        const auto placement = ViewportImagePlacement(image);
-        auto frame = placement ? qiewer::psdedit::PlaceViewportLayer(viewportBase, image.stackIndex, *placement) : nullptr;
-        if (frame) {
-            g_viewportDragPreview.base = std::move(viewportBase);
-            g_viewportDragPreview.frame = std::move(frame);
-            g_viewportDragPreview.revision = g_currentRevision;
-            g_viewportDragPreview.scaling = true;
-            SetPsdOperationStatus(L"正在交互预览图层变换。");
-            return true;
-        }
-    }
-    if (!scaling && viewportBase && g_previewD2dContext && g_workspaceTool == PsdWorkspaceTool::SelectMove &&
-        g_clippingMoveMode == PsdClippingMoveMode::Independent &&
-        image.containerMode != ContainerMode::Removed && !image.sourceImage &&
-        qiewer::psdedit::TranslateViewportLayer(viewportBase, image.stackIndex, 0, 0)) {
-        g_viewportDragPreview.base = std::move(viewportBase);
-        g_viewportDragPreview.revision = g_currentRevision;
-        return true;
-    }
-    if (!EnsurePreviewSourceBitmap()) {
-        InvalidateFastInteractionBackdrop();
-        return false;
-    }
-    if (!BuildFastInteractionBackdrop()) {
-        InvalidateFastInteractionBackdrop();
-        SetPsdOperationStatus(L"当前图层无法安全使用实时覆盖预览；将使用后台精确预览。");
-        return false;
-    }
-    if (!EnsurePreviewBackdropBitmap()) {
-        InvalidateFastInteractionBackdrop();
-        return false;
-    }
-    const bool canDrawFast = true;
-    g_previewFastInteraction = canDrawFast;
-    g_previewGpuLive = canDrawFast;
+    if (!PrepareViewportDragPreviewBaseFrom(scaling, std::move(activeViewportScene))) return false;
+    UpdateViewportDragPreview();
+    if (scaling) SetPsdOperationStatus(L"正在交互预览图层变换。");
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
-    return true;
+    return static_cast<bool>(g_viewportDragPreview.base);
 }
 
 void EndFastImageInteraction(bool rebuildExact) {
-    if (!g_previewFastInteraction && !rebuildExact && !g_imageInteractionBaseline) return;
-    g_previewFastInteraction = false;
+    if (!rebuildExact && !g_imageInteractionBaseline && !g_viewportDragPreview.base) return;
     auto viewportFrame = std::move(g_viewportDragPreview.frame);
     g_viewportDragPreview = {};
     KillImagePreviewSettleTimer(g_hwnd);
     bool changed = false;
-    const bool groupMove = g_imageInteractionLayer == GroupInteractionIdentity;
-    const bool textMove = g_imageInteractionLayer < -1 && !groupMove;
+    const bool groupOp = g_imageInteractionLayer == GroupInteractionIdentity;
+    const bool groupScale = groupOp && g_groupInteractionScaling;
+    const bool textMove = g_imageInteractionLayer < -1 && !groupOp;
+    const bool containerResize = g_previewResizeHandle != PsdResizeHandle::None && !groupOp && !textMove;
+    g_psdInteractionCoverage = {};
+    g_groupInteractionBaselineBounds.reset();
+    g_groupInteractionScaling = false;
+    g_previewResizeHandle = PsdResizeHandle::None;
     if (g_imageInteractionBaseline) {
         auto baseline = std::move(g_imageInteractionBaseline);
         g_imageInteractionLayer = -1;
-        changed = CommitOperationFromBaseline(std::move(baseline),
-            groupMove ? L"移动图层组" : (textMove ? L"移动文字" : L"调整图片"));
-        if (groupMove) RefreshUnifiedLayerRowsPreserveSelection();
-        else if (textMove && g_selectedLayer >= 0) LoadLayerIntoUi(g_selectedLayer);
+        const wchar_t* label = groupOp ? (groupScale ? L"缩放图层组" : L"移动图层组")
+                                       : (textMove ? L"移动文字" : (containerResize ? L"调整容器" : L"调整图片"));
+        changed = CommitOperationFromBaseline(std::move(baseline), label);
+        if (groupOp) {
+            RefreshUnifiedLayerRowsPreserveSelection();
+            if (const auto sel = CurrentUnifiedSelectionRef(); sel && sel->group)
+                LoadGroupLayerIntoUi(*sel);
+        } else if (textMove && g_selectedLayer >= 0) {
+            LoadLayerIntoUi(g_selectedLayer);
+        }
     }
     if (changed) {
-        // Keep the D2D overlay only while it cannot cover an upper layer.
-        const bool fastOverlayStillExact = !textMove &&
-            g_previewFastBackdropLayer == g_selectedImageLayer &&
-            !FastImageOverlayOccludedByUpperLayer();
-        g_previewGpuLive = rebuildExact && HasPendingImagePreviewEdit() && fastOverlayStillExact;
-        ScheduleExactPreviewAsync();
         if (viewportFrame) {
             g_viewportDragPreview.frame = std::move(viewportFrame);
             g_viewportDragPreview.revision = g_currentRevision;
         }
         // Keep the worker-proved bounded text frame until the exact revision
-        // arrives. A no-op, cancellation or other edit retires it.
-        g_textMoveProxyLive = textMove && PsdCanMutate() && g_selectedLayer >= 0 &&
-            TextMoveProxyCurrent(static_cast<size_t>(g_selectedLayer)) && g_textMoveProxy &&
-            HasTextTranslation(g_doc->info(static_cast<size_t>(g_selectedLayer)));
+        // arrives when the S3 viewport frame is not active.
+        g_textMoveProxyLive = !g_viewportDragPreview.frame && textMove && PsdCanMutate() &&
+            g_selectedLayer >= 0 && TextMoveProxyCurrent(static_cast<size_t>(g_selectedLayer)) &&
+            g_textMoveProxy && HasTextTranslation(g_doc->info(static_cast<size_t>(g_selectedLayer)));
+        if (g_doc && (g_doc->hasVisualTextEdit() || HasPendingImagePreviewEdit()))
+            QueueExactPreviewAsync();
+        else
+            RebuildImagePreviewCache();
     } else {
-        g_previewGpuLive = false;
         g_textMoveProxyLive = false;
     }
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
@@ -318,19 +382,10 @@ void ApplyPendingImageScaleFrame(bool deferExactPreview = false) {
     if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
         PropagateSharedSmartObjectTransformFast(static_cast<size_t>(g_selectedImageLayer));
     }
-    if (g_viewportDragPreview.base) {
-        const auto placement = ViewportImagePlacement(ii);
-        g_viewportDragPreview.frame = placement
-            ? qiewer::psdedit::PlaceViewportLayer(g_viewportDragPreview.base, ii.stackIndex, *placement) : nullptr;
-        g_viewportDragPreview.revision = g_currentRevision;
-    }
-    UpdateFastImageOverlayOcclusionState();
+    UpdateViewportDragPreview();
     UpdateImageTransformTextOnly();
-    if (g_previewFastInteraction || g_viewportDragPreview.base || deferExactPreview) {
-        if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
-    } else {
-        RebuildImagePreviewCache();
-    }
+    if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+    (void)deferExactPreview;
 }
 
 void RebuildImagePreviewCache() {
@@ -341,19 +396,21 @@ void RebuildImagePreviewCache() {
         return;
     }
     CancelExactPreviewWork();
-    InvalidateFastInteractionBackdrop();
-    g_previewGpuLive = false;
     if (g_imageBasePreview.width == 0 || g_imageBasePreview.height == 0) {
         g_imageCompositedPreview = {};
         g_imagePreviewBgra.clear();
     } else if (g_doc && (g_doc->hasVisualTextEdit() || HasPendingImagePreviewEdit())) {
-        // Keep the last accepted raster until the worker admits this revision.
-        // Never publish a partially composed raster or do a full decode on UI.
+        // Keep the last accepted S3 scene/raster until the worker admits this revision.
         QueueExactPreviewAsync();
     } else {
         g_imageCompositedPreview = g_imageBasePreview;
         ConvertPreviewToBgra();
-        g_exactPreviewGeneration = g_previewGeneration.load(std::memory_order_relaxed);
+        const auto gen = g_previewGeneration.load(std::memory_order_relaxed);
+        g_exactPreviewGeneration = gen;
+        if (g_originalViewportScene) {
+            g_viewportScene = g_originalViewportScene;
+            g_viewportSceneGeneration = gen;
+        }
     }
     g_previewExactBitmapDirty = true;
     g_previewD2dExactBitmap.Reset();
@@ -364,7 +421,7 @@ void UpdateImagePreviewHint() {
     const bool embeddedThumbnail =
         g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos;
     std::wstring hint =
-        L"预览：黄框=原图层容器 · 左键拖动位置 · 滚轮缩放画布 · 图层缩放用属性/滑轨 · 方向键微调";
+        L"预览：琥珀框=选中图层容器 · 拖动控制点缩放 · 左键拖动位置 · 滚轮缩放画布 · 方向键微调";
     if (!g_imagePreviewSourceNote.empty()) {
         hint += L" · " + g_imagePreviewSourceNote;
     }
@@ -385,7 +442,6 @@ void RefreshImageBasePreview(bool includeCurrentTextEdits) {
     // The original composite is installed by the initial preview worker and
     // remains the truth for this document. History restoration only changes
     // the editable projection, not the source cache.
-    InvalidateFastInteractionBackdrop();
     if (g_doc && includeCurrentTextEdits && g_doc->hasVisualTextEdit()) {
         ScheduleExactPreviewAsync();
     } else {
@@ -393,11 +449,16 @@ void RefreshImageBasePreview(bool includeCurrentTextEdits) {
     }
 }
 
+bool PsdPanelRectVisible(const RECT& rect) noexcept;
+
 void UpdateImageTransformUi() {
     if (!g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) {
         SetWindowTextW(g_imageTransformStatus, L"缩放/位置：—");
         if (g_imageScaleTrack) SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, 100);
+        if (g_imageScaleEdit) SetWindowTextW(g_imageScaleEdit, L"");
+        if (g_imageRotationTrack) SendMessageW(g_imageRotationTrack, TBM_SETPOS, TRUE, 0);
+        if (g_containerRotationTrack) SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE, 0);
         return;
     }
     const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -408,7 +469,13 @@ void UpdateImageTransformUi() {
     const double rotationValue = imageOwnsContainer ? ii.currentContainer.rotation : ii.imageRotation;
     const int percent = static_cast<int>(std::lround(scaleValue * 100.0));
     SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, std::clamp(percent, 25, 400));
+    if (g_imageRotationTrack) SendMessageW(g_imageRotationTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(rotationValue)), -180, 180));
+    if (g_containerRotationTrack) SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(ii.currentContainer.rotation)), -180, 180));
     g_loadingUi = true;
+    if (g_imageScaleEdit && GetFocus() != g_imageScaleEdit) {
+        const std::wstring pctText = std::to_wstring(percent);
+        SetWindowTextW(g_imageScaleEdit, pctText.c_str());
+    }
     SetDoubleControl(g_imageOffsetXEdit, xValue);
     SetDoubleControl(g_imageOffsetYEdit, yValue);
     SetDoubleControl(g_imageRotationEdit, rotationValue);
@@ -417,7 +484,18 @@ void UpdateImageTransformUi() {
                         std::to_wstring(static_cast<int>(std::lround(xValue))) + L" px  ·  Y " +
                         std::to_wstring(static_cast<int>(std::lround(yValue))) + L" px  ·  旋转 " +
                         std::to_wstring(static_cast<int>(std::lround(rotationValue))) + L"°";
-    SetPsdDynamicLabelText(g_imageTransformStatus, text);
+    if (g_imageTransformStatus && GetWindowTextString(g_imageTransformStatus) != text) SetWindowTextW(g_imageTransformStatus, text.c_str());
+    const std::wstring pctLabel = std::to_wstring(percent) + L"%";
+    for (auto& item : g_inspectorCardItems) {
+        if (item.kind == PsdInspectorItemKind::FieldCaption && item.text == L"内容缩放") {
+            if (item.rightText != pctLabel) {
+                item.rightText = pctLabel;
+                if (g_imagePreview && PsdPanelRectVisible(g_propertyCardRect))
+                    InvalidateRect(g_imagePreview, &item.rect, FALSE);
+            }
+            break;
+        }
+    }
 }
 
 void UpdateImageTransformTextOnly(bool force) {
@@ -441,10 +519,22 @@ void UpdateImageTransformTextOnly(bool force) {
                         std::to_wstring(static_cast<int>(std::lround(yValue))) + L" px  ·  旋转 " +
                         std::to_wstring(static_cast<int>(std::lround(rotationValue))) + L"°";
     SetWindowTextW(g_imageTransformStatus, text.c_str());
+    const std::wstring pctLabel = std::to_wstring(percent) + L"%";
+    for (auto& item : g_inspectorCardItems) {
+        if (item.kind == PsdInspectorItemKind::FieldCaption && item.text == L"内容缩放") {
+            if (item.rightText != pctLabel) {
+                item.rightText = pctLabel;
+                if (g_imagePreview && PsdPanelRectVisible(g_propertyCardRect))
+                    InvalidateRect(g_imagePreview, &item.rect, FALSE);
+            }
+            break;
+        }
+    }
 }
 
 void CommitImageInteractionUiFeedback() {
     UpdateImageTransformUi();
+    LoadContainerControls();
     if (!g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
     const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -479,8 +569,9 @@ void ResetCurrentImageTransform() {
     }
     UpdateImageTransformUi();
     SetPsdDynamicLabelText(g_imageStatus, BuildImageStatus(ii));
-    if (fast) EndFastImageInteraction(true);
-    else { RebuildImagePreviewCache(); EndFastImageInteraction(false); }
+    (void)fast;
+    UpdateViewportDragPreview();
+    EndFastImageInteraction(true);
     UpdateDirtyStatus();
 }
 
@@ -504,24 +595,34 @@ void DrawPsdHistoryD2D(HWND hwnd) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return;
         g_previewHistoryTextFormat.Reset();
-        if (FAILED(factory->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+        if (FAILED(factory->CreateTextFormat(fasticc::UiTypography::family,nullptr,DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,fontSize,L"zh-cn",&g_previewHistoryTextFormat))) return;
         g_previewHistoryTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
+    const auto toD2DColor = [](const fasticc::UiRgb& rgb) {
+        return D2D1::ColorF(rgb.Rf(), rgb.Gf(), rgb.Bf());
+    };
+    if (!g_previewHistoryTextBrush && FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            toD2DColor(fasticc::UiPalette::kNeutralText), &g_previewHistoryTextBrush))) return;
+    if (!g_previewHistoryEdgeBrush && FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            toD2DColor(fasticc::UiPalette::kDivider), &g_previewHistoryEdgeBrush))) return;
+    if (!g_previewHistorySelectedBrush && FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            toD2DColor(fasticc::UiPalette::kBrandLightFill), &g_previewHistorySelectedBrush))) return;
     ComPtr<ID2D1SolidColorBrush> text = g_previewHistoryTextBrush;
     ComPtr<ID2D1SolidColorBrush> edge = g_previewHistoryEdgeBrush;
     ComPtr<ID2D1SolidColorBrush> selected = g_previewHistorySelectedBrush;
-    if ((!text && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255),&text))) ||
-        (!edge && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(205.0f/255,205.0f/255,205.0f/255),&edge))) ||
-        (!selected && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(232.0f/255,226.0f/255,218.0f/255),&selected)))) return;
-    text->SetColor(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255));
     const auto rect=[](const RECT& r) {return D2D1::RectF(static_cast<float>(r.left),static_cast<float>(r.top),
         static_cast<float>(r.right),static_cast<float>(r.bottom));};
     auto divider=rect(g_inspectorSplit.divider);
-    g_previewD2dTarget->FillRectangle(D2D1::RectF(divider.left+12*scale,divider.top+2*scale,
-        divider.right-12*scale,divider.top+4*scale),edge.Get());
+    edge->SetColor(toD2DColor(fasticc::UiPalette::kDivider));
+    const float divY = divider.top + 3.0f * scale;
+    g_previewD2dTarget->DrawLine(
+        D2D1::Point2F(divider.left + 12.0f * scale, divY),
+        D2D1::Point2F(divider.right - 12.0f * scale, divY),
+        edge.Get(), std::max(1.0f, scale));
     auto header=rect(g_inspectorSplit.header);header.left+=12*scale;header.right-=12*scale;
     const wchar_t* caption=g_historyCollapsed?L"历史记录  ▸":L"历史记录  ▾";
+    text->SetColor(toD2DColor(fasticc::UiPalette::kNeutralText));
     g_previewD2dTarget->DrawTextW(caption,static_cast<UINT32>(wcslen(caption)),g_previewHistoryTextFormat.Get(),header,text.Get());
     if (g_historyCollapsed) return;
     const auto body=rect(g_inspectorSplit.history);
@@ -532,12 +633,679 @@ void DrawPsdHistoryD2D(HWND hwnd) {
             body.right-8*scale,body.top+(30+i*30)*scale-g_historyScroll);
         if (row.bottom<body.top || row.top>body.bottom) continue;
         const bool current=static_cast<std::size_t>(i)==g_undoHistory.size();
-        if (current) g_previewD2dTarget->FillRectangle(row,selected.Get());
-        text->SetColor(current?D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255):D2D1::ColorF(108.0f/255,108.0f/255,108.0f/255));
+        if (current) {
+            const auto rounded = D2D1::RoundedRect(row, 6.0f * scale, 6.0f * scale);
+            selected->SetColor(toD2DColor(fasticc::UiPalette::kBrandLightFill));
+            g_previewD2dTarget->FillRoundedRectangle(rounded, selected.Get());
+            edge->SetColor(toD2DColor(fasticc::UiPalette::kBrandLightBorder));
+            g_previewD2dTarget->DrawRoundedRectangle(rounded, edge.Get(), std::max(1.0f, scale));
+        }
+        text->SetColor(toD2DColor(current ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kNeutralSecondary));
         row.left+=8*scale;const auto label=PsdHistoryLabel(i);
         g_previewD2dTarget->DrawTextW(label.c_str(),static_cast<UINT32>(label.size()),g_previewHistoryTextFormat.Get(),row,text.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     g_previewD2dTarget->PopAxisAlignedClip();
+}
+
+
+void ResolveInspectorSyncStatus(std::wstring& outText, PsdSemanticTone& outTone, bool& outClickable) {
+    outClickable = false;
+    if (!g_doc) {
+        outTone = PsdSemanticTone::Neutral;
+        outText = L"等待打开文档";
+        return;
+    }
+    if (g_psdReadiness == PsdWorkspaceReadiness::Failed ||
+        g_psdReadiness == PsdWorkspaceReadiness::PreviewDegraded) {
+        outTone = PsdSemanticTone::Error;
+        outText = L"预览降级/失败（点击查看原因）";
+        outClickable = true;
+        return;
+    }
+    if (g_previewDragging || g_imageInteractionBaseline) {
+        outTone = PsdSemanticTone::Warning;
+        outText = L"交互预览中…";
+        return;
+    }
+    if (g_psdReadiness == PsdWorkspaceReadiness::Parsing ||
+        g_psdReadiness == PsdWorkspaceReadiness::ModelReady ||
+        g_psdReadiness == PsdWorkspaceReadiness::PreviewPending ||
+        g_previewAsyncPending) {
+        outTone = PsdSemanticTone::Warning;
+        outText = L"正在合成预览…";
+        return;
+    }
+    outTone = PsdSemanticTone::Success;
+    outText = L"屏幕级预览 · 已同步";
+}
+
+D2D1_COLOR_F InspectorD2DColor(const fasticc::UiRgb& rgb, float alpha = 1.0f) noexcept {
+    return D2D1::ColorF(rgb.Rf(), rgb.Gf(), rgb.Bf(), alpha);
+}
+
+D2D1_COLOR_F InspectorToneD2DColor(PsdSemanticTone tone) noexcept {
+    switch (tone) {
+        case PsdSemanticTone::Success: return InspectorD2DColor(fasticc::UiPalette::kFeedbackSuccess);
+        case PsdSemanticTone::Warning: return InspectorD2DColor(fasticc::UiPalette::kBrandAccent);
+        case PsdSemanticTone::Error: return InspectorD2DColor(fasticc::UiPalette::kFeedbackError);
+        case PsdSemanticTone::Neutral:
+        default: return InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary);
+    }
+}
+
+COLORREF InspectorToneColorRef(PsdSemanticTone tone) noexcept {
+    switch (tone) {
+        case PsdSemanticTone::Success: return qiewer::editorshell::kFeedbackSuccess;
+        case PsdSemanticTone::Warning: return qiewer::editorshell::kBrandAccent;
+        case PsdSemanticTone::Error: return qiewer::editorshell::kFeedbackError;
+        case PsdSemanticTone::Neutral:
+        default: return qiewer::editorshell::kTextSecondary;
+    }
+}
+
+void DrawLucideIconD2D(ID2D1RenderTarget* target, ID2D1Brush* brush,
+                       const D2D1_RECT_F& rect, qiewer::lucide::Icon icon, float strokeWidth) noexcept {
+    if (!target || !brush || !g_previewD2dFactory) return;
+    const auto path = qiewer::lucide::GetPath(icon);
+    const float w = rect.right - rect.left;
+    const float h = rect.bottom - rect.top;
+    const float size = std::min(w, h);
+    if (size <= 0.0f || !path.commands) return;
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(g_previewD2dFactory->CreatePathGeometry(&geo)) || !geo) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) return;
+    const float s = size / 24.0f;
+    const float ox = (rect.left + rect.right - size) * 0.5f;
+    const float oy = (rect.top + rect.bottom - size) * 0.5f;
+    const auto pt = [&](float x, float y) { return D2D1::Point2F(ox + x * s, oy + y * s); };
+    bool figureOpen = false;
+    D2D1_POINT_2F prev{};
+    for (unsigned i = 0; i < path.count; ++i) {
+        const auto& c = path.commands[i];
+        switch (c.op) {
+            case qiewer::lucide::Op::Move:
+                if (figureOpen) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                prev = pt(c.p[0], c.p[1]);
+                sink->BeginFigure(prev, D2D1_FIGURE_BEGIN_HOLLOW);
+                figureOpen = true;
+                break;
+            case qiewer::lucide::Op::Line: {
+                D2D1_POINT_2F end = pt(c.p[0], c.p[1]);
+                if (std::fabs(end.x - prev.x) < 0.01f && std::fabs(end.y - prev.y) < 0.01f) end.x += 0.5f;
+                if (figureOpen) sink->AddLine(end);
+                prev = end;
+                break;
+            }
+            case qiewer::lucide::Op::Cubic:
+                if (figureOpen) {
+                    const D2D1_POINT_2F p2 = pt(c.p[4], c.p[5]);
+                    sink->AddBezier(D2D1::BezierSegment(pt(c.p[0], c.p[1]), pt(c.p[2], c.p[3]), p2));
+                    prev = p2;
+                }
+                break;
+            case qiewer::lucide::Op::Close:
+                if (figureOpen) {
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    figureOpen = false;
+                }
+                break;
+        }
+    }
+    if (figureOpen) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (FAILED(sink->Close())) return;
+    target->DrawGeometry(geo.Get(), brush, std::max(1.0f, strokeWidth * s));
+}
+
+void DrawPsdInspectorChromeD2D(HWND hwnd) {
+    g_propertyCardStatusClickRect = RECT{};
+    if (!g_previewD2dTarget || !PsdPanelRectVisible(g_rightPropertiesRect)) return;
+    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+    const auto toF = [](const RECT& r) {
+        return D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                           static_cast<float>(r.right), static_cast<float>(r.bottom));
+    };
+    ComPtr<IDWriteFactory> dwFactory;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf())))) return;
+    const auto makeFmt = [&](float dipSize, DWRITE_FONT_WEIGHT weight,
+                             DWRITE_TEXT_ALIGNMENT hAlign, DWRITE_PARAGRAPH_ALIGNMENT vAlign,
+                             bool wrap = false) {
+        ComPtr<IDWriteTextFormat> fmt;
+        if (SUCCEEDED(dwFactory->CreateTextFormat(fasticc::UiTypography::family, nullptr, weight,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                dipSize * scale, L"zh-cn", &fmt)) && fmt) {
+            fmt->SetTextAlignment(hAlign);
+            fmt->SetParagraphAlignment(vAlign);
+            fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        return fmt;
+    };
+    const auto fmtMeta = makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtMetaRight = makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtHeader = makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtSmall = makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtSmallWrap = makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    const auto fmtSmallRight = makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtBadge = makeFmt(11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtTiny = makeFmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtTinyCenter = makeFmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const auto fmtTinyRight = makeFmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            InspectorD2DColor(fasticc::UiPalette::kDivider), &brush)) || !brush) return;
+
+    // 1. Meta bar below layer list divider.
+    if (PsdPanelRectVisible(g_inspectorMetaRect)) {
+        const auto m = toF(g_inspectorMetaRect);
+        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+        g_previewD2dTarget->DrawLine(D2D1::Point2F(m.left + 10.0f * scale, m.top + 0.5f),
+                                     D2D1::Point2F(m.right - 10.0f * scale, m.top + 0.5f),
+                                     brush.Get(), 1.0f);
+        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+        const float padX = 12.0f * scale;
+        if (fmtMeta && !g_inspectorMetaLeft.empty()) {
+            const float rightReserve = g_inspectorMetaRight.empty() ? 0.0f : 62.0f * scale;
+            g_previewD2dTarget->DrawTextW(g_inspectorMetaLeft.c_str(),
+                static_cast<UINT32>(g_inspectorMetaLeft.size()), fmtMeta.Get(),
+                D2D1::RectF(m.left + padX, m.top, m.right - padX - rightReserve, m.bottom),
+                brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        if (fmtMetaRight && !g_inspectorMetaRight.empty()) {
+            g_previewD2dTarget->DrawTextW(g_inspectorMetaRight.c_str(),
+                static_cast<UINT32>(g_inspectorMetaRight.size()), fmtMetaRight.Get(),
+                D2D1::RectF(m.right - padX - 66.0f * scale, m.top, m.right - padX, m.bottom),
+                brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    // 2. Scrollable dynamic white card.
+    if (PsdPanelRectVisible(g_propertyCardRect)) {
+        const auto card = toF(g_propertyCardRect);
+        const auto roundedCard = D2D1::RoundedRect(card, 8.0f * scale, 8.0f * scale);
+        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+        g_previewD2dTarget->FillRoundedRectangle(roundedCard, brush.Get());
+        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+        g_previewD2dTarget->DrawRoundedRectangle(roundedCard, brush.Get(), std::max(1.0f, scale));
+
+        const auto inner = toF(g_propertyCardInnerRect);
+        g_previewD2dTarget->PushAxisAlignedClip(inner, D2D1_ANTIALIAS_MODE_ALIASED);
+        for (const auto& item : g_inspectorCardItems) {
+            const auto r = toF(item.rect);
+            if (r.bottom < inner.top - 2.0f || r.top > inner.bottom + 2.0f) continue;
+            switch (item.kind) {
+                case PsdInspectorItemKind::CardHeader: {
+                    float tx = r.left;
+                    if (item.hasIcon) {
+                        const float iconSz = 14.0f * scale;
+                        const float cy = (r.top + r.bottom) * 0.5f;
+                        brush->SetColor(item.tone == PsdSemanticTone::Error
+                            ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                            : InspectorD2DColor(fasticc::UiPalette::kNeutralIcon));
+                        DrawLucideIconD2D(g_previewD2dTarget.Get(), brush.Get(),
+                            D2D1::RectF(tx, cy - iconSz * 0.5f, tx + iconSz, cy + iconSz * 0.5f),
+                            item.icon, 2.0f);
+                        tx += iconSz + 6.0f * scale;
+                    }
+                    float badgeW = 0.0f;
+                    if (!item.rightText.empty() && fmtBadge) {
+                        badgeW = std::min(80.0f * scale, std::max(40.0f * scale,
+                            static_cast<float>(item.rightText.size()) * 11.5f * scale + 12.0f * scale));
+                        const D2D1_RECT_F badgeRc = D2D1::RectF(
+                            r.right - badgeW, r.top + 3.0f * scale, r.right, r.bottom - 3.0f * scale);
+                        const auto rr = D2D1::RoundedRect(badgeRc, 4.0f * scale, 4.0f * scale);
+                        brush->SetColor(item.tone == PsdSemanticTone::Error
+                            ? D2D1::ColorF(0.72f, 0.21f, 0.17f, 0.10f)
+                            : InspectorD2DColor(fasticc::UiPalette::kSurfacePanel));
+                        g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                        brush->SetColor(item.tone == PsdSemanticTone::Error
+                            ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                            : InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.rightText.c_str(),
+                            static_cast<UINT32>(item.rightText.size()), fmtBadge.Get(),
+                            badgeRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (fmtHeader) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralText));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtHeader.Get(),
+                            D2D1::RectF(tx, r.top, r.right - badgeW - 6.0f * scale, r.bottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::SubBanner: {
+                    const auto rr = D2D1::RoundedRect(r, 6.0f * scale, 6.0f * scale);
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightFill));
+                    g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightBorder));
+                    g_previewD2dTarget->DrawRoundedRectangle(rr, brush.Get(), std::max(1.0f, scale));
+                    float tx = r.left + 8.0f * scale;
+                    if (item.hasIcon) {
+                        const float iconSz = 13.0f * scale;
+                        const float cy = (r.top + r.bottom) * 0.5f;
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+                        DrawLucideIconD2D(g_previewD2dTarget.Get(), brush.Get(),
+                            D2D1::RectF(tx, cy - iconSz * 0.5f, tx + iconSz, cy + iconSz * 0.5f),
+                            item.icon, 2.0f);
+                        tx += iconSz + 6.0f * scale;
+                    }
+                    if (fmtBadge) {
+                        fmtBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtBadge.Get(),
+                            D2D1::RectF(tx, r.top, r.right - 8.0f * scale, r.bottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        fmtBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::SummaryStrip: {
+                    const auto rr = D2D1::RoundedRect(r, 6.0f * scale, 6.0f * scale);
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfacePanel));
+                    g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                    if (fmtSmallWrap) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtSmallWrap.Get(),
+                            D2D1::RectF(r.left + 8.0f * scale, r.top + 3.0f * scale,
+                                        r.right - 8.0f * scale, r.bottom - 3.0f * scale),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::FieldCaption: {
+                    const float rightReserve = item.rightText.empty() ? 0.0f : 72.0f * scale;
+                    if (fmtSmall && !item.text.empty()) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtSmall.Get(),
+                            D2D1::RectF(r.left, r.top, r.right - rightReserve, r.bottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (fmtSmallRight && !item.rightText.empty()) {
+                        const bool isErr = item.rightText.find(L"超出") != std::wstring::npos;
+                        brush->SetColor(isErr
+                            ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                            : InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.rightText.c_str(),
+                            static_cast<UINT32>(item.rightText.size()), fmtSmallRight.Get(),
+                            D2D1::RectF(r.right - rightReserve, r.top, r.right, r.bottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::SegmentTray: {
+                    const auto rr = D2D1::RoundedRect(r, 6.0f * scale, 6.0f * scale);
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kGroupBg));
+                    g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                    break;
+                }
+                case PsdInspectorItemKind::SemanticPill: {
+                    const auto rr = D2D1::RoundedRect(r, 6.0f * scale, 6.0f * scale);
+                    const D2D1_COLOR_F toneColor = InspectorToneD2DColor(item.tone);
+                    if (item.tone == PsdSemanticTone::Warning) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightFill));
+                        g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightBorder));
+                        g_previewD2dTarget->DrawRoundedRectangle(rr, brush.Get(), std::max(1.0f, scale));
+                    } else if (item.tone == PsdSemanticTone::Error) {
+                        brush->SetColor(D2D1::ColorF(0.72f, 0.21f, 0.17f, 0.08f));
+                        g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                        brush->SetColor(D2D1::ColorF(0.72f, 0.21f, 0.17f, 0.35f));
+                        g_previewD2dTarget->DrawRoundedRectangle(rr, brush.Get(), std::max(1.0f, scale));
+                    } else {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfacePanel));
+                        g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+                        g_previewD2dTarget->DrawRoundedRectangle(rr, brush.Get(), std::max(1.0f, scale));
+                    }
+                    const float dotR = 3.0f * scale;
+                    brush->SetColor(toneColor);
+                    g_previewD2dTarget->FillEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(r.left + 10.0f * scale, (r.top + r.bottom) * 0.5f), dotR, dotR),
+                        brush.Get());
+                    const float actionReserve = item.hasInlineAction ? 66.0f * scale : 0.0f;
+                    if (fmtSmallWrap) {
+                        brush->SetColor(item.tone == PsdSemanticTone::Neutral
+                            ? InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary)
+                            : toneColor);
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtSmallWrap.Get(),
+                            D2D1::RectF(r.left + 18.0f * scale, r.top + 3.0f * scale,
+                                        r.right - 8.0f * scale - actionReserve, r.bottom - 3.0f * scale),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (item.hasInlineAction && !item.inlineActionText.empty() && fmtBadge) {
+                        const D2D1_RECT_F actRc = D2D1::RectF(
+                            r.right - 64.0f * scale, r.top + 4.0f * scale,
+                            r.right - 6.0f * scale, std::min(r.bottom - 4.0f * scale, r.top + 24.0f * scale));
+                        const auto arr = D2D1::RoundedRect(actRc, 4.0f * scale, 4.0f * scale);
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+                        g_previewD2dTarget->FillRoundedRectangle(arr, brush.Get());
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightBorder));
+                        g_previewD2dTarget->DrawRoundedRectangle(arr, brush.Get(), std::max(1.0f, scale));
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kPrimarySubmit));
+                        g_previewD2dTarget->DrawTextW(item.inlineActionText.c_str(),
+                            static_cast<UINT32>(item.inlineActionText.size()), fmtBadge.Get(),
+                            actRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::HintText: {
+                    if (fmtTiny) {
+                        fmtTiny->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtTiny.Get(),
+                            r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::ScaleTicks: {
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralDisabled));
+                    if (fmtTiny) g_previewD2dTarget->DrawTextW(item.text.c_str(), static_cast<UINT32>(item.text.size()), fmtTiny.Get(), r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    if (fmtTinyCenter) g_previewD2dTarget->DrawTextW(L"100%", 4, fmtTinyCenter.Get(), r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    if (fmtTinyRight) g_previewD2dTarget->DrawTextW(item.rightText.c_str(), static_cast<UINT32>(item.rightText.size()), fmtTinyRight.Get(), r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    break;
+                }
+                case PsdInspectorItemKind::ParamLabel: {
+                    if (fmtSmall && !item.text.empty()) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralText));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtSmall.Get(),
+                            r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+                case PsdInspectorItemKind::OverviewRow: {
+                    const float splitX = r.left + (r.right - r.left) * 0.48f;
+                    if (fmtSmall) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(), static_cast<UINT32>(item.text.size()),
+                            fmtSmall.Get(), D2D1::RectF(r.left, r.top, splitX, r.bottom), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (fmtSmallRight) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralText));
+                        g_previewD2dTarget->DrawTextW(item.rightText.c_str(), static_cast<UINT32>(item.rightText.size()),
+                            fmtSmallRight.Get(), D2D1::RectF(splitX, r.top, r.right, r.bottom), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
+            }
+        }
+        g_previewD2dTarget->PopAxisAlignedClip();
+    }
+
+    // 3. Fixed preview synchronization status row above History divider.
+    if (PsdPanelRectVisible(g_inspectorStatusRect)) {
+        std::wstring statusText;
+        PsdSemanticTone statusTone = PsdSemanticTone::Neutral;
+        bool clickable = false;
+        ResolveInspectorSyncStatus(statusText, statusTone, clickable);
+        if (clickable) g_propertyCardStatusClickRect = g_inspectorStatusRect;
+        const auto s = toF(g_inspectorStatusRect);
+        const float dotR = 3.5f * scale;
+        const float dotX = s.left + 12.0f * scale + dotR;
+        const float dotY = (s.top + s.bottom) * 0.5f;
+        brush->SetColor(InspectorToneD2DColor(statusTone));
+        g_previewD2dTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), dotR, dotR), brush.Get());
+        if (fmtSmall) {
+            brush->SetColor(statusTone == PsdSemanticTone::Error
+                ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                : InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+            g_previewD2dTarget->DrawTextW(statusText.c_str(), static_cast<UINT32>(statusText.size()),
+                fmtSmall.Get(), D2D1::RectF(dotX + dotR + 7.0f * scale, s.top, s.right - 12.0f * scale, s.bottom),
+                brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+}
+
+void DrawPsdInspectorChromeGdi(HWND hwnd, HDC dc) {
+    g_propertyCardStatusClickRect = RECT{};
+    if (!dc || !PsdPanelRectVisible(g_rightPropertiesRect)) return;
+    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+    const auto px = [scale](int v) { return static_cast<int>(std::lround(v * scale)); };
+    SetBkMode(dc, TRANSPARENT);
+    HFONT smallFont = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
+    HFONT boldFont = g_uiSmallBoldFont ? g_uiSmallBoldFont : (g_uiBoldFont ? g_uiBoldFont : g_uiFont);
+
+    // 1. Meta bar.
+    if (PsdPanelRectVisible(g_inspectorMetaRect)) {
+        HPEN divPen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kDividerColor);
+        if (divPen) {
+            const HGDIOBJ oldPen = SelectObject(dc, divPen);
+            MoveToEx(dc, g_inspectorMetaRect.left + px(10), g_inspectorMetaRect.top, nullptr);
+            LineTo(dc, g_inspectorMetaRect.right - px(10), g_inspectorMetaRect.top);
+            SelectObject(dc, oldPen);
+            DeleteObject(divPen);
+        }
+        const HGDIOBJ oldFont = smallFont ? SelectObject(dc, smallFont) : nullptr;
+        SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+        RECT leftRc{g_inspectorMetaRect.left + px(12), g_inspectorMetaRect.top,
+                    g_inspectorMetaRect.right - px(g_inspectorMetaRight.empty() ? 12 : 76), g_inspectorMetaRect.bottom};
+        DrawTextW(dc, g_inspectorMetaLeft.c_str(), -1, &leftRc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (!g_inspectorMetaRight.empty()) {
+            RECT rightRc{g_inspectorMetaRect.right - px(78), g_inspectorMetaRect.top,
+                         g_inspectorMetaRect.right - px(12), g_inspectorMetaRect.bottom};
+            DrawTextW(dc, g_inspectorMetaRight.c_str(), -1, &rightRc,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        if (oldFont) SelectObject(dc, oldFont);
+    }
+
+    // 2. White card + clipped decorations.
+    if (PsdPanelRectVisible(g_propertyCardRect)) {
+        qiewer::editorshell::PaintSmoothRoundRect(
+            dc, g_propertyCardRect, 8.0f * scale, qiewer::editorshell::kPanelColor,
+            true, qiewer::editorshell::kSurfaceCard, true,
+            qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+        const int savedClip = SaveDC(dc);
+        IntersectClipRect(dc, g_propertyCardInnerRect.left, g_propertyCardInnerRect.top,
+                          g_propertyCardInnerRect.right, g_propertyCardInnerRect.bottom);
+        for (const auto& item : g_inspectorCardItems) {
+            if (item.rect.bottom < g_propertyCardInnerRect.top - 2 ||
+                item.rect.top > g_propertyCardInnerRect.bottom + 2) continue;
+            switch (item.kind) {
+                case PsdInspectorItemKind::CardHeader: {
+                    int tx = static_cast<int>(item.rect.left);
+                    if (item.hasIcon) {
+                        const int sz = std::max(10, px(14));
+                        const int cy = (item.rect.top + item.rect.bottom) / 2;
+                        qiewer::lucide::Draw(dc, RECT{tx, cy - sz / 2, tx + sz, cy - sz / 2 + sz},
+                            item.icon, item.tone == PsdSemanticTone::Error
+                                ? qiewer::editorshell::kFeedbackError
+                                : qiewer::editorshell::kNeutralIcon);
+                        tx += sz + px(6);
+                    }
+                    int badgeReserve = 0;
+                    if (!item.rightText.empty()) {
+                        badgeReserve = std::clamp(px(static_cast<int>(item.rightText.size()) * 12 + 12), px(40), px(80));
+                        RECT badgeRc{item.rect.right - badgeReserve, item.rect.top + px(3),
+                                     item.rect.right, item.rect.bottom - px(3)};
+                        qiewer::editorshell::PaintSmoothRoundRect(dc, badgeRc, 4.0f * scale,
+                            qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kPanelColor,
+                            false, qiewer::editorshell::kDividerColor, 1.0f);
+                        const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                        SetTextColor(dc, item.tone == PsdSemanticTone::Error
+                            ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+                        DrawTextW(dc, item.rightText.c_str(), -1, &badgeRc,
+                                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        if (oldF) SelectObject(dc, oldF);
+                    }
+                    const HGDIOBJ oldF = boldFont ? SelectObject(dc, boldFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+                    RECT titleRc{tx, item.rect.top, item.rect.right - badgeReserve - px(6), item.rect.bottom};
+                    DrawTextW(dc, item.text.c_str(), -1, &titleRc,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::SubBanner: {
+                    qiewer::editorshell::PaintSmoothRoundRect(dc, item.rect, 6.0f * scale,
+                        qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kBrandLightFill,
+                        true, qiewer::editorshell::kBrandLightBorder, std::max(1.0f, scale));
+                    int tx = item.rect.left + px(8);
+                    if (item.hasIcon) {
+                        const int sz = std::max(10, px(13));
+                        const int cy = (item.rect.top + item.rect.bottom) / 2;
+                        qiewer::lucide::Draw(dc, RECT{tx, cy - sz / 2, tx + sz, cy - sz / 2 + sz},
+                            item.icon, qiewer::editorshell::kBrandLightText);
+                        tx += sz + px(6);
+                    }
+                    const HGDIOBJ oldF = boldFont ? SelectObject(dc, boldFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kBrandLightText);
+                    RECT rc{tx, item.rect.top, item.rect.right - px(8), item.rect.bottom};
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::SummaryStrip: {
+                    qiewer::editorshell::PaintSmoothRoundRect(dc, item.rect, 6.0f * scale,
+                        qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kPanelColor,
+                        false, qiewer::editorshell::kDividerColor, 1.0f);
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                    RECT rc{item.rect.left + px(8), item.rect.top + px(3),
+                            item.rect.right - px(8), item.rect.bottom - px(3)};
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::FieldCaption: {
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    const int rsv = item.rightText.empty() ? 0 : px(72);
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                    RECT lrc{item.rect.left, item.rect.top, item.rect.right - rsv, item.rect.bottom};
+                    DrawTextW(dc, item.text.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (!item.rightText.empty()) {
+                        SetTextColor(dc, item.rightText.find(L"超出") != std::wstring::npos
+                            ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+                        RECT rrc{item.rect.right - rsv, item.rect.top, item.rect.right, item.rect.bottom};
+                        DrawTextW(dc, item.rightText.c_str(), -1, &rrc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::SegmentTray:
+                    qiewer::editorshell::PaintSmoothRoundRect(dc, item.rect, 6.0f * scale,
+                        qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kGroupBg,
+                        false, qiewer::editorshell::kDividerColor, 1.0f);
+                    break;
+                case PsdInspectorItemKind::SemanticPill: {
+                    const COLORREF toneCol = InspectorToneColorRef(item.tone);
+                    const COLORREF bg = item.tone == PsdSemanticTone::Warning
+                        ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kPanelColor;
+                    const COLORREF bd = item.tone == PsdSemanticTone::Warning
+                        ? qiewer::editorshell::kBrandLightBorder
+                        : (item.tone == PsdSemanticTone::Error ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kDividerColor);
+                    qiewer::editorshell::PaintSmoothRoundRect(dc, item.rect, 6.0f * scale,
+                        qiewer::editorshell::kSurfaceCard, true, bg, true, bd, std::max(1.0f, scale));
+                    HBRUSH dotB = CreateSolidBrush(toneCol);
+                    HPEN nullP = CreatePen(PS_NULL, 0, 0);
+                    if (dotB && nullP) {
+                        const int dotR = std::max(2, px(3));
+                        const int cx = item.rect.left + px(10);
+                        const int cy = (item.rect.top + item.rect.bottom) / 2;
+                        const HGDIOBJ ob = SelectObject(dc, dotB);
+                        const HGDIOBJ op = SelectObject(dc, nullP);
+                        Ellipse(dc, cx - dotR, cy - dotR, cx + dotR + 1, cy + dotR + 1);
+                        SelectObject(dc, op);
+                        SelectObject(dc, ob);
+                    }
+                    if (nullP) DeleteObject(nullP);
+                    if (dotB) DeleteObject(dotB);
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    SetTextColor(dc, item.tone == PsdSemanticTone::Neutral ? qiewer::editorshell::kTextSecondary : toneCol);
+                    RECT rc{item.rect.left + px(18), item.rect.top + px(3),
+                            item.rect.right - px(item.hasInlineAction ? 72 : 8), item.rect.bottom - px(3)};
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    if (item.hasInlineAction && !item.inlineActionText.empty()) {
+                        RECT actRc{item.rect.right - px(64), item.rect.top + px(4),
+                                   item.rect.right - px(6), std::min<LONG>(item.rect.bottom - px(4), item.rect.top + px(24))};
+                        qiewer::editorshell::PaintSmoothRoundRect(dc, actRc, 4.0f * scale, bg,
+                            true, qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kBrandLightBorder, std::max(1.0f, scale));
+                        SetTextColor(dc, qiewer::editorshell::kPrimarySubmit);
+                        DrawTextW(dc, item.inlineActionText.c_str(), -1, &actRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::HintText: {
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                    RECT rc = item.rect;
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::ScaleTicks: {
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextDisabled);
+                    RECT rc = item.rect;
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(dc, L"100%", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(dc, item.rightText.c_str(), -1, &rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::ParamLabel: {
+                    const HGDIOBJ oldF = g_uiFont ? SelectObject(dc, g_uiFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+                    RECT rc = item.rect;
+                    DrawTextW(dc, item.text.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+                case PsdInspectorItemKind::OverviewRow: {
+                    const int splitX = item.rect.left + static_cast<int>((item.rect.right - item.rect.left) * 0.48);
+                    const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                    RECT lrc{item.rect.left, item.rect.top, splitX, item.rect.bottom};
+                    DrawTextW(dc, item.text.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+                    RECT rrc{splitX, item.rect.top, item.rect.right, item.rect.bottom};
+                    DrawTextW(dc, item.rightText.c_str(), -1, &rrc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (oldF) SelectObject(dc, oldF);
+                    break;
+                }
+            }
+        }
+        if (savedClip > 0) RestoreDC(dc, savedClip);
+    }
+
+    // 3. Fixed preview sync status row.
+    if (PsdPanelRectVisible(g_inspectorStatusRect)) {
+        std::wstring statusText;
+        PsdSemanticTone statusTone = PsdSemanticTone::Neutral;
+        bool clickable = false;
+        ResolveInspectorSyncStatus(statusText, statusTone, clickable);
+        if (clickable) g_propertyCardStatusClickRect = g_inspectorStatusRect;
+        const COLORREF dotCol = InspectorToneColorRef(statusTone);
+        const int dotR = std::max(3, static_cast<int>(std::lround(3.5f * scale)));
+        const int dotCx = g_inspectorStatusRect.left + px(12) + dotR;
+        const int dotCy = (g_inspectorStatusRect.top + g_inspectorStatusRect.bottom) / 2;
+        HBRUSH dotB = CreateSolidBrush(dotCol);
+        HPEN nullP = CreatePen(PS_NULL, 0, 0);
+        if (dotB && nullP) {
+            const HGDIOBJ ob = SelectObject(dc, dotB);
+            const HGDIOBJ op = SelectObject(dc, nullP);
+            Ellipse(dc, dotCx - dotR, dotCy - dotR, dotCx + dotR + 1, dotCy + dotR + 1);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+        }
+        if (nullP) DeleteObject(nullP);
+        if (dotB) DeleteObject(dotB);
+        const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+        SetTextColor(dc, statusTone == PsdSemanticTone::Error
+            ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+        RECT tr{dotCx + dotR + px(7), g_inspectorStatusRect.top,
+                g_inspectorStatusRect.right - px(12), g_inspectorStatusRect.bottom};
+        DrawTextW(dc, statusText.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (oldF) SelectObject(dc, oldF);
+    }
 }
 
 void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
@@ -587,6 +1355,22 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
         g_previewD2dTarget->DrawRoundedRectangle(rounded, border.Get(),
             static_cast<float>(std::max(1, PsdUiPx(hwnd, 1))));
     }
+    if (g_leftRailDividerY > 0 && PsdPanelRectVisible(g_leftPanelRect)) {
+        ComPtr<ID2D1SolidColorBrush> railDivider;
+        if (SUCCEEDED(g_previewD2dTarget->CreateSolidColorBrush(
+                D2D1::ColorF(224.0f / 255.0f, 224.0f / 255.0f, 226.0f / 255.0f, 1.0f),
+                &railDivider))) {
+            const float railCenterX = (static_cast<float>(g_leftPanelRect.left) +
+                static_cast<float>(g_leftPanelRect.right)) * 0.5f;
+            const float halfW = static_cast<float>(std::max(1, PsdUiPx(hwnd, 24))) * 0.5f;
+            const float y = static_cast<float>(g_leftRailDividerY) + 0.5f;
+            g_previewD2dTarget->DrawLine(
+                D2D1::Point2F(railCenterX - halfW, y),
+                D2D1::Point2F(railCenterX + halfW, y),
+                railDivider.Get(), 1.0f);
+        }
+    }
+    DrawPsdInspectorChromeD2D(hwnd);
     DrawPsdHistoryD2D(hwnd);
 }
 
@@ -595,6 +1379,7 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     RECT client{};
     GetClientRect(hwnd, &client);
     qiewer::editorshell::DrawDockedFrame(dc, client, g_canvasRect);
+    DrawPsdInspectorChromeGdi(hwnd, dc);
     qiewer::editorshell::DrawHistoryPane(dc,g_inspectorSplit,g_uiFont,g_historyCollapsed,
         static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1),static_cast<int>(g_undoHistory.size()),
         g_historyScroll,static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f,
@@ -612,6 +1397,18 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     SelectObject(dc, oldBrush);
     DeleteObject(border);
     DeleteObject(fill);
+    if (g_leftRailDividerY > 0 && PsdPanelRectVisible(g_leftPanelRect)) {
+        const int railCenterX = (g_leftPanelRect.left + g_leftPanelRect.right) / 2;
+        const int halfW = std::max(1, PsdUiPx(hwnd, 24)) / 2;
+        HPEN divPen = CreatePen(PS_SOLID, 1, RGB(224, 224, 226));
+        if (divPen) {
+            const HGDIOBJ prevPen = SelectObject(dc, divPen);
+            MoveToEx(dc, railCenterX - halfW, g_leftRailDividerY, nullptr);
+            LineTo(dc, railCenterX + halfW, g_leftRailDividerY);
+            SelectObject(dc, prevPen);
+            DeleteObject(divPen);
+        }
+    }
 }
 
 void DrawPreviewBitmapD2D(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destRect,
@@ -645,18 +1442,511 @@ void DrawPreviewBitmapD2D(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destRect,
     }
 }
 
+struct PsdSelectionOverlay {
+    bool valid = false;
+    bool isImage = false;
+    bool isGroup = false;
+    bool isText = false;
+    bool contentAdjustSubmode = false;
+    bool showHandles = false;
+    D2D1_RECT_F outline{};
+    std::wstring label;
+};
+
+constexpr fasticc::UiRgb kSelectionFrameRgb{0xE0, 0x91, 0x32};
+
+PsdSelectionOverlay BuildPsdSelectionOverlay(HWND hwnd, const RECT& dr) {
+    (void)hwnd;
+    PsdSelectionOverlay out{};
+    if (!g_doc || g_doc->documentWidth() == 0 || g_doc->documentHeight() == 0 ||
+        dr.right <= dr.left || dr.bottom <= dr.top) {
+        return out;
+    }
+    if (g_selectedImageLayer >= 0 &&
+        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+        const size_t idx = static_cast<size_t>(g_selectedImageLayer);
+        const auto& ii = g_doc->imageInfo(idx);
+        const auto outline = ImageLayerOutlineRect(ii, dr);
+        if (outline.right <= outline.left || outline.bottom <= outline.top) return out;
+        out.valid = true;
+        out.isImage = true;
+        out.outline = outline;
+        out.contentAdjustSubmode = PsdImageContentAdjustActive();
+        out.label = out.contentAdjustSubmode
+            ? L"容器内调整"
+            : (ii.editedName.empty() ? L"(未命名图层)" : ii.editedName);
+        out.showHandles = !out.contentAdjustSubmode && PsdCanMutate() &&
+            g_workspaceTool == PsdWorkspaceTool::SelectMove && !g_textEditPending &&
+            !ii.curvesAdjustment && !ii.emptyLayer &&
+            ii.currentContainer.width > 0.0 && ii.currentContainer.height > 0.0 &&
+            g_doc->imageContainerTransformCapability(idx).supported;
+        return out;
+    }
+    if (g_editorMode == 2) {
+        if (const auto sel = CurrentUnifiedSelectionRef(); sel && sel->group) {
+            if (const auto gb = ComputeGroupBounds(*g_doc, *sel);
+                gb && gb->width > 0.0 && gb->height > 0.0) {
+                const auto outline = GroupOutlineRect(*gb, dr);
+                if (outline.right > outline.left && outline.bottom > outline.top) {
+                    out.valid = true;
+                    out.isGroup = true;
+                    out.outline = outline;
+                    out.label = UnifiedLayerPrimaryName(*sel);
+                    out.showHandles = PsdCanMutate() &&
+                        g_workspaceTool == PsdWorkspaceTool::SelectMove &&
+                        !g_textEditPending && GroupScaleCapability(*sel, nullptr);
+                    return out;
+                }
+            }
+        }
+    }
+    if (g_selectedLayer >= 0 &&
+        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        const auto& layer = g_doc->info(idx);
+        if (layer.originalBounds) {
+            const auto& b = *layer.originalBounds;
+            const double sx = static_cast<double>(dr.right - dr.left) /
+                std::max<uint32_t>(1u, g_doc->documentWidth());
+            const double sy = static_cast<double>(dr.bottom - dr.top) /
+                std::max<uint32_t>(1u, g_doc->documentHeight());
+            const D2D1_RECT_F outline = D2D1::RectF(
+                static_cast<float>(dr.left + (b[1] + layer.translationX) * sx),
+                static_cast<float>(dr.top + (b[0] + layer.translationY) * sy),
+                static_cast<float>(dr.left + (b[3] + layer.translationX) * sx),
+                static_cast<float>(dr.top + (b[2] + layer.translationY) * sy));
+            if (outline.right > outline.left && outline.bottom > outline.top) {
+                out.valid = true;
+                out.isText = true;
+                out.outline = outline;
+                out.label = L"T  " + (layer.editedName.empty() ? L"(未命名文字层)" : layer.editedName);
+                out.showHandles = PsdTextGeometryScaleEnabled(*g_doc, idx);
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+D2D1_POINT_2F PsdResizeHandlePoint(const D2D1_RECT_F& r, PsdResizeHandle h) noexcept {
+    const float mx = (r.left + r.right) * 0.5f;
+    const float my = (r.top + r.bottom) * 0.5f;
+    switch (h) {
+        case PsdResizeHandle::TopLeft:     return D2D1::Point2F(r.left, r.top);
+        case PsdResizeHandle::Top:         return D2D1::Point2F(mx, r.top);
+        case PsdResizeHandle::TopRight:    return D2D1::Point2F(r.right, r.top);
+        case PsdResizeHandle::Right:       return D2D1::Point2F(r.right, my);
+        case PsdResizeHandle::BottomRight: return D2D1::Point2F(r.right, r.bottom);
+        case PsdResizeHandle::Bottom:      return D2D1::Point2F(mx, r.bottom);
+        case PsdResizeHandle::BottomLeft:  return D2D1::Point2F(r.left, r.bottom);
+        case PsdResizeHandle::Left:        return D2D1::Point2F(r.left, my);
+        case PsdResizeHandle::None:
+        default:                           return D2D1::Point2F(mx, my);
+    }
+}
+
+bool PsdResizeHandleVisible(const D2D1_RECT_F& r, PsdResizeHandle h, float scale) noexcept {
+    const float w = r.right - r.left;
+    const float ht = r.bottom - r.top;
+    switch (h) {
+        case PsdResizeHandle::TopLeft:
+        case PsdResizeHandle::TopRight:
+        case PsdResizeHandle::BottomRight:
+        case PsdResizeHandle::BottomLeft:
+            return w >= 12.0f * scale && ht >= 12.0f * scale;
+        case PsdResizeHandle::Top:
+        case PsdResizeHandle::Bottom:
+            return w >= 24.0f * scale;
+        case PsdResizeHandle::Left:
+        case PsdResizeHandle::Right:
+            return ht >= 24.0f * scale;
+        case PsdResizeHandle::None:
+        default:
+            return false;
+    }
+}
+
+PsdResizeHandle HitTestPsdResizeHandle(HWND hwnd, const PsdSelectionOverlay& overlay, POINT pt) noexcept {
+    if (!overlay.valid || !overlay.showHandles) return PsdResizeHandle::None;
+    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+    const float hitR = 6.0f * scale;
+    constexpr PsdResizeHandle kOrder[] = {
+        PsdResizeHandle::TopLeft, PsdResizeHandle::TopRight,
+        PsdResizeHandle::BottomRight, PsdResizeHandle::BottomLeft,
+        PsdResizeHandle::Top, PsdResizeHandle::Right,
+        PsdResizeHandle::Bottom, PsdResizeHandle::Left,
+    };
+    const float px = static_cast<float>(pt.x);
+    const float py = static_cast<float>(pt.y);
+    for (const PsdResizeHandle h : kOrder) {
+        if (!PsdResizeHandleVisible(overlay.outline, h, scale)) continue;
+        const D2D1_POINT_2F hp = PsdResizeHandlePoint(overlay.outline, h);
+        if (std::fabs(px - hp.x) <= hitR && std::fabs(py - hp.y) <= hitR) {
+            return h;
+        }
+    }
+    return PsdResizeHandle::None;
+}
+
+LPCWSTR PsdResizeHandleCursor(PsdResizeHandle h) noexcept {
+    switch (h) {
+        case PsdResizeHandle::TopLeft:
+        case PsdResizeHandle::BottomRight:
+            return IDC_SIZENWSE;
+        case PsdResizeHandle::TopRight:
+        case PsdResizeHandle::BottomLeft:
+            return IDC_SIZENESW;
+        case PsdResizeHandle::Top:
+        case PsdResizeHandle::Bottom:
+            return IDC_SIZENS;
+        case PsdResizeHandle::Left:
+        case PsdResizeHandle::Right:
+            return IDC_SIZEWE;
+        case PsdResizeHandle::None:
+        default:
+            return IDC_ARROW;
+    }
+}
+
+LayerContainerState ComputeResizedContainer(
+    const LayerContainerState& base,
+    PsdResizeHandle handle,
+    double totalDx,
+    double totalDy,
+    bool proportional) noexcept {
+    LayerContainerState out = base;
+    constexpr double kMinDim = 1.0;
+    constexpr double kMaxDim = 100000.0;
+    const double baseRight = base.x + base.width;
+    const double baseBottom = base.y + base.height;
+
+    const bool affectsLeft = handle == PsdResizeHandle::Left ||
+        handle == PsdResizeHandle::TopLeft || handle == PsdResizeHandle::BottomLeft;
+    const bool affectsRight = handle == PsdResizeHandle::Right ||
+        handle == PsdResizeHandle::TopRight || handle == PsdResizeHandle::BottomRight;
+    const bool affectsTop = handle == PsdResizeHandle::Top ||
+        handle == PsdResizeHandle::TopLeft || handle == PsdResizeHandle::TopRight;
+    const bool affectsBottom = handle == PsdResizeHandle::Bottom ||
+        handle == PsdResizeHandle::BottomLeft || handle == PsdResizeHandle::BottomRight;
+    const bool isCorner = (affectsLeft || affectsRight) && (affectsTop || affectsBottom);
+
+    double rawW = base.width;
+    double rawH = base.height;
+    if (affectsLeft) rawW = base.width - totalDx;
+    else if (affectsRight) rawW = base.width + totalDx;
+    if (affectsTop) rawH = base.height - totalDy;
+    else if (affectsBottom) rawH = base.height + totalDy;
+
+    double newW = std::clamp(rawW, kMinDim, kMaxDim);
+    double newH = std::clamp(rawH, kMinDim, kMaxDim);
+    if (isCorner && proportional && base.width > 0.0 && base.height > 0.0) {
+        const double sx = std::max(kMinDim, rawW) / base.width;
+        const double sy = std::max(kMinDim, rawH) / base.height;
+        double s = (std::fabs(sx - 1.0) >= std::fabs(sy - 1.0)) ? sx : sy;
+        const double minS = std::max(kMinDim / base.width, kMinDim / base.height);
+        const double maxS = std::min(kMaxDim / base.width, kMaxDim / base.height);
+        s = std::clamp(s, minS, std::max(minS, maxS));
+        newW = std::clamp(base.width * s, kMinDim, kMaxDim);
+        newH = std::clamp(base.height * s, kMinDim, kMaxDim);
+    }
+
+    out.width = newW;
+    out.height = newH;
+    out.x = affectsLeft ? (baseRight - newW) : base.x;
+    out.y = affectsTop ? (baseBottom - newH) : base.y;
+    out.rotation = base.rotation;
+    return out;
+}
+
+void DrawPsdSelectionOverlayD2D(HWND hwnd, const RECT& dr) {
+    if (!g_previewD2dTarget || !g_previewD2dOutlineBrush) return;
+    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+    const bool hasClip = PsdPanelRectVisible(g_canvasRect);
+    const D2D1_RECT_F clipRect = hasClip
+        ? PreviewRectF(g_canvasRect)
+        : PreviewRectF(dr);
+    if (hasClip) {
+        g_previewD2dTarget->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+
+    const PsdSelectionOverlay overlay = BuildPsdSelectionOverlay(hwnd, dr);
+    if (overlay.valid) {
+        const float strokeW = std::max(1.5f, 2.0f * scale);
+        if (overlay.contentAdjustSubmode) {
+            if (!g_previewD2dDashStroke && g_previewD2dFactory) {
+                const float dashes[] = {4.0f, 3.0f};
+                D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties();
+                dashProps.dashStyle = D2D1_DASH_STYLE_CUSTOM;
+                dashProps.dashCap = D2D1_CAP_STYLE_FLAT;
+                g_previewD2dFactory->CreateStrokeStyle(
+                    dashProps, dashes, 2u, g_previewD2dDashStroke.ReleaseAndGetAddressOf());
+            }
+            g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+            g_previewD2dTarget->DrawRectangle(
+                overlay.outline, g_previewD2dOutlineBrush.Get(), strokeW, g_previewD2dDashStroke.Get());
+        } else {
+            g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(kSelectionFrameRgb));
+            g_previewD2dTarget->DrawRectangle(overlay.outline, g_previewD2dOutlineBrush.Get(), strokeW);
+        }
+
+        if (overlay.showHandles) {
+            constexpr PsdResizeHandle kAllHandles[] = {
+                PsdResizeHandle::TopLeft, PsdResizeHandle::Top, PsdResizeHandle::TopRight,
+                PsdResizeHandle::Right, PsdResizeHandle::BottomRight, PsdResizeHandle::Bottom,
+                PsdResizeHandle::BottomLeft, PsdResizeHandle::Left,
+            };
+            const float half = 4.0f * scale;
+            const float handleStroke = std::max(1.0f, 1.5f * scale);
+            for (const PsdResizeHandle h : kAllHandles) {
+                if (!PsdResizeHandleVisible(overlay.outline, h, scale)) continue;
+                const D2D1_POINT_2F hp = PsdResizeHandlePoint(overlay.outline, h);
+                const D2D1_RECT_F hr = D2D1::RectF(hp.x - half, hp.y - half, hp.x + half, hp.y + half);
+                g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+                g_previewD2dTarget->FillRectangle(hr, g_previewD2dOutlineBrush.Get());
+                g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kPrimarySubmit));
+                g_previewD2dTarget->DrawRectangle(hr, g_previewD2dOutlineBrush.Get(), handleStroke);
+            }
+        }
+
+        if (!overlay.label.empty()) {
+            const float desiredFont = 11.0f * scale;
+            ComPtr<IDWriteFactory> dwFactory;
+            if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                    reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf()))) && dwFactory) {
+                if (!g_previewCapsuleTextFormat ||
+                    std::fabs(g_previewCapsuleTextFormat->GetFontSize() - desiredFont) > 0.1f) {
+                    g_previewCapsuleTextFormat.Reset();
+                    if (SUCCEEDED(dwFactory->CreateTextFormat(
+                            fasticc::UiTypography::family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                            desiredFont, L"zh-cn", &g_previewCapsuleTextFormat)) &&
+                        g_previewCapsuleTextFormat) {
+                        g_previewCapsuleTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        g_previewCapsuleTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        g_previewCapsuleTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        ComPtr<IDWriteInlineObject> trimSign;
+                        if (SUCCEEDED(dwFactory->CreateEllipsisTrimmingSign(
+                                g_previewCapsuleTextFormat.Get(), &trimSign)) && trimSign) {
+                            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                            g_previewCapsuleTextFormat->SetTrimming(&trimming, trimSign.Get());
+                        }
+                    }
+                }
+                if (g_previewCapsuleTextFormat) {
+                    const float canvasW = std::max(0.0f, clipRect.right - clipRect.left);
+                    const float maxPillW = std::min(220.0f * scale, std::max(64.0f * scale, canvasW - 16.0f * scale));
+                    const float padX = 7.0f * scale;
+                    const float pillH = 20.0f * scale;
+                    float textW = static_cast<float>(overlay.label.size()) * 11.0f * scale;
+                    ComPtr<IDWriteTextLayout> layout;
+                    if (SUCCEEDED(dwFactory->CreateTextLayout(
+                            overlay.label.c_str(), static_cast<UINT32>(overlay.label.size()),
+                            g_previewCapsuleTextFormat.Get(), maxPillW, pillH, &layout)) && layout) {
+                        DWRITE_TEXT_METRICS metrics{};
+                        if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                            textW = metrics.widthIncludingTrailingWhitespace;
+                        }
+                    }
+                    const float pillW = std::min(maxPillW, std::max(28.0f * scale, textW + padX * 2.0f));
+                    float left = overlay.outline.left;
+                    float top = overlay.outline.top - pillH - 4.0f * scale;
+                    if (top < clipRect.top + 4.0f * scale) {
+                        top = overlay.outline.top + 4.0f * scale;
+                    }
+                    const float minX = clipRect.left + 4.0f * scale;
+                    const float maxX = std::max(minX, clipRect.right - pillW - 4.0f * scale);
+                    const float minY = clipRect.top + 4.0f * scale;
+                    const float maxY = std::max(minY, clipRect.bottom - pillH - 4.0f * scale);
+                    left = std::clamp(left, minX, maxX);
+                    top = std::clamp(top, minY, maxY);
+                    const D2D1_RECT_F pillRc = D2D1::RectF(left, top, left + pillW, top + pillH);
+                    const D2D1_ROUNDED_RECT roundedPill = D2D1::RoundedRect(pillRc, 4.0f * scale, 4.0f * scale);
+                    g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(
+                        overlay.contentAdjustSubmode
+                            ? fasticc::UiPalette::kBrandLightText
+                            : fasticc::UiPalette::kPrimarySubmit));
+                    g_previewD2dTarget->FillRoundedRectangle(roundedPill, g_previewD2dOutlineBrush.Get());
+                    g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+                    const D2D1_RECT_F textRc = D2D1::RectF(
+                        pillRc.left + padX * 0.5f, pillRc.top, pillRc.right - padX * 0.5f, pillRc.bottom);
+                    g_previewD2dTarget->DrawTextW(
+                        overlay.label.c_str(), static_cast<UINT32>(overlay.label.size()),
+                        g_previewCapsuleTextFormat.Get(), textRc, g_previewD2dOutlineBrush.Get(),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+        }
+    }
+
+    if (g_doc && g_selectedLayer >= 0 &&
+        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+        CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) {
+        const auto original = CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer));
+        if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
+            const float sx = static_cast<float>(dr.right - dr.left) / g_doc->documentWidth();
+            const float sy = static_cast<float>(dr.bottom - dr.top) / g_doc->documentHeight();
+            const D2D1_RECT_F warning = D2D1::RectF(
+                dr.left + original->left * sx, dr.top + original->top * sy,
+                dr.left + original->right * sx, dr.top + original->bottom * sy);
+            g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(0.92f, 0.18f, 0.16f));
+            g_previewD2dTarget->DrawRectangle(warning, g_previewD2dOutlineBrush.Get(), 2.0f);
+        }
+    }
+
+    if (hasClip) {
+        g_previewD2dTarget->PopAxisAlignedClip();
+    }
+}
+
+void DrawPsdSelectionOverlayGdi(HWND hwnd, HDC hdc, const RECT& dr) {
+    if (!hdc) return;
+    const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+    const auto px = [scale](int v) { return static_cast<int>(std::lround(v * scale)); };
+    const bool hasClip = PsdPanelRectVisible(g_canvasRect);
+    const RECT clipRect = hasClip ? g_canvasRect : dr;
+    const int saved = SaveDC(hdc);
+    if (saved > 0 && hasClip) {
+        IntersectClipRect(hdc, clipRect.left, clipRect.top, clipRect.right, clipRect.bottom);
+    }
+
+    const PsdSelectionOverlay overlay = BuildPsdSelectionOverlay(hwnd, dr);
+    if (overlay.valid) {
+        const RECT r{
+            static_cast<LONG>(std::lround(overlay.outline.left)),
+            static_cast<LONG>(std::lround(overlay.outline.top)),
+            static_cast<LONG>(std::lround(overlay.outline.right)),
+            static_cast<LONG>(std::lround(overlay.outline.bottom)),
+        };
+        const int penW = std::max(2, px(2));
+        HPEN pen = nullptr;
+        if (overlay.contentAdjustSubmode) {
+            LOGBRUSH lb{BS_SOLID, RGB(0x8F, 0x54, 0x20), 0};
+            pen = ExtCreatePen(PS_GEOMETRIC | PS_DASH | PS_ENDCAP_FLAT, penW, &lb, 0, nullptr);
+        } else {
+            pen = CreatePen(PS_SOLID, penW, RGB(kSelectionFrameRgb.r, kSelectionFrameRgb.g, kSelectionFrameRgb.b));
+        }
+        if (pen) {
+            const HGDIOBJ oldPen = SelectObject(hdc, pen);
+            const HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+            Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+            DeleteObject(pen);
+        }
+
+        if (overlay.showHandles) {
+            constexpr PsdResizeHandle kAllHandles[] = {
+                PsdResizeHandle::TopLeft, PsdResizeHandle::Top, PsdResizeHandle::TopRight,
+                PsdResizeHandle::Right, PsdResizeHandle::BottomRight, PsdResizeHandle::Bottom,
+                PsdResizeHandle::BottomLeft, PsdResizeHandle::Left,
+            };
+            const int half = std::max(3, px(4));
+            HPEN handlePen = CreatePen(PS_SOLID, std::max(1, static_cast<int>(std::lround(1.5f * scale))),
+                qiewer::editorshell::kPrimarySubmit);
+            HBRUSH handleBrush = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
+            if (handlePen && handleBrush) {
+                const HGDIOBJ oldPen = SelectObject(hdc, handlePen);
+                const HGDIOBJ oldBrush = SelectObject(hdc, handleBrush);
+                for (const PsdResizeHandle h : kAllHandles) {
+                    if (!PsdResizeHandleVisible(overlay.outline, h, scale)) continue;
+                    const D2D1_POINT_2F hp = PsdResizeHandlePoint(overlay.outline, h);
+                    const int hx = static_cast<int>(std::lround(hp.x));
+                    const int hy = static_cast<int>(std::lround(hp.y));
+                    Rectangle(hdc, hx - half, hy - half, hx + half + 1, hy + half + 1);
+                }
+                SelectObject(hdc, oldBrush);
+                SelectObject(hdc, oldPen);
+            }
+            if (handleBrush) DeleteObject(handleBrush);
+            if (handlePen) DeleteObject(handlePen);
+        }
+
+        if (!overlay.label.empty()) {
+            HFONT pillFont = g_uiSmallBoldFont ? g_uiSmallBoldFont : (g_uiBoldFont ? g_uiBoldFont : g_uiFont);
+            const HGDIOBJ oldFont = pillFont ? SelectObject(hdc, pillFont) : nullptr;
+            SIZE textSz{};
+            GetTextExtentPoint32W(hdc, overlay.label.c_str(), static_cast<int>(overlay.label.size()), &textSz);
+            const int canvasW = std::max(0L, clipRect.right - clipRect.left);
+            const int maxPillW = std::min(px(220), std::max(px(64), canvasW - px(16)));
+            const int padX = px(7);
+            const int pillH = px(20);
+            const int pillW = std::min(maxPillW, std::max(px(28), static_cast<int>(textSz.cx) + padX * 2));
+            int left = r.left;
+            int top = r.top - pillH - px(4);
+            if (top < clipRect.top + px(4)) top = r.top + px(4);
+            const int minX = clipRect.left + px(4);
+            const int maxX = std::max(minX, static_cast<int>(clipRect.right) - pillW - px(4));
+            const int minY = clipRect.top + px(4);
+            const int maxY = std::max(minY, static_cast<int>(clipRect.bottom) - pillH - px(4));
+            left = std::clamp(left, minX, maxX);
+            top = std::clamp(top, minY, maxY);
+            RECT pillRc{left, top, left + pillW, top + pillH};
+            const COLORREF pillColor = overlay.contentAdjustSubmode
+                ? qiewer::editorshell::kBrandLightText
+                : qiewer::editorshell::kPrimarySubmit;
+            HBRUSH pillBrush = CreateSolidBrush(pillColor);
+            HPEN nullPen = CreatePen(PS_NULL, 0, 0);
+            if (pillBrush && nullPen) {
+                const HGDIOBJ ob = SelectObject(hdc, pillBrush);
+                const HGDIOBJ op = SelectObject(hdc, nullPen);
+                const int rr = std::max(4, px(8));
+                RoundRect(hdc, pillRc.left, pillRc.top, pillRc.right, pillRc.bottom, rr, rr);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+            }
+            if (nullPen) DeleteObject(nullPen);
+            if (pillBrush) DeleteObject(pillBrush);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, qiewer::editorshell::kSurfaceCard);
+            RECT textRc{pillRc.left + padX / 2, pillRc.top, pillRc.right - padX / 2, pillRc.bottom};
+            DrawTextW(hdc, overlay.label.c_str(), -1, &textRc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (oldFont) SelectObject(hdc, oldFont);
+        }
+    }
+
+    if (g_doc && g_selectedLayer >= 0 &&
+        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+        CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) {
+        const auto original = CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer));
+        if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
+            const double sx = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
+            const double sy = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
+            RECT tr{
+                dr.left + static_cast<LONG>(std::lround(original->left * sx)),
+                dr.top + static_cast<LONG>(std::lround(original->top * sy)),
+                dr.left + static_cast<LONG>(std::lround(original->right * sx)),
+                dr.top + static_cast<LONG>(std::lround(original->bottom * sy))
+            };
+            HPEN pen = CreatePen(PS_SOLID, 2, RGB(235, 46, 41));
+            HGDIOBJ oldPen = SelectObject(hdc, pen);
+            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+            Rectangle(hdc, tr.left, tr.top, tr.right, tr.bottom);
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+            DeleteObject(pen);
+        }
+    }
+
+    if (saved > 0) RestoreDC(hdc, saved);
+}
+
 bool PaintImagePreviewCanvasD2D(HWND hwnd) {
     if (!EnsurePreviewD2DTarget(hwnd) || !g_previewD2dTarget) return false;
     const bool hasExact = !g_imagePreviewBgra.empty();
-    bool useFast = (g_previewFastInteraction || g_previewGpuLive) &&
-                   EnsurePreviewBackdropBitmap() &&
-                   EnsurePreviewSourceBitmap();
-    const bool useTextMove = g_textMoveProxyLive && PsdCanMutate() && g_doc &&
+    const bool hasViewportDrag = g_viewportDragPreview.frame &&
+        g_viewportDragPreview.revision == g_currentRevision;
+    const bool hasViewportScene = g_viewportScene &&
+        g_viewportSceneGeneration == g_previewGeneration.load(std::memory_order_relaxed);
+    const bool hasPendingViewportHold = !hasViewportScene && g_previewAsyncPending &&
+        static_cast<bool>(g_viewportScene) && !g_previewDeviceRecovering &&
+        !g_exitAnimationActive && g_psdReadiness == PsdWorkspaceReadiness::PreviewReady;
+    const bool useTextMove = !hasViewportDrag && g_textMoveProxyLive && PsdCanMutate() && g_doc &&
         g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
         TextMoveProxyPresentationEligible(*g_doc, static_cast<size_t>(g_selectedLayer)) &&
         TextMoveProxyCurrent(static_cast<size_t>(g_selectedLayer)) && g_doc->documentWidth() &&
         g_doc->documentHeight() && EnsureTextMoveProxyBitmaps();
-    if (!hasExact && !useFast && !useTextMove) return false;
+    if (!hasExact && !hasViewportDrag && !hasViewportScene && !hasPendingViewportHold && !useTextMove) return false;
 
     const RECT dr = ImagePreviewDrawRect(hwnd);
     g_previewD2dTarget->BeginDraw();
@@ -678,10 +1968,16 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
             PreviewRectF(dr), PreviewRectF(viewport), interactive);
         return viewportDrawResult == S_OK;
     };
-    const bool drewViewportDrag = g_viewportDragPreview.revision == g_currentRevision &&
+    const bool preferCommittedViewport = !g_previewDragging && !g_imageInteractionBaseline && hasViewportScene;
+    if (preferCommittedViewport) {
+        drewViewportEdit = drawViewport(g_viewportScene, false);
+        if (drewViewportEdit) g_viewportDragPreview = {};
+    }
+    const bool drewViewportDrag = !drewViewportEdit &&
+        g_viewportDragPreview.revision == g_currentRevision &&
         drawViewport(g_viewportDragPreview.frame, g_previewDragging || static_cast<bool>(g_viewportDragPreview.base));
 
-    if (!drewViewportDrag && useTextMove) {
+    if (!drewViewportEdit && !drewViewportDrag && useTextMove) {
         const auto& proxy = *g_textMoveProxy;
         const auto& layer = g_doc->info(static_cast<size_t>(g_selectedLayer));
         const float sx = static_cast<float>(dr.right-dr.left) / g_doc->documentWidth();
@@ -694,99 +1990,27 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
             dr.left + (proxy.right + layer.translationX)*sx,
             dr.top + (proxy.bottom + layer.translationY)*sy), 1.0f, true);
         g_previewD2dTarget->PopAxisAlignedClip();
-    } else if (!drewViewportDrag && useFast) {
-        DrawPreviewBitmapD2D(g_previewD2dBackdropBitmap.Get(), PreviewRectF(dr), 1.0f, true);
-
-        for (size_t index : g_previewFastSuppressedLayers) {
-            if (!g_doc || index >= g_doc->imageLayerCount()) continue;
-            const auto& ii = g_doc->imageInfo(index);
-            const auto source = ii.sourceImage ? ii.sourceImage : ii.interactionSourcePreview;
-            if (!ii.visible || !source) continue;
-            const auto clip = FastReplacementClipRect(ii, dr);
-            const auto dest = FastReplacementDestRect(ii, *source, dr);
-            ID2D1Bitmap* drawBitmap = (static_cast<int>(index) == g_selectedImageLayer)
-                ? g_previewD2dSourceBitmap.Get() : nullptr;
-            Microsoft::WRL::ComPtr<ID2D1Bitmap> childBitmap;
-            if (!drawBitmap && source->width > 0 && source->height > 0 &&
-                source->rgba.size() == static_cast<size_t>(source->width) * source->height * 4u) {
-                std::vector<uint8_t> premul(source->rgba.size());
-                for (size_t p = 0; p < source->rgba.size(); p += 4) {
-                    const uint32_t a = source->rgba[p + 3];
-                    premul[p + 0] = static_cast<uint8_t>((source->rgba[p + 2] * a + 127u) / 255u);
-                    premul[p + 1] = static_cast<uint8_t>((source->rgba[p + 1] * a + 127u) / 255u);
-                    premul[p + 2] = static_cast<uint8_t>((source->rgba[p + 0] * a + 127u) / 255u);
-                    premul[p + 3] = static_cast<uint8_t>(a);
-                }
-                const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                if (SUCCEEDED(g_previewD2dTarget->CreateBitmap(
-                        D2D1::SizeU(source->width, source->height), premul.data(),
-                        source->width * 4u, props, childBitmap.GetAddressOf()))) {
-                    drawBitmap = childBitmap.Get();
-                }
-            }
-            if (!drawBitmap) continue;
-            g_previewD2dTarget->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            const double totalRot = ii.imageRotation + ii.currentContainer.rotation;
-            const bool hasRot = std::fabs(totalRot) > 1e-4;
-            if (hasRot) {
-                const D2D1_POINT_2F center = D2D1::Point2F(
-                    (dest.left + dest.right) * 0.5f, (dest.top + dest.bottom) * 0.5f);
-                g_previewD2dTarget->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<FLOAT>(totalRot), center));
-            }
-            DrawPreviewBitmapD2D(
-                drawBitmap, dest,
-                static_cast<FLOAT>(ii.opacity) / 255.0f, true);
-            if (hasRot) g_previewD2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-            g_previewD2dTarget->PopAxisAlignedClip();
+    } else if (!drewViewportEdit && !drewViewportDrag && (hasViewportScene || hasPendingViewportHold || hasExact)) {
+        if (!preferCommittedViewport && hasViewportScene) {
+            drewViewportEdit = drawViewport(g_viewportScene, false);
         }
-    } else if (!drewViewportDrag && hasExact) {
-        drewViewportEdit = g_viewportSceneGeneration == g_previewGeneration.load(std::memory_order_relaxed) &&
-            drawViewport(g_viewportScene, false);
-        if (!drewViewportEdit && EnsurePreviewExactBitmap()) {
-            DrawPreviewBitmapD2D(g_previewD2dExactBitmap.Get(), PreviewRectF(dr), 1.0f,
-                g_previewFastInteraction || g_previewGpuLive);
+        bool drewViewportHold = false;
+        if (!drewViewportEdit && hasPendingViewportHold) {
+            // Keep showing the previous GPU scene while the replacement
+            // revision renders so toggling visibility or editing does not
+            // flash back to a mismatched CPU bitmap. Do not set
+            // drewViewportEdit so recovery and generation checks stay strict.
+            drewViewportHold = drawViewport(g_viewportScene, false);
+        }
+        if (!drewViewportEdit && !drewViewportHold && hasExact && EnsurePreviewExactBitmap()) {
+            DrawPreviewBitmapD2D(g_previewD2dExactBitmap.Get(), PreviewRectF(dr), 1.0f, false);
             drewExactBitmap = true;
-        } else {
-            presented = drewViewportEdit;
+        } else if (!drewViewportEdit && !drewViewportHold) {
+            presented = false;
         }
     }
 
-    if (g_doc && g_selectedImageLayer >= 0 && g_previewD2dOutlineBrush &&
-        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
-        const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-        const auto outline = FastReplacementClipRect(ii, dr);
-        g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(1.0f, 186.0f / 255.0f, 0.0f));
-        g_previewD2dTarget->DrawRectangle(outline, g_previewD2dOutlineBrush.Get(), 2.0f);
-    }
-    if (g_doc && g_selectedLayer >= 0 && g_previewD2dOutlineBrush &&
-        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
-        const auto& layer = g_doc->info(static_cast<size_t>(g_selectedLayer));
-        if (layer.originalBounds && g_doc->documentWidth() && g_doc->documentHeight()) {
-            const auto& b = *layer.originalBounds;
-            const float sx = static_cast<float>(dr.right-dr.left)/g_doc->documentWidth();
-            const float sy = static_cast<float>(dr.bottom-dr.top)/g_doc->documentHeight();
-            g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(1.0f, 186.0f/255.0f, 0.0f));
-            g_previewD2dTarget->DrawRectangle(D2D1::RectF(
-                dr.left+(b[1]+layer.translationX)*sx, dr.top+(b[0]+layer.translationY)*sy,
-                dr.left+(b[3]+layer.translationX)*sx, dr.top+(b[2]+layer.translationY)*sy),
-                g_previewD2dOutlineBrush.Get(), 2.0f);
-        }
-    }
-    if (g_doc && g_selectedLayer >= 0 && g_previewD2dOutlineBrush &&
-        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-        CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) {
-        const auto original = CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer));
-        if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
-            const float sx = static_cast<float>(dr.right - dr.left) / g_doc->documentWidth();
-            const float sy = static_cast<float>(dr.bottom - dr.top) / g_doc->documentHeight();
-            const D2D1_RECT_F warning = D2D1::RectF(
-                dr.left + original->left * sx, dr.top + original->top * sy,
-                dr.left + original->right * sx, dr.top + original->bottom * sy);
-            g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(0.92f, 0.18f, 0.16f));
-            g_previewD2dTarget->DrawRectangle(warning, g_previewD2dOutlineBrush.Get(), 2.0f);
-        }
-    }
+    DrawPsdSelectionOverlayD2D(hwnd, dr);
 
     if (!g_exitAnimationActive) DrawPsdWorkspaceChromeD2D(hwnd);
 
@@ -817,7 +2041,6 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
         return false;
     }
     const bool currentRecoveryFrame = !g_previewAsyncPending && !g_previewDragging &&
-        !g_previewFastInteraction && !g_previewGpuLive &&
         (drewViewportEdit || (drewExactBitmap &&
             g_exactPreviewGeneration == g_previewGeneration.load(std::memory_order_relaxed)));
     if (SUCCEEDED(hr) && presented && g_previewDeviceRecovering && currentRecoveryFrame &&
@@ -863,63 +2086,7 @@ void PaintImagePreviewCanvasGdi(HWND hwnd) {
                       0, 0, g_imageCompositedPreview.width, g_imageCompositedPreview.height,
                       g_imagePreviewBgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
 
-        if (g_doc && g_selectedImageLayer >= 0 &&
-            static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
-            const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-            const double sx = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
-            const double sy = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
-            RECT lr{
-                dr.left + static_cast<LONG>(std::lround(ii.left * sx)),
-                dr.top + static_cast<LONG>(std::lround(ii.top * sy)),
-                dr.left + static_cast<LONG>(std::lround(ii.right * sx)),
-                dr.top + static_cast<LONG>(std::lround(ii.bottom * sy))
-            };
-            HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 186, 0));
-            HGDIOBJ oldPen = SelectObject(hdc, pen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            Rectangle(hdc, lr.left, lr.top, lr.right, lr.bottom);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(pen);
-        }
-        if (g_doc && g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
-            const auto& layer = g_doc->info(static_cast<size_t>(g_selectedLayer));
-            if (layer.originalBounds && g_doc->documentWidth() && g_doc->documentHeight()) {
-                const auto& b = *layer.originalBounds;
-                const double sx = static_cast<double>(dr.right-dr.left)/g_doc->documentWidth();
-                const double sy = static_cast<double>(dr.bottom-dr.top)/g_doc->documentHeight();
-                HPEN pen = CreatePen(PS_SOLID, 2, RGB(255,186,0));
-                HGDIOBJ oldPen = SelectObject(hdc, pen);
-                HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-                Rectangle(hdc, dr.left+static_cast<LONG>(std::lround((b[1]+layer.translationX)*sx)),
-                    dr.top+static_cast<LONG>(std::lround((b[0]+layer.translationY)*sy)),
-                    dr.left+static_cast<LONG>(std::lround((b[3]+layer.translationX)*sx)),
-                    dr.top+static_cast<LONG>(std::lround((b[2]+layer.translationY)*sy)));
-                SelectObject(hdc, oldBrush); SelectObject(hdc, oldPen); DeleteObject(pen);
-            }
-        }
-        if (g_doc && g_selectedLayer >= 0 &&
-            static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-            CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer))) {
-            const auto original = CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer));
-            if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
-                const double sx = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
-                const double sy = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
-                RECT tr{
-                    dr.left + static_cast<LONG>(std::lround(original->left * sx)),
-                    dr.top + static_cast<LONG>(std::lround(original->top * sy)),
-                    dr.left + static_cast<LONG>(std::lround(original->right * sx)),
-                    dr.top + static_cast<LONG>(std::lround(original->bottom * sy))
-                };
-                HPEN pen = CreatePen(PS_SOLID, 2, RGB(235, 46, 41));
-                HGDIOBJ oldPen = SelectObject(hdc, pen);
-                HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-                Rectangle(hdc, tr.left, tr.top, tr.right, tr.bottom);
-                SelectObject(hdc, oldBrush);
-                SelectObject(hdc, oldPen);
-                DeleteObject(pen);
-            }
-        }
+        DrawPsdSelectionOverlayGdi(hwnd, hdc, dr);
     } else if (!g_hostEntryPreviewBgra.empty() && g_hostEntryPreviewWidth && g_hostEntryPreviewHeight) {
         const RECT dr = ImagePreviewDrawRect(hwnd);
         BITMAPINFO bmi{};
@@ -964,6 +2131,34 @@ void PaintImagePreviewCanvas(HWND hwnd) {
 }
 
 void ApplyPendingImageDragFrame(HWND hwnd) {
+    if (g_previewDragFramePending && g_previewDragging && g_doc &&
+        g_imageInteractionBaseline && g_imageInteractionLayer == GroupInteractionIdentity) {
+        g_previewDragFramePending = false;
+        const auto groupSelection = CurrentUnifiedSelectionRef();
+        if (!groupSelection || !groupSelection->group) return;
+        const RECT dr = ImagePreviewDrawRect(hwnd);
+        const double sx = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
+        const double sy = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
+        if (sx > 0 && sy > 0) {
+            if (!CheckPsdInteractionCoverage(groupSelection->stackIndex, psdtext::LayerOperation::MoveGroup)) return;
+            const double totalDx = static_cast<double>(g_previewDragLatest.x - g_previewDragLast.x) / sx;
+            const double totalDy = static_cast<double>(g_previewDragLatest.y - g_previewDragLast.y) / sy;
+            if (g_previewResizeHandle != PsdResizeHandle::None && g_groupInteractionBaselineBounds) {
+                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                const auto nextBounds = ComputeResizedContainer(
+                    *g_groupInteractionBaselineBounds, g_previewResizeHandle, totalDx, totalDy, !shift);
+                ScaleGroupDescendantsFromBaseline(
+                    *groupSelection, *g_imageInteractionBaseline, *g_groupInteractionBaselineBounds, nextBounds);
+            } else {
+                ShiftGroupDescendantsFromBaseline(*groupSelection, *g_imageInteractionBaseline, totalDx, totalDy);
+            }
+            UpdateViewportDragPreview();
+            UpdateGroupTransformUi();
+            if (g_imagePreview && PsdPanelRectVisible(g_propertyCardRect))
+                InvalidateRect(g_imagePreview, &g_propertyCardRect, FALSE);
+        }
+        return;
+    }
     if (g_previewDragFramePending && g_previewDragging && g_doc && g_selectedLayer >= 0 &&
         g_imageInteractionBaseline && g_imageInteractionLayer == TextInteractionIdentity(g_selectedLayer)) {
         g_previewDragFramePending = false;
@@ -983,6 +2178,7 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
                 TranslateAttachedChildrenFromBaseline(
                     *g_doc, *g_imageInteractionBaseline, cur.stackIndex, totalDx, totalDy);
             }
+            UpdateViewportDragPreview();
         }
         return;
     }
@@ -998,17 +2194,68 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
     const double displayScaleY = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
     if (displayScaleX <= 0.0 || displayScaleY <= 0.0) return;
 
+    if (g_previewResizeHandle != PsdResizeHandle::None && g_imageInteractionBaseline &&
+        g_imageInteractionLayer == g_selectedImageLayer) {
+        const int totalPxDx = now.x - g_previewDragLast.x;
+        const int totalPxDy = now.y - g_previewDragLast.y;
+        if (totalPxDx == 0 && totalPxDy == 0) return;
+        const size_t imgIdx = static_cast<size_t>(g_selectedImageLayer);
+        auto& ii = g_doc->imageInfo(imgIdx);
+        const auto operation = PsdMoveOperation(*g_doc, ii.stackIndex);
+        if (!CheckPsdInteractionCoverage(ii.stackIndex, operation)) return;
+        const double totalDx = static_cast<double>(totalPxDx) / displayScaleX;
+        const double totalDy = static_cast<double>(totalPxDy) / displayScaleY;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool proportional = ii.containerAspectLocked ? !shift : shift;
+        const auto nextContainer = ComputeResizedContainer(
+            g_previewResizeBaseContainer, g_previewResizeHandle, totalDx, totalDy, proportional);
+        ii.currentContainer = nextContainer;
+        SyncImageBoundsFromContainer(ii);
+        if (ii.containerMode == ContainerMode::Removed && ii.removedBaseValid &&
+            ii.removedBaseContainer.width > 0.0) {
+            ii.removedScale = std::clamp(ii.currentContainer.width / ii.removedBaseContainer.width, 0.01, 100.0);
+        } else {
+            ii.containerMode = ContainerMode::Adjusted;
+        }
+        ii.pendingRaster.reset();
+        ii.dirty = true;
+        if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked) {
+            const auto linked = CollectAttachedChildrenForBase(*g_doc, ii.stackIndex);
+            for (size_t childImgIdx : linked.imageIndices) {
+                if (childImgIdx < g_doc->imageLayerCount() &&
+                    childImgIdx < g_imageInteractionBaseline->imageLayerCount()) {
+                    g_doc->imageInfo(childImgIdx) = g_imageInteractionBaseline->imageInfo(childImgIdx);
+                }
+            }
+            for (size_t childTxtIdx : linked.textIndices) {
+                if (childTxtIdx < g_doc->layerCount() &&
+                    childTxtIdx < g_imageInteractionBaseline->layerCount()) {
+                    g_doc->info(childTxtIdx) = g_imageInteractionBaseline->info(childTxtIdx);
+                }
+            }
+            RelinkAttachedChildrenAfterContainerChange(
+                *g_doc, ii.stackIndex, g_previewResizeBaseContainer, ii.currentContainer);
+        }
+        UpdateViewportDragPreview();
+        UpdateImageTransformTextOnly();
+        LoadContainerControls();
+        if (g_imagePreview && PsdPanelRectVisible(g_propertyCardRect))
+            InvalidateRect(g_imagePreview, &g_propertyCardRect, FALSE);
+        return;
+    }
+
     const int dx = now.x - g_previewDragLast.x;
     const int dy = now.y - g_previewDragLast.y;
     if (dx == 0 && dy == 0) return;
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    const auto operation = g_workspaceTool == PsdWorkspaceTool::SelectMove || ii.containerMode == ContainerMode::Removed
+    const bool contentAdjust = PsdImageContentAdjustActive();
+    const auto operation = !contentAdjust || ii.containerMode == ContainerMode::Removed
         ? PsdMoveOperation(*g_doc, ii.stackIndex) : psdtext::LayerOperation::TransformContent;
     if (!CheckPsdInteractionCoverage(ii.stackIndex, operation)) return;
     const LayerContainerState prevContainer = ii.currentContainer;
     const double docDx = dx / displayScaleX;
     const double docDy = dy / displayScaleY;
-    if (g_workspaceTool == PsdWorkspaceTool::SelectMove) {
+    if (!contentAdjust) {
         ii.currentContainer.x += docDx;
         ii.currentContainer.y += docDy;
         SyncImageBoundsFromContainer(ii);
@@ -1017,12 +2264,6 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
         }
         ii.pendingRaster.reset();
         ii.dirty = true;
-        if (g_viewportDragPreview.base && g_imageInteractionBaseline) {
-            const auto& baseline = g_imageInteractionBaseline->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-            g_viewportDragPreview.frame = qiewer::psdedit::TranslateViewportLayer(
-                g_viewportDragPreview.base, ii.stackIndex, static_cast<int64_t>(ii.left) - baseline.left,
-                static_cast<int64_t>(ii.top) - baseline.top);
-        }
         if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked &&
             g_imageInteractionBaseline) {
             const auto& baselineBase = g_imageInteractionBaseline->imageInfo(
@@ -1036,7 +2277,7 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
         if (ii.containerMode == ContainerMode::Removed) {
             MoveRemovedImageContainer(ii, docDx, docDy);
             if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
-            RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
+                RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
         } else {
             ii.offsetX += docDx;
             ii.offsetY += docDy;
@@ -1047,12 +2288,18 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
             PropagateSharedSmartObjectTransformFast(static_cast<size_t>(g_selectedImageLayer));
         }
     }
-    UpdateFastImageOverlayOcclusionState();
+    UpdateViewportDragPreview();
     g_previewDragLast = now;
     UpdateImageTransformTextOnly();
+    if (g_imagePreview && PsdPanelRectVisible(g_propertyCardRect)) InvalidateRect(g_imagePreview, &g_propertyCardRect, FALSE);
 }
 
 void FinishPsdImageInteraction() {
+    if (g_finishingImageInteraction) return;
+    struct FinishGuard {
+        FinishGuard() { g_finishingImageInteraction = true; }
+        ~FinishGuard() { g_finishingImageInteraction = false; }
+    } guard;
     const bool wasDragging = g_previewDragging;
     if (wasDragging && g_imagePreview) {
         ApplyPendingImageDragFrame(g_imagePreview);
@@ -1062,8 +2309,8 @@ void FinishPsdImageInteraction() {
         StopImageScaleFrameTimer();
         ApplyPendingImageScaleFrame(true);
     }
-    if (g_previewFastInteraction || g_imageInteractionBaseline)
-        EndFastImageInteraction(g_previewFastInteraction);
+    if (g_imageInteractionBaseline || g_viewportDragPreview.base)
+        EndFastImageInteraction(true);
     if (wasDragging && g_imagePreview && GetCapture() == g_imagePreview)
         ReleaseCapture();
     g_previewDragFramePending = false;
@@ -1072,6 +2319,7 @@ void FinishPsdImageInteraction() {
 }
 
 void CancelPsdImageInteraction() {
+    if (g_finishingImageInteraction) return;
     const bool hadTransaction = static_cast<bool>(g_imageInteractionBaseline);
     const bool groupMove = g_imageInteractionLayer == GroupInteractionIdentity;
     const bool wasDragging = g_previewDragging;
@@ -1080,14 +2328,20 @@ void CancelPsdImageInteraction() {
     g_previewDragFramePending = false;
     g_previewScaleFramePending = false;
     KillImagePreviewSettleTimer(g_hwnd);
-    g_previewFastInteraction = false;
-    g_previewGpuLive = false;
+    g_psdInteractionCoverage = {};
+    g_groupInteractionBaselineBounds.reset();
+    g_groupInteractionScaling = false;
+    g_previewResizeHandle = PsdResizeHandle::None;
+    ClearPsdImageNumericScrubState();
     if (hadTransaction || wasDragging) g_viewportDragPreview = {};
     if (hadTransaction) {
         g_doc = std::move(g_imageInteractionBaseline);
         g_imageInteractionLayer = -1;
-        InvalidateFastInteractionBackdrop();
-        if (groupMove) RefreshUnifiedLayerRowsPreserveSelection();
+        if (groupMove) {
+            RefreshUnifiedLayerRowsPreserveSelection();
+            if (const auto sel = CurrentUnifiedSelectionRef(); sel && sel->group)
+                LoadGroupLayerIntoUi(*sel);
+        }
         if (!g_closing && g_psdReadiness != PsdWorkspaceReadiness::Closing)
             RebuildImagePreviewCache();
     }
@@ -1112,13 +2366,77 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+                    if (g_historyDividerDragging || PtInRect(&g_inspectorSplit.divider, pt)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                        return TRUE;
+                    }
+                    if (PtInRect(&g_inspectorSplit.header, pt) ||
+                        (!IsRectEmpty(&g_propertyCardFontSearchLinkRect) &&
+                         PtInRect(&g_propertyCardFontSearchLinkRect, pt) && !g_fontSearchName.empty()) ||
+                        (!IsRectEmpty(&g_propertyCardStatusClickRect) &&
+                         PtInRect(&g_propertyCardStatusClickRect, pt))) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                    if (g_previewDragging && g_previewResizeHandle != PsdResizeHandle::None) {
+                        SetCursor(LoadCursorW(nullptr, PsdResizeHandleCursor(g_previewResizeHandle)));
+                        return TRUE;
+                    }
+                    if (g_previewDragging) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        return TRUE;
+                    }
+                    const bool inCanvas = !(g_canvasRect.right > g_canvasRect.left &&
+                        g_canvasRect.bottom > g_canvasRect.top) || PtInRect(&g_canvasRect, pt);
+                    if (inCanvas && PsdCanBrowse() && g_doc &&
+                        g_workspaceTool == PsdWorkspaceTool::SelectMove &&
+                        !PsdImageContentAdjustActive()) {
+                        const PsdSelectionOverlay overlay = BuildPsdSelectionOverlay(hwnd, ImagePreviewDrawRect(hwnd));
+                        const PsdResizeHandle handle = HitTestPsdResizeHandle(hwnd, overlay, pt);
+                        if (handle != PsdResizeHandle::None) {
+                            SetCursor(LoadCursorW(nullptr, PsdResizeHandleCursor(handle)));
+                            return TRUE;
+                        }
+                    }
+                    if (inCanvas) {
+                        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                        return TRUE;
+                    }
+                }
+            }
+            break;
+        }
         case WM_LBUTTONDOWN: {
+            fasticc::numeric_scrub::BlurNumericScrubOnOutsideClick(hwnd);
+            if (GetFocus() == g_imageScaleEdit) SetFocus(GetParent(hwnd));
             const POINT chromePoint{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
             if (PtInRect(&g_inspectorSplit.header,chromePoint)) {
                 g_historyCollapsed=!g_historyCollapsed; Layout(GetParent(hwnd)); InvalidateRect(hwnd,&g_rightPanelRect,FALSE); return 0;
             }
             if (PtInRect(&g_inspectorSplit.divider,chromePoint)) {
                 g_historyCollapsed=false; g_historyDividerDragging=true; SetCapture(hwnd); SetCursor(LoadCursorW(nullptr,IDC_SIZENS)); return 0;
+            }
+            if (!IsRectEmpty(&g_propertyCardFontSearchLinkRect) &&
+                PtInRect(&g_propertyCardFontSearchLinkRect, chromePoint) && !g_fontSearchName.empty()) {
+                SendMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_FONT_WEB_BUTTON, BN_CLICKED), 0);
+                return 0;
+            }
+            if (!IsRectEmpty(&g_propertyCardStatusClickRect) &&
+                PtInRect(&g_propertyCardStatusClickRect, chromePoint)) {
+                std::wstring reason;
+                if (!g_imagePreviewSourceNote.empty()) reason += g_imagePreviewSourceNote;
+                if (!g_imageStackApproxNote.empty()) {
+                    if (!reason.empty()) reason += L"\n";
+                    reason += g_imageStackApproxNote;
+                }
+                if (reason.empty() && g_infoLabel) reason = GetWindowTextString(g_infoLabel);
+                if (reason.empty()) reason = L"当前预览处于降级或失败状态。";
+                MessageBoxW(GetParent(hwnd), reason.c_str(), L"预览状态详情", MB_OK | MB_ICONWARNING);
+                return 0;
             }
             if (!PsdCanBrowse() || !g_doc) return 0;
             const POINT pt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1132,54 +2450,173 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             const double canvasX = displayScaleX > 0.0 ? (pt.x - dr.left) / displayScaleX : 0.0;
             const double canvasY = displayScaleY > 0.0 ? (pt.y - dr.top) / displayScaleY : 0.0;
 
-            if (g_workspaceTool == PsdWorkspaceTool::SelectMove) {
-                if (!PtInRect(&dr, pt)) return 0;
-                const auto hit = HitTestWorkspaceLayer(canvasX, canvasY);
-                if (!hit || g_textEditPending) return 0;
-                SelectUnifiedLayerByRef(*hit);
-                if (hit->kind == UnifiedLayerKind::Text) {
-                    SetFocus(hwnd);
-                    if (BeginPsdTextMoveTransaction()) {
-                        g_previewDragging = true;
-                        g_previewDragLast = g_previewDragLatest = pt;
-                        g_previewDragFramePending = false;
-                        SetCapture(hwnd);
-                        if (GetCapture() != hwnd) CancelPsdImageInteraction();
+            if (g_workspaceTool != PsdWorkspaceTool::SelectMove) return 0;
+            if (PsdImageContentAdjustActive()) {
+                const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                const bool insideContainer = ii.containerMode == ContainerMode::Removed
+                    ? ExactLayerFootprint(ii).contains(canvasX, canvasY)
+                    : (canvasX >= ii.currentContainer.x &&
+                       canvasX <= ii.currentContainer.x + std::max(0.0, ii.currentContainer.width) &&
+                       canvasY >= ii.currentContainer.y &&
+                       canvasY <= ii.currentContainer.y + std::max(0.0, ii.currentContainer.height));
+                if (insideContainer) {
+                    if (PsdCanMutate() && g_selectedImageLayer >= 0 &&
+                        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                        const bool canDrag = (ii.containerMode == ContainerMode::Removed)
+                            ? g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer)).supported
+                            : g_doc->imageContentTransformCapability(static_cast<size_t>(g_selectedImageLayer)).supported;
+                        if (canDrag) {
+                            BeginFastImageInteraction();
+                            if (!g_imageInteractionBaseline) return 0;
+                            g_previewDragging = true;
+                            g_previewDragLast = pt;
+                            g_previewDragLatest = pt;
+                            g_previewDragFramePending = false;
+                            SetCapture(hwnd);
+                            if (GetCapture() != hwnd) { CancelPsdImageInteraction(); return 0; }
+                            SetFocus(hwnd);
+                        }
                     }
                     return 0;
                 }
-                if (hit->kind == UnifiedLayerKind::Image && PsdCanMutate() && g_selectedImageLayer >= 0 &&
-                    static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
-                    g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) {
-                    BeginFastImageInteraction();
-                    if (!g_imageInteractionBaseline) return 0;
-                    g_previewDragging = true;
-                    g_previewDragLast = pt;
-                    g_previewDragLatest = pt;
-                    g_previewDragFramePending = false;
-                    SetCapture(hwnd);
-                    if (GetCapture() != hwnd) { CancelPsdImageInteraction(); return 0; }
-                    SetFocus(hwnd);
-                }
-            } else if (g_workspaceTool == PsdWorkspaceTool::Transform || g_workspaceTool == PsdWorkspaceTool::ImageReplace) {
-                if (PsdCanMutate() && g_selectedImageLayer >= 0 &&
-                    static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
-                    const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                    const bool canDrag = (ii.containerMode == ContainerMode::Removed)
-                        ? g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer)).supported
-                        : g_doc->imageContentTransformCapability(static_cast<size_t>(g_selectedImageLayer)).supported;
-                    if (canDrag) {
-                        BeginFastImageInteraction();
-                        if (!g_imageInteractionBaseline) return 0;
-                        g_previewDragging = true;
-                        g_previewDragLast = pt;
-                        g_previewDragLatest = pt;
-                        g_previewDragFramePending = false;
-                        SetCapture(hwnd);
-                        if (GetCapture() != hwnd) { CancelPsdImageInteraction(); return 0; }
-                        SetFocus(hwnd);
+                SetImageContentAdjustMode(false);
+            }
+            if (const PsdSelectionOverlay overlay = BuildPsdSelectionOverlay(hwnd, dr);
+                overlay.valid && overlay.showHandles) {
+                const PsdResizeHandle handle = HitTestPsdResizeHandle(hwnd, overlay, pt);
+                if (handle != PsdResizeHandle::None) {
+                    if (overlay.isGroup) {
+                        if (const auto selectedGroup = CurrentUnifiedSelectionRef();
+                            selectedGroup && selectedGroup->group && PsdCanMutate()) {
+                            SetFocus(hwnd);
+                            if (BeginPsdGroupInteractionTransaction(*selectedGroup, true)) {
+                                g_previewResizeHandle = handle;
+                                g_previewDragging = true;
+                                g_previewDragLast = g_previewDragLatest = pt;
+                                g_previewDragFramePending = false;
+                                SetCapture(hwnd);
+                                if (GetCapture() != hwnd) CancelPsdImageInteraction();
+                            }
+                            return 0;
+                        }
+                    } else if (overlay.isImage && PsdCanMutate() && g_selectedImageLayer >= 0 &&
+                        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
+                        g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) {
+                        const size_t imgIdx = static_cast<size_t>(g_selectedImageLayer);
+                        const auto& ii = g_doc->imageInfo(imgIdx);
+                        std::shared_ptr<const qiewer::psdedit::ViewportScene> activeViewportScene;
+                        if (BeginPsdImageInteractionTransaction(
+                                PsdMoveOperation(*g_doc, ii.stackIndex), &activeViewportScene)) {
+                            KillImagePreviewSettleTimer(g_hwnd);
+                            PrepareViewportDragPreviewBaseFrom(true, std::move(activeViewportScene));
+                            UpdateViewportDragPreview();
+                            SetPsdOperationStatus(L"正在交互预览图层缩放。");
+                            g_previewResizeHandle = handle;
+                            g_previewResizeBaseContainer = ii.currentContainer;
+                            g_previewDragging = true;
+                            g_previewDragLast = g_previewDragLatest = pt;
+                            g_previewDragFramePending = false;
+                            SetCapture(hwnd);
+                            if (GetCapture() != hwnd) {
+                                CancelPsdImageInteraction();
+                                return 0;
+                            }
+                            SetFocus(hwnd);
+                            if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+                        }
+                        return 0;
                     }
                 }
+            }
+            if (const auto selectedGroup = CurrentUnifiedSelectionRef();
+                selectedGroup && selectedGroup->group && PsdCanMutate()) {
+                if (const auto gb = ComputeGroupBounds(*g_doc, *selectedGroup)) {
+                    if (canvasX >= gb->x && canvasX <= gb->x + gb->width &&
+                        canvasY >= gb->y && canvasY <= gb->y + gb->height) {
+                        SetFocus(hwnd);
+                        if (BeginPsdGroupInteractionTransaction(*selectedGroup, false)) {
+                            g_previewDragging = true;
+                            g_previewDragLast = g_previewDragLatest = pt;
+                            g_previewDragFramePending = false;
+                            SetCapture(hwnd);
+                            if (GetCapture() != hwnd) CancelPsdImageInteraction();
+                        }
+                        return 0;
+                    }
+                }
+            }
+            if (!PtInRect(&dr, pt)) return 0;
+            const auto currentStack = []() -> std::optional<size_t> {
+                if (!g_doc) return std::nullopt;
+                if (g_editorMode == 0 && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                    return g_doc->info(static_cast<size_t>(g_selectedLayer)).stackIndex;
+                }
+                if (g_editorMode == 1 && g_selectedImageLayer >= 0 &&
+                    static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                    return g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).stackIndex;
+                }
+                if (g_editorMode == 2) {
+                    if (const auto sel = CurrentUnifiedSelectionRef()) return sel->stackIndex;
+                }
+                return std::nullopt;
+            };
+            const auto gapCycleNear = [](POINT a, POINT b) noexcept {
+                const int tolX = std::max(6, GetSystemMetrics(SM_CXDRAG));
+                const int tolY = std::max(6, GetSystemMetrics(SM_CYDRAG));
+                return std::abs(a.x - b.x) <= tolX && std::abs(a.y - b.y) <= tolY;
+            };
+            const auto prevSelectedStack = currentStack();
+            const bool cycleValid = g_gapCycle.active &&
+                g_gapCycle.revision == g_currentRevision &&
+                prevSelectedStack && *prevSelectedStack == g_gapCycle.lastSelectedStack &&
+                gapCycleNear(pt, g_gapCycle.anchorPt);
+            if (!cycleValid) {
+                g_gapCycle.Reset();
+            } else {
+                g_gapCycle.drilledOnLastUp = false;
+                g_gapCycle.ClearPending();
+            }
+            bool hitTextBoxGap = false;
+            const auto hit = HitTestWorkspaceLayerImpl(
+                canvasX, canvasY,
+                cycleValid ? std::span<const size_t>(g_gapCycle.skippedStackIndices) : std::span<const size_t>{},
+                &hitTextBoxGap);
+            if (!hit || g_textEditPending) return 0;
+            const bool wasAlreadySelected = prevSelectedStack && *prevSelectedStack == hit->stackIndex;
+            if (hitTextBoxGap && wasAlreadySelected) {
+                g_gapCycle.pending = true;
+                g_gapCycle.pendingDownPt = pt;
+                g_gapCycle.pendingDocX = canvasX;
+                g_gapCycle.pendingDocY = canvasY;
+                g_gapCycle.pendingStackIndex = hit->stackIndex;
+            } else if (!hitTextBoxGap) {
+                g_gapCycle.Reset();
+            }
+            SelectUnifiedLayerByRef(*hit);
+            if (hit->kind == UnifiedLayerKind::Text) {
+                SetFocus(hwnd);
+                if (BeginPsdTextMoveTransaction()) {
+                    g_previewDragging = true;
+                    g_previewDragLast = g_previewDragLatest = pt;
+                    g_previewDragFramePending = false;
+                    SetCapture(hwnd);
+                    if (GetCapture() != hwnd) CancelPsdImageInteraction();
+                }
+                return 0;
+            }
+            if (hit->kind == UnifiedLayerKind::Image && PsdCanMutate() && g_selectedImageLayer >= 0 &&
+                static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
+                g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) {
+                BeginFastImageInteraction();
+                if (!g_imageInteractionBaseline) return 0;
+                g_previewDragging = true;
+                g_previewDragLast = pt;
+                g_previewDragLatest = pt;
+                g_previewDragFramePending = false;
+                SetCapture(hwnd);
+                if (GetCapture() != hwnd) { CancelPsdImageInteraction(); return 0; }
+                SetFocus(hwnd);
             }
             return 0;
         }
@@ -1189,6 +2626,46 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 if (GetCapture() == hwnd) ReleaseCapture();
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 return 0;
+            }
+            if (g_gapCycle.pending) {
+                const POINT upPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const int dragTolX = std::max(4, GetSystemMetrics(SM_CXDRAG));
+                const int dragTolY = std::max(4, GetSystemMetrics(SM_CYDRAG));
+                const bool withinClickTol =
+                    std::abs(upPt.x - g_gapCycle.pendingDownPt.x) <= dragTolX &&
+                    std::abs(upPt.y - g_gapCycle.pendingDownPt.y) <= dragTolY;
+                const POINT downPt = g_gapCycle.pendingDownPt;
+                const double docX = g_gapCycle.pendingDocX;
+                const double docY = g_gapCycle.pendingDocY;
+                const size_t skipStack = g_gapCycle.pendingStackIndex;
+                g_gapCycle.ClearPending();
+                if (withinClickTol) {
+                    if (g_previewDragging || g_imageInteractionBaseline) {
+                        CancelPsdImageInteraction();
+                    }
+                    if (!g_gapCycle.active || g_gapCycle.revision != g_currentRevision) {
+                        g_gapCycle.skippedStackIndices.clear();
+                    }
+                    if (std::ranges::find(g_gapCycle.skippedStackIndices, skipStack) ==
+                        g_gapCycle.skippedStackIndices.end()) {
+                        g_gapCycle.skippedStackIndices.push_back(skipStack);
+                    }
+                    bool nextIsGap = false;
+                    const auto nextHit = HitTestWorkspaceLayerImpl(
+                        docX, docY, g_gapCycle.skippedStackIndices, &nextIsGap);
+                    if (nextHit) {
+                        SelectUnifiedLayerByRef(*nextHit);
+                        g_gapCycle.active = true;
+                        g_gapCycle.anchorPt = downPt;
+                        g_gapCycle.revision = g_currentRevision;
+                        g_gapCycle.lastSelectedStack = nextHit->stackIndex;
+                        g_gapCycle.drilledOnLastUp = true;
+                    } else {
+                        g_gapCycle.Reset();
+                    }
+                    return 0;
+                }
+                g_gapCycle.Reset();
             }
             if (g_previewDragging) {
                 // The release can arrive before a final WM_MOUSEMOVE/frame tick.
@@ -1203,6 +2680,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 g_historyDividerDragging = false;
                 return 0;
             }
+            g_gapCycle.ClearPending();
             // Capture loss is an interrupted draft, not a release. Restore the
             // baseline without adding a history node.
             CancelPsdImageInteraction();
@@ -1210,6 +2688,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         case WM_CANCELMODE:
             if (g_historyDividerDragging && GetCapture() == hwnd) ReleaseCapture();
             g_historyDividerDragging = false;
+            g_gapCycle.Reset();
             CancelPsdImageInteraction();
             return 0;
         case WM_MOUSEMOVE:
@@ -1218,6 +2697,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 Layout(GetParent(hwnd));InvalidateRect(hwnd,&g_rightPanelRect,FALSE);return 0;
             }
             if (g_previewDragging && g_doc && (g_selectedImageLayer >= 0 ||
+                g_imageInteractionLayer == GroupInteractionIdentity ||
                 (g_selectedLayer >= 0 && g_imageInteractionLayer == TextInteractionIdentity(g_selectedLayer)))) {
                 // Coalesce pointer input into the next paint. Mouse-up also
                 // consumes the last point when it arrives before that paint.
@@ -1267,40 +2747,116 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             ZoomPsdCanvasByWheel(hwnd, wParam, lParam);
             return 0;
         }
-        case WM_LBUTTONDBLCLK:
+        case WM_LBUTTONDBLCLK: {
             if (!PsdCanMutate() || !g_doc) return 0;
+            if (g_workspaceTool != PsdWorkspaceTool::SelectMove) return 0;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top &&
-                !PtInRect(&g_canvasRect, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
-            ResetCurrentImageTransform();
+                !PtInRect(&g_canvasRect, pt)) return 0;
+            if (PsdImageContentAdjustActive()) {
+                SetImageContentAdjustMode(false);
+                return 0;
+            }
+            if (g_textEditPending) {
+                if (g_textEdit) SetFocus(g_textEdit);
+                return 0;
+            }
+            const RECT dr = ImagePreviewDrawRect(hwnd);
+            if (PtInRect(&dr, pt) && g_doc->documentWidth() > 0 && g_doc->documentHeight() > 0 &&
+                dr.right > dr.left && dr.bottom > dr.top) {
+                const double displayScaleX = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
+                const double displayScaleY = static_cast<double>(dr.bottom - dr.top) / g_doc->documentHeight();
+                const double canvasX = (pt.x - dr.left) / displayScaleX;
+                const double canvasY = (pt.y - dr.top) / displayScaleY;
+                const int tolX = std::max(6, GetSystemMetrics(SM_CXDRAG));
+                const int tolY = std::max(6, GetSystemMetrics(SM_CYDRAG));
+                const bool nearCycle = g_gapCycle.active && g_gapCycle.drilledOnLastUp &&
+                    g_gapCycle.revision == g_currentRevision &&
+                    std::abs(pt.x - g_gapCycle.anchorPt.x) <= tolX &&
+                    std::abs(pt.y - g_gapCycle.anchorPt.y) <= tolY;
+                if (nearCycle) {
+                    g_gapCycle.drilledOnLastUp = false;
+                    bool currentIsGap = false;
+                    const auto curHit = HitTestWorkspaceLayerImpl(
+                        canvasX, canvasY, g_gapCycle.skippedStackIndices, &currentIsGap);
+                    if (curHit && currentIsGap && curHit->stackIndex == g_gapCycle.lastSelectedStack) {
+                        if (std::ranges::find(g_gapCycle.skippedStackIndices, curHit->stackIndex) ==
+                            g_gapCycle.skippedStackIndices.end()) {
+                            g_gapCycle.skippedStackIndices.push_back(curHit->stackIndex);
+                        }
+                        bool nextIsGap = false;
+                        if (const auto nextHit = HitTestWorkspaceLayerImpl(
+                                canvasX, canvasY, g_gapCycle.skippedStackIndices, &nextIsGap)) {
+                            SelectUnifiedLayerByRef(*nextHit);
+                            g_gapCycle.lastSelectedStack = nextHit->stackIndex;
+                            g_gapCycle.revision = g_currentRevision;
+                        } else {
+                            g_gapCycle.Reset();
+                        }
+                    }
+                    return 0;
+                }
+                g_gapCycle.Reset();
+                if (const auto hit = HitTestWorkspaceLayer(canvasX, canvasY)) {
+                    SelectUnifiedLayerByRef(*hit);
+                }
+            }
+            if (g_editorMode == 0 && g_selectedLayer >= 0 &&
+                static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                const auto cap = TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer));
+                if (cap && g_fontCatalogReady && g_textEdit && IsWindowEnabled(g_textEdit)) {
+                    if (!IsWindowVisible(g_textEdit) && g_hwnd) Layout(g_hwnd);
+                    SetFocus(g_textEdit);
+                    SendMessageW(g_textEdit, EM_SETSEL, 0, -1);
+                } else {
+                    SetPsdOperationStatus(!cap ? cap.reason : L"系统字体目录尚未就绪，暂不能编辑文字内容。");
+                }
+            } else if (g_editorMode == 1 && g_selectedImageLayer >= 0 &&
+                       static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                SetImageContentAdjustMode(true);
+            }
             return 0;
+        }
         case WM_KEYDOWN: {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (wParam == VK_ESCAPE ||
+                (wParam == VK_RETURN && PsdImageContentAdjustActive()) ||
                 (ctrl && (wParam == 'Z' || wParam == 'Y' || wParam == 'S'))) {
                 // Preview owns focus while manipulating a replacement image. Route
                 // workspace-level commands back to the editor instead of silently
-                // swallowing Esc/Undo/Redo/Save in this child HWND.
+                // swallowing Esc/Enter/Undo/Redo/Save in this child HWND.
                 if (g_hwnd) SendMessageW(g_hwnd, WM_KEYDOWN, wParam,
                     static_cast<LPARAM>((shift ? 1u : 0u) << 29));
                 return 0;
             }
             if (!ctrl && g_workspaceTool == PsdWorkspaceTool::SelectMove &&
+                !PsdImageContentAdjustActive() &&
                 (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN)) {
                 const auto groupSelection = CurrentUnifiedSelectionRef();
                 if (groupSelection && groupSelection->group) {
                     if (g_previewDragging) return 0;
-                    if (!BeginPsdGroupMoveTransaction(*groupSelection)) return 0;
+                    if (!BeginPsdGroupInteractionTransaction(*groupSelection, false)) return 0;
                     const int step = shift ? 10 : 1;
                     const double dx = wParam == VK_RIGHT ? step : (wParam == VK_LEFT ? -step : 0);
                     const double dy = wParam == VK_DOWN ? step : (wParam == VK_UP ? -step : 0);
-                    ShiftGroupDescendants(*groupSelection, dx, dy);
+                    const auto curBounds = ComputeGroupBounds(*g_doc, *groupSelection);
+                    if (curBounds && g_groupInteractionBaselineBounds && g_imageInteractionBaseline) {
+                        ShiftGroupDescendantsFromBaseline(*groupSelection, *g_imageInteractionBaseline,
+                            (curBounds->x - g_groupInteractionBaselineBounds->x) + dx,
+                            (curBounds->y - g_groupInteractionBaselineBounds->y) + dy);
+                    } else {
+                        ShiftGroupDescendants(*groupSelection, dx, dy);
+                    }
+                    UpdateViewportDragPreview();
+                    UpdateGroupTransformUi();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     ScheduleFastImagePreviewSettle();
                     return 0;
                 }
             }
-            if (!ctrl && g_workspaceTool == PsdWorkspaceTool::SelectMove && g_selectedLayer >= 0 &&
+            if (!ctrl && g_workspaceTool == PsdWorkspaceTool::SelectMove &&
+                !PsdImageContentAdjustActive() && g_selectedLayer >= 0 &&
                 (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN)) {
                 if (g_previewDragging) return 0;
                 if (!BeginPsdTextMoveTransaction()) return 0;
@@ -1311,6 +2867,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 SetTextMoveDraft(layer, layer.translationX + dtx, layer.translationY + dty);
                 if (layer.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
                     TranslateAttachedChildren(*g_doc, layer.stackIndex, dtx, dty);
+                UpdateViewportDragPreview();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 ScheduleFastImagePreviewSettle();
                 return 0;
@@ -1333,7 +2890,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     default: break;
                 }
 
-                if (g_workspaceTool == PsdWorkspaceTool::SelectMove) {
+                if (g_workspaceTool == PsdWorkspaceTool::SelectMove && !PsdImageContentAdjustActive()) {
                     if (!g_doc->imageContainerTransformCapability(imageIndex)) return 0;
                     const bool fast = BeginFastImageInteraction();
                     if (!g_imageInteractionBaseline || g_imageInteractionLayer != g_selectedImageLayer)
@@ -1348,15 +2905,12 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     ii.pendingRaster.reset();
                     ii.dirty = true;
                     if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
-            RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
-                    UpdateFastImageOverlayOcclusionState();
+                        RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
+                    UpdateViewportDragPreview();
                     UpdateImageTransformUi();
                     LoadContainerControls();
-                    if (fast) {
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    } else {
-                        RebuildImagePreviewCache();
-                    }
+                    (void)fast;
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     ScheduleFastImagePreviewSettle();
                     return 0;
                 }
@@ -1386,13 +2940,10 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
                     PropagateSharedSmartObjectTransformFast(imageIndex);
                 }
-                UpdateFastImageOverlayOcclusionState();
+                UpdateViewportDragPreview();
                 UpdateImageTransformUi();
-                if (fast) {
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                } else {
-                    RebuildImagePreviewCache();
-                }
+                (void)fast;
+                InvalidateRect(hwnd, nullptr, FALSE);
                 ScheduleFastImagePreviewSettle();
                 return 0;
             }
@@ -1424,6 +2975,16 @@ LRESULT CALLBACK ImageScaleTrackSubclassProc(
             rangeMin, rangeMax);
     };
     switch (msg) {
+        case WM_ERASEBKGND:
+            if (!qiewer::editorshell::HighContrastEnabled()) return 1;
+            break;
+        case TBM_SETPOS: {
+            // Suppress ComCtl32's partial native-thumb invalidation/repaint, then
+            // invalidate the full slider so the custom hover/press halo never smears.
+            const LRESULT res = DefSubclassProc(hwnd, msg, FALSE, lParam);
+            if (wParam) InvalidateRect(hwnd, nullptr, FALSE);
+            return res;
+        }
         case WM_LBUTTONDOWN: {
             if (!IsWindowEnabled(hwnd) || !g_hwnd) return 0;
             SetFocus(hwnd);
@@ -1436,15 +2997,24 @@ LRESULT CALLBACK ImageScaleTrackSubclassProc(
             }
             const int pos = trackbarPosFromX(hwnd, GET_X_LPARAM(lParam));
             SendMessageW(hwnd, TBM_SETPOS, TRUE, pos);
+            InvalidateRect(hwnd, nullptr, FALSE);
             SendMessageW(g_hwnd, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, 0), reinterpret_cast<LPARAM>(hwnd));
             return 0;
         }
-        case WM_MOUSEMOVE:
+        case WM_MOUSEMOVE: {
+            const bool hoverChanged = !GetPropW(hwnd, L"QiewerPsdSliderHover");
+            if (hoverChanged) {
+                SetPropW(hwnd, L"QiewerPsdSliderHover", reinterpret_cast<HANDLE>(1));
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             if (GetPropW(hwnd, kPsdSliderDragProp) && GetCapture() == hwnd) {
                 if (!IsWindowEnabled(hwnd) || !g_hwnd) {
                     RemovePropW(hwnd, kPsdSliderDragProp);
                     if (g_imageInteractionBaseline &&
-                        g_imageInteractionLayer == g_selectedImageLayer)
+                        (g_imageInteractionLayer == g_selectedImageLayer ||
+                         g_imageInteractionLayer == GroupInteractionIdentity))
                         CancelPsdImageInteraction();
                     ReleaseCapture();
                     return 0;
@@ -1456,6 +3026,11 @@ LRESULT CALLBACK ImageScaleTrackSubclassProc(
                 }
                 return 0;
             }
+            break;
+        }
+        case WM_MOUSELEAVE:
+            RemovePropW(hwnd, L"QiewerPsdSliderHover");
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case WM_LBUTTONUP:
             if (GetPropW(hwnd, kPsdSliderDragProp)) {
@@ -1472,36 +3047,48 @@ LRESULT CALLBACK ImageScaleTrackSubclassProc(
                     SendMessageW(g_hwnd, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, 0), reinterpret_cast<LPARAM>(hwnd));
                 }
                 if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             break;
         case WM_CAPTURECHANGED:
             RemovePropW(hwnd, kPsdSliderDragProp);
-            if (g_imageInteractionBaseline &&
-                g_imageInteractionLayer == g_selectedImageLayer)
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (hwnd == g_imageScaleTrack && g_imageInteractionBaseline &&
+                (g_imageInteractionLayer == g_selectedImageLayer ||
+                 g_imageInteractionLayer == GroupInteractionIdentity))
                 CancelPsdImageInteraction();
             break;
         case WM_CANCELMODE:
             RemovePropW(hwnd, kPsdSliderDragProp);
-            if (g_imageInteractionBaseline &&
-                g_imageInteractionLayer == g_selectedImageLayer)
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (hwnd == g_imageScaleTrack && g_imageInteractionBaseline &&
+                (g_imageInteractionLayer == g_selectedImageLayer ||
+                 g_imageInteractionLayer == GroupInteractionIdentity))
                 CancelPsdImageInteraction();
             if (GetCapture() == hwnd) ReleaseCapture();
+            break;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case WM_ENABLE:
         case WM_SHOWWINDOW:
             if (!wParam && GetPropW(hwnd, kPsdSliderDragProp)) {
                 RemovePropW(hwnd, kPsdSliderDragProp);
-                if (g_imageInteractionBaseline &&
-                    g_imageInteractionLayer == g_selectedImageLayer)
+                if (hwnd == g_imageScaleTrack && g_imageInteractionBaseline &&
+                    (g_imageInteractionLayer == g_selectedImageLayer ||
+                     g_imageInteractionLayer == GroupInteractionIdentity))
                     CancelPsdImageInteraction();
                 if (GetCapture() == hwnd) ReleaseCapture();
             }
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case WM_KEYDOWN: {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE || (ctrl &&
-                (wParam == 'Z' || wParam == 'Y' || wParam == 'S'))) {
+            if (wParam == VK_ESCAPE ||
+                (wParam == VK_RETURN && PsdImageContentAdjustActive()) ||
+                (ctrl && (wParam == 'Z' || wParam == 'Y' || wParam == 'S'))) {
                 if (g_hwnd) SendMessageW(g_hwnd, WM_KEYDOWN, wParam, lParam);
                 return 0;
             }
@@ -1509,6 +3096,7 @@ LRESULT CALLBACK ImageScaleTrackSubclassProc(
         }
         case WM_NCDESTROY:
             RemovePropW(hwnd, kPsdSliderDragProp);
+            RemovePropW(hwnd, L"QiewerPsdSliderHover");
             RemoveWindowSubclass(hwnd, ImageScaleTrackSubclassProc, subclassId);
             break;
     }

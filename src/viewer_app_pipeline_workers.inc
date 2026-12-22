@@ -10981,11 +10981,18 @@
         if (CurrentHdrBrowse2D()) return;
         if (workspaceMode_ != WorkspaceMode::Normal || pdfRuntime_.DocumentActive() || SequenceActive() ||
             IsCompareVisualMode() || navigationState_.fast || !currentImage_ || !currentImageMatchesSource_ ||
-            !currentImage_->displayProxy || files_.empty() || currentIndex_ >= files_.size()) return;
+            (!currentImage_->displayProxy && !currentImage_->fromRawPreview) ||
+            files_.empty() || currentIndex_ >= files_.size()) return;
         const UINT decodedEdge = std::max(currentImage_->width, currentImage_->height);
         const auto outputDimensions = ResolveDisplayedOutputDimensions();
         const UINT sourceEdge = std::max(outputDimensions.first, outputDimensions.second);
-        if (decodedEdge == 0u || sourceEdge <= decodedEdge) return;
+        // Embedded RAW previews store the preview JPEG's own size in
+        // sourceWidth/sourceHeight rather than the sensor dimensions, so
+        // sourceEdge <= decodedEdge must not block full RAW detail demand.
+        const bool rawPreview = currentImage_->fromRawPreview &&
+            IsRawExtension(files_[currentIndex_]) &&
+            !RawFullDecodeKnownUnavailable(files_[currentIndex_]);
+        if (decodedEdge == 0u || (!rawPreview && sourceEdge <= decodedEdge)) return;
 
         // Zoom is only a demand signal now; detail quality itself has one terminal
         // state: source/native pixels. Avoid staged/partial rebuilds that competed

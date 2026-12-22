@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cwctype>
 #include <functional>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -170,12 +172,11 @@ struct NumericScrubEditState {
     bool dragging = false;
     bool scrubChanged = false;
     bool suppressNextUp = false;
-    bool editDirtySinceClick = false;
+    bool imeComposing = false;
+    std::wstring textBaseline;
     POINT pressPt{};
-    POINT enteredEditPt{};
     int lastX = 0;
     double startValue = 0.0;
-    ULONGLONG enteredEditAt = 0u;
 };
 
 inline bool CanInteract(HWND hwnd, const NumericScrubEditState& state) {
@@ -223,6 +224,26 @@ inline void PlaceInsertCaretAtPoint(HWND hwnd, POINT pt) {
     SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(charIndex), static_cast<LPARAM>(charIndex));
 }
 
+inline std::wstring NumericScrubReadText(HWND hwnd) {
+    const int length = GetWindowTextLengthW(hwnd);
+    std::wstring text(static_cast<std::size_t>(length) + 1u, L'\0');
+    text.resize(static_cast<std::size_t>(GetWindowTextW(hwnd, text.data(), length + 1)));
+    return text;
+}
+
+inline bool NumericScrubTextIsNumber(const std::wstring& text) {
+    wchar_t* end = nullptr;
+    const double value = std::wcstod(text.c_str(), &end);
+    if (end == text.c_str() || !std::isfinite(value)) return false;
+    while (*end && std::iswspace(*end)) ++end;
+    return *end == L'\0';
+}
+
+inline HWND NumericScrubUnfocusTarget(HWND hwnd, const NumericScrubEditState& state) {
+    return state.callbacks.unfocusTarget && IsWindow(state.callbacks.unfocusTarget)
+        ? state.callbacks.unfocusTarget : GetParent(hwnd);
+}
+
 inline LRESULT CALLBACK NumericScrubEditSubclassProc(
     HWND hwnd,
     UINT message,
@@ -264,14 +285,20 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
         case WM_LBUTTONDOWN: {
             state->suppressNextUp = false;
             if (!canInteractNow()) return 0;
-            if (GetFocus() == hwnd) {
-                const ULONGLONG now = GetTickCount64();
-                if (state->enteredEditAt == 0u ||
-                    (now - state->enteredEditAt) > static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u) {
-                    state->enteredEditAt = 0u;
+            if ((GetKeyState(VK_MENU) & 0x8000) && state->callbacks.onReset) {
+                const auto reset = state->callbacks.onReset;
+                const HWND target = NumericScrubUnfocusTarget(hwnd, *state);
+                state->suppressNextUp = true;
+                if (GetFocus() == hwnd) {
+                    const std::wstring baseline = state->textBaseline;
+                    SetWindowTextW(hwnd, baseline.c_str());
+                    if (!stillAttached()) return 0;
+                    if (target) SetFocus(target);
                 }
-                break;
+                if (canInteractNow()) reset();
+                return 0;
             }
+            if (GetFocus() == hwnd) break;
             state->pointerDown = true;
             state->dragging = false;
             state->scrubChanged = false;
@@ -350,9 +377,6 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             if (!canInteractNow()) return 0;
             SetFocus(hwnd);
             if (!canInteractNow()) return 0;
-            state->enteredEditAt = GetTickCount64();
-            state->enteredEditPt = state->pressPt;
-            state->editDirtySinceClick = false;
             PlaceInsertCaretAtPoint(hwnd, state->pressPt);
             if (!stillAttached()) return 0;
             const auto onEnter = state->callbacks.onEnterInsertEdit;
@@ -362,37 +386,22 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
         }
         case WM_LBUTTONDBLCLK: {
             if (!canInteractNow()) return 0;
-            const bool unfocused = GetFocus() != hwnd;
-            const ULONGLONG now = GetTickCount64();
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
-            const int tolX = GetSystemMetrics(SM_CXDOUBLECLK) + 4;
-            const int tolY = GetSystemMetrics(SM_CYDOUBLECLK) + 4;
-            const bool withinGrace = !unfocused && state->enteredEditAt != 0u &&
-                !state->editDirtySinceClick &&
-                (now - state->enteredEditAt) <= static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u &&
-                std::abs(x - state->enteredEditPt.x) <= tolX &&
-                std::abs(y - state->enteredEditPt.y) <= tolY;
-            if (unfocused || withinGrace) {
-                state->pointerDown = false;
-                state->dragging = false;
-                state->scrubChanged = false;
-                state->enteredEditAt = 0u;
-                state->editDirtySinceClick = false;
+            // The first click already entered text edit. Double-click is
+            // exclusively a text-selection gesture, never a value reset.
+            if (GetKeyState(VK_MENU) & 0x8000) {
                 state->suppressNextUp = true;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                if (!stillAttached()) return 0;
-                const auto reset = state->callbacks.onReset;
-                if (reset) reset();
-                if (!stillAttached()) return 0;
-                if (GetFocus() == hwnd) {
-                    HWND target = (state->callbacks.unfocusTarget && IsWindow(state->callbacks.unfocusTarget))
-                        ? state->callbacks.unfocusTarget : GetParent(hwnd);
-                    if (target && IsWindow(target)) SetFocus(target);
-                }
                 return 0;
             }
-            state->enteredEditAt = 0u;
+            state->pointerDown = false;
+            state->suppressNextUp = true;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (!canInteractNow()) return 0;
+            if (GetFocus() != hwnd) SetFocus(hwnd);
+            if (stillAttached()) SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        case WM_SETFOCUS: {
+            state->textBaseline = NumericScrubReadText(hwnd);
             break;
         }
         case WM_CAPTURECHANGED: {
@@ -421,39 +430,55 @@ inline LRESULT CALLBACK NumericScrubEditSubclassProc(
             }
             break;
         }
+        case WM_IME_STARTCOMPOSITION:
+            state->imeComposing = true;
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            state->imeComposing = false;
+            break;
         case WM_KEYDOWN: {
+            if (state->imeComposing) break;
             if (wParam == VK_RETURN) {
                 if (state->pointerDown || state->dragging) {
                     FinishDrag(hwnd, *state, true, true);
                     return 0;
                 }
-                const auto commitRequested = state->callbacks.onCommitRequested;
-                if (commitRequested) {
-                    commitRequested();
+                if (GetFocus() == hwnd) {
+                    const auto commitRequested = state->callbacks.onCommitRequested;
+                    const HWND target = NumericScrubUnfocusTarget(hwnd, *state);
+                    if (commitRequested) commitRequested();
+                    if (stillAttached() && GetFocus() == hwnd && target) SetFocus(target);
                     return 0;
                 }
                 break;
             }
-            if (wParam == VK_ESCAPE && (state->pointerDown || state->dragging)) {
-                FinishDrag(hwnd, *state, false, true);
-                return 0;
+            if (wParam == VK_ESCAPE) {
+                if (state->pointerDown || state->dragging) {
+                    FinishDrag(hwnd, *state, false, true);
+                    return 0;
+                }
+                if (GetFocus() == hwnd) {
+                    const HWND target = NumericScrubUnfocusTarget(hwnd, *state);
+                    const std::wstring baseline = state->textBaseline;
+                    SetWindowTextW(hwnd, baseline.c_str());
+                    if (stillAttached() && GetFocus() == hwnd && target) SetFocus(target);
+                    return 0;
+                }
             }
-            if (wParam == VK_BACK || wParam == VK_DELETE) {
-                state->editDirtySinceClick = true;
-                state->enteredEditAt = 0u;
-            }
-            break;
-        }
-        case WM_CHAR:
-        case WM_PASTE:
-        case WM_CUT: {
-            state->editDirtySinceClick = true;
-            state->enteredEditAt = 0u;
             break;
         }
         case WM_KILLFOCUS: {
-            state->enteredEditAt = 0u;
-            state->editDirtySinceClick = false;
+            state->imeComposing = false;
+            const auto baseline = std::move(state->textBaseline);
+            state->textBaseline.clear();
+            const auto draft = NumericScrubReadText(hwnd);
+            // Only normalize an invalid numeric draft. Bounds and unit
+            // semantics continue to belong to the native control owner.
+            if (draft != baseline && NumericScrubTextIsNumber(baseline) &&
+                !NumericScrubTextIsNumber(draft)) {
+                SetWindowTextW(hwnd, baseline.c_str());
+                if (!stillAttached()) return 0;
+            }
             break;
         }
         case WM_NCDESTROY: {
@@ -490,6 +515,44 @@ inline bool AttachNumericScrubEdit(HWND hwnd, NumericScrubCallbacks callbacks) {
         return false;
     }
     return true;
+}
+
+// Route only the active numeric edit in the same top-level window. No
+// global focus manager or business-state ownership is introduced.
+inline bool IsNumericScrubEdit(HWND hwnd) noexcept {
+    DWORD_PTR data = 0;
+    return hwnd && IsWindow(hwnd) &&
+        GetWindowSubclass(hwnd, detail::NumericScrubEditSubclassProc,
+            kNumericScrubEditSubclassId, &data) && data;
+}
+
+inline void BlurNumericScrubOnOutsideClick(HWND clicked) {
+    const HWND focus = GetFocus();
+    if (!clicked || clicked == focus || !IsNumericScrubEdit(focus) ||
+        GetAncestor(clicked, GA_ROOT) != GetAncestor(focus, GA_ROOT)) return;
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass(focus, detail::NumericScrubEditSubclassProc,
+            kNumericScrubEditSubclassId, &data) || !data) return;
+    const auto* state = reinterpret_cast<const detail::NumericScrubEditState*>(data);
+    if (state->pointerDown || state->dragging) return;
+    const HWND target = detail::NumericScrubUnfocusTarget(focus, *state);
+    if (target && target != focus) SetFocus(target);
+}
+
+inline bool RouteNumericScrubMessage(const MSG& message) {
+    if (message.message == WM_LBUTTONDOWN || message.message == WM_LBUTTONDBLCLK)
+        BlurNumericScrubOnOutsideClick(message.hwnd);
+    if (message.message == WM_KEYDOWN && (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE) &&
+        message.hwnd == GetFocus() && IsNumericScrubEdit(message.hwnd)) {
+        // Route before dialog/default-button or workspace-wide Escape handling.
+        DWORD_PTR data = 0;
+        if (!GetWindowSubclass(message.hwnd, detail::NumericScrubEditSubclassProc,
+                kNumericScrubEditSubclassId, &data) || !data ||
+            reinterpret_cast<const detail::NumericScrubEditState*>(data)->imeComposing) return false;
+        SendMessageW(message.hwnd, message.message, message.wParam, message.lParam);
+        return true;
+    }
+    return false;
 }
 
 inline bool IsNumericScrubDragging(HWND hwnd) noexcept {

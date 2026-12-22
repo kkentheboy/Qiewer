@@ -2,6 +2,7 @@
 
 #include "edit_session.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <string>
@@ -272,6 +273,16 @@ struct EditorInspectorCardLayout {
     bool canReset = false;
     bool inlineBrushSize = false;
 };
+
+inline ToolbarRectF EditorCardResetBounds(const EditorInspectorCardLayout& card) noexcept {
+    if (!card.canReset) return {};
+    auto bounds = card.titleText;
+    const float width = std::max(0.0f, bounds.right - bounds.left);
+    const float height = std::max(0.0f, bounds.bottom - bounds.top);
+    if (card.inlineBrushSize) bounds.top += height * 0.5f;
+    else bounds.left = bounds.right - std::min(width * 0.45f, height * 2.4f);
+    return bounds;
+}
 
 struct EditorInspectorParameterLayout {
     EditorCardId cardId = EditorCardId::None;

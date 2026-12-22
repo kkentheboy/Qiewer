@@ -41,7 +41,7 @@ checks = {
     "ai exposes standard view actions": all(token in AI for token in ('L"内容居中"', 'L"适应内容"', 'L"100%"', "s->fitViewButton,s->fitArtworkButton,s->zoom100Button")),
     "both editors keep session actions at bottom of icon rail":
         "s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton" in AI and
-        "g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton" in PSD,
+        "g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton" in PSD,
     "secondary actions remain reachable through native submenus":
         'reinterpret_cast<UINT_PTR>(file)' in AI and 'reinterpret_cast<UINT_PTR>(view)' in AI and
         'reinterpret_cast<UINT_PTR>(file)' in PSD and 'g_saveOriginalButton,g_saveButton,g_imageExportButton' in PSD and

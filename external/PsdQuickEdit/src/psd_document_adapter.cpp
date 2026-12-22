@@ -93,7 +93,22 @@ fasticc::QiewerLayer ConvertLayer(const LayerRecord& source) {
                        std::to_wstring(source.bounds.bottom));
     }
     if (source.pixelMask) AppendMetadata(layer.metadata, L"psd.pixel_mask", L"1");
+    if (const auto& mask = source.metadata.user_mask ? source.metadata.user_mask : source.metadata.real_mask) {
+        AppendMetadata(layer.metadata, L"psd.pixel_mask.relative", mask->relative_to_layer ? L"1" : L"0");
+        AppendMetadata(layer.metadata, L"psd.pixel_mask.default", std::to_wstring(mask->default_value));
+    }
     if (source.vectorMask) AppendMetadata(layer.metadata, L"psd.vector_mask", L"1");
+    if (source.metadata.vector_mask && source.metadata.vector_mask->valid) {
+        AppendMetadata(layer.metadata, L"psd.vector_mask.linked",
+                       source.metadata.vector_mask->linked_to_layer ? L"1" : L"0");
+    }
+    if (source.metadata.curves.valid) {
+        AppendMetadata(layer.metadata, L"psd.curves", L"1");
+    }
+    if (source.kind == LayerKind::Group) {
+        AppendMetadata(layer.metadata, L"psd.group.pass_through",
+                       source.blendMode == "pass" ? L"1" : L"0");
+    }
     if (source.layerEffects) AppendMetadata(layer.metadata, L"psd.layer_effects", L"1");
     if (source.imageReplaceSupported) AppendMetadata(layer.metadata, L"psd.image_replace_supported", L"1");
     if (source.protectionFlags != 0) AppendMetadata(layer.metadata, L"psd.protection_flags", std::to_wstring(source.protectionFlags));
@@ -169,6 +184,8 @@ fasticc::QiewerDocument ToQiewerDocument(
     AppendMetadata(metadata, L"psd.version", std::to_wstring(snapshot.fileVersion));
     AppendMetadata(metadata, L"psd.depth", std::to_wstring(snapshot.depth));
     AppendMetadata(metadata, L"psd.color_mode", std::to_wstring(snapshot.colorMode));
+    AppendMetadata(metadata, L"psd.negative_layer_count", snapshot.negativeLayerCount ? L"1" : L"0");
+    AppendMetadata(metadata, L"psd.supports_composite_refresh", snapshot.supportsCompositeRefresh ? L"1" : L"0");
     AppendMetadata(metadata, L"psd.save_authority", L"existing-current-path");
     AppendMetadata(metadata, L"psd.unsupported_preservation", L"existing-native-document");
     if (malformed) {

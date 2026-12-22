@@ -24,7 +24,22 @@ checks = {
     'floating panel chrome has no sibling z-order race':
         'setVisible(panel, false)' in ui and 'g_imagePreviewZOrderInitialized' in ui and
         'DrawPsdWorkspaceChromeGdi' in ui,
-    'five PSD tools': all(x in ui for x in ('选择/移动','文字','图片替换','变换','批量修改')),
+    'single select tool plus batch and content adjust substate':
+        all(x in ui for x in ('IDC_TOOL_SELECT_MOVE', 'IDC_TOOL_BATCH', 'g_imageContentAdjustMode',
+                              'PsdImageContentAdjustActive', 'SetImageContentAdjustMode')) and
+        all(x not in ui for x in ('IDC_TOOL_TEXT', 'IDC_TOOL_IMAGE', 'IDC_TOOL_TRANSFORM',
+                                  'g_toolTextButton', 'g_toolImageButton', 'g_toolTransformButton')),
+    'UI v2.1 controls eliminate legacy Win32 edges, ticks and ChooseColorW':
+        all(x not in ui for x in ('WS_EX_CLIENTEDGE', 'ChooseColorW', 'TBS_AUTOTICKS', 'LBS_OWNERDRAWFIXED')) and
+        all(x in ui for x in ('EnableCenteredEditRoundedBorder(', 'ShowHslColorPicker(',
+                              'DrawPropertyTrackbar(', 'CBS_OWNERDRAWFIXED', 'TBS_NOTICKS')),
+    'compact variable-height layer list and dynamic inspector card':
+        all(x in ui for x in ('LBS_OWNERDRAWVARIABLE', 'case WM_MEASUREITEM:', 'DesiredLayerRowHeightPx(',
+                              'SyncLayerListItemHeights(', 'g_propertyCardRect', 'DrawPsdInspectorChromeD2D')),
+    'warm amber selection overlay and UiPalette history pane':
+        'RGB(255, 186, 0)' not in ui and 'RGB(255,186,0)' not in ui and
+        all(x in ui for x in ('BuildPsdSelectionOverlay', 'DrawPsdSelectionOverlayD2D',
+                              'UiPalette::kBrandLightFill', 'UiPalette::kBrandLightBorder')),
     'right layer search/tree': 'g_layerSearchEdit' in ui and 'g_layerList' in ui and 'g_collapsedGroupStackIndices' in ui,
     'quick/complete view is session-owned and reset on open':
         'LayerViewFilter g_layerView = LayerViewFilter::All' in ui and 'ResetLayerViewState();' in ui and

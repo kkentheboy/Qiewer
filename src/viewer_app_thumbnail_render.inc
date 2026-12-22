@@ -12054,7 +12054,9 @@
                 const bool isProxyImage = displayBitmap == bitmap_
                     ? (IsChromaMode() || !currentImage_ || currentImage_->displayProxy)
                     : true;
-                const bool interactive = IsInteractivePresentation() ||
+                const auto canvasScrub = displayBitmap == bitmap_ && !editInspectionPresentation
+                    ? CurrentCanvasScrubProjection() : std::nullopt;
+                const bool interactive = IsInteractivePresentation() || canvasScrub.has_value() ||
                     edgeDropPreview ||
                     (deleteVisualState_ == DeleteVisualState::ExitAnimating && deleteVisualMotion_.start != 0u);
                 const D2D1_INTERPOLATION_MODE interpolation = ResolveD2dInterpolation(
@@ -12104,12 +12106,37 @@
                     renderTarget_->SetTransform(visualTransform * previousTransform);
                 }
                 const auto original = editWorkspaceRuntime_.OriginalPreview();
-                const bool drawRegion = displayBitmap == bitmap_ && editRegionBitmap_ && !editInspectionPresentation &&
+                const bool drawRegion = !canvasScrub && displayBitmap == bitmap_ && editRegionBitmap_ && !editInspectionPresentation &&
                     !cropCanvasRotated && !fitMode_ && original && original->width && original->height &&
                     SamePreviewDestination(editRegionDestination_, DestinationRect());
                 const auto drawBase = [&] {
                     drewCurrentBitmap = displayBitmap == bitmap_ && drawOpacity > 0.0f;
-                    if (useTiledPresentation) DrawTiledD2dPresentation(
+                    if (canvasScrub) {
+                        const auto& p = *canvasScrub;
+                        const auto project = [&](const D2D1_RECT_F& logical) {
+                            const float sx = (destination.right - destination.left) / p.width;
+                            const float sy = (destination.bottom - destination.top) / p.height;
+                            return D2D1::RectF(destination.left + logical.left * sx, destination.top + logical.top * sy,
+                                destination.left + logical.right * sx, destination.top + logical.bottom * sy);
+                        };
+                        const auto fill = [&](const D2D1_RECT_F& rect, std::uint32_t rgb) {
+                            auto* brush = GetCachedSolidColorBrush(D2D1::ColorF(rgb));
+                            if (brush) renderTarget_->FillRectangle(rect, brush);
+                            SafeRelease(brush);
+                        };
+                        if (p.expandBackground) fill(destination, p.expandRgb);
+                        if (p.resizeBackground) fill(project(p.resizeCanvas), p.resizeRgb);
+                        const auto content = project(p.image);
+                        const float sx = (content.right - content.left) / (p.source.right - p.source.left);
+                        const float sy = (content.bottom - content.top) / (p.source.bottom - p.source.top);
+                        const auto full = D2D1::RectF(content.left - p.source.left * sx, content.top - p.source.top * sy,
+                            content.left + (1.0f - p.source.left) * sx, content.top + (1.0f - p.source.top) * sy);
+                        renderTarget_->PushAxisAlignedClip(content, D2D1_ANTIALIAS_MODE_ALIASED);
+                        if (useTiledPresentation) DrawTiledD2dPresentation(normalTiledPresentation_, full, drawOpacity,
+                            D2D1_INTERPOLATION_MODE_LINEAR);
+                        else DrawBitmapScaled(displayBitmap, full, drawOpacity, D2D1_INTERPOLATION_MODE_LINEAR);
+                        renderTarget_->PopAxisAlignedClip();
+                    } else if (useTiledPresentation) DrawTiledD2dPresentation(
                         normalTiledPresentation_, destination, drawOpacity, interpolation);
                     else {
                         const D2D1_RECT_F srcRect = D2D1::RectF(
@@ -13143,6 +13170,7 @@
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonPreviewOpen), GetDlgItem(hwnd_, kButtonPrevious));
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonNext), GetDlgItem(hwnd_, kButtonPreviewFit));
             paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonPreviewReset), GetDlgItem(hwnd_, kButtonPreviewEnvironment));
+            paintDividerBetweenControls(GetDlgItem(hwnd_, kButtonPreviewEnvironment), GetDlgItem(hwnd_, kButtonPreviewWireframe));
         }
     }
 
@@ -14842,22 +14870,121 @@
         }
     }
 
+    struct RawPreviewStatusVisual {
+        bool visible = false;
+        float bgAlpha = 0.0f;
+        float textAlpha = 0.0f;
+        float dotAlpha = 0.0f;
+        UINT nextTimerMs = 0u;
+    };
+
+    static RawPreviewStatusVisual ComputeRawPreviewStatusVisual(
+        bool quick, std::uint64_t elapsedMs) noexcept {
+        RawPreviewStatusVisual out{};
+        if (quick) {
+            constexpr float kBgStart = 0.34f, kBgRest = 0.14f;
+            constexpr float kTextStart = 0.80f, kTextRest = 0.42f;
+            constexpr float kDotStart = 0.72f, kDotRest = 0.38f;
+            out.visible = true;
+            if (elapsedMs < kRawPreviewHoldMs) {
+                out.bgAlpha = kBgStart;
+                out.textAlpha = kTextStart;
+                out.dotAlpha = kDotStart;
+                out.nextTimerMs = static_cast<UINT>(kRawPreviewHoldMs - elapsedMs);
+            } else if (elapsedMs < kRawPreviewHoldMs + kRawPreviewFadeDownMs) {
+                const float t = EaseOutCubic(
+                    static_cast<float>(elapsedMs - kRawPreviewHoldMs) /
+                    static_cast<float>(kRawPreviewFadeDownMs));
+                out.bgAlpha = kBgStart + (kBgRest - kBgStart) * t;
+                out.textAlpha = kTextStart + (kTextRest - kTextStart) * t;
+                out.dotAlpha = kDotStart + (kDotRest - kDotStart) * t;
+                out.nextTimerMs = kRawStatusAnimFrameMs;
+            } else {
+                out.bgAlpha = kBgRest;
+                out.textAlpha = kTextRest;
+                out.dotAlpha = kDotRest;
+                out.nextTimerMs = 0u;
+            }
+            return out;
+        }
+        constexpr float kReadyBg = 0.32f, kReadyText = 0.78f, kReadyDot = 0.70f;
+        if (elapsedMs < kRawReadyHoldMs) {
+            out.visible = true;
+            out.bgAlpha = kReadyBg;
+            out.textAlpha = kReadyText;
+            out.dotAlpha = kReadyDot;
+            out.nextTimerMs = static_cast<UINT>(kRawReadyHoldMs - elapsedMs);
+            return out;
+        }
+        if (elapsedMs < kRawReadyHoldMs + kRawReadyFadeOutMs) {
+            const float t = EaseOutCubic(
+                static_cast<float>(elapsedMs - kRawReadyHoldMs) /
+                static_cast<float>(kRawReadyFadeOutMs));
+            const float remain = 1.0f - t;
+            out.visible = remain > 0.005f;
+            out.bgAlpha = kReadyBg * remain;
+            out.textAlpha = kReadyText * remain;
+            out.dotAlpha = kReadyDot * remain;
+            out.nextTimerMs = kRawStatusAnimFrameMs;
+            return out;
+        }
+        return out;
+    }
+
+    void HandleRawStatusTimer() {
+        if (!hwnd_) return;
+        const auto staleRect = rawStatusPaintRect_;
+        if (editWorkspaceRuntime_.Active() || !currentImage_ ||
+            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) {
+            KillTimer(hwnd_, kRawStatusExpiryTimerId);
+            InvalidateOverlayRect(staleRect);
+            return;
+        }
+        const auto& img = *currentImage_;
+        const bool quick = img.fromRawPreview || img.displayProxy || img.firstFrameOnly || img.progressiveDraft;
+        const auto now = GetTickCount64();
+        const std::uint64_t elapsedMs = now >= rawStatusPhaseStartedAt_ ? now - rawStatusPhaseStartedAt_ : 0u;
+        const auto visual = ComputeRawPreviewStatusVisual(quick, elapsedMs);
+        if (visual.nextTimerMs > 0u) {
+            SetTimer(hwnd_, kRawStatusExpiryTimerId, visual.nextTimerMs, nullptr);
+        } else {
+            KillTimer(hwnd_, kRawStatusExpiryTimerId);
+        }
+        InvalidateOverlayRect(staleRect);
+    }
+
     D2D1_RECT_F DrawRawPreviewStatus() {
-        if (!renderTarget_ || editWorkspaceRuntime_.Active() || !currentImage_ ||
-            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) return {};
+        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_ ||
+            editWorkspaceRuntime_.Active() || !currentImage_ ||
+            !IsRawExtension(CurrentSourcePath()) || !CurrentImageActuallyDisplays(CurrentSourcePath())) {
+            if (hwnd_) KillTimer(hwnd_, kRawStatusExpiryTimerId);
+            return {};
+        }
         const auto& img = *currentImage_;
         const bool quick = img.fromRawPreview || img.displayProxy || img.firstFrameOnly || img.progressiveDraft;
         const auto generation = imageLoad_.CurrentGeneration();
         const auto now = GetTickCount64();
         const auto path = CurrentSourcePath();
-        if (rawStatusPath_ != path || rawStatusGeneration_ != generation || rawStatusWasPreview_ != quick) {
+        const bool phaseChanged = rawStatusPath_ != path ||
+            rawStatusGeneration_ != generation || rawStatusWasPreview_ != quick;
+        if (phaseChanged) {
             rawStatusPath_ = path;
             rawStatusGeneration_ = generation;
             rawStatusWasPreview_ = quick;
-            rawReadyUntil_ = quick ? 0u : now + 1800u;
-            if (!quick) SetTimer(hwnd_, kRawStatusExpiryTimerId, 1800u, nullptr);
+            rawStatusPhaseStartedAt_ = now;
         }
-        if (!quick && now >= rawReadyUntil_) return {};
+        const std::uint64_t elapsedMs = now >= rawStatusPhaseStartedAt_ ? now - rawStatusPhaseStartedAt_ : 0u;
+        const auto visual = ComputeRawPreviewStatusVisual(quick, elapsedMs);
+        if (phaseChanged && hwnd_) {
+            if (visual.nextTimerMs > 0u) {
+                SetTimer(hwnd_, kRawStatusExpiryTimerId, visual.nextTimerMs, nullptr);
+            } else {
+                KillTimer(hwnd_, kRawStatusExpiryTimerId);
+            }
+        }
+        if (!visual.visible) {
+            return {};
+        }
         const auto dims = [](UINT w, UINT h) { return w && h ? std::to_wstring(w) + L"×" + std::to_wstring(h) : std::wstring(L"未知"); };
         std::wstring label = quick ? L"快速预览" : L"高清图已就绪";
         // A RAW proxy's source dimensions may describe its embedded JPEG,
@@ -14875,13 +15002,64 @@
         }
         label += L" · 原始 " + dims(geometry.width,geometry.height) + L" · 当前 " + dims(img.width,img.height);
         const auto v = OverlaySafeViewportRect();
-        const float cx = (static_cast<float>(v.left) + static_cast<float>(v.right)) * 0.5f;
-        const float half = std::min(UiF(215.0f), static_cast<float>(v.right-v.left)*0.5f);
-        const float bottom = static_cast<float>(v.bottom) - UiF(8.0f);
-        const auto rect = D2D1::RectF(cx-half,bottom-UiF(28.0f),cx+half,bottom);
-        return DrawGestureStatusCard(renderTarget_, label, rect, D2D1::RectF(
+        const auto bounds = D2D1::RectF(
             static_cast<float>(v.left), static_cast<float>(v.top),
-            static_cast<float>(v.right), static_cast<float>(v.bottom)));
+            static_cast<float>(v.right), static_cast<float>(v.bottom));
+        const float availableW = bounds.right - bounds.left - UiF(16.0f);
+        const float availableH = bounds.bottom - bounds.top - UiF(12.0f);
+        if (availableW < UiF(40.0f) || availableH < UiF(24.0f)) {
+            return {};
+        }
+        const float padX = UiF(11.0f);
+        const float dotRadius = UiF(2.5f);
+        const float dotGap = UiF(6.5f);
+        const float leadingContent = dotRadius * 2.0f + dotGap;
+        const float height = std::min(availableH, UiF(24.0f));
+        const float desiredW = std::ceil(MeasureSingleLineTextWidth(label)) + leadingContent + padX * 2.0f;
+        const float width = std::min(availableW, std::max(UiF(96.0f), desiredW));
+        const float cx = (bounds.left + bounds.right) * 0.5f;
+        const float bottom = bounds.bottom - UiF(10.0f);
+        const auto box = KeepMetadataHudClearOfPersistentOverlays(
+            D2D1::RectF(cx - width * 0.5f, bottom - height, cx + width * 0.5f, bottom),
+            bounds, true);
+        const float textMaxW = std::max(1.0f, (box.right - box.left) - padX * 2.0f - leadingContent);
+        IDWriteTextLayout* layout = nullptr;
+        if (FAILED(dwriteFactory_->CreateTextLayout(
+                label.c_str(), static_cast<UINT32>(label.size()),
+                timelineTextFormat_, textMaxW, height, &layout)) || !layout) {
+            return {};
+        }
+        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (timelineEllipsisSign_) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+            layout->SetTrimming(&trimming, timelineEllipsisSign_);
+        }
+        const float pillRadius = (box.bottom - box.top) * 0.5f;
+        const auto rounded = D2D1::RoundedRect(box, pillRadius, pillRadius);
+        auto* bg = GetCachedSolidColorBrush(
+            D2D1::ColorF(18.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, visual.bgAlpha));
+        auto* dot = GetCachedSolidColorBrush(quick
+            ? D2D1::ColorF(245.0f / 255.0f, 184.0f / 255.0f, 96.0f / 255.0f, visual.dotAlpha)
+            : D2D1::ColorF(110.0f / 255.0f, 214.0f / 255.0f, 152.0f / 255.0f, visual.dotAlpha));
+        auto* text = GetCachedSolidColorBrush(
+            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 248.0f / 255.0f, visual.textAlpha));
+        renderTarget_->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (bg) renderTarget_->FillRoundedRectangle(rounded, bg);
+        if (dot) {
+            const float dotCx = box.left + padX + dotRadius;
+            const float dotCy = (box.top + box.bottom) * 0.5f;
+            renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotCx, dotCy), dotRadius, dotRadius), dot);
+        }
+        if (text) {
+            renderTarget_->DrawTextLayout(
+                D2D1::Point2F(box.left + padX + leadingContent, box.top),
+                layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        renderTarget_->PopAxisAlignedClip();
+        SafeRelease(text); SafeRelease(dot); SafeRelease(bg); SafeRelease(layout);
+        return box;
     }
 
     D2D1_RECT_F DrawEditorEffectsHiddenPill(const D2D1_RECT_F& cropRect) {

@@ -40,6 +40,7 @@ endif()
 
 target_link_libraries(QiewerPsdQuickEdit PUBLIC
     d2d1
+    d3d11
     d3dcompiler
     dxguid
     dwrite
@@ -51,7 +52,13 @@ target_link_libraries(QiewerPsdQuickEdit PUBLIC
     comctl32
     user32
     gdi32
+    dwmapi
 )
+if(TARGET QiewerHslColorPickerObj)
+    target_link_libraries(QiewerPsdQuickEdit PUBLIC QiewerHslColorPickerObj)
+else()
+    target_sources(QiewerPsdQuickEdit PRIVATE ../../src/ui/hsl_color_picker_popup.cpp)
+endif()
 
 add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdQuickEditTests PRIVATE QiewerPsdQuickEdit d3d11 dxgi dwmapi)

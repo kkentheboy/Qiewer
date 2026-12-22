@@ -121,5 +121,143 @@ int wmain(int argc, wchar_t** argv) {
     } else {
         assert(argc == 1);
     }
+    // S5-1 fault-injection suite: original bytes 100% preserved and zero leftover temp files.
+    {
+        const auto faultRoot = root / L"s5_fault_injection";
+        assert(std::filesystem::create_directories(faultRoot));
+        auto countDirEntries = [&](const std::filesystem::path& dir) {
+            std::size_t n = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+                (void)entry;
+                ++n;
+            }
+            return n;
+        };
+        auto makeMinimalRgb8Psd = []() {
+            auto a16 = [](std::vector<uint8_t>& o, uint16_t v) { o.push_back(uint8_t(v >> 8)); o.push_back(uint8_t(v & 0xff)); };
+            auto a32 = [](std::vector<uint8_t>& o, uint32_t v) {
+                o.push_back(uint8_t(v >> 24)); o.push_back(uint8_t((v >> 16) & 0xff));
+                o.push_back(uint8_t((v >> 8) & 0xff)); o.push_back(uint8_t(v & 0xff));
+            };
+            std::vector<uint8_t> rec;
+            a32(rec, 0); a32(rec, 0); a32(rec, 2); a32(rec, 2);
+            a16(rec, 4);
+            for (int16_t id : {int16_t{-1}, int16_t{0}, int16_t{1}, int16_t{2}}) { a16(rec, uint16_t(id)); a32(rec, 6); }
+            rec.insert(rec.end(), {'8','B','I','M','n','o','r','m',255,0,0,0});
+            std::vector<uint8_t> extra;
+            a32(extra, 0); a32(extra, 0);
+            extra.push_back(1); extra.push_back('L'); extra.push_back(0); extra.push_back(0);
+            a32(rec, uint32_t(extra.size()));
+            rec.insert(rec.end(), extra.begin(), extra.end());
+            std::vector<uint8_t> li;
+            a16(li, 1);
+            li.insert(li.end(), rec.begin(), rec.end());
+            for (int c = 0; c < 4; ++c) { a16(li, 0); li.insert(li.end(), 4, c == 0 ? 255 : 100); }
+            if (li.size() & 1) li.push_back(0);
+            std::vector<uint8_t> lm;
+            a32(lm, uint32_t(li.size()));
+            lm.insert(lm.end(), li.begin(), li.end());
+            a32(lm, 0);
+            std::vector<uint8_t> out{'8','B','P','S'};
+            a16(out, 1); out.insert(out.end(), 6, 0);
+            a16(out, 3); a32(out, 2); a32(out, 2); a16(out, 8); a16(out, 3);
+            a32(out, 0); a32(out, 0);
+            a32(out, uint32_t(lm.size()));
+            out.insert(out.end(), lm.begin(), lm.end());
+            a16(out, 0);
+            out.insert(out.end(), 12, 100);
+            return out;
+        };
+
+        const auto origPath = faultRoot / L"orig.psd";
+        const auto origBytes = makeMinimalRgb8Psd();
+        {
+            std::ofstream out(origPath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(origBytes.data()), static_cast<std::streamsize>(origBytes.size()));
+            out.close();
+            assert(out.good());
+        }
+        const auto readBytes = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            assert(in.good());
+            return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        };
+        const std::string origSnapshot = readBytes(origPath);
+        auto doc = psdtext::Document::load(origPath);
+        const psdtext::RgbRaster goodComposite{2, 2, std::vector<uint8_t>(12, 120)};
+        const psdtext::RgbRaster badSizeComposite{1, 1, std::vector<uint8_t>(3, 120)};
+        psdtext::RgbRaster badAlphaComposite{2, 2, std::vector<uint8_t>(12, 120)};
+        badAlphaComposite.alpha = {255, 128, 255, 255};
+
+        // Fault 1: Forced write failure on locked stage path.
+        {
+            PsdOutputStage stage(origPath);
+            HANDLE lock = CreateFileW(stage.Path().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, 0, nullptr);
+            assert(lock != INVALID_HANDLE_VALUE);
+            bool failed = false;
+            try { doc.saveAs(stage.Path(), EncodeJpegRgbWic, false, &goodComposite, nullptr, true); }
+            catch (const std::exception&) { failed = true; }
+            CloseHandle(lock);
+            assert(failed);
+        }
+        assert(readBytes(origPath) == origSnapshot && countDirEntries(faultRoot) == 1u);
+
+        // Fault 2: Forced merged composite & thumbnail encoding failures.
+        {
+            PsdOutputStage stage(origPath);
+            bool wrongSizeFailed = false, alphaFailed = false, emptyThumbFailed = false, throwThumbFailed = false;
+            try { doc.saveAs(stage.Path(), EncodeJpegRgbWic, false, &badSizeComposite, nullptr, true); }
+            catch (const std::exception&) { wrongSizeFailed = true; }
+            try { doc.saveAs(stage.Path(), EncodeJpegRgbWic, false, &badAlphaComposite, nullptr, true); }
+            catch (const std::exception&) { alphaFailed = true; }
+            try { doc.saveAs(stage.Path(), [](const auto&, uint32_t, uint32_t) { return std::vector<uint8_t>{}; }, false, &goodComposite, nullptr, true); }
+            catch (const std::exception&) { emptyThumbFailed = true; }
+            try { doc.saveAs(stage.Path(), [](const auto&, uint32_t, uint32_t) -> std::vector<uint8_t> { throw std::runtime_error("boom"); }, false, &goodComposite, nullptr, true); }
+            catch (const std::exception&) { throwThumbFailed = true; }
+            assert(wrongSizeFailed && alphaFailed && emptyThumbFailed && throwThumbFailed);
+        }
+        assert(readBytes(origPath) == origSnapshot && countDirEntries(faultRoot) == 1u);
+
+        // Fault 3: External modification conflict via PsdOutputStage.
+        const auto acceptedId = fasticc::QueryFileIdentity(origPath.wstring());
+        const auto externalBytes = origSnapshot + "EXTERNAL";
+        {
+            PsdOutputStage stage(origPath);
+            doc.saveAs(stage.Path(), EncodeJpegRgbWic, false, &goodComposite, nullptr, true);
+            Write(origPath, externalBytes);
+            const auto res = stage.Publish(origPath, &acceptedId);
+            assert(!res.committed);
+        }
+        assert(readBytes(origPath) == externalBytes && countDirEntries(faultRoot) == 1u);
+
+        // Fault 4: External modification conflict via FileCommitTransaction::ReplaceSource + owned cleanup.
+        const auto staleForReplace = fasticc::QueryFileIdentity(origPath.wstring());
+        const auto tempPath = faultRoot / L".manual-stage.psd";
+        const auto replaceReport = doc.saveAs(tempPath, EncodeJpegRgbWic, true, &goodComposite, nullptr, true);
+        const auto externalBytes2 = externalBytes + "_V2";
+        Write(origPath, externalBytes2);
+        const auto pub = fasticc::FileCommitTransaction::ReplaceSource(
+            origPath.wstring(), tempPath.wstring(), &staleForReplace, false, &replaceReport.stagedIdentity);
+        assert(!pub.committed && pub.recoveryPath.empty() && !pub.publicationUnknown);
+        const auto cleanupId = pub.retainedStagedIdentity.valid ? pub.retainedStagedIdentity : replaceReport.stagedIdentity;
+        assert(fasticc::FileCommitTransaction::DeleteOwnedFile(tempPath.wstring(), cleanupId));
+        assert(readBytes(origPath) == externalBytes2 && countDirEntries(faultRoot) == 1u);
+
+        // Positive commit after faults succeeds cleanly with zero leftover temp files.
+        Write(origPath, origSnapshot);
+        const auto validId = fasticc::QueryFileIdentity(origPath.wstring());
+        {
+            PsdOutputStage stage(origPath);
+            const auto report = doc.saveAs(stage.Path(), EncodeJpegRgbWic, false, &goodComposite, nullptr, true);
+            assert(report.merged_composite_refreshed && report.thumbnail_refreshed);
+            assert(stage.Publish(origPath, &validId).committed);
+        }
+        assert(countDirEntries(faultRoot) == 1u);
+        const auto reopened = psdtext::Document::load(origPath);
+        std::string note;
+        assert(reopened.mergedCompositePreview(0, note)->rgb == goodComposite.rgb);
+        std::cout << "S5_1_FAULT_INJECTION_AND_CLEANUP: PASS\n";
+    }
     std::filesystem::remove_all(root);
 }

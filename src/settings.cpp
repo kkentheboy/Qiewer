@@ -4691,6 +4691,7 @@ SettingsDialogResult ShowSettingsDialog(
     MSG message{};
     BOOL messageResult = 1;
     while (IsWindow(hwnd) && (messageResult = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (numeric_scrub::RouteNumericScrubMessage(message)) continue;
         if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
             numeric_scrub::CancelActiveNumericScrub(GetCapture())) {
             continue;

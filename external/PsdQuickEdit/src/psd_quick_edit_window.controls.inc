@@ -41,6 +41,12 @@ void OnFontSelectionChanged() {
 }
 
 UINT PsdWorkspaceDpi(HWND hwnd) noexcept {
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    if (PsdControlledGuiValidationMode()) {
+        const UINT overrideDpi = g_controlledDpiOverride.load(std::memory_order_acquire);
+        if (overrideDpi >= 96u) return overrideDpi;
+    }
+#endif
     const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96u;
     return dpi == 0u ? 96u : dpi;
 }
@@ -92,29 +98,369 @@ void TrackOwnerDrawButton(HWND button) noexcept {
                                   kOwnerDrawButtonHoverSubclassId, 0);
 }
 
+void SetHoveredOwnerDrawCombo(HWND combo) noexcept {
+    if (g_hoveredOwnerDrawCombo == combo) return;
+    const HWND previous = g_hoveredOwnerDrawCombo;
+    g_hoveredOwnerDrawCombo = combo;
+    if (previous && IsWindow(previous)) InvalidateRect(previous, nullptr, FALSE);
+    if (combo && IsWindow(combo)) InvalidateRect(combo, nullptr, FALSE);
+}
+
+std::wstring ReadComboDisplayText(HWND combo) {
+    if (!combo) return {};
+    const LRESULT sel = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    if (sel >= 0) {
+        const LRESULT len = SendMessageW(combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+        if (len > 0 && len < 512) {
+            std::wstring text(static_cast<size_t>(len) + 1u, L'\0');
+            SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(sel),
+                reinterpret_cast<LPARAM>(text.data()));
+            text.resize(static_cast<size_t>(len));
+            return text;
+        }
+    }
+    const int winLen = GetWindowTextLengthW(combo);
+    if (winLen > 0 && winLen < 512) {
+        std::wstring text(static_cast<size_t>(winLen) + 1u, L'\0');
+        GetWindowTextW(combo, text.data(), winLen + 1);
+        text.resize(static_cast<size_t>(winLen));
+        return text;
+    }
+    return {};
+}
+
+LRESULT CALLBACK OwnerDrawComboSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (dc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const int w = rc.right - rc.left;
+                const int h = rc.bottom - rc.top;
+                if (w > 0 && h > 0) {
+                    HDC memDc = CreateCompatibleDC(dc);
+                    HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+                    HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+                    const bool offscreen = memDc && memBmp && oldBmp && oldBmp != HGDI_ERROR;
+                    if (memDc && !offscreen) {
+                        if (memBmp) DeleteObject(memBmp);
+                        DeleteDC(memDc);
+                        memDc = nullptr;
+                        memBmp = nullptr;
+                    }
+                    HDC targetDc = offscreen ? memDc : dc;
+                    const RECT surface{0, 0, w, h};
+                    const UINT dpi = PsdWorkspaceDpi(hwnd);
+                    const float scale = static_cast<float>(dpi) / 96.0f;
+                    const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+                    const bool dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+                    const bool focused = enabled && (GetFocus() == hwnd || dropped);
+                    const bool hovered = enabled && g_hoveredOwnerDrawCombo == hwnd;
+                    const COLORREF fill = enabled
+                        ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kGroupBg;
+                    const COLORREF border = !enabled ? qiewer::editorshell::kDividerColor
+                        : focused ? qiewer::editorshell::kPrimarySubmit
+                        : hovered ? qiewer::editorshell::kBrandLightBorder
+                        : qiewer::editorshell::kControlBorder;
+                    const float borderW = focused ? std::max(1.0f, 1.5f * scale) : std::max(1.0f, scale);
+                    const bool isCardCombo = hwnd == g_fontCombo || hwnd == g_imageFitCombo;
+                    const COLORREF outerBg = isCardCombo
+                        ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kPanelColor;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        targetDc, surface, 5.0f * scale,
+                        outerBg, true, fill, true, border, borderW);
+
+                    const std::wstring text = ReadComboDisplayText(hwnd);
+                    if (!text.empty()) {
+                        RECT textRc = surface;
+                        textRc.left += PsdUiPx(hwnd, 9);
+                        textRc.right -= PsdUiPx(hwnd, 24);
+                        SetBkMode(targetDc, TRANSPARENT);
+                        SetTextColor(targetDc, enabled
+                            ? qiewer::editorshell::kTextPrimary : qiewer::editorshell::kTextDisabled);
+                        HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(targetDc, g_uiFont)) : nullptr;
+                        DrawTextW(targetDc, text.c_str(), -1, &textRc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        if (oldFont) SelectObject(targetDc, oldFont);
+                    }
+
+                    const int iconSize = std::max(10, PsdUiPx(hwnd, 14));
+                    const int iconX = surface.right - PsdUiPx(hwnd, 7) - iconSize;
+                    const int iconY = (surface.bottom - iconSize) / 2;
+                    const RECT iconRc{iconX, iconY, iconX + iconSize, iconY + iconSize};
+                    qiewer::lucide::Draw(targetDc, iconRc, qiewer::lucide::Icon::ChevronDown,
+                        enabled ? qiewer::editorshell::kNeutralIcon : qiewer::editorshell::kTextDisabled);
+
+                    if (offscreen) {
+                        BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                        SelectObject(memDc, oldBmp);
+                        DeleteObject(memBmp);
+                        DeleteDC(memDc);
+                    }
+                }
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            SetHoveredOwnerDrawCombo(hwnd);
+            break;
+        }
+        case WM_MOUSELEAVE:
+            if (g_hoveredOwnerDrawCombo == hwnd) SetHoveredOwnerDrawCombo(nullptr);
+            break;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_ENABLE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_NCDESTROY:
+            if (g_hoveredOwnerDrawCombo == hwnd) g_hoveredOwnerDrawCombo = nullptr;
+            RemoveWindowSubclass(hwnd, OwnerDrawComboSubclassProc, subclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void UpdateOwnerDrawComboItemHeights(HWND owner) noexcept {
+    if (!owner) return;
+    const int itemH = std::max(20, PsdUiPx(owner, 24));
+    for (HWND combo : {g_layerViewFilter, g_fontCombo, g_imageFitCombo, g_textAlignCombo, g_batchFilterCombo}) {
+        if (!combo || !IsWindow(combo)) continue;
+        SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), itemH);
+        SendMessageW(combo, CB_SETITEMHEIGHT, 0, itemH);
+    }
+}
+
+void TrackOwnerDrawCombo(HWND combo) noexcept {
+    if (!combo) return;
+    const int itemH = std::max(20, PsdUiPx(GetParent(combo), 24));
+    SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), itemH);
+    SendMessageW(combo, CB_SETITEMHEIGHT, 0, itemH);
+    SetWindowSubclass(combo, OwnerDrawComboSubclassProc, kOwnerDrawComboSubclassId, 0);
+}
+
+void ApplyMultilineEditInnerMargins(HWND edit) noexcept {
+    if (!edit || !IsWindow(edit)) return;
+    RECT client{};
+    if (!GetClientRect(edit, &client)) return;
+    const int padX = std::max(4, PsdUiPx(edit, 6));
+    const int padY = std::max(3, PsdUiPx(edit, 4));
+    RECT inner{padX, padY, std::max(padX + 1, static_cast<int>(client.right) - padX),
+        std::max(padY + 1, static_cast<int>(client.bottom) - padY)};
+    SendMessageW(edit, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&inner));
+}
+
+LRESULT CALLBACK MultilineTextEditSubclassProc(
+    HWND edit, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    switch (msg) {
+        case WM_NCCALCSIZE: {
+            const int inset = std::max(2, PsdUiPx(edit, 3));
+            RECT& rect = wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
+                : *reinterpret_cast<RECT*>(lParam);
+            if (rect.right - rect.left > inset * 2) {
+                rect.left += inset;
+                rect.right -= inset;
+            }
+            if (rect.bottom - rect.top > inset * 2) {
+                rect.top += inset;
+                rect.bottom -= inset;
+            }
+            return DefSubclassProc(edit, msg, wParam, lParam);
+        }
+        case WM_NCPAINT: {
+            const LRESULT res = DefSubclassProc(edit, msg, wParam, lParam);
+            RECT wr{};
+            if (!GetWindowRect(edit, &wr)) return res;
+            const int w = wr.right - wr.left;
+            const int h = wr.bottom - wr.top;
+            if (w <= 0 || h <= 0) return res;
+            HDC dc = GetWindowDC(edit);
+            if (dc) {
+                const int inset = std::max(2, PsdUiPx(edit, 3));
+                ExcludeClipRect(dc, inset, inset, std::max(inset, w - inset), std::max(inset, h - inset));
+                const UINT dpi = PsdWorkspaceDpi(edit);
+                const float scale = static_cast<float>(dpi) / 96.0f;
+                const bool enabled = IsWindowEnabled(edit) != FALSE;
+                const bool focused = enabled && GetFocus() == edit;
+                const COLORREF border = !enabled ? qiewer::editorshell::kDividerColor
+                    : focused ? qiewer::editorshell::kPrimarySubmit
+                    : qiewer::editorshell::kControlBorder;
+                const float borderW = focused ? std::max(1.0f, 1.5f * scale) : std::max(1.0f, scale);
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dc, RECT{0, 0, w, h}, 6.0f * scale,
+                    qiewer::editorshell::kSurfaceCard, true, qiewer::editorshell::kSurfaceCard,
+                    true, border, borderW);
+                ReleaseDC(edit, dc);
+            }
+            return res;
+        }
+        case WM_SIZE:
+        case WM_SETFONT: {
+            const LRESULT res = DefSubclassProc(edit, msg, wParam, lParam);
+            ApplyMultilineEditInnerMargins(edit);
+            return res;
+        }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_ENABLE: {
+            const LRESULT res = DefSubclassProc(edit, msg, wParam, lParam);
+            RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            return res;
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(edit, MultilineTextEditSubclassProc, subclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(edit, msg, wParam, lParam);
+}
+
+void EnableMultilineEditRoundedBorder(HWND edit) noexcept {
+    if (!edit || !IsWindow(edit)) return;
+    SetWindowSubclass(edit, MultilineTextEditSubclassProc, kMultilineTextEditSubclassId, 0);
+    SetWindowPos(edit, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    ApplyMultilineEditInnerMargins(edit);
+}
+
+std::optional<std::uint32_t> CurrentSelectedTextLayerRgb() noexcept {
+    if (!g_doc || g_selectedLayer < 0 ||
+        static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) {
+        return std::nullopt;
+    }
+    const auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
+    const auto byte = [](double v) noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
+    };
+    return (byte(li.editedFillR) << 16) | (byte(li.editedFillG) << 8) | byte(li.editedFillB);
+}
+
 void RecreatePsdUiFont(HWND hwnd) {
     const int fontHeight = -std::max(12, PsdUiPx(hwnd, qiewer::editorshell::kBodyFontLogicalPx));
     HFONT replacement = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
     if (!replacement) return;
+    const int smallFontHeight = -std::max(11, PsdUiPx(hwnd, fasticc::UiTypography::auxiliary));
+    HFONT replacementBold = CreateFontW(fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT replacementSmall = CreateFontW(smallFontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT replacementSmallBold = CreateFontW(smallFontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT replacementItalic = CreateFontW(smallFontHeight, 0, 0, 0, FW_SEMIBOLD, TRUE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
+    HFONT replacementMono = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
     HFONT previous = g_uiFont;
+    HFONT previousBold = g_uiBoldFont;
+    HFONT previousSmall = g_uiSmallFont;
+    HFONT previousSmallBold = g_uiSmallBoldFont;
+    HFONT previousItalic = g_uiItalicFont;
+    HFONT previousMono = g_monoFont;
     g_uiFont = replacement;
+    g_uiBoldFont = replacementBold;
+    g_uiSmallFont = replacementSmall;
+    g_uiSmallBoldFont = replacementSmallBold;
+    g_uiItalicFont = replacementItalic;
+    g_monoFont = replacementMono;
     EnumChildWindows(hwnd, [](HWND child, LPARAM fontParam) -> BOOL {
         SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(fontParam), TRUE);
         return TRUE;
     }, reinterpret_cast<LPARAM>(g_uiFont));
     if (previous) DeleteObject(previous);
+    if (previousBold) DeleteObject(previousBold);
+    if (previousSmall) DeleteObject(previousSmall);
+    if (previousSmallBold) DeleteObject(previousSmallBold);
+    if (previousItalic) DeleteObject(previousItalic);
+    if (previousMono) DeleteObject(previousMono);
 }
 
 
+bool PsdImageContentAdjustActive() noexcept {
+    return g_workspaceTool == PsdWorkspaceTool::SelectMove &&
+        g_imageContentAdjustMode && g_doc && g_editorMode == 1 &&
+        g_selectedImageLayer >= 0 &&
+        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount();
+}
+
+bool CanEnterImageContentAdjustMode(size_t imageIndex, std::wstring* reason) {
+    if (!g_doc || !PsdCanMutate() || imageIndex >= g_doc->imageLayerCount()) {
+        if (reason) *reason = L"当前无法调整容器内图片。";
+        return false;
+    }
+    const auto& ii = g_doc->imageInfo(imageIndex);
+    if (ii.curvesAdjustment) {
+        if (reason) *reason = L"调整图层不支持内容裁切调整。";
+        return false;
+    }
+    const auto cap = ii.containerMode == ContainerMode::Removed
+        ? g_doc->imageContainerTransformCapability(imageIndex)
+        : g_doc->imageContentTransformCapability(imageIndex);
+    if (!cap) {
+        if (reason) *reason = cap.reason;
+        return false;
+    }
+    return true;
+}
+
+void SetImageContentAdjustMode(bool active, bool commitPendingInteraction) {
+    if (active) {
+        if (g_workspaceTool != PsdWorkspaceTool::SelectMove || g_editorMode != 1 ||
+            g_selectedImageLayer < 0) return;
+        std::wstring reason;
+        if (!CanEnterImageContentAdjustMode(static_cast<size_t>(g_selectedImageLayer), &reason)) {
+            if (!reason.empty()) SetPsdOperationStatus(reason);
+            return;
+        }
+        if (commitPendingInteraction) FinishPsdImageInteraction();
+        g_imageContentAdjustMode = true;
+        if (g_containerAdjustButton) {
+            SetWindowTextW(g_containerAdjustButton, L"完成调整");
+            EnableWindow(g_containerAdjustButton, TRUE);
+        }
+        SetPsdOperationStatus(L"容器内图片调整：拖动或方向键调整内部偏移，Esc / Enter / 双击完成调整。");
+    } else {
+        if (commitPendingInteraction) FinishPsdImageInteraction();
+        g_imageContentAdjustMode = false;
+        if (g_containerAdjustButton) {
+            SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
+            const bool canAdjust = g_doc && g_selectedImageLayer >= 0 &&
+                static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
+                CanEnterImageContentAdjustMode(static_cast<size_t>(g_selectedImageLayer));
+            EnableWindow(g_containerAdjustButton, canAdjust ? TRUE : FALSE);
+        }
+    }
+    g_propertyScroll = 0;
+    RefreshPsdInspectorLayout();
+    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+}
+
 void SetWorkspaceTool(PsdWorkspaceTool tool) {
     if (tool == g_workspaceTool) return;
-    if (g_textEditPending && tool != PsdWorkspaceTool::Text) {
+    if (g_textEditPending && tool != PsdWorkspaceTool::SelectMove) {
         SetFocus(g_textEdit);
         return;
     }
     FinishPsdImageInteraction();
+    g_imageContentAdjustMode = false;
+    if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
     g_propertyScroll = 0;
     g_workspaceTool = tool;
     if (tool == PsdWorkspaceTool::Batch) PopulateBatchList();
@@ -129,20 +475,6 @@ void SetWorkspaceTool(PsdWorkspaceTool tool) {
         EnableWindow(g_batchChooseImageButton,
             batchReady && selectedBatch && selectedBatch->first == UnifiedLayerKind::Image);
     }
-    if (tool == PsdWorkspaceTool::Text && g_editorMode != 0) {
-        const auto selected = CurrentUnifiedSelectionRef();
-        if (selected && selected->kind == UnifiedLayerKind::Text) {
-            SetEditorMode(0);
-            LoadLayerIntoUi(static_cast<int>(selected->sourceIndex));
-        }
-    } else if ((tool == PsdWorkspaceTool::ImageReplace || tool == PsdWorkspaceTool::Transform) &&
-               g_editorMode != 1) {
-        const auto selected = CurrentUnifiedSelectionRef();
-        if (selected && selected->kind == UnifiedLayerKind::Image) {
-            SetEditorMode(1);
-            LoadImageLayerIntoUi(static_cast<int>(selected->sourceIndex));
-        }
-    }
     Layout(g_hwnd);
     // Layout repaints the preview/chrome and the affected child controls. Do not
     // invalidate the full workspace on a tool switch: that erased canvas causes
@@ -156,28 +488,24 @@ void RunPsdLayerRowAction(const UnifiedLayerRef& ref, PsdLayerRowAction action) 
         SetPsdOperationStatus(disabled);
         return;
     }
+    if (g_workspaceTool != PsdWorkspaceTool::SelectMove) SetWorkspaceTool(PsdWorkspaceTool::SelectMove);
+    const auto current = CurrentUnifiedSelectionRef();
+    if (!current || !SameUnifiedLayer(*current, ref)) SelectUnifiedLayerByRef(ref);
     if (action == PsdLayerRowAction::EditContent) {
-        SetWorkspaceTool(PsdWorkspaceTool::Text);
-        if (g_selectedLayer == static_cast<int>(ref.sourceIndex) && g_textEdit) SetFocus(g_textEdit);
+        if (g_selectedLayer == static_cast<int>(ref.sourceIndex) && g_textEdit && IsWindowEnabled(g_textEdit)) {
+            if (!IsWindowVisible(g_textEdit) && g_hwnd) Layout(g_hwnd);
+            SetFocus(g_textEdit);
+            SendMessageW(g_textEdit, EM_SETSEL, 0, -1);
+        }
         return;
     }
-    if (action == PsdLayerRowAction::ReplaceContent || action == PsdLayerRowAction::ReplaceSource) {
-        SetWorkspaceTool(PsdWorkspaceTool::ImageReplace);
+    if (action == PsdLayerRowAction::ReplaceContent || action == PsdLayerRowAction::ReplaceSource ||
+        action == PsdLayerRowAction::Import) {
         if (g_selectedImageLayer == static_cast<int>(ref.sourceIndex)) ChooseReplacementImage();
         return;
     }
-    if (action == PsdLayerRowAction::Move) {
-        SetWorkspaceTool(PsdWorkspaceTool::SelectMove);
-        if (g_imagePreview) SetFocus(g_imagePreview);
-        SetPsdOperationStatus(g_clippingMoveMode == PsdClippingMoveMode::Linked
-            ? L"移动模式：拖动选中图层或使用方向键；关联移动将同时移动可变换的剪贴子图层。"
-            : L"移动模式：拖动选中图层或使用方向键；剪贴子图层保持独立坐标。");
-        return;
-    }
-    if (action == PsdLayerRowAction::Scale) {
-        SetWorkspaceTool(PsdWorkspaceTool::ImageReplace);
-        if (g_imageScaleTrack) SetFocus(g_imageScaleTrack);
-        SetPsdOperationStatus(L"可在下方属性区使用缩放滑轨或数值调整图层；滚轮只缩放画布。");
+    if (action == PsdLayerRowAction::AdjustContent) {
+        if (g_selectedImageLayer == static_cast<int>(ref.sourceIndex)) SetImageContentAdjustMode(true);
         return;
     }
     if (action == PsdLayerRowAction::Reset) {
@@ -203,25 +531,435 @@ void RunPsdLayerRowAction(const UnifiedLayerRef& ref, PsdLayerRowAction action) 
         }
         return;
     }
-    if (action == PsdLayerRowAction::Import) {
-        SetPsdOperationStatus(disabled);
+}
+
+void InvalidateLayerListRow(HWND list, int row) noexcept {
+    if (!list || row < 0) return;
+    RECT item{};
+    if (SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&item)) != LB_ERR) {
+        InvalidateRect(list, &item, FALSE);
     }
+}
+
+void ApplyLayerSearchEditMargins(HWND edit) noexcept {
+    if (!edit || !IsWindow(edit)) return;
+    const int leftMargin = std::max(16, PsdUiPx(edit, 22));
+    const int rightMargin = std::max(3, PsdUiPx(edit, 4));
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+        MAKELPARAM(leftMargin, rightMargin));
+}
+
+LRESULT CALLBACK LayerSearchEditSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    if (msg == WM_PAINT) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            const int ch = static_cast<int>(client.bottom - client.top);
+            const int iconSize = std::clamp(PsdUiPx(hwnd, 14), 10, std::max(10, ch));
+            const int iconX = std::max(1, PsdUiPx(hwnd, 2));
+            const int iconY = (ch - iconSize) / 2;
+            const RECT iconRc{iconX, iconY, iconX + iconSize, iconY + iconSize};
+            qiewer::lucide::Draw(dc, iconRc, qiewer::lucide::Icon::Search,
+                qiewer::editorshell::kTextSecondary, qiewer::lucide::kDefaultStrokeWidth);
+            ReleaseDC(hwnd, dc);
+        }
+        return res;
+    }
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, LayerSearchEditSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void DrawLayerRowMaskBadge(HDC dc, const RECT& badgeRc, float scale, COLORREF outerBg) noexcept {
+    const int w = static_cast<int>(badgeRc.right - badgeRc.left);
+    const int h = static_cast<int>(badgeRc.bottom - badgeRc.top);
+    if (w <= 2 || h <= 2) return;
+    qiewer::editorshell::PaintSmoothRoundRect(
+        dc, badgeRc, 2.0f * scale, outerBg,
+        true, qiewer::editorshell::kSurfaceCard,
+        true, qiewer::editorshell::kTextPrimary, std::max(1.0f, scale));
+    const int inset = std::max(2, static_cast<int>(std::lround(2.5f * scale)));
+    const int cx = static_cast<int>(badgeRc.left) + w / 2;
+    const int cy = static_cast<int>(badgeRc.top) + h / 2;
+    const int rx = std::max(1, w / 2 - inset);
+    const int ry = std::max(1, h / 2 - inset);
+    HBRUSH dotBrush = CreateSolidBrush(qiewer::editorshell::kNeutralIcon);
+    HPEN nullPen = CreatePen(PS_NULL, 0, 0);
+    if (dotBrush && nullPen) {
+        const HGDIOBJ oldBrush = SelectObject(dc, dotBrush);
+        const HGDIOBJ oldPen = SelectObject(dc, nullPen);
+        Ellipse(dc, cx - rx, cy - ry, cx + rx + 1, cy + ry + 1);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+    }
+    if (nullPen) DeleteObject(nullPen);
+    if (dotBrush) DeleteObject(dotBrush);
+}
+
+void DrawLayerRowSCurve(HDC dc, const RECT& thumbRc, float scale) noexcept {
+    const int pad = std::max(4, static_cast<int>(std::lround(5.0f * scale)));
+    const int left = static_cast<int>(thumbRc.left) + pad;
+    const int right = static_cast<int>(thumbRc.right) - pad;
+    const int top = static_cast<int>(thumbRc.top) + pad;
+    const int bottom = static_cast<int>(thumbRc.bottom) - pad;
+    if (right <= left || bottom <= top) return;
+    HPEN refPen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kDividerColor);
+    if (refPen) {
+        const HGDIOBJ oldPen = SelectObject(dc, refPen);
+        MoveToEx(dc, left, bottom, nullptr);
+        LineTo(dc, right, top);
+        SelectObject(dc, oldPen);
+        DeleteObject(refPen);
+    }
+    const int w = right - left;
+    const int h = bottom - top;
+    const POINT pts[4] = {
+        {left, bottom},
+        {left + w / 2, bottom - h / 6},
+        {left + w / 2, top + h / 6},
+        {right, top},
+    };
+    LOGBRUSH lb{BS_SOLID, qiewer::editorshell::kNeutralIcon, 0};
+    HPEN curvePen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+        static_cast<DWORD>(std::max(1, static_cast<int>(std::lround(1.6f * scale)))), &lb, 0, nullptr);
+    if (!curvePen) curvePen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kNeutralIcon);
+    if (curvePen) {
+        const HGDIOBJ oldPen = SelectObject(dc, curvePen);
+        PolyBezier(dc, pts, 4);
+        SelectObject(dc, oldPen);
+        DeleteObject(curvePen);
+    }
+}
+
+void DrawLayerRowDashedBox(HDC dc, const RECT& thumbRc, int radiusPx) noexcept {
+    HPEN dashPen = CreatePen(PS_DASH, 1, qiewer::editorshell::kTextDisabled);
+    const HGDIOBJ nullBrush = GetStockObject(NULL_BRUSH);
+    if (dashPen) {
+        const HGDIOBJ oldPen = SelectObject(dc, dashPen);
+        const HGDIOBJ oldBrush = SelectObject(dc, nullBrush);
+        RoundRect(dc, thumbRc.left, thumbRc.top, thumbRc.right, thumbRc.bottom,
+            radiusPx * 2, radiusPx * 2);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(dashPen);
+    }
+}
+
+struct AliasDialogState {
+    HWND hwnd = nullptr;
+    HWND edit = nullptr;
+    HWND okBtn = nullptr;
+    HWND cancelBtn = nullptr;
+    std::wstring label;
+    std::wstring value;
+    bool accepted = false;
+    bool done = false;
+};
+
+constexpr int IDC_ALIAS_DLG_EDIT = 1;
+constexpr int IDC_ALIAS_DLG_OK = 2;
+constexpr int IDC_ALIAS_DLG_CANCEL = 3;
+
+LRESULT CALLBACK AliasDialogEditSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* state = reinterpret_cast<AliasDialogState*>(refData);
+    if (msg == WM_KEYDOWN && state) {
+        if (wParam == VK_RETURN) {
+            state->value = GetWindowTextString(hwnd);
+            state->accepted = true;
+            state->done = true;
+            DestroyWindow(state->hwnd);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            state->accepted = false;
+            state->done = true;
+            DestroyWindow(state->hwnd);
+            return 0;
+        }
+    }
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, AliasDialogEditSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK AliasDialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<AliasDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            FillRect(dc, &client, g_panelBrush ? g_panelBrush : reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+            if (state && !state->label.empty()) {
+                RECT labelRc{PsdUiPx(hwnd, 16), PsdUiPx(hwnd, 14),
+                    client.right - PsdUiPx(hwnd, 16), PsdUiPx(hwnd, 36)};
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                HFONT oldFont = g_uiSmallFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiSmallFont)) : nullptr;
+                DrawTextW(dc, state->label.c_str(), -1, &labelRc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (oldFont) SelectObject(dc, oldFont);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+            SetBkColor(dc, qiewer::editorshell::kSurfaceCard);
+            return reinterpret_cast<LRESULT>(g_editBrush ? g_editBrush : GetStockObject(WHITE_BRUSH));
+        }
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (!dis || dis->CtlType != ODT_BUTTON) break;
+            const bool isOk = dis->CtlID == IDC_ALIAS_DLG_OK;
+            const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+            const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+            const COLORREF fill = isOk
+                ? (pressed ? qiewer::editorshell::kPrimarySubmitPress : qiewer::editorshell::kPrimarySubmit)
+                : (pressed ? qiewer::editorshell::kBrandPressedFill : qiewer::editorshell::kSurfaceCard);
+            const COLORREF border = isOk ? fill : qiewer::editorshell::kControlBorder;
+            const COLORREF text = isOk ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kTextPrimary;
+            qiewer::editorshell::PaintSmoothRoundRect(
+                dis->hDC, dis->rcItem, 6.0f * scale, qiewer::editorshell::kPanelColor,
+                true, fill, !isOk, border, std::max(1.0f, scale));
+            wchar_t caption[64]{};
+            GetWindowTextW(dis->hwndItem, caption, 64);
+            SetBkMode(dis->hDC, TRANSPARENT);
+            SetTextColor(dis->hDC, text);
+            HFONT drawFont = (isOk && g_uiBoldFont) ? g_uiBoldFont : g_uiFont;
+            HFONT oldFont = drawFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, drawFont)) : nullptr;
+            DrawTextW(dis->hDC, caption, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (oldFont) SelectObject(dis->hDC, oldFont);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            if (!state) break;
+            if (LOWORD(wParam) == IDC_ALIAS_DLG_OK && HIWORD(wParam) == BN_CLICKED) {
+                state->value = GetWindowTextString(state->edit);
+                state->accepted = true;
+                state->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (LOWORD(wParam) == IDC_ALIAS_DLG_CANCEL && HIWORD(wParam) == BN_CLICKED) {
+                state->accepted = false;
+                state->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            if (state) {
+                state->accepted = false;
+                state->done = true;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool PromptLayerAliasDialog(HWND owner, const std::wstring& layerName,
+    const std::wstring& currentAlias, std::wstring& outAlias) {
+    if (!owner || !IsWindow(owner)) return false;
+    static constexpr wchar_t kClassName[] = L"QiewerPsdLayerAliasDialog";
+    static bool registered = false;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = AliasDialogWndProc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kClassName;
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        if (!registered) return false;
+    }
+    AliasDialogState state;
+    state.label = L"为图层「" + layerName + L"」设置快速别名（留空清除，不改 PSD）";
+    state.value = currentAlias;
+    const UINT dpi = PsdWorkspaceDpi(owner);
+    const auto px = [dpi](int logical) { return MulDiv(logical, static_cast<int>(dpi), 96); };
+    const int clientW = px(340);
+    const int clientH = px(124);
+    RECT windowRect{0, 0, clientW, clientH};
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    AdjustWindowRectExForDpi(&windowRect, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    const int winW = windowRect.right - windowRect.left;
+    const int winH = windowRect.bottom - windowRect.top;
+    RECT ownerRect{};
+    GetWindowRect(owner, &ownerRect);
+    const int x = ownerRect.left + (ownerRect.right - ownerRect.left - winW) / 2;
+    const int y = ownerRect.top + (ownerRect.bottom - ownerRect.top - winH) / 2;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kClassName, L"编辑快速别名",
+        style, x, y, winW, winH, owner, nullptr, instance, &state);
+    if (!dlg) return false;
+    state.hwnd = dlg;
+    state.edit = CreateWindowExW(0, L"EDIT", currentAlias.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        px(16), px(40), px(308), px(30), dlg,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ALIAS_DLG_EDIT)), instance, nullptr);
+    state.cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        px(164), px(82), px(76), px(28), dlg,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ALIAS_DLG_CANCEL)), instance, nullptr);
+    state.okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        px(248), px(82), px(76), px(28), dlg,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ALIAS_DLG_OK)), instance, nullptr);
+    if (g_uiFont) {
+        SendMessageW(state.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), FALSE);
+        SendMessageW(state.cancelBtn, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), FALSE);
+        SendMessageW(state.okBtn, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiBoldFont ? g_uiBoldFont : g_uiFont), FALSE);
+    }
+    SendMessageW(state.edit, EM_SETLIMITTEXT, 128, 0);
+    SendMessageW(state.edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入快速编辑别名"));
+    fasticc::EnableCenteredEditRoundedBorder(state.edit, qiewer::editorshell::kPanelColor);
+    SetWindowSubclass(state.edit, AliasDialogEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(state.edit);
+    SendMessageW(state.edit, EM_SETSEL, 0, -1);
+    MSG msg{};
+    while (!state.done && IsWindow(dlg)) {
+        const BOOL ret = GetMessageW(&msg, nullptr, 0, 0);
+        if (ret <= 0) {
+            if (ret == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            state.accepted = false;
+            state.done = true;
+            DestroyWindow(dlg);
+            continue;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetActiveWindow(owner);
+    }
+    if (state.accepted) outAlias = state.value;
+    return state.accepted;
 }
 
 LRESULT CALLBACK LayerListSubclassProc(
     HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
     switch (msg) {
-        case WM_LBUTTONDOWN: {
-            if (!g_doc || g_textEditPending) break;
+        case WM_ERASEBKGND: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (dc && g_panelBrush) {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const int count = static_cast<int>(SendMessageW(hwnd, LB_GETCOUNT, 0, 0));
+                int bottomOfItems = 0;
+                if (count > 0) {
+                    RECT last{};
+                    if (SendMessageW(hwnd, LB_GETITEMRECT, static_cast<WPARAM>(count - 1),
+                            reinterpret_cast<LPARAM>(&last)) != LB_ERR) {
+                        bottomOfItems = static_cast<int>(last.bottom);
+                    }
+                }
+                if (bottomOfItems < client.bottom) {
+                    RECT emptyRc{client.left, std::max<LONG>(client.top, bottomOfItems),
+                        client.right, client.bottom};
+                    FillRect(dc, &emptyRc, g_panelBrush);
+                }
+            }
+            return 1;
+        }
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lParam);
+            const int row = HIWORD(hit) ? -1 : static_cast<int>(LOWORD(hit));
+            const int validRow = (row >= 0 && static_cast<size_t>(row) < g_unifiedLayers.size()) ? row : -1;
+            int hoverEyeRow = -1;
+            int actionIndex = -1;
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (validRow >= 0 && g_doc) {
+                RECT item{};
+                if (SendMessageW(hwnd, LB_GETITEMRECT, static_cast<WPARAM>(validRow),
+                        reinterpret_cast<LPARAM>(&item)) != LB_ERR) {
+                    const RECT eyeRc = BuildPsdLayerRowEyeHitRect(hwnd, item);
+                    if (PtInRect(&eyeRc, point)) {
+                        hoverEyeRow = validRow;
+                    } else if (validRow == static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0))) {
+                        const auto hits = BuildPsdLayerRowActionHits(g_unifiedLayers[static_cast<size_t>(validRow)], item);
+                        for (size_t i = 0; i < hits.size(); ++i) {
+                            if (PtInRect(&hits[i].rect, point)) {
+                                actionIndex = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (validRow != g_layerHoverRow || actionIndex != g_layerHoverActionIndex ||
+                hoverEyeRow != g_layerHoverEyeRow) {
+                const int oldRow = g_layerHoverRow;
+                const int oldEyeRow = g_layerHoverEyeRow;
+                g_layerHoverRow = validRow;
+                g_layerHoverActionIndex = actionIndex;
+                g_layerHoverEyeRow = hoverEyeRow;
+                InvalidateLayerListRow(hwnd, oldRow);
+                if (oldEyeRow != oldRow) InvalidateLayerListRow(hwnd, oldEyeRow);
+                if (validRow != oldRow && validRow != oldEyeRow) InvalidateLayerListRow(hwnd, validRow);
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: {
+            if (g_layerHoverRow >= 0 || g_layerHoverActionIndex >= 0 || g_layerHoverEyeRow >= 0) {
+                const int oldRow = g_layerHoverRow;
+                const int oldEyeRow = g_layerHoverEyeRow;
+                g_layerHoverRow = -1;
+                g_layerHoverActionIndex = -1;
+                g_layerHoverEyeRow = -1;
+                InvalidateLayerListRow(hwnd, oldRow);
+                if (oldEyeRow != oldRow) InvalidateLayerListRow(hwnd, oldEyeRow);
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            if (!g_doc) break;
             const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lParam);
             if (HIWORD(hit)) break;
             const int row = static_cast<int>(LOWORD(hit));
-            const int selected = static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
-            if (row < 0 || row != selected || static_cast<size_t>(row) >= g_unifiedLayers.size()) break;
+            if (row < 0 || static_cast<size_t>(row) >= g_unifiedLayers.size()) break;
             RECT item{};
             if (SendMessageW(hwnd, LB_GETITEMRECT, static_cast<WPARAM>(row),
                     reinterpret_cast<LPARAM>(&item)) == LB_ERR) break;
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const RECT eyeRc = BuildPsdLayerRowEyeHitRect(hwnd, item);
+            if (PtInRect(&eyeRc, point)) {
+                if (PsdCanMutate() && !g_textEditPending) {
+                    ToggleUnifiedLayerVisibility(g_unifiedLayers[static_cast<size_t>(row)]);
+                }
+                return 0;
+            }
+            if (msg == WM_LBUTTONDBLCLK || g_textEditPending) break;
+            const int selected = static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
+            if (row != selected) break;
             const auto hits = BuildPsdLayerRowActionHits(g_unifiedLayers[static_cast<size_t>(row)], item);
             for (const auto& button : hits) {
                 if (!PtInRect(&button.rect, point)) continue;
@@ -237,16 +975,23 @@ LRESULT CALLBACK LayerListSubclassProc(
                 if (GetCursorPos(&point) && ScreenToClient(hwnd, &point)) {
                     const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
                     const int row = HIWORD(hit) ? -1 : static_cast<int>(LOWORD(hit));
-                    if (row >= 0 && row == static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0)) &&
-                        static_cast<size_t>(row) < g_unifiedLayers.size()) {
+                    if (row >= 0 && static_cast<size_t>(row) < g_unifiedLayers.size()) {
                         RECT item{};
                         if (SendMessageW(hwnd, LB_GETITEMRECT, static_cast<WPARAM>(row),
                                 reinterpret_cast<LPARAM>(&item)) != LB_ERR) {
-                            for (const auto& button : BuildPsdLayerRowActionHits(
-                                     g_unifiedLayers[static_cast<size_t>(row)], item)) {
-                                if (PtInRect(&button.rect, point)) {
-                                    SetCursor(LoadCursorW(nullptr, button.enabled ? IDC_HAND : IDC_ARROW));
-                                    return TRUE;
+                            const RECT eyeRc = BuildPsdLayerRowEyeHitRect(hwnd, item);
+                            if (PtInRect(&eyeRc, point)) {
+                                SetCursor(LoadCursorW(nullptr,
+                                    (PsdCanMutate() && !g_textEditPending) ? IDC_HAND : IDC_ARROW));
+                                return TRUE;
+                            }
+                            if (row == static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0))) {
+                                for (const auto& button : BuildPsdLayerRowActionHits(
+                                         g_unifiedLayers[static_cast<size_t>(row)], item)) {
+                                    if (PtInRect(&button.rect, point)) {
+                                        SetCursor(LoadCursorW(nullptr, button.enabled ? IDC_HAND : IDC_ARROW));
+                                        return TRUE;
+                                    }
                                 }
                             }
                         }
@@ -256,12 +1001,197 @@ LRESULT CALLBACK LayerListSubclassProc(
             break;
         }
         case WM_NCDESTROY:
+            g_layerHoverRow = -1;
+            g_layerHoverActionIndex = -1;
+            g_layerHoverEyeRow = -1;
             RemoveWindowSubclass(hwnd, LayerListSubclassProc, subclassId);
             break;
         default:
             break;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+bool IsInspectorCardControl(HWND control) noexcept {
+    if (!control) return false;
+    return control == g_layerNameEdit || control == g_textContentLabel || control == g_textEdit ||
+        control == g_fontCombo || control == g_fontSizeMinusButton || control == g_fontSizeEdit || control == g_fontSizeTrack ||
+        control == g_fontSizePlusButton || control == g_textColorButton ||
+        control == g_textAlignLeftButton || control == g_textAlignCenterButton ||
+        control == g_textAlignRightButton || control == g_textCancelButton ||
+        control == g_textConfirmButton || control == g_imageChooseButton ||
+        control == g_imageFitLabel || control == g_imageFitCombo || control == g_imageScaleTrack || control == g_imageScaleEdit ||
+        control == g_imageResetButton || control == g_imageOffsetXEdit || control == g_imageOffsetYEdit ||
+        control == g_imageRotationEdit || control == g_imageRotationTrack || control == g_imageOffsetXLabel ||
+        control == g_imageOffsetYLabel || control == g_imageRotationLabel ||
+        control == g_containerXEdit || control == g_containerYEdit ||
+        control == g_containerWEdit || control == g_containerHEdit ||
+        control == g_containerRotationEdit || control == g_containerRotationTrack || control == g_containerXLabel ||
+        control == g_containerYLabel || control == g_containerWLabel ||
+        control == g_containerHLabel || control == g_containerRotationLabel ||
+        control == g_containerLockButton || control == g_containerAdjustButton ||
+        control == g_containerRestoreButton || control == g_clippingIndependentButton ||
+        control == g_clippingLinkedButton || control == g_clippingCancelButton ||
+        control == g_imagePreviewHint;
+}
+
+bool IsTextAlignSegmentId(int id) noexcept {
+    return id == IDC_TEXT_ALIGN_LEFT || id == IDC_TEXT_ALIGN_CENTER || id == IDC_TEXT_ALIGN_RIGHT;
+}
+
+int CurrentSelectedTextJustification() noexcept {
+    if (!g_doc || g_selectedLayer < 0 ||
+        static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return 0;
+    return g_doc->info(static_cast<size_t>(g_selectedLayer)).editedJustification;
+}
+
+PsdInspectorState ResolveInspectorState() {
+    if (!g_doc) return PsdInspectorState::NoSelection;
+    if (g_editorMode == 0 && g_selectedLayer >= 0 &&
+        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        const auto& li = g_doc->info(idx);
+        UnifiedLayerRef ref{};
+        ref.kind = UnifiedLayerKind::Text;
+        ref.sourceIndex = idx;
+        ref.stackIndex = li.stackIndex;
+        const bool fullyProtected = (li.protectionFlags & 0x80000000u) != 0 ||
+            !TextVisualEditCapability(*g_doc, idx).supported &&
+            !g_doc->textContainerTransformCapability(idx).supported;
+        if (fullyProtected) return PsdInspectorState::ProtectedLayer;
+        return PsdInspectorState::TextLayer;
+    }
+    if (g_editorMode == 1 && g_selectedImageLayer >= 0 &&
+        static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+        const size_t idx = static_cast<size_t>(g_selectedImageLayer);
+        const auto& ii = g_doc->imageInfo(idx);
+        if (ii.curvesAdjustment) return PsdInspectorState::AdjustmentLayer;
+        if (ii.emptyLayer && !ii.sourceImage) return PsdInspectorState::EmptyLayer;
+        const bool fullyProtected = (ii.protectionFlags & 0x80000000u) != 0;
+        const bool canReplace = g_doc->imageSourceReplacementCapability(idx).supported;
+        const bool canContent = g_doc->imageContentTransformCapability(idx).supported;
+        const bool canContainer = g_doc->imageContainerTransformCapability(idx).supported;
+        if (fullyProtected || (!canReplace && !canContent && !canContainer))
+            return PsdInspectorState::ProtectedLayer;
+        if (g_imageContentAdjustMode) return PsdInspectorState::ImageContentAdjust;
+        if (ii.smartObject) return PsdInspectorState::SmartObject;
+        return PsdInspectorState::PixelContainer;
+    }
+    const auto sel = CurrentUnifiedSelectionRef();
+    if (!sel) return PsdInspectorState::NoSelection;
+    if (sel->group) return PsdInspectorState::GroupLayer;
+    const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
+    if (raw.adjustment_or_fill) return PsdInspectorState::AdjustmentLayer;
+    return PsdInspectorState::ProtectedLayer;
+}
+
+std::wstring PsdInspectorStateMetaLabel(PsdInspectorState state) {
+    switch (state) {
+        case PsdInspectorState::NoSelection: return L"单位 px";
+        case PsdInspectorState::TextLayer: return L"文字图层";
+        case PsdInspectorState::PixelContainer: return L"像素图层";
+        case PsdInspectorState::ImageContentAdjust: return L"内容调整";
+        case PsdInspectorState::SmartObject: return L"智能对象";
+        case PsdInspectorState::GroupLayer: return L"图层组";
+        case PsdInspectorState::AdjustmentLayer: return L"调整图层";
+        case PsdInspectorState::ProtectedLayer: return L"受保护";
+        case PsdInspectorState::EmptyLayer: return L"空图层";
+    }
+    return L"单位 px";
+}
+
+void UpdateInspectorMetaStrings(PsdInspectorState state) {
+    if (!g_doc) {
+        g_inspectorMetaLeft = L"未打开文档";
+        g_inspectorMetaRight.clear();
+        return;
+    }
+    const PsdHeader hdr{g_docHeaderVersion, g_docHeaderDepth, g_docHeaderColorMode};
+    std::wstring left = g_hasDocHeader ? HeaderDescription(hdr) : L"PSD";
+    if (g_doc->documentWidth() > 0 && g_doc->documentHeight() > 0) {
+        left += L" · " + std::to_wstring(g_doc->documentWidth()) +
+            L" × " + std::to_wstring(g_doc->documentHeight());
+    }
+    g_inspectorMetaLeft = std::move(left);
+    g_inspectorMetaRight = PsdInspectorStateMetaLabel(state);
+}
+
+PsdSemanticTone ClassifyFontStatusTone(const std::wstring& text, bool needsSearch) noexcept {
+    if (text.empty()) return PsdSemanticTone::Neutral;
+    if (text.find(L"不可用") != std::wstring::npos ||
+        text.find(L"无法创建") != std::wstring::npos) return PsdSemanticTone::Error;
+    if (needsSearch || text.find(L"⚠") != std::wstring::npos ||
+        text.find(L"缺 ") != std::wstring::npos ||
+        text.find(L"未在 Windows 确认") != std::wstring::npos ||
+        text.find(L"不支持") != std::wstring::npos) return PsdSemanticTone::Warning;
+    if (text.find(L"✓") != std::wstring::npos ||
+        text.find(L"全部有字形") != std::wstring::npos) return PsdSemanticTone::Success;
+    return PsdSemanticTone::Neutral;
+}
+
+std::wstring FormatProtectionFlagsSummary(uint32_t flags) {
+    if (flags & 0x80000000u) return L"完全锁定";
+    std::wstring out;
+    const auto add = [&](const wchar_t* label) {
+        if (!out.empty()) out += L" / ";
+        out += label;
+    };
+    if (flags & 0x01u) add(L"透明度锁定");
+    if (flags & 0x02u) add(L"复合内容锁定");
+    if (flags & 0x04u) add(L"位置锁定");
+    return out;
+}
+
+std::wstring FriendlyBlendModeName(const std::string& mode) {
+    if (mode == "norm") return L"正常";
+    if (mode == "mul ") return L"正片叠底";
+    if (mode == "scrn") return L"滤色";
+    if (mode == "over") return L"叠加";
+    if (mode == "pass") return L"穿透";
+    if (mode == "dark") return L"变暗";
+    if (mode == "lite") return L"变亮";
+    if (mode == "sLit") return L"柔光";
+    if (mode == "hLit") return L"强光";
+    if (mode == "diff") return L"差值";
+    if (mode.empty()) return L"正常";
+    return Utf8ToWide(mode);
+}
+
+size_t CountGroupChildren(size_t groupStackIndex) {
+    if (!g_doc) return 0;
+    size_t count = 0;
+    const size_t rawCount = g_doc->rawLayerCount();
+    for (size_t i = 0; i < rawCount; ++i) {
+        const auto info = g_doc->rawLayerInfo(i);
+        if (info.parent_index && *info.parent_index == groupStackIndex) ++count;
+    }
+    return count;
+}
+
+std::wstring FormatImageClipBlendSummary(const ImageLayerUiInfo& ii) {
+    std::wstring out;
+    if (ii.clipping != 0 && g_doc) {
+        const std::wstring baseName = FindClippingBaseName(*g_doc, ii.stackIndex);
+        out = baseName.empty() ? L"剪贴层" : (L"剪贴基底：" + baseName);
+    } else if (g_doc) {
+        const auto attached = CollectAttachedChildrenForBase(*g_doc, ii.stackIndex);
+        const size_t total = attached.imageIndices.size() + attached.textIndices.size();
+        if (total > 0) out = L"联动 " + std::to_wstring(total) + L" 个剪贴层";
+    }
+    if (!out.empty()) out += L" · ";
+    const int opacityPct = static_cast<int>(std::lround(std::clamp(static_cast<int>(ii.opacity), 0, 255) * 100.0 / 255.0));
+    out += L"不透明度 " + std::to_wstring(opacityPct) + L"% · " + FriendlyBlendModeName(ii.blendMode);
+    if (ii.hasPixelMask) out += L" · 蒙版";
+    return out;
+}
+
+std::wstring FormatMaskSummary(const ImageLayerUiInfo& ii) {
+    if (!ii.hasPixelMask) return L"无像素蒙版";
+    const auto& b = ii.originalMaskBounds;
+    const int mw = std::max(0, b.right - b.left);
+    const int mh = std::max(0, b.bottom - b.top);
+    return L"蒙版 " + std::to_wstring(mw) + L"×" + std::to_wstring(mh) +
+        L" px · 框外值 " + std::to_wstring(ii.maskDefaultValue);
 }
 
 bool ScrollPropertyWheel(WPARAM wParam, LPARAM lParam) {
@@ -345,8 +1275,7 @@ void Layout(HWND hwnd) {
     const int bottomY = std::max(0, h - bottomH);
     const int rightW = std::min(qiewer::editorshell::kInspectorWidth,
         std::max(220, w - toolW - 1));
-    if (g_layerList) SendMessageW(g_layerList, LB_SETITEMHEIGHT, 0,
-        static_cast<LPARAM>(px(78)));
+    SyncLayerListItemHeights(hwnd);
     const int canvasLeft = toolW;
     const int rightX = std::max(canvasLeft + 1, w - rightW);
     const int canvasRight = rightX;
@@ -388,8 +1317,7 @@ void Layout(HWND hwnd) {
     const int leftX = 0;
     const int leftY = 0;
     g_leftPanelRect = makeRect(leftX, leftY, leftX + toolW, bottomY);
-    HWND tools[] = {g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton,
-                    g_toolTransformButton, g_toolBatchButton};
+    HWND tools[] = {g_toolSelectMoveButton, g_toolBatchButton};
     int ty = 5;
     for (HWND tool : tools) {
         move(tool, leftX + 6, ty, toolW - 12, toolButtonH, TRUE);
@@ -401,18 +1329,47 @@ void Layout(HWND hwnd) {
     // footer so the image viewport never grows underneath it.
     g_rightPanelRect = makeRect(rightX, rightTop, rightX + rightW, bottomY);
     const int rp = 12;
-    move(g_layerSearchEdit, rightX + rp, rightTop + rp, rightW - rp * 2, 30, TRUE);
-    const int layersH = std::max(130, rightH * 2 / 5);
-    const int layerListH = std::max(36, layersH - 90);
-    const int filterW = std::max(40, rightW - rp * 2 - 70);
-    move(g_layerViewFilter, rightX + rp, rightTop + 46, filterW, 200, TRUE);
-    move(g_layerTargetMenu, rightX + rp + filterW + 4, rightTop + 46, 66, 30, TRUE);
-    setVisible(g_layerViewFilter, !batch);
-    setVisible(g_layerTargetMenu, !batch);
+    const int filterBtnW = 36;
+    const int filterGap = 6;
+    const int headerHistBtn = 28;
+    const int headerHistGap = 4;
+    const int headerHistReserve = headerHistBtn * 2 + headerHistGap + filterGap;
+    move(g_layerFilterButton, rightX + rp, rightTop + 10, filterBtnW, 30, TRUE);
+    move(g_layerSearchEdit, rightX + rp + filterBtnW + filterGap, rightTop + 10, std::max(80, rightW - rp * 2 - filterBtnW - filterGap - headerHistReserve), 30, TRUE);
+    const int redoX = rightX + rightW - rp - headerHistBtn;
+    const int undoX = redoX - headerHistBtn - headerHistGap;
+    move(g_undoButton, undoX, rightTop + 11, headerHistBtn, headerHistBtn, TRUE);
+    move(g_redoButton, redoX, rightTop + 11, headerHistBtn, headerHistBtn, TRUE);
+    setVisible(g_undoButton, !batch);
+    setVisible(g_redoButton, !batch);
+    ApplyLayerSearchEditMargins(g_layerSearchEdit);
+    const int layersH = std::min(std::max(180, rightH * 58 / 100), std::max(180, rightH - 210));
+    const int layerListTop = rightTop + 46;
+    const int layerListH = std::max(36, layersH - 54);
+    setVisible(g_layerFilterButton, !batch);
+    setVisible(g_layerViewFilter, false);
+    setVisible(g_layerTargetMenu, false);
     g_rightLayersRect = batch ? RECT{} : makeRect(rightX, rightTop, rightX + rightW, rightTop + layersH);
-    const int propertiesTop = rightTop + layersH + 8;
-    g_rightPropertiesRect = batch ? RECT{} : makeRect(rightX, propertiesTop, rightX + rightW, rightBottom);
-    move(g_layerList, rightX + rp, rightTop + 82, rightW - rp * 2, layerListH, TRUE);
+    const int metaTop = rightTop + layersH;
+    const int metaH = 0;
+    const int statusH = 24;
+    const int statusTop = std::max(metaTop + metaH, rightBottom - statusH);
+    const int cardOuterPadX = 10;
+    const int cardOuterGapY = 6;
+    const int cardLeft = rightX + cardOuterPadX;
+    const int cardRight = std::max(cardLeft + 80, rightX + rightW - cardOuterPadX);
+    const int cardTop = metaTop + metaH + cardOuterGapY;
+    const int cardBottom = std::max(cardTop + 40, statusTop - cardOuterGapY);
+    const int cardPadX = 11;
+    const int cardPadY = 8;
+    const int propertiesTop = cardTop + cardPadY;
+    const int propertiesBottom = std::max(propertiesTop + 1, cardBottom - cardPadY);
+    g_inspectorMetaRect = RECT{};
+    g_propertyCardRect = batch ? RECT{} : makeRect(cardLeft, cardTop, cardRight, cardBottom);
+    g_propertyCardInnerRect = batch ? RECT{} : makeRect(cardLeft + 1, cardTop + 1, cardRight - 1, cardBottom - 1);
+    g_inspectorStatusRect = batch ? RECT{} : makeRect(rightX, statusTop, rightX + rightW, rightBottom);
+    g_rightPropertiesRect = batch ? RECT{} : makeRect(rightX, metaTop, rightX + rightW, rightBottom);
+    move(g_layerList, rightX + rp, layerListTop, rightW - rp * 2, layerListH, TRUE);
     setVisible(g_layerSearchEdit, !batch);
     setVisible(g_layerList, !batch);
     for (HWND control : {g_textContentLabel, g_textEdit, g_textCancelButton, g_textConfirmButton}) setVisible(control, false);
@@ -420,14 +1377,7 @@ void Layout(HWND hwnd) {
     // Batch options remain an optional overlay inside the hollow center. They
     // are sized from the middle region so they never claim the fixed rails.
     constexpr int topH = qiewer::editorshell::kTopPanelHeight;
-    int preferredTopW = 0;
-    switch (g_workspaceTool) {
-        case PsdWorkspaceTool::Text: preferredTopW = 620; break;
-        case PsdWorkspaceTool::ImageReplace: preferredTopW = 780; break;
-        case PsdWorkspaceTool::Transform: preferredTopW = 610; break;
-        case PsdWorkspaceTool::Batch: preferredTopW = 420; break;
-        default: preferredTopW = 0; break;
-    }
+    const int preferredTopW = batch ? 420 : 0;
     const int availableTopW = std::max(0, canvasRight - canvasLeft - margin * 2);
     const int topW = std::min(preferredTopW, availableTopW);
     const bool showTop = topW >= 320 && batch;
@@ -437,16 +1387,16 @@ void Layout(HWND hwnd) {
 
     // Hide every option control first, then expose the active tool's compact set.
     for (HWND hnd : {g_textNameLabel, g_layerNameEdit, g_textFontLabel, g_fontCombo, g_fontSizeLabel,
-                     g_fontSizeMinusButton, g_fontSizeEdit, g_fontSizePlusButton, g_textColorButton,
-                     g_textAlignCombo, g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel, g_imagePathEdit,
-                     g_imageChooseButton, g_imageFitLabel, g_imageFitCombo, g_imageScaleTrack,
+                     g_fontSizeMinusButton, g_fontSizeEdit, g_fontSizeTrack, g_fontSizePlusButton, g_textColorButton,
+                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel, g_imagePathEdit,
+                     g_imageChooseButton, g_imageFitLabel, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit,
                      g_imageTransformStatus, g_imageResetButton, g_imageOffsetXEdit, g_imageOffsetYEdit,
-                     g_imageRotationEdit, g_imageOffsetXLabel, g_imageOffsetYLabel, g_imageRotationLabel,
-                     g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit,
+                     g_imageRotationEdit, g_imageRotationTrack, g_imageOffsetXLabel, g_imageOffsetYLabel, g_imageRotationLabel,
+                     g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit, g_containerRotationTrack,
                      g_containerXLabel, g_containerYLabel, g_containerWLabel, g_containerHLabel,
                      g_containerRotationLabel, g_layerAliasLabel, g_containerLockButton,
                      g_clippingIndependentButton, g_clippingLinkedButton, g_clippingCancelButton,
-                     g_containerRestoreButton, g_batchSearchEdit, g_batchFilterCombo}) {
+                     g_containerAdjustButton, g_containerRestoreButton, g_batchSearchEdit, g_batchFilterCombo}) {
         if (hnd) setVisible(hnd, false);
     }
     if (!g_propertyScrollBar || !IsWindow(g_propertyScrollBar)) {
@@ -457,7 +1407,7 @@ void Layout(HWND hwnd) {
         SetWindowPos(g_propertyScrollBar, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
     }
-    const int propW = std::max(80, rightW - rp * 2 - 18);
+    const int propW = std::max(80, (cardRight - cardLeft) - cardPadX * 2 - 10);
     const auto measureLabelH = [&](HWND control, int minH, int maxH) -> int {
         if (!control) return minH;
         const std::wstring text = GetWindowTextString(control);
@@ -538,105 +1488,456 @@ void Layout(HWND hwnd) {
         layoutGroups.push_back(std::move(grp));
     };
     setVisible(g_imagePreviewHint, false);
+    setVisible(g_layerAliasLabel, false);
     setVisible(g_layerAliasEdit, false);
-    // Keep the editable PSD layer name at the top of the text inspector. At
-    // compact heights, transient preview/status and presentation-alias rows
-    // must not push this primary field below the initial viewport.
-    if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
-        row(g_textNameLabel, 18); row(g_layerNameEdit);
-    }
-    if (!batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos)
-        row(g_imagePreviewHint, 40);
-    if (!batch && g_infoLabel && GetWindowTextLengthW(g_infoLabel) > 0)
-        row(g_infoLabel, measureLabelH(g_infoLabel, 20, 96));
-    if (!batch && CurrentUnifiedSelectionRef())
-        labeledRow(g_layerAliasLabel, 56, g_layerAliasEdit, 24);
-    if (!batch && CurrentSelectionHasClippingChildren())
-        tripleControlsRow(g_clippingIndependentButton, g_clippingLinkedButton, g_clippingCancelButton, 28);
-    if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
-        row(g_textFontLabel, 18); row(g_fontCombo, 26);
-        {
-            PropertyRowGroup grp{26, {}};
-            const int lw = 38, btnW = 26, gap = 4;
-            const int editW = std::max(48, propW - lw - btnW * 2 - gap * 3);
-            if (g_fontSizeLabel) { propertyRows.emplace_back(g_fontSizeLabel, 26); grp.cells.push_back({g_fontSizeLabel, 0, lw, 4, 20}); }
-            if (g_fontSizeMinusButton) { propertyRows.emplace_back(g_fontSizeMinusButton, 26); grp.cells.push_back({g_fontSizeMinusButton, lw + gap, btnW, 0, 26}); }
-            if (g_fontSizeEdit) { propertyRows.emplace_back(g_fontSizeEdit, 26); grp.cells.push_back({g_fontSizeEdit, lw + gap * 2 + btnW, editW, 0, 26}); }
-            if (g_fontSizePlusButton) { propertyRows.emplace_back(g_fontSizePlusButton, 26); grp.cells.push_back({g_fontSizePlusButton, lw + gap * 3 + btnW + editW, btnW, 0, 26}); }
-            layoutGroups.push_back(std::move(grp));
-        }
-        pairControlsRow(g_textColorButton, g_textAlignCombo, 28, 36);
-        pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
-        pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
-        row(g_textContentLabel, measureLabelH(g_textContentLabel, 18, 64)); row(g_textEdit, 76);
-        row(g_layerFeatureStatus, measureLabelH(g_layerFeatureStatus, 20, 260));
-        row(g_fontStatus, measureLabelH(g_fontStatus, 20, 200));
-        // Keep the transaction actions last so the Inspector can always scroll
-        // to a reachable Confirm/Cancel pair, even with long status messages.
-        pairControlsRow(g_textCancelButton, g_textConfirmButton, 28, 50);
-    } else if (!batch && g_workspaceTool == PsdWorkspaceTool::ImageReplace && g_editorMode == 1) {
-        labeledRow(g_imageNameLabel, 46, g_imageNameEdit, 26);
-        row(g_imageChooseButton, 30);
-        labeledRow(g_imageFitLabel, 36, g_imageFitCombo, 26);
-        row(g_imageTransformStatus, measureLabelH(g_imageTransformStatus, 18, 48));
-        row(g_imageScaleTrack, 28);
-        pairLabeledRow(g_imageOffsetXLabel, g_imageOffsetXEdit, g_imageOffsetYLabel, g_imageOffsetYEdit, 44, 26);
-        {
-            PropertyRowGroup grp{26, {}};
-            const int lw = 56, btnW = 58, gap = 6;
-            const int editW = std::max(44, propW - lw - btnW - gap * 2);
-            if (g_imageRotationLabel) { propertyRows.emplace_back(g_imageRotationLabel, 26); grp.cells.push_back({g_imageRotationLabel, 0, lw, 4, 20}); }
-            if (g_imageRotationEdit) { propertyRows.emplace_back(g_imageRotationEdit, 26); grp.cells.push_back({g_imageRotationEdit, lw + gap, editW, 0, 26}); }
-            if (g_imageResetButton) { propertyRows.emplace_back(g_imageResetButton, 26); grp.cells.push_back({g_imageResetButton, lw + gap * 2 + editW, btnW, 0, 26}); }
-            layoutGroups.push_back(std::move(grp));
-        }
-        row(g_imageStatus, measureLabelH(g_imageStatus, 24, 320));
-    } else if (!batch && g_workspaceTool == PsdWorkspaceTool::Transform && g_editorMode == 1) {
-        labeledRow(g_imageNameLabel, 46, g_imageNameEdit, 26);
-        pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
-        pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
-        labeledRow(g_containerRotationLabel, 56, g_containerRotationEdit, 26);
-        pairControlsRow(g_containerLockButton, g_containerRestoreButton, 28, 50);
-        row(g_imageStatus, measureLabelH(g_imageStatus, 24, 320));
-    } else if (!batch) {
-        if (g_editorMode == 1) {
-            labeledRow(g_imageNameLabel, 46, g_imageNameEdit, 26);
-            pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
-            pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
-            row(g_imageStatus, measureLabelH(g_imageStatus, 24, 320));
-        } else {
-            if (g_editorMode == 0) {
-                pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, 44, 26);
-                pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, 52, 26);
-            }
-            row(g_layerFeatureStatus, measureLabelH(g_layerFeatureStatus, 24, 260));
-        }
-    }
-    for (HWND control : {g_textNameLabel, g_textFontLabel, g_fontSizeLabel, g_imageNameLabel, g_imageNameEdit,
-            g_imageStatus, g_layerFeatureStatus, g_fontStatus, g_imageTransformStatus}) setVisible(control, false);
+    g_inspectorCardItems.clear();
+    g_propertyCardFontSearchLinkRect = RECT{};
+
+    const PsdInspectorState inspectorState = batch ? PsdInspectorState::NoSelection : ResolveInspectorState();
+    g_inspectorState = inspectorState;
+    UpdateInspectorMetaStrings(inspectorState);
+
     const int rowGap = 6;
-    int propertyContentHeight = 12;
-    for (const auto& grp : layoutGroups) propertyContentHeight += grp.height + rowGap;
-    const int propertyViewportHeight = std::max(1, rightBottom - propertiesTop - 12);
+    const auto addDecor = [&](PsdInspectorItemKind kind, int height, std::wstring text,
+                              std::wstring rightText = {}, bool hasIcon = false,
+                              qiewer::lucide::Icon icon = qiewer::lucide::Icon::Square,
+                              PsdSemanticTone tone = PsdSemanticTone::Neutral,
+                              bool hasInlineAction = false, std::wstring inlineActionText = {},
+                              int xOffset = 0, int customWidth = -1) {
+        const int itemW = customWidth > 0 ? customWidth : propW;
+        PsdInspectorCardItem item{};
+        item.kind = kind;
+        item.rect = RECT{xOffset, 0, xOffset + itemW, height};
+        item.text = std::move(text);
+        item.rightText = std::move(rightText);
+        item.icon = icon;
+        item.tone = tone;
+        item.hasIcon = hasIcon;
+        item.hasInlineAction = hasInlineAction;
+        item.inlineActionText = std::move(inlineActionText);
+        const size_t decorIndex = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(item));
+        layoutGroups.push_back(PropertyRowGroup{height, {}});
+        layoutGroups.back().cells.push_back(PropertyCell{nullptr, static_cast<int>(decorIndex), itemW, 0, height});
+    };
+
+    const auto measureTextRowH = [&](const std::wstring& text, int minH, int maxH, int widthPx) -> int {
+        if (text.empty()) return minH;
+        HDC hdc = GetDC(hwnd);
+        if (!hdc) return minH;
+        HFONT f = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
+        HGDIOBJ oldFont = f ? SelectObject(hdc, f) : nullptr;
+        RECT calc{0, 0, std::max(1, px(widthPx)), 0};
+        DrawTextW(hdc, text.c_str(), -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        if (oldFont) SelectObject(hdc, oldFont);
+        ReleaseDC(hwnd, hdc);
+        const int logicalH = MulDiv(calc.bottom - calc.top, 96, static_cast<int>(dpi)) + 12;
+        return std::clamp(logicalH, minH, maxH);
+    };
+
+    const auto addCardHeader = [&](const std::wstring& title, const std::wstring& badge,
+                                   qiewer::lucide::Icon icon, PsdSemanticTone tone = PsdSemanticTone::Neutral) {
+        addDecor(PsdInspectorItemKind::CardHeader, 24, title, badge, true, icon, tone);
+    };
+    const auto addSummaryStrip = [&](const std::wstring& text, PsdSemanticTone tone = PsdSemanticTone::Neutral) {
+        const int h = measureTextRowH(text, 26, 76, propW - 16);
+        addDecor(PsdInspectorItemKind::SummaryStrip, h, text, {}, false, qiewer::lucide::Icon::Square, tone);
+    };
+    const auto addSemanticPill = [&](const std::wstring& text, PsdSemanticTone tone,
+                                     bool withSearchAction = false) {
+        const int extraW = withSearchAction ? 66 : 0;
+        const int h = measureTextRowH(text, 26, 84, std::max(60, propW - 20 - extraW));
+        addDecor(PsdInspectorItemKind::SemanticPill, h, text, {}, false, qiewer::lucide::Icon::Square,
+                 tone, withSearchAction, withSearchAction ? L"搜索字体" : L"");
+    };
+    const auto addHint = [&](const std::wstring& text) {
+        const int h = measureTextRowH(text, 18, 48, propW);
+        addDecor(PsdInspectorItemKind::HintText, h, text);
+    };
+    const auto addFieldCaption = [&](const std::wstring& leftText, const std::wstring& rightText = {}) {
+        addDecor(PsdInspectorItemKind::FieldCaption, 16, leftText, rightText);
+    };
+    const auto addOverviewRow = [&](const std::wstring& label, const std::wstring& value) {
+        addDecor(PsdInspectorItemKind::OverviewRow, 22, label, value);
+    };
+    const auto inlineParamRow = [&](const wchar_t* label, HWND trackbar, HWND valueEdit,
+                                    int labelW = 42, int valueW = 54, int height = 28) {
+        PropertyRowGroup grp{height, {}};
+        const int gap = 6;
+        const int lw = std::min(labelW, std::max(28, propW / 3));
+        const int vw = std::min(valueW, std::max(38, propW / 3));
+        const int trackX = lw + gap;
+        const int trackW = std::max(32, propW - trackX - gap - vw);
+        PsdInspectorCardItem lbl{};
+        lbl.kind = PsdInspectorItemKind::ParamLabel;
+        lbl.rect = RECT{0, 0, lw, height};
+        lbl.text = label;
+        const size_t lblIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(lbl));
+        grp.cells.push_back(PropertyCell{nullptr, static_cast<int>(lblIdx), lw, 0, height});
+        const int ctrlH = 24;
+        const int ctrlY = (height - ctrlH) / 2;
+        if (trackbar) {
+            propertyRows.emplace_back(trackbar, ctrlH);
+            grp.cells.push_back(PropertyCell{trackbar, trackX, trackW, ctrlY, ctrlH});
+        }
+        if (valueEdit) {
+            propertyRows.emplace_back(valueEdit, ctrlH);
+            grp.cells.push_back(PropertyCell{valueEdit, trackX + trackW + gap,
+                                             std::max(36, propW - trackX - trackW - gap), ctrlY, ctrlH});
+        }
+        layoutGroups.push_back(std::move(grp));
+    };
+
+    const auto addClippingSegmentRow = [&]() {
+        if (!CurrentSelectionHasClippingChildren()) return;
+        addFieldCaption(L"剪贴移动方式");
+        const int cancelW = 46;
+        const int gap = 6;
+        const int trayW = std::max(96, propW - cancelW - gap);
+        const int segW = std::max(40, (trayW - 6) / 2);
+        PropertyRowGroup grp{28, {}};
+        PsdInspectorCardItem tray{};
+        tray.kind = PsdInspectorItemKind::SegmentTray;
+        tray.rect = RECT{0, 0, trayW, 28};
+        const size_t trayIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(tray));
+        grp.cells.push_back(PropertyCell{nullptr, static_cast<int>(trayIdx), trayW, 0, 28});
+        if (g_clippingIndependentButton) {
+            propertyRows.emplace_back(g_clippingIndependentButton, 24);
+            grp.cells.push_back(PropertyCell{g_clippingIndependentButton, 2, segW, 2, 24});
+        }
+        if (g_clippingLinkedButton) {
+            propertyRows.emplace_back(g_clippingLinkedButton, 24);
+            grp.cells.push_back(PropertyCell{g_clippingLinkedButton, 2 + segW + 2, trayW - 4 - segW - 2, 2, 24});
+        }
+        if (g_clippingCancelButton) {
+            propertyRows.emplace_back(g_clippingCancelButton, 28);
+            grp.cells.push_back(PropertyCell{g_clippingCancelButton, trayW + gap, cancelW, 0, 28});
+        }
+        layoutGroups.push_back(std::move(grp));
+    };
+
+    const auto addGeometryXY = [&](int labelW = 18) {
+        pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, labelW, 26);
+    };
+    const auto addGeometryWH = [&](int labelW = 18) {
+        pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, labelW, 26);
+    };
+    const bool showEmbeddedHint =
+        !batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos;
+
+    if (!batch) {
+        switch (inspectorState) {
+            case PsdInspectorState::NoSelection: {
+                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
+                addCardHeader(g_doc ? L"文档概览" : L"未打开文档",
+                              g_doc ? L"只读摘要" : L"", qiewer::lucide::Icon::Image);
+                if (g_doc) {
+                    const PsdHeader hdr{g_docHeaderVersion, g_docHeaderDepth, g_docHeaderColorMode};
+                    const size_t editableCount = static_cast<size_t>(std::count_if(
+                        g_allUnifiedLayers.begin(), g_allUnifiedLayers.end(),
+                        [](const UnifiedLayerRef& r) { return r.kind != UnifiedLayerKind::Other; }));
+                    addOverviewRow(L"格式 / 位深 / 色彩", g_hasDocHeader ? HeaderDescription(hdr) : L"PSD");
+                    addOverviewRow(L"画布尺寸", std::to_wstring(g_doc->documentWidth()) +
+                        L" × " + std::to_wstring(g_doc->documentHeight()) + L" px");
+                    addOverviewRow(L"图层总数 / 可编辑", std::to_wstring(g_allUnifiedLayers.size()) +
+                        L" / " + std::to_wstring(editableCount));
+                    addOverviewRow(L"当前缩放", std::to_wstring(static_cast<int>(std::lround(g_canvasZoom * 100.0))) + L"%");
+                    addHint(L"在画布或右侧图层树中选择图层即可查看与编辑参数。");
+                } else {
+                    addHint(L"把 PSD / PSB 文件拖入窗口即可开始编辑。");
+                }
+                break;
+            }
+            case PsdInspectorState::TextLayer: {
+                const bool overflow = g_doc && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+                    CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer)).has_value();
+                addCardHeader(L"文字内容与样式", overflow ? L"超出原框" : L"当前图层",
+                              qiewer::lucide::Icon::Type,
+                              overflow ? PsdSemanticTone::Error : PsdSemanticTone::Neutral);
+                addFieldCaption(L"图层名");
+                row(g_layerNameEdit, 26);
+                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
+                addClippingSegmentRow();
+                addFieldCaption(L"文字内容", overflow ? L"超出原框" : L"");
+                row(g_textEdit, 54);
+                addFieldCaption(L"字体（仅当前层）");
+                row(g_fontCombo, 26);
+                inlineParamRow(L"字号", g_fontSizeTrack, g_fontSizeEdit, 40, 56, 28);
+                {
+                    PropertyRowGroup grp{28, {}};
+                    const int gap = 8;
+                    const int colorW = std::max(84, (propW - gap) * 44 / 100);
+                    const int alignX = colorW + gap;
+                    const int alignW = std::max(90, propW - alignX);
+                    if (g_textColorButton) {
+                        propertyRows.emplace_back(g_textColorButton, 28);
+                        grp.cells.push_back({g_textColorButton, 0, colorW, 0, 28});
+                    }
+                    PsdInspectorCardItem tray{};
+                    tray.kind = PsdInspectorItemKind::SegmentTray;
+                    tray.rect = RECT{alignX, 0, alignX + alignW, 28};
+                    const size_t trayIdx = g_inspectorCardItems.size();
+                    g_inspectorCardItems.push_back(std::move(tray));
+                    grp.cells.push_back(PropertyCell{nullptr, static_cast<int>(trayIdx), alignW, 0, 28});
+                    const int segGap = 2;
+                    const int segW = std::max(24, (alignW - 4 - segGap * 2) / 3);
+                    if (g_textAlignLeftButton) {
+                        propertyRows.emplace_back(g_textAlignLeftButton, 24);
+                        grp.cells.push_back({g_textAlignLeftButton, alignX + 2, segW, 2, 24});
+                    }
+                    if (g_textAlignCenterButton) {
+                        propertyRows.emplace_back(g_textAlignCenterButton, 24);
+                        grp.cells.push_back({g_textAlignCenterButton, alignX + 2 + segW + segGap, segW, 2, 24});
+                    }
+                    if (g_textAlignRightButton) {
+                        propertyRows.emplace_back(g_textAlignRightButton, 24);
+                        grp.cells.push_back({g_textAlignRightButton, alignX + 2 + (segW + segGap) * 2,
+                                             std::max(24, alignW - 4 - (segW + segGap) * 2), 2, 24});
+                    }
+                    layoutGroups.push_back(std::move(grp));
+                }
+                {
+                    const std::wstring fontMsg = GetWindowTextString(g_fontStatus);
+                    const bool needsSearch = !g_fontSearchName.empty() &&
+                        (fontMsg.find(L"未在 Windows 确认") != std::wstring::npos ||
+                         fontMsg.find(L"缺 ") != std::wstring::npos ||
+                         fontMsg.find(L"无法创建") != std::wstring::npos);
+                    const PsdSemanticTone fontTone = ClassifyFontStatusTone(fontMsg, needsSearch);
+                    if (!fontMsg.empty() && fontMsg != L"字体：—")
+                        addSemanticPill(fontMsg, fontTone, needsSearch);
+                }
+                // Text layer X/Y/W/H are read-only; omit them from the inspector card.
+                if (g_imageResetButton) row(g_imageResetButton, 26);
+                // Keep transaction actions last so scrolling to bottom always reveals Confirm/Cancel.
+                pairControlsRow(g_textCancelButton, g_textConfirmButton, 30, 42);
+                break;
+            }
+            case PsdInspectorState::PixelContainer: {
+                const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                const std::wstring title = ii.editedName.empty() ? L"像素图层" : ii.editedName;
+                addCardHeader(title, ii.clipping != 0 ? L"剪贴层" : L"容器态",
+                              qiewer::lucide::Icon::Image);
+                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
+                addSummaryStrip(FormatImageClipBlendSummary(ii));
+                addClippingSegmentRow();
+                if (g_imageChooseButton) {
+                    if (GetWindowTextString(g_imageChooseButton) != L"替换图片")
+                        SetWindowTextW(g_imageChooseButton, L"替换图片");
+                    row(g_imageChooseButton, 30);
+                }
+                addFieldCaption(L"位置与容器尺寸", L"px");
+                addGeometryXY(18);
+                addGeometryWH(18);
+                inlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 40, 56, 28);
+                if (g_containerLockButton) row(g_containerLockButton, 26);
+                if (ii.containerMode == ContainerMode::Removed) {
+                    row(g_containerRestoreButton, 28);
+                }
+                pairControlsRow(g_containerAdjustButton, g_imageResetButton, 28, 64);
+                {
+                    UnifiedLayerRef capRef{UnifiedLayerKind::Image, static_cast<size_t>(g_selectedImageLayer), ii.stackIndex, 0, false};
+                    const auto cap = DescribePsdLayerCapabilities(*g_doc, capRef);
+                    if (!cap.canCommitEdit && !cap.reason.empty()) {
+                        addSemanticPill(cap.reason, PsdSemanticTone::Warning);
+                    }
+                }
+                break;
+            }
+            case PsdInspectorState::ImageContentAdjust: {
+                addDecor(PsdInspectorItemKind::SubBanner, 28,
+                         L"容器内图片调整 · Esc / Enter 退出", {}, true,
+                         qiewer::lucide::Icon::SlidersHorizontal, PsdSemanticTone::Warning);
+                addCardHeader(L"内容适配与缩放", L"子态", qiewer::lucide::Icon::Image);
+                labeledRow(g_imageFitLabel, 34, g_imageFitCombo, 26);
+                inlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 40, 56, 28);
+                pairLabeledRow(g_imageOffsetXLabel, g_imageOffsetXEdit, g_imageOffsetYLabel, g_imageOffsetYEdit, 48, 26);
+                inlineParamRow(L"旋转", g_imageRotationTrack, g_imageRotationEdit, 40, 56, 28);
+                if (g_imageResetButton) row(g_imageResetButton, 26);
+                addHint(L"此时拖动或方向键仅移动内部图片；滚轮仍只缩放画布。");
+                if (g_imageChooseButton && GetWindowTextString(g_imageChooseButton) != L"替换图片")
+                    SetWindowTextW(g_imageChooseButton, L"替换图片");
+                pairControlsRow(g_imageChooseButton, g_containerAdjustButton, 30, 48);
+                break;
+            }
+            case PsdInspectorState::SmartObject: {
+                const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                const std::wstring title = ii.editedName.empty() ? L"智能对象" : ii.editedName;
+                addCardHeader(title, ii.smartObjectExternal ? L"外链" : L"内嵌",
+                              qiewer::lucide::Icon::Box);
+                std::wstring info = ii.smartObjectExternal ? L"关联：外部链接" : L"关联：内嵌源";
+                if (ii.smartObjectSourceWidth > 0 && ii.smartObjectSourceHeight > 0) {
+                    info += L" · 原尺寸 " + std::to_wstring(ii.smartObjectSourceWidth) +
+                        L"×" + std::to_wstring(ii.smartObjectSourceHeight);
+                }
+                if (ii.hasPixelMask) info += L" · " + FormatMaskSummary(ii);
+                if (!ii.smartObjectId.empty()) info += L" · 共享源替换将同步更新引用实例";
+                addSummaryStrip(info);
+                if (g_imageChooseButton) {
+                    if (GetWindowTextString(g_imageChooseButton) != L"替换源…")
+                        SetWindowTextW(g_imageChooseButton, L"替换源…");
+                    row(g_imageChooseButton, 30);
+                }
+                addFieldCaption(L"实例位置与尺寸", L"px");
+                addGeometryXY(18);
+                addGeometryWH(18);
+                inlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 40, 56, 28);
+                if (g_containerLockButton) row(g_containerLockButton, 26);
+                if (g_doc->imageContentTransformCapability(static_cast<size_t>(g_selectedImageLayer))) {
+                    pairControlsRow(g_containerAdjustButton, g_imageResetButton, 28, 64);
+                } else {
+                    row(g_imageResetButton, 28);
+                }
+                const auto replCap = g_doc->imageSourceReplacementCapability(static_cast<size_t>(g_selectedImageLayer));
+                if (!replCap && !replCap.reason.empty()) {
+                    addSemanticPill(replCap.reason, PsdSemanticTone::Warning);
+                }
+                break;
+            }
+            case PsdInspectorState::GroupLayer: {
+                const auto sel = CurrentUnifiedSelectionRef();
+                if (sel && sel->group) {
+                    const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
+                    const bool passThrough = raw.blend_mode == "pass";
+                    const std::wstring title = UnifiedLayerPrimaryName(*sel);
+                    addCardHeader(title, passThrough ? L"穿透" : L"隔离",
+                                  qiewer::lucide::Icon::FolderOpen);
+                    const size_t childCount = CountGroupChildren(sel->stackIndex);
+                    addSummaryStrip((passThrough ? L"穿透组（Pass-Through）" : L"隔离组（Isolated）") +
+                        std::wstring(L" · ") + std::to_wstring(childCount) + L" 个子项");
+                    addFieldCaption(L"组位置与范围", L"px");
+                    addGeometryXY(18);
+                    addGeometryWH(18);
+                    inlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 40, 56, 28);
+                    std::wstring moveReason, scaleReason;
+                    const bool canMove = GroupMoveCapability(*sel, &moveReason);
+                    const bool canScale = GroupScaleCapability(*sel, &scaleReason);
+                    if (!canMove && !moveReason.empty()) addSemanticPill(L"移动受限：" + moveReason, PsdSemanticTone::Warning);
+                    else if (!canScale && !scaleReason.empty()) addSemanticPill(L"缩放受限：" + scaleReason, PsdSemanticTone::Warning);
+                }
+                break;
+            }
+            case PsdInspectorState::AdjustmentLayer: {
+                if (g_selectedImageLayer >= 0 &&
+                    static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                    const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                    addCardHeader(ii.editedName.empty() ? L"曲线 / 调整层" : ii.editedName,
+                                  L"调整层", qiewer::lucide::Icon::SlidersHorizontal);
+                    addSummaryStrip(FormatImageClipBlendSummary(ii) + L"\n" + FormatMaskSummary(ii));
+                    const auto contCap = g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer));
+                    if (contCap) {
+                        addFieldCaption(L"调整层蒙版位置", L"px");
+                        addGeometryXY(18);
+                    }
+                    if (ii.dirty || contCap) row(g_imageResetButton, 28);
+                    if (!contCap && !contCap.reason.empty()) {
+                        addSemanticPill(contCap.reason, PsdSemanticTone::Warning);
+                    }
+                } else if (const auto sel = CurrentUnifiedSelectionRef()) {
+                    const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
+                    addCardHeader(UnifiedLayerPrimaryName(*sel), L"调整层",
+                                  qiewer::lucide::Icon::SlidersHorizontal);
+                    std::wstring info = L"混合模式：" + FriendlyBlendModeName(raw.blend_mode) +
+                        L" · 不透明度 " + std::to_wstring(static_cast<int>(std::lround(raw.opacity * 100.0 / 255.0))) + L"%";
+                    addSummaryStrip(info);
+                    addSemanticPill(L"该调整/填充层当前原样保留，请在 Photoshop 中修改。", PsdSemanticTone::Warning);
+                }
+                break;
+            }
+            case PsdInspectorState::ProtectedLayer: {
+                const auto sel = CurrentUnifiedSelectionRef();
+                const std::wstring title = sel ? UnifiedLayerPrimaryName(*sel) : L"受保护图层";
+                addCardHeader(title, L"只读", qiewer::lucide::Icon::LockKeyhole, PsdSemanticTone::Error);
+                std::wstring lockText;
+                std::wstring detailReason;
+                if (sel && sel->kind == UnifiedLayerKind::Text && sel->sourceIndex < g_doc->layerCount()) {
+                    const auto& li = g_doc->info(sel->sourceIndex);
+                    lockText = FormatProtectionFlagsSummary(li.protectionFlags);
+                    detailReason = DescribePsdLayerCapabilities(*g_doc, *sel).reason;
+                } else if (sel && sel->kind == UnifiedLayerKind::Image && sel->sourceIndex < g_doc->imageLayerCount()) {
+                    const auto& ii = g_doc->imageInfo(sel->sourceIndex);
+                    lockText = FormatProtectionFlagsSummary(ii.protectionFlags);
+                    detailReason = DescribePsdLayerCapabilities(*g_doc, *sel).reason;
+                } else if (sel) {
+                    const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
+                    lockText = FormatProtectionFlagsSummary(raw.protection_flags);
+                    detailReason = DescribePsdLayerCapabilities(*g_doc, *sel).reason;
+                }
+                if (lockText.empty()) lockText = L"能力暂不支持";
+                addSemanticPill(lockText + (detailReason.empty() ? L"" : (L" · " + detailReason)),
+                                PsdSemanticTone::Error);
+                addHint(L"已保留原始像素与元数据；如需修改请先在 Photoshop 中解除锁定或编辑。");
+                break;
+            }
+            case PsdInspectorState::EmptyLayer: {
+                const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                addCardHeader(ii.editedName.empty() ? L"空图层" : ii.editedName,
+                              L"可导入", qiewer::lucide::Icon::Square);
+                addSummaryStrip(L"无像素边界，导入图片后可转换为可编辑像素图层。");
+                if (g_imageChooseButton) {
+                    if (GetWindowTextString(g_imageChooseButton) != L"导入图片…")
+                        SetWindowTextW(g_imageChooseButton, L"导入图片…");
+                    row(g_imageChooseButton, 30);
+                }
+                const auto replCap = g_doc->imageSourceReplacementCapability(static_cast<size_t>(g_selectedImageLayer));
+                if (!replCap && !replCap.reason.empty()) {
+                    addSemanticPill(replCap.reason, PsdSemanticTone::Warning);
+                }
+                break;
+            }
+        }
+    }
+
+    int propertyContentHeight = 0;
+    for (size_t gi = 0; gi < layoutGroups.size(); ++gi) {
+        propertyContentHeight += layoutGroups[gi].height;
+        if (gi + 1 < layoutGroups.size()) propertyContentHeight += rowGap;
+    }
+    const int propertyViewportHeight = std::max(1, propertiesBottom - propertiesTop);
     g_propertyScrollMaximum = std::max(0, propertyContentHeight - propertyViewportHeight);
     g_propertyScroll = std::clamp(g_propertyScroll, 0, g_propertyScrollMaximum);
-    int propertyY = propertiesTop + 6 - g_propertyScroll;
+    const int showPropScroll = (!batch && g_propertyScrollMaximum > 0) ? 1 : 0;
+    const int cardContentLeft = cardLeft + cardPadX;
+    int propertyY = propertiesTop - g_propertyScroll;
     for (const auto& grp : layoutGroups) {
-        const bool fits = propertyY + grp.height > propertiesTop + 2 && propertyY < rightBottom - 2;
-        // Combo drop-down height is execution-local native UI; the closed row
-        // participates in the same geometry/scroll/focus decision as other fields.
+        const bool fits = grp.height > propertyViewportHeight
+            ? (propertyY + grp.height > propertiesTop && propertyY < propertiesBottom)
+            : (propertyY >= propertiesTop - 1 && propertyY + grp.height <= propertiesBottom + 1);
         for (const auto& cell : grp.cells) {
-            const bool combo = cell.control == g_fontCombo || cell.control == g_textAlignCombo || cell.control == g_imageFitCombo;
-            move(cell.control, rightX + rp + cell.xOffset, propertyY + cell.yOffset,
+            if (!cell.control) {
+                const size_t idx = static_cast<size_t>(cell.xOffset);
+                if (idx < g_inspectorCardItems.size()) {
+                    auto& item = g_inspectorCardItems[idx];
+                    const int itemX = cardContentLeft + static_cast<int>(item.rect.left);
+                    const int itemW = static_cast<int>(item.rect.right - item.rect.left);
+                    const int itemY = propertyY + cell.yOffset;
+                    item.rect = makeRect(itemX, itemY, itemX + itemW, itemY + cell.height);
+                    if (item.kind == PsdInspectorItemKind::SegmentTray && !fits) {
+                        item.rect = RECT{};
+                        continue;
+                    }
+                    if (item.kind == PsdInspectorItemKind::SemanticPill && item.hasInlineAction && fits) {
+                        const int actionW = 58;
+                        g_propertyCardFontSearchLinkRect = makeRect(
+                            itemX + itemW - actionW - 6, itemY + 4,
+                            itemX + itemW - 6, itemY + std::min(cell.height - 4, 24));
+                    }
+                }
+                continue;
+            }
+            const bool combo = cell.control == g_fontCombo || cell.control == g_imageFitCombo;
+            move(cell.control, cardContentLeft + cell.xOffset, propertyY + cell.yOffset,
                  cell.width, combo ? 220 : cell.height, TRUE);
             setVisible(cell.control, fits);
         }
         propertyY += grp.height + rowGap;
     }
-    move(g_propertyScrollBar, rightX + rightW - 22, propertiesTop + 4, 14, propertyViewportHeight, TRUE);
-    setVisible(g_propertyScrollBar, !batch && g_propertyScrollMaximum > 0);
+    move(g_propertyScrollBar, cardRight - 15, propertiesTop, 13, propertyViewportHeight, TRUE);
+    setVisible(g_propertyScrollBar, showPropScroll != 0);
     SCROLLINFO propertyScrollInfo{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
-    propertyScrollInfo.nMin = 0; propertyScrollInfo.nMax = propertyContentHeight - 1;
+    propertyScrollInfo.nMin = 0; propertyScrollInfo.nMax = std::max(0, propertyContentHeight - 1);
     propertyScrollInfo.nPage = propertyViewportHeight; propertyScrollInfo.nPos = g_propertyScroll;
     SetScrollInfo(g_propertyScrollBar, SB_CTL, &propertyScrollInfo, TRUE);
     if (showTop) {
@@ -686,25 +1987,26 @@ void Layout(HWND hwnd) {
     }
 
     g_bottomPanelRect = RECT{};
-    for (HWND control : {g_renderToImageButton,g_containerAdjustButton,g_containerRemoveButton,
-            g_imageExportButton,g_saveButton,g_saveOriginalButton}) setVisible(control,false);
-    if (!g_moreCommandsButton || !IsWindow(g_moreCommandsButton)) {
-        g_moreCommandsButton=CreateWindowExW(0,L"BUTTON",L"更多",WS_CHILD|BS_OWNERDRAW,
-            0,0,0,0,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MORE_COMMANDS)),GetModuleHandleW(nullptr),nullptr);
-        TrackOwnerDrawButton(g_moreCommandsButton);
-        // This control is created after the full-client preview's initial
-        // HWND_BOTTOM pass; place it above that surface once at creation.
-        SetWindowPos(g_moreCommandsButton,HWND_TOP,0,0,0,0,
+    for (HWND control : {g_renderToImageButton,g_containerRemoveButton,
+            g_moreCommandsButton}) setVisible(control,false);
+    if (!g_fitViewButton || !IsWindow(g_fitViewButton)) {
+        g_fitViewButton=CreateWindowExW(0,L"BUTTON",L"适应窗口",WS_CHILD|BS_OWNERDRAW,
+            0,0,0,0,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FIT_VIEW_BUTTON)),GetModuleHandleW(nullptr),nullptr);
+        TrackOwnerDrawButton(g_fitViewButton);
+        SetWindowPos(g_fitViewButton,HWND_TOP,0,0,0,0,
             SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOREDRAW);
     }
-    SendMessageW(g_moreCommandsButton,WM_SETFONT,reinterpret_cast<WPARAM>(g_uiFont),FALSE);
-    const HWND actions[]{g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton};
-    int actionY=bottomY-8-4*(toolButtonH+toolGap)+toolGap;
+    SendMessageW(g_fitViewButton,WM_SETFONT,reinterpret_cast<WPARAM>(g_uiFont),FALSE);
+    // Mirror image edit mode bottom-left rail plus Export Image:
+    // Save PSD, Save Copy, Export Image, Fit View, Exit.
+    const HWND actions[]{g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton};
+    int actionY=bottomY-8-static_cast<int>(std::size(actions))*(toolButtonH+toolGap)+toolGap;
     for (HWND control : actions) {
         move(control,6,actionY,toolW-12,toolButtonH,TRUE);
-        setVisible(control,actionY>=ty);
+        setVisible(control,actionY >= ty);
         actionY+=toolButtonH+toolGap;
     }
+    g_leftRailDividerY = 0;
     // The save actions already communicate whether the document is dirty. Keep
     // the internal status HWND for existing state updates, but do not draw a
     // detached second strip above the session toolbar.
@@ -729,10 +2031,9 @@ void Layout(HWND hwnd) {
                           g_imageReplaceLabel, g_imagePathEdit}) {
         if (obsolete && IsWindowVisible(obsolete)) ShowWindow(obsolete, SW_HIDE);
     }
-    for (HWND hnd : {g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton, g_toolTransformButton,
-                     g_toolBatchButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit, g_layerList, g_textContentLabel, g_textEdit, g_textCancelButton,
+    for (HWND hnd : {g_toolSelectMoveButton, g_toolBatchButton, g_layerFilterButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit, g_layerList, g_textContentLabel, g_textEdit, g_textCancelButton,
                      g_textConfirmButton, g_layerNameEdit, g_fontCombo, g_fontSizeEdit, g_textColorButton,
-                     g_textAlignCombo, g_imageChooseButton, g_imageFitCombo, g_imageScaleTrack, g_imageResetButton,
+                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_imageChooseButton, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit, g_fontSizeTrack, g_imageRotationTrack, g_containerRotationTrack, g_imageResetButton,
                      g_imageOffsetXEdit, g_imageOffsetYEdit, g_imageRotationEdit, g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit,
                      g_containerLockButton, g_containerRestoreButton, g_batchSearchEdit, g_batchFilterCombo,
                      g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
@@ -764,8 +2065,15 @@ void Layout(HWND hwnd) {
         rectChanged(oldRightPanelRect, g_rightPanelRect) ||
         rectChanged(oldBottomPanelRect, g_bottomPanelRect) ||
         rectChanged(oldBatchPanelRect, g_batchPanelRect);
-    if (g_imagePreview && (previewResized || chromeGeometryChanged || childVisibilityChanged)) {
+    if (g_imagePreview && (previewResized || chromeGeometryChanged)) {
         InvalidateRect(g_imagePreview, nullptr, FALSE);
+    } else if (g_imagePreview && childVisibilityChanged) {
+        if (PsdPanelRectVisible(g_rightPropertiesRect))
+            InvalidateRect(g_imagePreview, &g_rightPropertiesRect, FALSE);
+        if (PsdPanelRectVisible(g_canvasRect))
+            InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+    } else if (g_imagePreview && !batch && PsdPanelRectVisible(g_rightPropertiesRect)) {
+        InvalidateRect(g_imagePreview, &g_rightPropertiesRect, FALSE);
     }
     UpdateDirtyStatus();
 }
@@ -835,6 +2143,7 @@ void BeginPsdExitAnimation(HWND hwnd) {
     if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_ENTRY_ANIMATION);
     g_historyDividerDragging = false;
     g_previewDragging = false;
+    g_previewResizeHandle = PsdResizeHandle::None;
     g_previewDragFramePending = false;
     if (GetCapture() == g_imagePreview) ReleaseCapture();
     EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
@@ -896,14 +2205,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ENABLE:
             if (!wParam && !g_closing) {
-                if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                if (g_imageInteractionBaseline || g_previewDragging)
                     CancelPsdImageInteraction();
                 if (g_textEditPending) CancelPendingTextEdit();
             }
             break;
         case WM_SHOWWINDOW:
             if (!wParam && !g_closing) {
-                if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                if (g_imageInteractionBaseline || g_previewDragging)
                     CancelPsdImageInteraction();
                 if (g_textEditPending) CancelPendingTextEdit();
                 break;
@@ -932,14 +2241,49 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetBkColor(dc, qiewer::editorshell::kPanelColor);
                 return reinterpret_cast<LRESULT>(g_panelBrush);
             }
+            if (IsInspectorCardControl(child)) {
+                wchar_t cls[32]{};
+                GetClassNameW(child, cls, 32);
+                if (_wcsicmp(cls, L"EDIT") == 0) {
+                    SetTextColor(dc, qiewer::editorshell::kTextDisabled);
+                    SetBkMode(dc, OPAQUE);
+                    SetBkColor(dc, qiewer::editorshell::kPanelColor);
+                    return reinterpret_cast<LRESULT>(g_panelBrush);
+                }
+                if (child != g_textContentLabel)
+                    SetTextColor(dc, qiewer::editorshell::kTextSecondary);
+                SetBkMode(dc, OPAQUE);
+                SetBkColor(dc, qiewer::editorshell::kSurfaceCard);
+                return reinterpret_cast<LRESULT>(g_editBrush);
+            }
             return reinterpret_cast<LRESULT>(g_panelBrush);
         }
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wParam);
+            HWND child = reinterpret_cast<HWND>(lParam);
             SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+            if (msg == WM_CTLCOLORLISTBOX && child == g_layerList) {
+                SetBkColor(dc, qiewer::editorshell::kPanelColor);
+                return reinterpret_cast<LRESULT>(g_panelBrush);
+            }
             SetBkColor(dc, qiewer::editorshell::kSurfaceCard);
             return reinterpret_cast<LRESULT>(g_editBrush);
+        }
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (mis && mis->CtlType == ODT_COMBOBOX) {
+                mis->itemHeight = static_cast<UINT>(std::max(20, PsdUiPx(hwnd, 24)));
+                return TRUE;
+            }
+            if (mis && mis->CtlType == ODT_LISTBOX && mis->CtlID == IDC_LAYER_LIST) {
+                const int selectedRow = g_layerList
+                    ? static_cast<int>(SendMessageW(g_layerList, LB_GETCURSEL, 0, 0)) : -1;
+                mis->itemHeight = static_cast<UINT>(DesiredLayerRowHeightPx(
+                    hwnd, static_cast<int>(mis->itemID), selectedRow));
+                return TRUE;
+            }
+            break;
         }
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
@@ -947,129 +2291,456 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (dis->CtlType == ODT_LISTBOX && dis->CtlID == IDC_LAYER_LIST &&
                 dis->itemID != static_cast<UINT>(-1) && dis->itemID < g_unifiedLayers.size()) {
                 const auto& ref = g_unifiedLayers[dis->itemID];
+                const int rowW = std::max(1, static_cast<int>(dis->rcItem.right - dis->rcItem.left));
+                const int rowH = std::max(1, static_cast<int>(dis->rcItem.bottom - dis->rcItem.top));
+                HDC memDc = CreateCompatibleDC(dis->hDC);
+                HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dis->hDC, rowW, rowH) : nullptr;
+                HGDIOBJ oldMemBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+                const bool buffered = oldMemBmp && oldMemBmp != HGDI_ERROR;
+                HDC dc = buffered ? memDc : dis->hDC;
+                RECT localRow = buffered ? RECT{0, 0, rowW, rowH} : dis->rcItem;
+                const int ox = buffered ? -static_cast<int>(dis->rcItem.left) : 0;
+                const int oy = buffered ? -static_cast<int>(dis->rcItem.top) : 0;
+                const auto toRowRect = [&](const RECT& r) -> RECT {
+                    return RECT{r.left + ox, r.top + oy, r.right + ox, r.bottom + oy};
+                };
+
+                const UINT dpi = PsdWorkspaceDpi(g_hwnd);
+                const float scale = static_cast<float>(dpi) / 96.0f;
+                const auto px = [dpi](int logical) { return MulDiv(logical, static_cast<int>(dpi), 96); };
                 const bool selected = (dis->itemState & ODS_SELECTED) != 0;
                 const bool related = !selected && UnifiedLayerRowRelatedToSelection(ref);
-                HBRUSH bg = CreateSolidBrush(selected ? qiewer::editorshell::kToolbarSelectedFill :
-                    (related ? qiewer::editorshell::kToolbarHoverFill : qiewer::editorshell::kPanelColor));
-                FillRect(dis->hDC, &dis->rcItem, bg); DeleteObject(bg);
-                if (selected || related) {
-                    HBRUSH frame = CreateSolidBrush(qiewer::editorshell::kToolbarSelectedBorder);
-                    FrameRect(dis->hDC, &dis->rcItem, frame);
-                    DeleteObject(frame);
+                const bool hovered = !selected && !related && static_cast<int>(dis->itemID) == g_layerHoverRow;
+                const bool listDisabled = (dis->itemState & ODS_DISABLED) != 0;
+
+                const bool readOnlyRow = IsUnifiedLayerReadOnly(ref);
+                const COLORREF readOnlyCardBg = RGB(0xED, 0xED, 0xF0);
+                const COLORREF readOnlyHoverBg = RGB(0xE6, 0xE6, 0xEA);
+                const COLORREF readOnlySelectedBg = RGB(0xEC, 0xE7, 0xE2);
+                const COLORREF readOnlyNameColor = RGB(0x8C, 0x8C, 0x94);
+                if (g_panelBrush) FillRect(dc, &localRow, g_panelBrush);
+                COLORREF cardFill = qiewer::editorshell::kPanelColor;
+                RECT cardRc{localRow.left + px(1), localRow.top + px(1),
+                    localRow.right - px(1), localRow.bottom - px(1)};
+                if (selected) {
+                    cardFill = readOnlyRow ? readOnlySelectedBg : qiewer::editorshell::kToolbarSelectedFill;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, cardRc, 7.0f * scale, qiewer::editorshell::kPanelColor,
+                        true, cardFill, true,
+                        readOnlyRow ? qiewer::editorshell::kDividerColor : qiewer::editorshell::kToolbarSelectedBorder,
+                        std::max(1.0f, scale));
+                } else if (related) {
+                    cardFill = readOnlyRow ? readOnlyHoverBg : qiewer::editorshell::kToolbarHoverFill;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, cardRc, 6.0f * scale, qiewer::editorshell::kPanelColor,
+                        true, cardFill, true,
+                        readOnlyRow ? qiewer::editorshell::kDividerColor : qiewer::editorshell::kBrandPressedFill,
+                        std::max(1.0f, scale));
+                } else if (hovered) {
+                    cardFill = readOnlyRow ? readOnlyHoverBg : qiewer::editorshell::kToolbarHoverFill;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, cardRc, 6.0f * scale, qiewer::editorshell::kPanelColor,
+                        true, cardFill, false, cardFill, 1.0f);
+                } else if (readOnlyRow) {
+                    cardFill = readOnlyCardBg;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, cardRc, 6.0f * scale, qiewer::editorshell::kPanelColor,
+                        true, cardFill, false, cardFill, 1.0f);
                 }
-                const UINT dpi = PsdWorkspaceDpi(g_hwnd);
-                const auto px = [dpi](int logical) { return MulDiv(logical, static_cast<int>(dpi), 96); };
-                const int indent = static_cast<int>(ref.depth) * px(12);
-                RECT thumbRc{dis->rcItem.left + px(10) + indent, dis->rcItem.top + px(5),
-                             dis->rcItem.left + px(50) + indent, dis->rcItem.top + px(45)};
-                if (ref.kind == UnifiedLayerKind::Other) {
-                    RECT selector{dis->rcItem.left + px(4) + indent, dis->rcItem.top + px(5),
-                                  dis->rcItem.left + px(14) + indent, dis->rcItem.bottom - px(4)};
-                    HBRUSH selectorBrush = CreateSolidBrush(qiewer::editorshell::kBrandAccent);
-                    RECT stripe{selector.left + px(2), selector.top + px(8),
-                                selector.left + px(4), selector.bottom - px(6)};
-                    if (UnifiedLayerIsClippingChild(ref) || selected) FillRect(dis->hDC, &stripe, selectorBrush);
-                    DeleteObject(selectorBrush);
-                } else if (UnifiedLayerIsClippingChild(ref)) {
-                    HBRUSH connector = CreateSolidBrush(qiewer::editorshell::kBrandAccent);
-                    RECT line{dis->rcItem.left + indent + px(1), dis->rcItem.top + px(3),
-                              dis->rcItem.left + indent + px(3), dis->rcItem.bottom - px(3)};
-                    FillRect(dis->hDC, &line, connector);
-                    DeleteObject(connector);
-                }
-                HBRUSH thumbBg = CreateSolidBrush(qiewer::editorshell::kGroupBg);
-                FillRect(dis->hDC, &thumbRc, thumbBg);
-                DeleteObject(thumbBg);
-                if (ref.kind != UnifiedLayerKind::Other) {
-                    auto thumb = CachedLayerThumb(ref);
-                    if (!thumb) RequestLayerThumbAsync(ref);
-                    if (thumb && !thumb->bgra.empty()) {
-                        BITMAPINFO bmi{}; bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                        bmi.bmiHeader.biWidth=static_cast<LONG>(thumb->width);
-                        bmi.bmiHeader.biHeight=-static_cast<LONG>(thumb->height);
-                        bmi.bmiHeader.biPlanes=1; bmi.bmiHeader.biBitCount=32; bmi.bmiHeader.biCompression=BI_RGB;
-                        const int tw=thumbRc.right-thumbRc.left, th=thumbRc.bottom-thumbRc.top;
-                        StretchDIBits(dis->hDC, thumbRc.left, thumbRc.top, tw, th, 0,0,thumb->width,thumb->height,
-                                      thumb->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+
+                const bool rowVisible = UnifiedLayerRowVisible(ref);
+                const bool ancestorHidden = UnifiedLayerHasHiddenAncestor(ref);
+                const bool effectiveVisible = rowVisible && !ancestorHidden;
+                const bool eyeHovered = !listDisabled && PsdCanMutate() && !g_textEditPending &&
+                    static_cast<int>(dis->itemID) == g_layerHoverEyeRow;
+
+                const bool isClipping = UnifiedLayerIsClippingChild(ref);
+                const int baseIndent = static_cast<int>(ref.depth) * px(12);
+                const int thumbSize = px(28);
+                const int headerH = px(kLayerRowHeightLogical);
+                const int thumbTop = localRow.top + std::max(px(4), (headerH - thumbSize) / 2);
+                const int contentStart = px(kLayerRowContentLeftLogical);
+                const int thumbLeft = localRow.left + contentStart + baseIndent + (isClipping ? px(10) : 0);
+                RECT thumbRc{thumbLeft, thumbTop, thumbLeft + thumbSize, thumbTop + thumbSize};
+                const int thumbCenterY = (thumbRc.top + thumbRc.bottom) / 2;
+
+                // Photoshop-style fixed left eye visibility toggle column (never indented).
+                {
+                    const RECT eyeHitRc = toRowRect(BuildPsdLayerRowEyeHitRect(g_hwnd, dis->rcItem));
+                    const int eyeCx = (eyeHitRc.left + eyeHitRc.right) / 2;
+                    const int eyeCy = thumbCenterY;
+                    if (eyeHovered) {
+                        const int pillHalf = std::max(9, px(10));
+                        const RECT pillRc{eyeCx - pillHalf, eyeCy - pillHalf, eyeCx + pillHalf, eyeCy + pillHalf};
+                        const COLORREF pillFill = selected
+                            ? qiewer::editorshell::kBrandHoverFill
+                            : qiewer::editorshell::kToolbarPressFill;
+                        const COLORREF pillBorder = selected
+                            ? qiewer::editorshell::kBrandLightBorder
+                            : qiewer::editorshell::kDividerColor;
+                        qiewer::editorshell::PaintSmoothRoundRect(
+                            dc, pillRc, 4.0f * scale, cardFill,
+                            true, pillFill, selected, pillBorder, std::max(1.0f, scale));
                     }
-                } else if (ref.group) {
-                    SetTextColor(dis->hDC, qiewer::editorshell::kNeutralIcon); SetBkMode(dis->hDC, TRANSPARENT);
-                    HFONT oldArrowFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-                    DrawTextW(dis->hDC, g_collapsedGroupStackIndices.count(ref.stackIndex) ? L"▸" : L"▾",
-                        -1, &thumbRc, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-                    if (oldArrowFont) SelectObject(dis->hDC, oldArrowFont);
-                } else {
-                    SetBkMode(dis->hDC, TRANSPARENT);
-                    SetTextColor(dis->hDC, qiewer::editorshell::kNeutralIcon);
-                    HFONT oldTypeFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-                    DrawTextW(dis->hDC, L"▧", -1, &thumbRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    if (oldTypeFont) SelectObject(dis->hDC, oldTypeFont);
+                    const int eyeSize = std::max(12, px(14));
+                    const RECT eyeIconRc{eyeCx - eyeSize / 2, eyeCy - eyeSize / 2,
+                        eyeCx - eyeSize / 2 + eyeSize, eyeCy - eyeSize / 2 + eyeSize};
+                    const COLORREF eyeColor = listDisabled
+                        ? qiewer::editorshell::kTextDisabled
+                        : (rowVisible
+                            ? (eyeHovered
+                                ? (selected ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kTextPrimary)
+                                : (ancestorHidden
+                                    ? qiewer::editorshell::kTextDisabled
+                                    : (selected ? qiewer::editorshell::kToolSelectedText
+                                        : (readOnlyRow ? qiewer::editorshell::kTextMuted : qiewer::editorshell::kNeutralIcon))))
+                            : (eyeHovered
+                                ? qiewer::editorshell::kTextSecondary
+                                : qiewer::editorshell::kTextDisabled));
+                    qiewer::lucide::Draw(dc, eyeIconRc,
+                        rowVisible ? qiewer::lucide::Icon::Eye : qiewer::lucide::Icon::EyeOff,
+                        eyeColor, qiewer::lucide::kToolbarStrokeWidth);
+
+                    // Subtle Photoshop-style gutter separator between eye toggle and layer stack.
+                    HPEN sepPen = CreatePen(PS_SOLID, std::max(1, static_cast<int>(std::lround(scale))),
+                        selected ? qiewer::editorshell::kBrandPressedFill : qiewer::editorshell::kDividerColor);
+                    if (sepPen) {
+                        const HGDIOBJ oldSep = SelectObject(dc, sepPen);
+                        MoveToEx(dc, eyeHitRc.right, localRow.top + px(7), nullptr);
+                        LineTo(dc, eyeHitRc.right, localRow.bottom - px(7));
+                        SelectObject(dc, oldSep);
+                        DeleteObject(sepPen);
+                    }
                 }
-                // Mask/effect indicators are drawn on the thumbnail corner so
-                // they remain readable without allocating fake mask pixels.
-                bool hasMask = false;
-                if (ref.kind == UnifiedLayerKind::Text) {
-                    const auto& li = g_doc->info(ref.sourceIndex);
-                    hasMask = li.hasPixelMask || li.hasVectorMask;
-                } else if (ref.kind == UnifiedLayerKind::Image) {
+
+                // Amber L-shaped clipping connector pointing downward toward its base layer.
+                if (isClipping) {
+                    const int connX = localRow.left + contentStart + baseIndent + px(3);
+                    const bool prevClipping = dis->itemID > 0 &&
+                        UnifiedLayerIsClippingChild(g_unifiedLayers[dis->itemID - 1]);
+                    LOGBRUSH lb{BS_SOLID, qiewer::editorshell::kBrandAccent, 0};
+                    const DWORD penW = static_cast<DWORD>(std::max(1, static_cast<int>(std::lround(1.5f * scale))));
+                    HPEN connPen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                        penW, &lb, 0, nullptr);
+                    if (!connPen) connPen = CreatePen(PS_SOLID, static_cast<int>(penW), qiewer::editorshell::kBrandAccent);
+                    if (connPen) {
+                        const HGDIOBJ oldPen = SelectObject(dc, connPen);
+                        MoveToEx(dc, connX, prevClipping ? localRow.top : thumbCenterY, nullptr);
+                        LineTo(dc, connX, localRow.bottom);
+                        MoveToEx(dc, connX, thumbCenterY, nullptr);
+                        LineTo(dc, thumbRc.left - px(3), thumbCenterY);
+                        SelectObject(dc, oldPen);
+                        DeleteObject(connPen);
+                    }
+                }
+
+                // Expand/collapse chevron for groups (placed to the left of the folder thumbnail).
+                if (ref.group) {
+                    const int chevSize = std::max(10, px(11));
+                    const int chevLeft = std::max(localRow.left + px(kLayerRowEyeGutterRightLogical) + px(1),
+                        thumbRc.left - chevSize - px(1));
+                    const RECT chevRc{chevLeft, thumbCenterY - chevSize / 2,
+                        chevLeft + chevSize, thumbCenterY - chevSize / 2 + chevSize};
+                    const bool collapsed = g_collapsedGroupStackIndices.count(ref.stackIndex) != 0;
+                    qiewer::lucide::Draw(dc, chevRc,
+                        collapsed ? qiewer::lucide::Icon::ChevronRight : qiewer::lucide::Icon::ChevronDown,
+                        effectiveVisible ? qiewer::editorshell::kTextSecondary : qiewer::editorshell::kTextDisabled,
+                        qiewer::lucide::kDefaultStrokeWidth);
+                }
+
+                // Rounded layer thumbnail per kind.
+                const float thumbRadius = 4.0f * scale;
+                const int thumbRadiusPx = std::max(2, px(4));
+                bool isEmptyLayer = false;
+                bool isCurvesLayer = false;
+                bool isShapeLayer = false;
+                bool isAdjustmentLayer = false;
+                bool isSmartLayer = false;
+                if (g_doc && ref.kind == UnifiedLayerKind::Image && ref.sourceIndex < g_doc->imageLayerCount()) {
                     const auto& ii = g_doc->imageInfo(ref.sourceIndex);
-                    hasMask = ii.hasPixelMask || ii.hasVectorMask;
+                    isEmptyLayer = ii.emptyLayer && !ii.sourceImage;
+                    isCurvesLayer = ii.curvesAdjustment;
+                    isShapeLayer = ii.shapeLayer;
+                    isAdjustmentLayer = ii.adjustmentOrFill;
+                    isSmartLayer = ii.smartObject;
+                } else if (g_doc && ref.kind == UnifiedLayerKind::Other && !ref.group) {
+                    const auto rawInfo = g_doc->rawLayerInfo(ref.sourceIndex);
+                    isAdjustmentLayer = rawInfo.adjustment_or_fill;
+                    isSmartLayer = rawInfo.smart_object;
+                    if (rawInfo.image_index && *rawInfo.image_index < g_doc->imageLayerCount()) {
+                        isShapeLayer = g_doc->imageInfo(*rawInfo.image_index).shapeLayer;
+                        isCurvesLayer = g_doc->imageInfo(*rawInfo.image_index).curvesAdjustment;
+                    }
+                }
+
+                const COLORREF thumbBg = readOnlyRow ? qiewer::editorshell::kPanelColor : qiewer::editorshell::kSurfaceCard;
+                const COLORREF iconTint = (listDisabled || readOnlyRow || !effectiveVisible)
+                    ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kNeutralIcon;
+                std::optional<UnifiedLayerRef> pixelThumbRef;
+                if (!isEmptyLayer && !ref.group && !isCurvesLayer) {
+                    if (ref.kind == UnifiedLayerKind::Image && g_doc && ref.sourceIndex < g_doc->imageLayerCount()) {
+                        pixelThumbRef = ref;
+                    } else if (ref.kind == UnifiedLayerKind::Other && g_doc && ref.sourceIndex < g_doc->rawLayerCount()) {
+                        const auto rawInfo = g_doc->rawLayerInfo(ref.sourceIndex);
+                        if (rawInfo.image_index && *rawInfo.image_index < g_doc->imageLayerCount()) {
+                            const auto& rii = g_doc->imageInfo(*rawInfo.image_index);
+                            if (!rii.emptyLayer && !rii.adjustmentOrFill) {
+                                pixelThumbRef = UnifiedLayerRef{UnifiedLayerKind::Image, *rawInfo.image_index, ref.stackIndex, ref.depth, false};
+                            }
+                        }
+                    }
+                }
+
+                if (ref.kind == UnifiedLayerKind::Text) {
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, thumbRc, thumbRadius, cardFill,
+                        true, thumbBg,
+                        true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, (listDisabled || readOnlyRow || !effectiveVisible) ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kTextPrimary);
+                    HFONT oldTFont = g_uiBoldFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiBoldFont)) : nullptr;
+                    DrawTextW(dc, L"T", -1, &thumbRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    if (oldTFont) SelectObject(dc, oldTFont);
+                } else if (isEmptyLayer) {
+                    DrawLayerRowDashedBox(dc, thumbRc, thumbRadiusPx);
+                } else if (ref.group) {
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, thumbRc, thumbRadius, cardFill,
+                        true, qiewer::editorshell::kGroupBg,
+                        true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    const int iconSize = std::max(12, px(15));
+                    const RECT iconRc{(thumbRc.left + thumbRc.right - iconSize) / 2,
+                        (thumbRc.top + thumbRc.bottom - iconSize) / 2,
+                        (thumbRc.left + thumbRc.right + iconSize) / 2,
+                        (thumbRc.top + thumbRc.bottom + iconSize) / 2};
+                    qiewer::lucide::Draw(dc, iconRc, qiewer::lucide::Icon::FolderOpen,
+                        iconTint, qiewer::lucide::kDefaultStrokeWidth);
+                } else if (isCurvesLayer) {
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, thumbRc, thumbRadius, cardFill,
+                        true, thumbBg,
+                        true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    DrawLayerRowSCurve(dc, thumbRc, scale);
+                } else if (pixelThumbRef) {
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, thumbRc, thumbRadius, cardFill,
+                        true, qiewer::editorshell::kGroupBg,
+                        true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    auto thumb = CachedLayerThumb(*pixelThumbRef);
+                    if (!thumb) RequestLayerThumbAsync(*pixelThumbRef);
+                    if (thumb && thumb->width > 0 && thumb->height > 0 && !thumb->bgra.empty()) {
+                        const int inset = std::max(1, static_cast<int>(std::lround(scale)));
+                        RECT innerRc{thumbRc.left + inset, thumbRc.top + inset,
+                            thumbRc.right - inset, thumbRc.bottom - inset};
+                        const int tw = std::max(1, static_cast<int>(innerRc.right - innerRc.left));
+                        const int th = std::max(1, static_cast<int>(innerRc.bottom - innerRc.top));
+                        const int innerRadius = std::max(1, thumbRadiusPx - inset);
+                        const int savedClip = SaveDC(dc);
+                        HRGN clipRgn = CreateRoundRectRgn(innerRc.left, innerRc.top, innerRc.right + 1, innerRc.bottom + 1,
+                            innerRadius * 2, innerRadius * 2);
+                        if (clipRgn) SelectClipRgn(dc, clipRgn);
+                        const double fit = std::min(static_cast<double>(tw) / thumb->width,
+                            static_cast<double>(th) / thumb->height);
+                        const int dw = std::max(1, static_cast<int>(std::lround(thumb->width * fit)));
+                        const int dh = std::max(1, static_cast<int>(std::lround(thumb->height * fit)));
+                        const int dx = static_cast<int>(innerRc.left) + (tw - dw) / 2;
+                        const int dy = static_cast<int>(innerRc.top) + (th - dh) / 2;
+                        BITMAPINFO bmi{};
+                        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                        bmi.bmiHeader.biWidth = static_cast<LONG>(thumb->width);
+                        bmi.bmiHeader.biHeight = -static_cast<LONG>(thumb->height);
+                        bmi.bmiHeader.biPlanes = 1;
+                        bmi.bmiHeader.biBitCount = 32;
+                        bmi.bmiHeader.biCompression = BI_RGB;
+                        SetStretchBltMode(dc, HALFTONE);
+                        SetBrushOrgEx(dc, 0, 0, nullptr);
+                        if (!effectiveVisible) {
+                            std::vector<uint8_t> dimmed = thumb->bgra;
+                            const uint32_t bgB = GetBValue(cardFill);
+                            const uint32_t bgG = GetGValue(cardFill);
+                            const uint32_t bgR = GetRValue(cardFill);
+                            for (size_t pi = 0; pi + 3 < dimmed.size(); pi += 4) {
+                                dimmed[pi + 0] = static_cast<uint8_t>((dimmed[pi + 0] * 45u + bgB * 55u + 50u) / 100u);
+                                dimmed[pi + 1] = static_cast<uint8_t>((dimmed[pi + 1] * 45u + bgG * 55u + 50u) / 100u);
+                                dimmed[pi + 2] = static_cast<uint8_t>((dimmed[pi + 2] * 45u + bgR * 55u + 50u) / 100u);
+                            }
+                            StretchDIBits(dc, dx, dy, dw, dh, 0, 0, thumb->width, thumb->height,
+                                dimmed.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                        } else {
+                            StretchDIBits(dc, dx, dy, dw, dh, 0, 0, thumb->width, thumb->height,
+                                thumb->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                        }
+                        if (savedClip > 0) RestoreDC(dc, savedClip);
+                        if (clipRgn) DeleteObject(clipRgn);
+                    } else {
+                        const int iconSize = std::max(12, px(14));
+                        const RECT iconRc{(thumbRc.left + thumbRc.right - iconSize) / 2,
+                            (thumbRc.top + thumbRc.bottom - iconSize) / 2,
+                            (thumbRc.left + thumbRc.right + iconSize) / 2,
+                            (thumbRc.top + thumbRc.bottom + iconSize) / 2};
+                        qiewer::lucide::Draw(dc, iconRc,
+                            isSmartLayer ? qiewer::lucide::Icon::Box :
+                            (isAdjustmentLayer ? qiewer::lucide::Icon::SlidersHorizontal : qiewer::lucide::Icon::Image),
+                            iconTint, qiewer::lucide::kDefaultStrokeWidth);
+                    }
                 } else {
-                    const auto raw = g_doc->rawLayerInfo(ref.sourceIndex);
-                    hasMask = raw.has_pixel_mask || raw.has_vector_mask;
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, thumbRc, thumbRadius, cardFill,
+                        true, thumbBg,
+                        true, qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    const int iconSize = std::max(12, px(14));
+                    const RECT iconRc{(thumbRc.left + thumbRc.right - iconSize) / 2,
+                        (thumbRc.top + thumbRc.bottom - iconSize) / 2,
+                        (thumbRc.left + thumbRc.right + iconSize) / 2,
+                        (thumbRc.top + thumbRc.bottom + iconSize) / 2};
+                    const auto fallbackIcon = isShapeLayer ? qiewer::lucide::Icon::Shapes :
+                        (isAdjustmentLayer ? qiewer::lucide::Icon::SlidersHorizontal :
+                        (isSmartLayer ? qiewer::lucide::Icon::Box : qiewer::lucide::Icon::Square));
+                    qiewer::lucide::Draw(dc, iconRc, fallbackIcon,
+                        iconTint, qiewer::lucide::kDefaultStrokeWidth);
                 }
-                if (hasMask) {
-                    RECT maskRc{thumbRc.right - px(16), thumbRc.bottom - px(16), thumbRc.right, thumbRc.bottom};
-                    HBRUSH maskBg = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
-                    FillRect(dis->hDC, &maskRc, maskBg);
-                    DeleteObject(maskBg);
-                    HBRUSH maskBorder = CreateSolidBrush(qiewer::editorshell::kControlBorder);
-                    FrameRect(dis->hDC, &maskRc, maskBorder);
-                    DeleteObject(maskBorder);
-                    SetBkMode(dis->hDC, TRANSPARENT);
-                    SetTextColor(dis->hDC, qiewer::editorshell::kNeutralIcon);
-                    HFONT oldMaskFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-                    DrawTextW(dis->hDC, L"M", -1, &maskRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    if (oldMaskFont) SelectObject(dis->hDC, oldMaskFont);
+
+                // 11x11 DIP mask dot badge on thumbnail bottom-right corner.
+                if (UnifiedLayerHasMask(ref)) {
+                    const int badgeSize = std::max(9, px(11));
+                    const RECT badgeRc{thumbRc.right - badgeSize + px(2), thumbRc.bottom - badgeSize + px(2),
+                        thumbRc.right + px(2), thumbRc.bottom + px(2)};
+                    DrawLayerRowMaskBadge(dc, badgeRc, scale, cardFill);
                 }
+
+                // Right-aligned status badges (lock + short label, italic amber fx) with gap 4 DIP.
+                const bool hasProtection = UnifiedLayerHasProtection(ref);
+                const bool hasEffects = UnifiedLayerHasEffects(ref);
+                int badgeRight = localRow.right - px(8);
+                const int badgeGap = px(4);
+                const int primaryTop = localRow.top + px(4);
+                const int primaryBottom = localRow.top + px(22);
+                const int detailTop = localRow.top + px(21);
+                const int detailBottom = localRow.top + px(39);
+
+                if (hasProtection) {
+                    const std::wstring lockLabel = L"锁定";
+                    int textW = px(24);
+                    HFONT oldBadgeFont = g_uiSmallFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiSmallFont)) : nullptr;
+                    SIZE sz{};
+                    if (GetTextExtentPoint32W(dc, lockLabel.c_str(), static_cast<int>(lockLabel.size()), &sz))
+                        textW = sz.cx;
+                    RECT lockTextRc{badgeRight - textW, primaryTop, badgeRight, primaryBottom};
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, (listDisabled || readOnlyRow) ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kTextSecondary);
+                    DrawTextW(dc, lockLabel.c_str(), -1, &lockTextRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    if (oldBadgeFont) SelectObject(dc, oldBadgeFont);
+                    badgeRight -= textW + px(2);
+                    const int lockIconSize = std::max(10, px(12));
+                    const int lockIconTop = (primaryTop + primaryBottom - lockIconSize) / 2;
+                    RECT lockIconRc{badgeRight - lockIconSize, lockIconTop, badgeRight, lockIconTop + lockIconSize};
+                    qiewer::lucide::Draw(dc, lockIconRc, qiewer::lucide::Icon::LockKeyhole,
+                        (listDisabled || readOnlyRow) ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kNeutralIcon,
+                        qiewer::lucide::kDefaultStrokeWidth);
+                    badgeRight -= lockIconSize + badgeGap;
+                }
+                if (hasEffects) {
+                    const std::wstring fxLabel = L"fx";
+                    int fxW = px(14);
+                    HFONT fxFont = g_uiItalicFont ? g_uiItalicFont : g_uiSmallBoldFont;
+                    HFONT oldFxFont = fxFont ? reinterpret_cast<HFONT>(SelectObject(dc, fxFont)) : nullptr;
+                    SIZE sz{};
+                    if (GetTextExtentPoint32W(dc, fxLabel.c_str(), static_cast<int>(fxLabel.size()), &sz))
+                        fxW = sz.cx + px(2);
+                    RECT fxRc{badgeRight - fxW, primaryTop, badgeRight, primaryBottom};
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, (listDisabled || readOnlyRow) ? qiewer::editorshell::kTextDisabled : qiewer::editorshell::kBrandAccent);
+                    DrawTextW(dc, fxLabel.c_str(), -1, &fxRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    if (oldFxFont) SelectObject(dc, oldFxFont);
+                    badgeRight -= fxW + badgeGap;
+                }
+
                 const std::wstring primary = UnifiedLayerPrimaryName(ref);
                 const std::wstring detail = UnifiedLayerDetailLine(ref);
-                RECT primaryRc{thumbRc.right + px(8), dis->rcItem.top + px(2),
-                               dis->rcItem.right - px(8), dis->rcItem.top + px(23)};
-                RECT detailRc{thumbRc.right + px(8), dis->rcItem.top + px(21),
-                              dis->rcItem.right - px(8), dis->rcItem.top + px(43)};
-                const bool listDisabled = (dis->itemState & ODS_DISABLED) != 0;
-                SetBkMode(dis->hDC, TRANSPARENT);
-                SetTextColor(dis->hDC, listDisabled ? qiewer::editorshell::kTextDisabled :
-                    (selected ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextPrimary));
-                HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-                DrawTextW(dis->hDC, primary.c_str(), -1, &primaryRc,
-                    DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
-                SetTextColor(dis->hDC, listDisabled ? qiewer::editorshell::kTextDisabled :
+                const int textLeft = thumbRc.right + px(8);
+                RECT primaryRc{textLeft, primaryTop, std::max(textLeft, badgeRight - px(2)), primaryBottom};
+                RECT detailRc{textLeft, detailTop, localRow.right - px(8), detailBottom};
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, (listDisabled || !effectiveVisible) ? qiewer::editorshell::kTextDisabled :
+                    (readOnlyRow ? readOnlyNameColor :
+                     (selected ? qiewer::editorshell::kToolSelectedText : qiewer::editorshell::kTextPrimary)));
+                HFONT primaryFont = (selected && g_uiBoldFont) ? g_uiBoldFont : g_uiFont;
+                HFONT oldPrimaryFont = primaryFont ? reinterpret_cast<HFONT>(SelectObject(dc, primaryFont)) : nullptr;
+                DrawTextW(dc, primary.c_str(), -1, &primaryRc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (oldPrimaryFont) SelectObject(dc, oldPrimaryFont);
+
+                SetTextColor(dc, (listDisabled || readOnlyRow || !effectiveVisible) ? qiewer::editorshell::kTextDisabled :
                     qiewer::editorshell::kTextSecondary);
-                DrawTextW(dis->hDC, detail.c_str(), -1, &detailRc,
-                    DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
-                if (oldFont) SelectObject(dis->hDC, oldFont);
+                HFONT detailFont = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
+                HFONT oldDetailFont = detailFont ? reinterpret_cast<HFONT>(SelectObject(dc, detailFont)) : nullptr;
+                DrawTextW(dc, detail.c_str(), -1, &detailRc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (oldDetailFont) SelectObject(dc, oldDetailFont);
+
+                // Inline pill action buttons inside selected row (anti-aliased against #FBF4EC).
                 if (selected && g_doc) {
-                    for (const auto& button : BuildPsdLayerRowActionHits(ref, dis->rcItem)) {
-                        qiewer::editorshell::ButtonVisual visual{};
-                        visual.background = button.enabled ? qiewer::editorshell::kSurfaceCard :
-                            qiewer::editorshell::kGroupBg;
-                        visual.text = button.enabled ? (button.action == PsdLayerRowAction::EditContent
-                            ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kTextPrimary) :
-                            qiewer::editorshell::kTextDisabled;
-                        visual.border = qiewer::editorshell::kControlBorder;
-                        visual.drawSurface = true;
-                        visual.drawBorder = true;
-                        const int radius = std::max(2, px(5));
-                        qiewer::editorshell::DrawButtonFrame(dis->hDC, button.rect, radius, visual);
-                        RECT labelRect = button.rect;
+                    const auto hits = BuildPsdLayerRowActionHits(ref, dis->rcItem);
+                    for (size_t i = 0; i < hits.size(); ++i) {
+                        const auto& button = hits[i];
+                        const RECT btnRc = toRowRect(button.rect);
+                        const bool primaryRowAction = IsPrimaryPsdLayerRowAction(button.action);
+                        const bool pillHovered = button.enabled &&
+                            static_cast<int>(dis->itemID) == g_layerHoverRow &&
+                            static_cast<int>(i) == g_layerHoverActionIndex;
+                        const COLORREF fillColor = !button.enabled ? qiewer::editorshell::kGroupBg
+                            : (pillHovered ? qiewer::editorshell::kBrandHoverFill : qiewer::editorshell::kSurfaceCard);
+                        const COLORREF borderColor = !button.enabled ? qiewer::editorshell::kDividerColor
+                            : qiewer::editorshell::kBrandLightBorder;
+                        const COLORREF textColor = !button.enabled ? qiewer::editorshell::kTextDisabled
+                            : (primaryRowAction ? qiewer::editorshell::kPrimarySubmit : qiewer::editorshell::kTextPrimary);
+                        qiewer::editorshell::PaintSmoothRoundRect(
+                            dc, btnRc, 5.0f * scale, cardFill,
+                            true, fillColor, true, borderColor, std::max(1.0f, scale));
+                        RECT labelRect = btnRc;
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, textColor);
+                        HFONT btnFont = (primaryRowAction && g_uiSmallBoldFont)
+                            ? g_uiSmallBoldFont : (g_uiSmallFont ? g_uiSmallFont : g_uiFont);
+                        HFONT oldBtnFont = btnFont ? reinterpret_cast<HFONT>(SelectObject(dc, btnFont)) : nullptr;
+                        DrawTextW(dc, button.label.c_str(), -1, &labelRect,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        if (oldBtnFont) SelectObject(dc, oldBtnFont);
+                    }
+                }
+
+                if (buffered) {
+                    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, rowW, rowH, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldMemBmp);
+                }
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+                return TRUE;
+            }
+            if (dis->CtlType == ODT_COMBOBOX) {
+                const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+                const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+                HBRUSH bg = CreateSolidBrush(selected
+                    ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard);
+                FillRect(dis->hDC, &dis->rcItem, bg);
+                DeleteObject(bg);
+                if (dis->itemID != static_cast<UINT>(-1)) {
+                    const LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
+                    if (len > 0 && len < 512) {
+                        std::wstring text(static_cast<size_t>(len) + 1u, L'\0');
+                        SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID,
+                            reinterpret_cast<LPARAM>(text.data()));
+                        text.resize(static_cast<size_t>(len));
+                        RECT textRc = dis->rcItem;
+                        textRc.left += PsdUiPx(hwnd, 9);
+                        textRc.right -= PsdUiPx(hwnd, 8);
                         SetBkMode(dis->hDC, TRANSPARENT);
-                        SetTextColor(dis->hDC, visual.text);
-                        HFONT buttonFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-                        DrawTextW(dis->hDC, button.label.c_str(), -1, &labelRect,
-                            DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-                        if (buttonFont) SelectObject(dis->hDC, buttonFont);
+                        SetTextColor(dis->hDC, disabled ? qiewer::editorshell::kTextDisabled
+                            : (selected ? qiewer::editorshell::kBrandLightText : qiewer::editorshell::kTextPrimary));
+                        HFONT oldComboFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
+                        DrawTextW(dis->hDC, text.c_str(), -1, &textRc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        if (oldComboFont) SelectObject(dis->hDC, oldComboFont);
                     }
                 }
                 return TRUE;
@@ -1079,55 +2750,192 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const int id = static_cast<int>(dis->CtlID);
             bool active = false;
             if (id == IDC_TOOL_SELECT_MOVE) active = g_workspaceTool == PsdWorkspaceTool::SelectMove;
-            else if (id == IDC_TOOL_TEXT) active = g_workspaceTool == PsdWorkspaceTool::Text;
-            else if (id == IDC_TOOL_IMAGE) active = g_workspaceTool == PsdWorkspaceTool::ImageReplace;
-            else if (id == IDC_TOOL_TRANSFORM) active = g_workspaceTool == PsdWorkspaceTool::Transform;
             else if (id == IDC_TOOL_BATCH) active = g_workspaceTool == PsdWorkspaceTool::Batch;
             else if (id == IDC_CLIPPING_MOVE_INDEPENDENT) active = g_clippingMoveMode == PsdClippingMoveMode::Independent;
             else if (id == IDC_CLIPPING_MOVE_LINKED) active = g_clippingMoveMode == PsdClippingMoveMode::Linked;
+            else if (id == IDC_TEXT_ALIGN_LEFT) active = CurrentSelectedTextJustification() == 0;
+            else if (id == IDC_TEXT_ALIGN_CENTER) active = CurrentSelectedTextJustification() == 2;
+            else if (id == IDC_TEXT_ALIGN_RIGHT) active = CurrentSelectedTextJustification() == 1;
             const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
             const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
             const bool hovered = !disabled &&
                 (g_hoveredOwnerDrawButton == dis->hwndItem ||
                  (dis->itemState & ODS_HOTLIGHT) != 0 || GetCapture() == dis->hwndItem);
+            const bool focused = !disabled && (dis->itemState & ODS_FOCUS) != 0;
             wchar_t text[128]{};
             GetWindowTextW(dis->hwndItem, text, static_cast<int>(std::size(text)));
-            const bool exitAction = wcsncmp(text, L"退出", 2) == 0;
-            const auto visual = qiewer::editorshell::ResolveButtonVisual(
-                !disabled, pressed, active, hovered, exitAction);
-            const int buttonRadius = std::max(4, PsdUiPx(hwnd, 12));
-            qiewer::editorshell::DrawButtonFrame(
-                dis->hDC, dis->rcItem, buttonRadius, visual);
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, visual.text);
-            HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
-            RECT tr = dis->rcItem;
             qiewer::editorshell::ToolGlyph glyph = qiewer::editorshell::ToolGlyph::Select;
             bool drawGlyph = true;
             if (id == IDC_TOOL_SELECT_MOVE) glyph = qiewer::editorshell::ToolGlyph::Select;
-            else if (id == IDC_TOOL_TEXT) glyph = qiewer::editorshell::ToolGlyph::Text;
-            else if (id == IDC_TOOL_IMAGE) glyph = qiewer::editorshell::ToolGlyph::Image;
-            else if (id == IDC_TOOL_TRANSFORM) glyph = qiewer::editorshell::ToolGlyph::Transform;
             else if (id == IDC_TOOL_BATCH) glyph = qiewer::editorshell::ToolGlyph::Batch;
             else if (id == IDC_UNDO) glyph = qiewer::editorshell::ToolGlyph::Undo;
             else if (id == IDC_REDO) glyph = qiewer::editorshell::ToolGlyph::Redo;
+            else if (id == IDC_SAVE_ORIGINAL_BUTTON) glyph = qiewer::editorshell::ToolGlyph::Save;
+            else if (id == IDC_SAVE_BUTTON) glyph = qiewer::editorshell::ToolGlyph::SaveCopy;
+            else if (id == IDC_IMAGE_EXPORT_BUTTON) glyph = qiewer::editorshell::ToolGlyph::Export;
+            else if (id == IDC_FIT_VIEW_BUTTON) glyph = qiewer::editorshell::ToolGlyph::Fit;
             else if (id == IDC_MORE_COMMANDS) glyph = qiewer::editorshell::ToolGlyph::Menu;
             else if (id == IDC_CLOSE_BUTTON) glyph = qiewer::editorshell::ToolGlyph::Exit;
             else drawGlyph = false;
+
+            const UINT dpi = PsdWorkspaceDpi(hwnd);
+            const float scale = static_cast<float>(dpi) / 96.0f;
             if (drawGlyph) {
-                const int glyphSize=PsdUiPx(hwnd,qiewer::editorshell::kToolGlyphExtent);
-                RECT glyphRect{(tr.left+tr.right-glyphSize)/2,(tr.top+tr.bottom-glyphSize)/2,
-                    (tr.left+tr.right+glyphSize)/2,(tr.top+tr.bottom+glyphSize)/2};
-                qiewer::editorshell::DrawToolGlyph(dis->hDC,glyphRect,visual.text,glyph);
+                const bool exitAction = wcsncmp(text, L"退出", 2) == 0;
+                const auto visual = qiewer::editorshell::ResolveButtonVisual(
+                    !disabled, pressed, active, hovered, exitAction);
+                const int buttonRadius = std::max(4, PsdUiPx(hwnd, 12));
+                qiewer::editorshell::DrawButtonFrame(
+                    dis->hDC, dis->rcItem, buttonRadius, visual);
+                const int glyphSize = PsdUiPx(hwnd, qiewer::editorshell::kToolGlyphExtent);
+                RECT tr = dis->rcItem;
+                RECT glyphRect{(tr.left + tr.right - glyphSize) / 2, (tr.top + tr.bottom - glyphSize) / 2,
+                    (tr.left + tr.right + glyphSize) / 2, (tr.top + tr.bottom + glyphSize) / 2};
+                qiewer::editorshell::DrawToolGlyph(dis->hDC, glyphRect, visual.text, glyph);
+                return TRUE;
             }
-            if (!drawGlyph) DrawTextW(dis->hDC,text,-1,&tr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+
+            const bool isSegment = (id == IDC_CLIPPING_MOVE_INDEPENDENT || id == IDC_CLIPPING_MOVE_LINKED || IsTextAlignSegmentId(id));
+            const bool isPrimaryCta = (id == IDC_TEXT_CONFIRM || id == IDC_BATCH_CONFIRM ||
+                (id == IDC_CONTAINER_ADJUST && g_imageContentAdjustMode));
+            const bool isSoftEmphasis = (id == IDC_IMAGE_CHOOSE_BUTTON);
+            const bool isColorPicker = (id == IDC_TEXT_COLOR);
+            const bool isFilterBtn = (id == IDC_LAYER_FILTER_BUTTON);
+            if (isFilterBtn) {
+                const bool filterActive = g_layerView != LayerViewFilter::All;
+                const COLORREF fFill = disabled ? qiewer::editorshell::kGroupBg
+                    : pressed ? qiewer::editorshell::kBrandPressedFill
+                    : hovered ? qiewer::editorshell::kBrandHoverFill
+                    : (filterActive ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard);
+                const COLORREF fBorder = disabled ? qiewer::editorshell::kDividerColor
+                    : (focused ? qiewer::editorshell::kPrimarySubmit
+                    : ((pressed || hovered || filterActive) ? qiewer::editorshell::kBrandLightBorder
+                    : qiewer::editorshell::kControlBorder));
+                const COLORREF fInk = disabled ? qiewer::editorshell::kTextDisabled
+                    : ((filterActive || hovered || pressed) ? qiewer::editorshell::kBrandLightText
+                    : qiewer::editorshell::kNeutralIcon);
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dis->hDC, dis->rcItem, 6.0f * scale, qiewer::editorshell::kPanelColor,
+                    true, fFill, true, fBorder, std::max(1.0f, scale));
+                const auto fIcon = g_layerView == LayerViewFilter::Text ? qiewer::lucide::Icon::Type
+                    : (g_layerView == LayerViewFilter::Image ? qiewer::lucide::Icon::Image
+                    : (g_layerView == LayerViewFilter::Smart ? qiewer::lucide::Icon::Box
+                    : qiewer::lucide::Icon::TableOfContents));
+                const int iconSz = std::max(12, PsdUiPx(hwnd, 14));
+                const int chevSz = std::max(8, PsdUiPx(hwnd, 10));
+                const int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+                const int totalW = iconSz + PsdUiPx(hwnd, 2) + chevSz;
+                const int startX = (dis->rcItem.left + dis->rcItem.right - totalW) / 2;
+                qiewer::lucide::Draw(dis->hDC,
+                    RECT{startX, cy - iconSz / 2, startX + iconSz, cy - iconSz / 2 + iconSz},
+                    fIcon, fInk, qiewer::lucide::kDefaultStrokeWidth);
+                qiewer::lucide::Draw(dis->hDC,
+                    RECT{startX + iconSz + PsdUiPx(hwnd, 2), cy - chevSz / 2,
+                         startX + totalW, cy - chevSz / 2 + chevSz},
+                    qiewer::lucide::Icon::ChevronDown, fInk, qiewer::lucide::kDefaultStrokeWidth);
+                return TRUE;
+            }
+
+            COLORREF fillColor = qiewer::editorshell::kSurfaceCard;
+            COLORREF borderColor = qiewer::editorshell::kControlBorder;
+            COLORREF textColor = qiewer::editorshell::kTextPrimary;
+            bool drawBorder = true;
+            bool boldText = false;
+            float radiusPx = 5.0f * scale;
+            if (isSegment) {
+                const auto seg = fasticc::ResolveSegmentVisual(!disabled, active, hovered, pressed);
+                fillColor = seg.drawSurface ? qiewer::editorshell::ToColorRef(seg.background)
+                    : qiewer::editorshell::kGroupBg;
+                borderColor = seg.drawBorder ? qiewer::editorshell::ToColorRef(seg.border)
+                    : qiewer::editorshell::kDividerColor;
+                textColor = qiewer::editorshell::ToColorRef(seg.text);
+                drawBorder = seg.drawBorder;
+                boldText = active;
+                radiusPx = 5.0f * scale;
+            } else if (isPrimaryCta) {
+                fillColor = disabled
+                    ? qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitDisabled)
+                    : pressed ? qiewer::editorshell::kPrimarySubmitPress
+                    : hovered ? qiewer::editorshell::kPrimarySubmitHover
+                    : qiewer::editorshell::kPrimarySubmit;
+                borderColor = fillColor;
+                textColor = qiewer::editorshell::kSurfaceCard;
+                drawBorder = false;
+                boldText = true;
+                radiusPx = 6.0f * scale;
+            } else if (isSoftEmphasis) {
+                fillColor = disabled ? qiewer::editorshell::kGroupBg
+                    : pressed ? qiewer::editorshell::kBrandPressedFill
+                    : hovered ? qiewer::editorshell::kBrandHoverFill
+                    : qiewer::editorshell::kBrandLightFill;
+                borderColor = disabled ? qiewer::editorshell::kDividerColor
+                    : focused ? qiewer::editorshell::kPrimarySubmit
+                    : qiewer::editorshell::kBrandLightBorder;
+                textColor = disabled ? qiewer::editorshell::kTextDisabled
+                    : qiewer::editorshell::kBrandLightText;
+                radiusPx = 6.0f * scale;
+            } else {
+                fillColor = disabled ? qiewer::editorshell::kGroupBg
+                    : pressed ? qiewer::editorshell::kBrandPressedFill
+                    : hovered ? qiewer::editorshell::kBrandHoverFill
+                    : qiewer::editorshell::kSurfaceCard;
+                borderColor = disabled ? qiewer::editorshell::kDividerColor
+                    : focused ? qiewer::editorshell::kPrimarySubmit
+                    : (pressed || hovered) ? qiewer::editorshell::kBrandLightBorder
+                    : qiewer::editorshell::kControlBorder;
+                textColor = disabled ? qiewer::editorshell::kTextDisabled
+                    : (pressed || hovered) ? qiewer::editorshell::kBrandLightText
+                    : qiewer::editorshell::kTextPrimary;
+            }
+            const COLORREF btnOuterBg = isSegment
+                ? qiewer::editorshell::kGroupBg
+                : (IsInspectorCardControl(dis->hwndItem)
+                    ? qiewer::editorshell::kSurfaceCard
+                    : qiewer::editorshell::kPanelColor);
+            qiewer::editorshell::PaintSmoothRoundRect(
+                dis->hDC, dis->rcItem, radiusPx, btnOuterBg,
+                true, fillColor, drawBorder, borderColor, std::max(1.0f, scale));
+
+            SetBkMode(dis->hDC, TRANSPARENT);
+            if (isColorPicker) {
+                const auto rgbOpt = CurrentSelectedTextLayerRgb();
+                const int swatchSize = std::max(10, PsdUiPx(hwnd, 13));
+                const int swatchX = dis->rcItem.left + PsdUiPx(hwnd, 8);
+                const int swatchY = (dis->rcItem.top + dis->rcItem.bottom - swatchSize) / 2;
+                const RECT swatchRc{swatchX, swatchY, swatchX + swatchSize, swatchY + swatchSize};
+                const COLORREF swatchColor = rgbOpt
+                    ? RGB((*rgbOpt >> 16) & 0xFFu, (*rgbOpt >> 8) & 0xFFu, *rgbOpt & 0xFFu)
+                    : qiewer::editorshell::kGroupBg;
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dis->hDC, swatchRc, 3.0f * scale, fillColor,
+                    true, swatchColor, true,
+                    disabled ? qiewer::editorshell::kDividerColor : qiewer::editorshell::kControlBorder,
+                    std::max(1.0f, scale));
+                const std::wstring hexLabel = rgbOpt ? fasticc::FormatHexRgb(*rgbOpt) : L"—";
+                RECT hexRc{swatchRc.right + PsdUiPx(hwnd, 7), dis->rcItem.top,
+                    dis->rcItem.right - PsdUiPx(hwnd, 6), dis->rcItem.bottom};
+                SetTextColor(dis->hDC, textColor);
+                HFONT mono = g_monoFont ? g_monoFont : g_uiFont;
+                HFONT oldFont = mono ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, mono)) : nullptr;
+                DrawTextW(dis->hDC, hexLabel.c_str(), -1, &hexRc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                if (oldFont) SelectObject(dis->hDC, oldFont);
+                return TRUE;
+            }
+
+            SetTextColor(dis->hDC, textColor);
+            HFONT drawFont = (boldText && g_uiBoldFont) ? g_uiBoldFont : g_uiFont;
+            HFONT oldFont = drawFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, drawFont)) : nullptr;
+            RECT tr = dis->rcItem;
+            DrawTextW(dis->hDC, text, -1, &tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             if (oldFont) SelectObject(dis->hDC, oldFont);
             return TRUE;
         }
 
         case WM_CREATE: {
             g_hwnd = hwnd;
-            g_propertyScrollBar = nullptr; g_moreCommandsButton = nullptr; g_propertyScroll = 0;
+            g_propertyScrollBar = nullptr; g_moreCommandsButton = nullptr; g_fitViewButton = nullptr; g_propertyScroll = 0;
             g_popupToggleGuard.Clear();
             g_imagePreviewZOrderInitialized = false;
             DragAcceptFiles(hwnd, TRUE);
@@ -1150,38 +2958,49 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_closeButton = CreateWindowExW(0, L"BUTTON", L"退出", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CLOSE_BUTTON)), nullptr, nullptr);
             TrackOwnerDrawButton(g_closeButton);
-            g_layerSearchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_layerSearchEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_SEARCH_EDIT)), nullptr, nullptr);
             SendMessageW(g_layerSearchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索图层名 / 文字内容"));
+            fasticc::EnableCenteredEditRoundedBorder(g_layerSearchEdit, qiewer::editorshell::kPanelColor);
+            SetWindowSubclass(g_layerSearchEdit, LayerSearchEditSubclassProc, 1, 0);
+            ApplyLayerSearchEditMargins(g_layerSearchEdit);
             g_layerViewFilter = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_VIEW_FILTER)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_layerViewFilter);
             for (const wchar_t* name : {L"快速编辑", L"完整图层", L"文字", L"图片", L"智能对象", L"高级/受限", L"受保护"})
                 SendMessageW(g_layerViewFilter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             SendMessageW(g_layerViewFilter, CB_SETCURSEL, 1, 0);
-            g_layerTargetMenu = CreateWindowExW(0, L"BUTTON", L"目标…", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            g_layerTargetMenu = CreateWindowExW(0, L"BUTTON", L"目标…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_TARGET_MENU)), nullptr, nullptr);
-            g_layerAliasEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            TrackOwnerDrawButton(g_layerTargetMenu);
+            g_layerFilterButton = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_FILTER_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_layerFilterButton);
+            g_layerAliasEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_ALIAS_EDIT)), nullptr, nullptr);
             SendMessageW(g_layerAliasEdit, EM_SETLIMITTEXT, 128, 0);
             SendMessageW(g_layerAliasEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"快速编辑别名（不改 PSD）"));
-            g_replaceEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            fasticc::EnableCenteredEditRoundedBorder(g_layerAliasEdit, qiewer::editorshell::kPanelColor);
+            g_replaceEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REPLACE_EDIT)), nullptr, nullptr);
             SendMessageW(g_replaceEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"替换为…"));
-            g_replaceCurrentButton = CreateWindowExW(0, L"BUTTON", L"替换当前", WS_CHILD | WS_VISIBLE,
+            fasticc::EnableCenteredEditRoundedBorder(g_replaceEdit, qiewer::editorshell::kPanelColor);
+            g_replaceCurrentButton = CreateWindowExW(0, L"BUTTON", L"替换当前", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REPLACE_CURRENT_BUTTON)), nullptr, nullptr);
-            g_replaceAllButton = CreateWindowExW(0, L"BUTTON", L"全部替换", WS_CHILD | WS_VISIBLE,
+            TrackOwnerDrawButton(g_replaceCurrentButton);
+            g_replaceAllButton = CreateWindowExW(0, L"BUTTON", L"全部替换", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REPLACE_ALL_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_replaceAllButton);
 
             // v36: one unified layer panel; the right-side editor follows selection type.
 
             g_layerList = CreateWindowExW(0, L"LISTBOX", nullptr,
-                WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL,
+                WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_LIST)), nullptr, nullptr);
-            SendMessageW(g_layerList, LB_SETITEMHEIGHT, 0, PsdUiPx(hwnd, 78));
             SetWindowSubclass(g_layerList, LayerListSubclassProc, 1, 0);
             g_layerTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                 WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1201,42 +3020,57 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(2003)), nullptr, nullptr);
 
-            g_layerNameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_layerNameEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_NAME_EDIT)), nullptr, nullptr);
+            fasticc::EnableCenteredEditRoundedBorder(g_layerNameEdit, qiewer::editorshell::kSurfaceCard);
 
             g_textContentLabel = CreateWindowExW(0, L"STATIC", L"文字内容",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(2001)), nullptr, nullptr);
 
-            g_textEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_textEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
                 ES_AUTOVSCROLL | ES_WANTRETURN,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_EDIT)), nullptr, nullptr);
+            EnableMultilineEditRoundedBorder(g_textEdit);
 
             g_textFontLabel = CreateWindowExW(0, L"STATIC", L"字体（仅当前文字层）",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(2002)), nullptr, nullptr);
 
-            g_fontSearchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_fontSearchEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SEARCH_EDIT)), nullptr, nullptr);
             SendMessageW(g_fontSearchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索本机字体"));
+            fasticc::EnableCenteredEditRoundedBorder(g_fontSearchEdit, qiewer::editorshell::kPanelColor);
 
-            g_fontCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr,
-                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            g_fontCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_COMBO)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_fontCombo);
 
             g_fontSizeLabel = CreateWindowExW(0, L"STATIC", L"字号", WS_CHILD | WS_VISIBLE,
                 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            g_fontSizeMinusButton = CreateWindowExW(0, L"BUTTON", L"−", WS_CHILD | WS_VISIBLE,
+            g_fontSizeMinusButton = CreateWindowExW(0, L"BUTTON", L"−", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_MINUS)), nullptr, nullptr);
-            g_fontSizeEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+            TrackOwnerDrawButton(g_fontSizeMinusButton);
+            g_fontSizeEdit = CreateWindowExW(0, L"EDIT", nullptr,
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_RIGHT, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_EDIT)), nullptr, nullptr);
-            g_fontSizePlusButton = CreateWindowExW(0, L"BUTTON", L"+", WS_CHILD | WS_VISIBLE,
+            fasticc::EnableCenteredEditRoundedBorder(g_fontSizeEdit, qiewer::editorshell::kSurfaceCard);
+            g_fontSizeTrack = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_TRACK)), nullptr, nullptr);
+            if (g_fontSizeTrack) {
+                SetWindowSubclass(g_fontSizeTrack, ImageScaleTrackSubclassProc, 1, 0);
+                SendMessageW(g_fontSizeTrack, TBM_SETRANGE, TRUE, MAKELPARAM(6, 200));
+                SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, 16);
+            }
+            g_fontSizePlusButton = CreateWindowExW(0, L"BUTTON", L"+", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_PLUS)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_fontSizePlusButton);
 
             g_fontStatus = CreateWindowExW(0, L"STATIC", L"字体：—",
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -1247,33 +3081,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_FEATURE_STATUS)), nullptr, nullptr);
 
             g_fontAdobeButton = CreateWindowExW(0, L"BUTTON", L"Adobe Fonts",
-                WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_ADOBE_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_fontAdobeButton);
             g_fontGoogleButton = CreateWindowExW(0, L"BUTTON", L"Google Fonts",
-                WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_GOOGLE_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_fontGoogleButton);
             g_fontWebButton = CreateWindowExW(0, L"BUTTON", L"搜索字体下载",
-                WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_WEB_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_fontWebButton);
 
             g_imageNameLabel = CreateWindowExW(0, L"STATIC", L"图层名",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            g_imageNameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_imageNameEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_NAME_EDIT)), nullptr, nullptr);
+            fasticc::EnableCenteredEditRoundedBorder(g_imageNameEdit, qiewer::editorshell::kPanelColor);
             g_imageReplaceLabel = CreateWindowExW(0, L"STATIC", L"替换图片",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            g_imagePathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+            g_imagePathEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_PATH_EDIT)), nullptr, nullptr);
+            fasticc::EnableCenteredEditRoundedBorder(g_imagePathEdit, qiewer::editorshell::kPanelColor);
             g_imageChooseButton = CreateWindowExW(0, L"BUTTON", L"选择图片…",
-                WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_CHOOSE_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageChooseButton);
             g_imageFitLabel = CreateWindowExW(0, L"STATIC", L"适配",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            g_imageFitCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr,
-                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 0, 0, 0, 0, hwnd,
+            g_imageFitCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_FIT_COMBO)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_imageFitCombo);
             SendMessageW(g_imageFitCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"适应（完整显示）"));
             SendMessageW(g_imageFitCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"填满（等比裁切）"));
             SendMessageW(g_imageFitCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"拉伸到原图层"));
@@ -1298,21 +3139,41 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_PREVIEW_HINT)), nullptr, nullptr);
             g_imageScaleTrack = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-                WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_AUTOTICKS,
+                WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
                 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_SCALE_TRACK)), nullptr, nullptr);
             if (g_imageScaleTrack)
                 SetWindowSubclass(g_imageScaleTrack, ImageScaleTrackSubclassProc, 1, 0);
             SendMessageW(g_imageScaleTrack, TBM_SETRANGE, TRUE, MAKELPARAM(25, 400));
-            SendMessageW(g_imageScaleTrack, TBM_SETTICFREQ, 25, 0);
             SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, 100);
+            g_imageScaleEdit = CreateWindowExW(0, L"EDIT", L"100",
+                WS_CHILD | ES_AUTOHSCROLL | ES_RIGHT, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_SCALE_EDIT)), nullptr, nullptr);
+            fasticc::EnableCenteredEditRoundedBorder(g_imageScaleEdit, qiewer::editorshell::kSurfaceCard);
+            g_imageRotationTrack = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_ROTATION_TRACK)), nullptr, nullptr);
+            if (g_imageRotationTrack) {
+                SetWindowSubclass(g_imageRotationTrack, ImageScaleTrackSubclassProc, 1, 0);
+                SendMessageW(g_imageRotationTrack, TBM_SETRANGE, TRUE, MAKELPARAM(-180, 180));
+                SendMessageW(g_imageRotationTrack, TBM_SETPOS, TRUE, 0);
+            }
+            g_containerRotationTrack = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CONTAINER_ROTATION_TRACK)), nullptr, nullptr);
+            if (g_containerRotationTrack) {
+                SetWindowSubclass(g_containerRotationTrack, ImageScaleTrackSubclassProc, 1, 0);
+                SendMessageW(g_containerRotationTrack, TBM_SETRANGE, TRUE, MAKELPARAM(-180, 180));
+                SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE, 0);
+            }
             g_imageTransformStatus = CreateWindowExW(0, L"STATIC", L"缩放/位置：—",
                 WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_TRANSFORM_STATUS)), nullptr, nullptr);
             g_imageResetButton = CreateWindowExW(0, L"BUTTON", L"复位",
-                WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_RESET_BUTTON)), nullptr, nullptr);
-            g_imageExportButton = CreateWindowExW(0, L"BUTTON", L"导出",
+            TrackOwnerDrawButton(g_imageResetButton);
+            g_imageExportButton = CreateWindowExW(0, L"BUTTON", L"导出图片",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_EXPORT_BUTTON)), nullptr, nullptr);
             TrackOwnerDrawButton(g_imageExportButton);
@@ -1350,20 +3211,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
                 TrackOwnerDrawButton(out);
             };
-            createToolButton(g_toolSelectMoveButton, IDC_TOOL_SELECT_MOVE, L"选择/移动");
-            createToolButton(g_toolTextButton, IDC_TOOL_TEXT, L"文字");
-            createToolButton(g_toolImageButton, IDC_TOOL_IMAGE, L"图片替换");
-            createToolButton(g_toolTransformButton, IDC_TOOL_TRANSFORM, L"变换");
-            createToolButton(g_toolBatchButton, IDC_TOOL_BATCH, L"批量修改");
-            SetWindowTextW(g_toolSelectMoveButton, L"选择");
-            SetWindowTextW(g_toolImageButton, L"图片");
-            SetWindowTextW(g_toolBatchButton, L"批量");
+            createToolButton(g_toolSelectMoveButton, IDC_TOOL_SELECT_MOVE, L"选择");
+            createToolButton(g_toolBatchButton, IDC_TOOL_BATCH, L"批量");
             createToolButton(g_textCancelButton, IDC_TEXT_CANCEL, L"取消");
-            createToolButton(g_textConfirmButton, IDC_TEXT_CONFIRM, L"确定");
+            createToolButton(g_textConfirmButton, IDC_TEXT_CONFIRM, L"应用修改");
             createToolButton(g_undoButton, IDC_UNDO, L"撤回");
             createToolButton(g_redoButton, IDC_REDO, L"重做");
             createToolButton(g_renderToImageButton, IDC_RENDER_TO_IMAGE, L"渲染为图片并编辑");
-            createToolButton(g_containerAdjustButton, IDC_CONTAINER_ADJUST, L"调整容器");
+            createToolButton(g_containerAdjustButton, IDC_CONTAINER_ADJUST, L"调整容器内图片");
             createToolButton(g_containerRemoveButton, IDC_CONTAINER_REMOVE, L"移除容器");
             createToolButton(g_containerRestoreButton, IDC_CONTAINER_RESTORE, L"恢复原容器");
             createToolButton(g_containerLockButton, IDC_CONTAINER_LOCK, L"锁定比例");
@@ -1372,11 +3227,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             createToolButton(g_clippingCancelButton, IDC_CLIPPING_MOVE_CANCEL, L"取消");
             createToolButton(g_textColorButton, IDC_TEXT_COLOR, L"颜色");
 
-            auto createCompactEdit = [&](HWND& out, int id, const wchar_t* cue) {
-                out = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
-                    WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+            auto createCompactEdit = [&](HWND& out, int id, const wchar_t* cue, bool numeric = true) {
+                const DWORD alignStyle = numeric ? ES_RIGHT : ES_LEFT;
+                out = CreateWindowExW(0, L"EDIT", nullptr,
+                    WS_CHILD | ES_AUTOHSCROLL | alignStyle, 0, 0, 0, 0, hwnd,
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
                 if (out && cue) SendMessageW(out, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+                fasticc::EnableCenteredEditRoundedBorder(out, qiewer::editorshell::kSurfaceCard);
             };
             auto createFieldLabel = [&](HWND& out, const wchar_t* text) {
                 out = CreateWindowExW(0, L"STATIC", text,
@@ -1386,10 +3243,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             createFieldLabel(g_imageOffsetXLabel, L"X 偏移");
             createFieldLabel(g_imageOffsetYLabel, L"Y 偏移");
             createFieldLabel(g_imageRotationLabel, L"旋转 (°)");
-            createFieldLabel(g_containerXLabel, L"X 位置");
-            createFieldLabel(g_containerYLabel, L"Y 位置");
-            createFieldLabel(g_containerWLabel, L"宽度 W");
-            createFieldLabel(g_containerHLabel, L"高度 H");
+            createFieldLabel(g_containerXLabel, L"X");
+            createFieldLabel(g_containerYLabel, L"Y");
+            createFieldLabel(g_containerWLabel, L"W");
+            createFieldLabel(g_containerHLabel, L"H");
             createFieldLabel(g_containerRotationLabel, L"旋转 (°)");
             createCompactEdit(g_containerXEdit, IDC_CONTAINER_X, L"X");
             createCompactEdit(g_containerYEdit, IDC_CONTAINER_Y, L"Y");
@@ -1402,18 +3259,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             AttachPsdNumericScrubControls();
 
             g_textAlignCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 0, 0, hwnd,
+                WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_ALIGN)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_textAlignCombo);
             for (const wchar_t* item : {L"左对齐", L"居中", L"右对齐"})
                 SendMessageW(g_textAlignCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+            createToolButton(g_textAlignLeftButton, IDC_TEXT_ALIGN_LEFT, L"左");
+            createToolButton(g_textAlignCenterButton, IDC_TEXT_ALIGN_CENTER, L"中");
+            createToolButton(g_textAlignRightButton, IDC_TEXT_ALIGN_RIGHT, L"右");
 
             g_batchSearchEdit = CreateWindowExW(0, L"EDIT", nullptr,
                 WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_SEARCH)), nullptr, nullptr);
             SendMessageW(g_batchSearchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索图层"));
+            fasticc::EnableCenteredEditRoundedBorder(g_batchSearchEdit, qiewer::editorshell::kPanelColor);
             g_batchFilterCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 0, 0, hwnd,
+                WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_FILTER)), nullptr, nullptr);
+            TrackOwnerDrawCombo(g_batchFilterCombo);
             for (const wchar_t* item : {L"全部", L"T文字", L"图片"})
                 SendMessageW(g_batchFilterCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
             SendMessageW(g_batchFilterCombo, CB_SETCURSEL, 0, 0);
@@ -1437,7 +3300,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = const_cast<wchar_t*>(cols[ci]); col.cx = widths[ci];
                 ListView_InsertColumn(g_batchList, ci, &col);
             }
-            createCompactEdit(g_batchNewContentEdit, IDC_BATCH_NEW_CONTENT, L"当前行的新内容 / 图片路径");
+            createCompactEdit(g_batchNewContentEdit, IDC_BATCH_NEW_CONTENT, L"当前行的新内容 / 图片路径", false);
+            fasticc::EnableCenteredEditRoundedBorder(g_batchNewContentEdit, qiewer::editorshell::kPanelColor);
             createToolButton(g_batchChooseImageButton, IDC_BATCH_CHOOSE_IMAGE, L"选择图片");
             createToolButton(g_batchStageButton, IDC_BATCH_STAGE, L"写入当前行");
             createToolButton(g_batchCancelButton, IDC_BATCH_CANCEL, L"取消批量");
@@ -1451,24 +3315,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (obsolete) ShowWindow(obsolete, SW_HIDE);
             }
 
-            for (HWND c : {g_pathLabel, g_infoLabel, g_closeButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit, g_replaceEdit,
+            for (HWND c : {g_pathLabel, g_infoLabel, g_closeButton, g_layerFilterButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit, g_replaceEdit,
                            g_replaceCurrentButton, g_replaceAllButton, g_layerList, g_textNameLabel, g_layerNameEdit,
                            g_textContentLabel, g_textEdit, g_textFontLabel, g_fontSearchEdit, g_fontCombo,
                            g_fontSizeLabel, g_fontSizeMinusButton, g_fontSizeEdit, g_fontSizePlusButton, g_fontStatus,
                            g_layerFeatureStatus, g_fontAdobeButton, g_fontGoogleButton, g_fontWebButton,
                            g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel,
                            g_imagePathEdit, g_imageChooseButton, g_imageFitLabel, g_imageFitCombo,
-                           g_imageStatus, g_imagePreviewHint, g_imageScaleTrack, g_imageTransformStatus,
+                           g_imageStatus, g_imagePreviewHint, g_imageScaleTrack, g_imageScaleEdit, g_fontSizeTrack, g_imageRotationTrack, g_containerRotationTrack, g_imageTransformStatus,
                            g_imageResetButton, g_imageExportButton, g_dirtyStatus, g_saveOriginalButton, g_saveButton,
-                           g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton, g_toolTransformButton,
-                           g_toolBatchButton, g_textCancelButton, g_textConfirmButton, g_undoButton, g_redoButton,
+                           g_toolSelectMoveButton, g_toolBatchButton, g_textCancelButton, g_textConfirmButton, g_undoButton, g_redoButton,
                            g_renderToImageButton, g_containerAdjustButton, g_containerRemoveButton, g_containerRestoreButton,
                            g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit,
                            g_imageOffsetXEdit, g_imageOffsetYEdit, g_imageRotationEdit,
                            g_imageOffsetXLabel, g_imageOffsetYLabel, g_imageRotationLabel,
                            g_containerXLabel, g_containerYLabel, g_containerWLabel, g_containerHLabel,
                            g_containerRotationLabel, g_layerAliasLabel,
-                           g_containerLockButton, g_textColorButton, g_textAlignCombo, g_batchSearchEdit, g_batchFilterCombo,
+                           g_containerLockButton, g_textColorButton, g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_batchSearchEdit, g_batchFilterCombo,
                            g_clippingIndependentButton, g_clippingLinkedButton, g_clippingCancelButton,
                            g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
                            g_batchCancelButton, g_batchConfirmButton}) {
@@ -1493,6 +3356,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 #ifdef WM_DPICHANGED_AFTERPARENT
         case WM_DPICHANGED_AFTERPARENT:
             RecreatePsdUiFont(hwnd);
+            UpdateOwnerDrawComboItemHeights(hwnd);
             // Layout() repositions/redraws visible controls and invalidates the
             // backing preview when DPI changes its panel geometry. Avoid a second
             // full workspace erase/repaint here.
@@ -1567,6 +3431,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageInteractionBaseline.reset();
             g_imageInteractionLayer = -1;
             g_workspaceTool = PsdWorkspaceTool::SelectMove;
+            g_imageContentAdjustMode = false;
+            if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
             g_canvasZoom = 1.0;
             g_clippingMoveMode = PsdClippingMoveMode::Independent;
             g_collapsedGroupStackIndices.clear();
@@ -1587,7 +3453,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_psdDocumentViewportReady = false;
             g_psdReadiness = PsdWorkspaceReadiness::ModelReady;
             g_psdReadiness = PsdWorkspaceReadiness::PreviewPending;
-            InvalidateFastInteractionBackdrop();
             UpdateImagePreviewHint();
 
             SetWindowTextW(g_pathLabel, g_openPath.c_str());
@@ -1600,6 +3465,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_allUnifiedLayers.begin(), g_allUnifiedLayers.end(),
                 [](const UnifiedLayerRef& ref) { return ref.kind != UnifiedLayerKind::Other; }));
             const PsdHeader h{result->version, result->depth, result->colorMode};
+            g_hasDocHeader = true;
+            g_docHeaderVersion = result->version;
+            g_docHeaderDepth = result->depth;
+            g_docHeaderColorMode = result->colorMode;
             std::wstring info = HeaderDescription(h) + L" · 可编辑图层 " +
                                 std::to_wstring(editableCount) + L" 个 · PSD 编辑工作区";
             g_psdWorkspaceReadyInfoText = info;
@@ -1654,7 +3523,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         std::make_shared<const psdtext::RgbRaster>(g_imageBasePreview);
                 }
                 g_imagePreviewSourceNote = std::move(result->previewNote);
-                InvalidateFastInteractionBackdrop();
                 UpdateImagePreviewHint();
                 RebuildImagePreviewCache();
                 g_psdDocumentViewportReady = !g_imageCompositedPreview.rgb.empty() &&
@@ -1703,6 +3571,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             selectedBatch && selectedBatch->first == UnifiedLayerKind::Image);
                     }
                 }
+            } else {
+                g_imageContentAdjustMode = false;
+                if (g_containerAdjustButton) SetWindowTextW(g_containerAdjustButton, L"调整容器内图片");
             }
             UpdatePsdWorkspaceReadinessUiState();
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
@@ -1722,14 +3593,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::unique_ptr<LayerThumbReady> ready(reinterpret_cast<LayerThumbReady*>(lParam));
             if (!ready) return 0;
 
-            // A text-move proxy is prepared from immutable source glyph and
-            // background pixels. Other document revisions do not invalidate
-            // that proof; only session/document ownership does. Ordinary image
-            // previews remain revision-bound so stale pixels cannot appear.
+            // Original image thumbnails and text-move proxies are derived from
+            // immutable source pixels for this document generation, so other
+            // revisions (e.g. eye toggles, renames, transforms) do not stale
+            // them. Text thumbnails and image interaction previews remain
+            // revision-bound so stale edited pixels cannot appear.
             const bool stale =
                 ready->sessionGeneration != g_sessionGeneration ||
                 ready->documentGeneration != g_documentGeneration ||
-                (!ready->textMoveProxyOnly && ready->revision != g_currentRevision);
+                (ready->revisionBound && ready->revision != g_currentRevision);
             {
                 std::lock_guard lock(g_layerThumbMutex);
                 g_layerThumbPending.erase(ready->key);
@@ -1788,13 +3660,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (keepSource) {
                         auto& image = g_doc->imageInfo(ready->sourceIndex);
                         image.interactionSourcePreview = std::move(ready->interactionSource);
-                        InvalidateFastInteractionBackdrop();
                         if (g_selectedImageLayer == static_cast<int>(ready->sourceIndex)) {
-                            if (!image.sourceImage) {
-                                g_previewSourceBitmapDirty = true;
-                                g_previewD2dSourceBitmap.Reset();
+                            // Never call LoadImageLayerIntoUi while a drag/interaction
+                            // transaction is active: it terminates the baseline mid-drag.
+                            if (!g_previewDragging && !g_imageInteractionBaseline) {
+                                LoadImageLayerIntoUi(g_selectedImageLayer);
                             }
-                            LoadImageLayerIntoUi(g_selectedImageLayer);
                             SetPsdOperationStatus(L"图层交互预览已准备完成。");
                         }
                     }
@@ -1804,7 +3675,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            if (g_layerList) InvalidateRect(g_layerList, nullptr, FALSE);
+            if (g_layerList) {
+                bool invalidatedRow = false;
+                for (size_t ri = 0; ri < g_unifiedLayers.size(); ++ri) {
+                    const auto& ur = g_unifiedLayers[ri];
+                    bool match = (ur.kind == UnifiedLayerKind::Image && ur.sourceIndex == ready->sourceIndex);
+                    if (!match && ur.kind == UnifiedLayerKind::Other && !ur.group && g_doc && ur.sourceIndex < g_doc->rawLayerCount()) {
+                        const auto raw = g_doc->rawLayerInfo(ur.sourceIndex);
+                        match = raw.image_index && *raw.image_index == ready->sourceIndex;
+                    }
+                    if (match) {
+                        InvalidateLayerListRow(g_layerList, static_cast<int>(ri));
+                        invalidatedRow = true;
+                    }
+                }
+                if (!invalidatedRow) InvalidateRect(g_layerList, nullptr, FALSE);
+            }
             if (g_batchList && IsWindowVisible(g_batchList)) InvalidateRect(g_batchList, nullptr, FALSE);
             return 0;
         }
@@ -1846,7 +3732,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_originalViewportScene = std::move(result->viewportScene);
                     return 0;
                 }
-                g_viewportDragPreview = {};
                 g_viewportScene = std::move(result->viewportScene);
                 g_viewportSceneGeneration = result->generation;
                 if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
@@ -1863,10 +3748,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (result->exactReady) {
                 const bool viewportChanged = result->viewportSampling != CurrentViewportSampling();
-                g_viewportDragPreview = {};
+                const bool sameViewportAlreadyActive = !viewportChanged && result->viewportScene &&
+                    g_viewportScene == result->viewportScene &&
+                    g_viewportSceneGeneration == result->generation &&
+                    !g_imageInteractionBaseline;
                 g_viewportScene = viewportChanged ? nullptr : std::move(result->viewportScene);
                 g_viewportSceneGeneration = result->generation;
-                if (!g_viewportScene) g_viewportCompositor.Reset();
+                if (!g_viewportScene) {
+                    if (!g_imageInteractionBaseline) g_viewportDragPreview = {};
+                    g_viewportCompositor.Reset();
+                }
                 g_imageCompositedPreview = std::move(result->exactPreview);
                 g_imagePreviewBgra = std::move(result->exactBgra);
                 g_exactPreviewGeneration = result->generation;
@@ -1882,7 +3773,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 RefreshTextOverflowWarningUi();
                 g_previewExactBitmapDirty = true;
                 g_previewD2dExactBitmap.Reset();
-                g_previewGpuLive = false;
                 UpdateImagePreviewHint();
                 if (provisional) {
                     SetPsdOperationStatus(g_imageStackApproxNote);
@@ -1892,6 +3782,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         : L"预览已完成 · " + g_imageStackApproxNote);
                 }
                 if (viewportChanged) QueueViewportRefinement();
+                if (g_imagePreview) {
+                    if (!sameViewportAlreadyActive || provisional || g_previewDeviceRecovering) {
+                        InvalidateRect(g_imagePreview, nullptr, FALSE);
+                    } else if (PsdPanelRectVisible(g_inspectorStatusRect)) {
+                        InvalidateRect(g_imagePreview, &g_inspectorStatusRect, FALSE);
+                    }
+                }
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview,
+                    metricsContext,
+                    provisional ? L"provisional" : L"received");
+                return 0;
             }
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
             EmitPsdMetricsOutcome(
@@ -1929,15 +3831,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_imagePreviewSettleTimerId && wParam == g_imagePreviewSettleTimerId) {
                 KillImagePreviewSettleTimer(hwnd);
                 if (g_imageInteractionBaseline && !g_previewDragging &&
-                    !g_previewScaleFramePending) {
+                    !g_previewScaleFramePending && !g_numericScrubState.active) {
                     CommitImageInteractionUiFeedback();
-                    EndFastImageInteraction(g_previewFastInteraction);
+                    EndFastImageInteraction(true);
                 }
                 return 0;
             }
             if (wParam == IDT_IMAGE_EXACT_PREVIEW_QUEUE) {
                 KillTimer(hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
-                if (!g_previewFastInteraction && g_doc &&
+                if (!g_imageInteractionBaseline && g_doc &&
                     (HasPendingImagePreviewEdit() || g_doc->hasVisualTextEdit())) {
                     QueueExactPreviewAsync();
                 }
@@ -2010,6 +3912,67 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_HSCROLL: {
             if (!PsdCanMutate()) return 0;
+            const HWND trackHwnd = reinterpret_cast<HWND>(lParam);
+            if (trackHwnd == g_fontSizeTrack && !g_loadingUi && g_doc && g_selectedLayer >= 0) {
+                const int pt = static_cast<int>(SendMessageW(g_fontSizeTrack, TBM_GETPOS, 0, 0));
+                ApplySelectedFontSize(static_cast<double>(pt), true);
+                return 0;
+            }
+            if (trackHwnd == g_imageRotationTrack && !g_loadingUi && g_doc && g_selectedImageLayer >= 0) {
+                const int deg = static_cast<int>(SendMessageW(g_imageRotationTrack, TBM_GETPOS, 0, 0));
+                const int scrollCode = LOWORD(wParam);
+                if (g_imageRotationEdit) {
+                    g_loadingUi = true;
+                    SetDoubleControl(g_imageRotationEdit, static_cast<double>(deg));
+                    g_loadingUi = false;
+                }
+                if (scrollCode == TB_ENDTRACK || (scrollCode != TB_THUMBTRACK && scrollCode != TB_THUMBPOSITION)) {
+                    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_IMAGE_ROTATION, EN_KILLFOCUS),
+                        reinterpret_cast<LPARAM>(g_imageRotationEdit));
+                }
+                return 0;
+            }
+            if (trackHwnd == g_containerRotationTrack && !g_loadingUi && g_doc && g_selectedImageLayer >= 0) {
+                const int deg = static_cast<int>(SendMessageW(g_containerRotationTrack, TBM_GETPOS, 0, 0));
+                const int scrollCode = LOWORD(wParam);
+                if (g_containerRotationEdit) {
+                    g_loadingUi = true;
+                    SetDoubleControl(g_containerRotationEdit, static_cast<double>(deg));
+                    g_loadingUi = false;
+                }
+                if (scrollCode == TB_ENDTRACK || (scrollCode != TB_THUMBTRACK && scrollCode != TB_THUMBPOSITION)) {
+                    ApplyContainerControlsAsOperation();
+                }
+                return 0;
+            }
+            if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi && g_doc && g_editorMode == 2) {
+                const auto sel = CurrentUnifiedSelectionRef();
+                if (sel && sel->group && GroupScaleCapability(*sel)) {
+                    const int scrollCode = LOWORD(wParam);
+                    if (scrollCode == TB_ENDTRACK && !g_imageInteractionBaseline) return 0;
+                    const int scalePosition = static_cast<int>(SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
+                    if (!BeginPsdGroupInteractionTransaction(*sel, true)) return 0;
+                    if (!g_groupInteractionBaselineBounds) return 0;
+                    const auto base = *g_groupInteractionBaselineBounds;
+                    const double factor = std::clamp(scalePosition / 100.0, 0.25, 4.0);
+                    const double cx = base.x + base.width * 0.5;
+                    const double cy = base.y + base.height * 0.5;
+                    const double nw = std::max(1.0, base.width * factor);
+                    const double nh = std::max(1.0, base.height * factor);
+                    ScaleGroupDescendantsFromBaseline(*sel, *g_imageInteractionBaseline, base,
+                        LayerContainerState{cx - nw * 0.5, cy - nh * 0.5, nw, nh, 0.0});
+                    UpdateViewportDragPreview();
+                    UpdateGroupTransformUi();
+                    const bool thumbGesture =
+                        scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION;
+                    if (scrollCode == TB_ENDTRACK || !thumbGesture) {
+                        EndFastImageInteraction(true);
+                    } else if (g_imagePreview) {
+                        InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    }
+                }
+                return 0;
+            }
             if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi &&
                 g_doc && g_selectedImageLayer >= 0) {
                 const size_t imageIndex = static_cast<size_t>(g_selectedImageLayer);
@@ -2018,6 +3981,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_doc->imageContentTransformCapability(imageIndex) ||
                     (imageOwnsContainer && g_doc->imageContainerTransformCapability(imageIndex))) {
                     const int scrollCode = LOWORD(wParam);
+                    if (scrollCode == TB_ENDTRACK && !g_imageInteractionBaseline) return 0;
                     const int scalePosition = static_cast<int>(SendMessageW(g_imageScaleTrack, TBM_GETPOS, 0, 0));
                     BeginFastImageInteraction(true);
                     if (!g_imageInteractionBaseline || g_imageInteractionLayer != g_selectedImageLayer)
@@ -2028,25 +3992,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                     const bool thumbGesture =
                         scrollCode == TB_THUMBTRACK || scrollCode == TB_THUMBPOSITION;
-                    if (g_previewFastInteraction || g_viewportDragPreview.base) {
-                        if (scrollCode == TB_ENDTRACK || !thumbGesture) {
-                            // Flush the final thumb position before committing the
-                            // single gesture. Line/page clicks are discrete operations.
-                            StopImageScaleFrameTimer();
-                            ApplyPendingImageScaleFrame();
-                            CommitImageInteractionUiFeedback();
-                            EndFastImageInteraction(true);
-                        } else if (g_viewportDragPreview.base) {
-                            if (!scaleFramePending && g_imagePreview)
-                                InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
-                        } else {
-                            if (!ScheduleImageScaleFrame()) ApplyPendingImageScaleFrame(true);
-                        }
-                    } else {
+                    if (scrollCode == TB_ENDTRACK || !thumbGesture) {
+                        // Flush the final thumb position before committing the
+                        // single gesture. Line/page clicks are discrete operations.
                         StopImageScaleFrameTimer();
                         ApplyPendingImageScaleFrame(true);
-                        if (!thumbGesture || scrollCode == TB_ENDTRACK)
-                            EndFastImageInteraction(false);
+                        CommitImageInteractionUiFeedback();
+                        EndFastImageInteraction(true);
+                    } else if (g_viewportDragPreview.base) {
+                        if (!scaleFramePending && g_imagePreview)
+                            InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    } else {
+                        if (!ScheduleImageScaleFrame()) ApplyPendingImageScaleFrame(true);
                     }
                 }
                 return 0;
@@ -2059,10 +4016,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int code = HIWORD(wParam);
             const bool browseCommand = id == IDC_CLOSE_BUTTON ||
                 id == IDC_LAYER_SEARCH_EDIT || id == IDC_LAYER_LIST ||
-                id == IDC_LAYER_VIEW_FILTER || id == IDC_LAYER_TARGET_MENU || id == IDC_LAYER_ALIAS_EDIT ||
-                id == IDC_TOOL_SELECT_MOVE || id == IDC_TOOL_TEXT ||
-                id == IDC_TOOL_IMAGE || id == IDC_TOOL_TRANSFORM ||
-                id == IDC_TOOL_BATCH;
+                id == IDC_LAYER_VIEW_FILTER || id == IDC_LAYER_FILTER_BUTTON || id == IDC_LAYER_TARGET_MENU || id == IDC_LAYER_ALIAS_EDIT ||
+                id == IDC_TOOL_SELECT_MOVE || id == IDC_TOOL_BATCH || id == IDC_FONT_WEB_BUTTON ||
+                id == IDC_FIT_VIEW_BUTTON;
             const bool recoveryCommand = (id == IDC_UNDO && CanRecoverFailedPreview()) ||
                 (id == IDC_TEXT_CANCEL && CanCancelFailedTextEdit());
             if (!PsdCanMutate() && !browseCommand && !recoveryCommand) return 0;
@@ -2089,9 +4045,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (code == BN_CLICKED) {
                 if (id == IDC_TOOL_SELECT_MOVE) { SetWorkspaceTool(PsdWorkspaceTool::SelectMove); return 0; }
-                if (id == IDC_TOOL_TEXT) { SetWorkspaceTool(PsdWorkspaceTool::Text); return 0; }
-                if (id == IDC_TOOL_IMAGE) { SetWorkspaceTool(PsdWorkspaceTool::ImageReplace); return 0; }
-                if (id == IDC_TOOL_TRANSFORM) { SetWorkspaceTool(PsdWorkspaceTool::Transform); return 0; }
                 if (id == IDC_TOOL_BATCH) { SetWorkspaceTool(PsdWorkspaceTool::Batch); return 0; }
                 if (id == IDC_CLIPPING_MOVE_INDEPENDENT || id == IDC_CLIPPING_MOVE_LINKED) {
                     if (id == IDC_CLIPPING_MOVE_LINKED && g_doc) {
@@ -2130,7 +4083,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (id == IDC_CLIPPING_MOVE_CANCEL) {
-                    if (g_imageInteractionBaseline || g_previewDragging || g_previewFastInteraction)
+                    if (g_imageInteractionBaseline || g_previewDragging)
                         CancelPsdImageInteraction();
                     g_clippingMoveMode = PsdClippingMoveMode::Independent;
                     SetPsdOperationStatus(L"已取消当前移动并恢复独立移动。");
@@ -2143,7 +4096,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (id == IDC_UNDO) { UndoPsdOperation(); return 0; }
                 if (id == IDC_REDO) { RedoPsdOperation(); return 0; }
                 if (id == IDC_RENDER_TO_IMAGE) { RenderAsImageAndEdit(); return 0; }
-                if (id == IDC_CONTAINER_ADJUST) { SetWorkspaceTool(PsdWorkspaceTool::Transform); LoadContainerControls(); return 0; }
+                if (id == IDC_CONTAINER_ADJUST) { SetImageContentAdjustMode(!g_imageContentAdjustMode); return 0; }
                 if (id == IDC_CONTAINER_REMOVE) { RemoveCurrentContainer(); Layout(hwnd); return 0; }
                 if (id == IDC_CONTAINER_RESTORE) { RestoreCurrentContainer(); Layout(hwnd); return 0; }
                 if (id == IDC_CONTAINER_LOCK && g_doc && g_selectedImageLayer >= 0) {
@@ -2154,25 +4107,82 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (id == IDC_TEXT_COLOR && g_doc && g_selectedLayer >= 0) {
-                    CHOOSECOLORW cc{};
-                    static COLORREF custom[16]{};
-                    const auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
-                    const COLORREF initial = RGB(
-                        static_cast<BYTE>(std::clamp(li.editedFillR, 0.0, 1.0) * 255.0),
-                        static_cast<BYTE>(std::clamp(li.editedFillG, 0.0, 1.0) * 255.0),
-                        static_cast<BYTE>(std::clamp(li.editedFillB, 0.0, 1.0) * 255.0));
-                    cc.lStructSize = sizeof(cc); cc.hwndOwner = hwnd; cc.rgbResult = initial;
-                    cc.lpCustColors = custom; cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-                    if (ChooseColorW(&cc)) {
-                        if (!BeginPendingTextEdit()) return 0;
-                        auto& editable = g_doc->info(static_cast<size_t>(g_selectedLayer));
-                        editable.editedFillR = GetRValue(cc.rgbResult) / 255.0;
-                        editable.editedFillG = GetGValue(cc.rgbResult) / 255.0;
-                        editable.editedFillB = GetBValue(cc.rgbResult) / 255.0;
+                    if (g_popupToggleGuard.ConsumePendingSuppress(g_textColorButton)) return 0;
+                    const int layerIndex = g_selectedLayer;
+                    const auto docGeneration = g_documentGeneration;
+                    const auto sessionGeneration = g_sessionGeneration;
+                    const auto& li = g_doc->info(static_cast<size_t>(layerIndex));
+                    const double origR = li.editedFillR;
+                    const double origG = li.editedFillG;
+                    const double origB = li.editedFillB;
+                    const bool origColorChanged = li.colorChanged;
+                    const bool origDirty = li.dirty;
+                    const auto toByte = [](double v) noexcept -> std::uint32_t {
+                        return static_cast<std::uint32_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
+                    };
+                    const std::uint32_t initialRgb =
+                        (toByte(origR) << 16) | (toByte(origG) << 8) | toByte(origB);
+                    RECT btnRect{};
+                    GetWindowRect(g_textColorButton, &btnRect);
+                    const POINT anchor{btnRect.left, btnRect.bottom};
+                    std::uint32_t chosenRgb = initialRgb;
+                    bool previewed = false;
+                    const bool applied = fasticc::ShowHslColorPicker(
+                        hwnd, GetModuleHandleW(nullptr), anchor, initialRgb, &chosenRgb,
+                        [&](std::uint32_t previewRgb) {
+                            if (!g_doc || g_closing ||
+                                docGeneration != g_documentGeneration ||
+                                sessionGeneration != g_sessionGeneration ||
+                                layerIndex < 0 ||
+                                static_cast<size_t>(layerIndex) >= g_doc->layerCount()) return;
+                            auto& editable = g_doc->info(static_cast<size_t>(layerIndex));
+                            editable.editedFillR = static_cast<double>((previewRgb >> 16) & 0xFFu) / 255.0;
+                            editable.editedFillG = static_cast<double>((previewRgb >> 8) & 0xFFu) / 255.0;
+                            editable.editedFillB = static_cast<double>(previewRgb & 0xFFu) / 255.0;
+                            RecomputeTextLayerDirty(editable);
+                            previewed = true;
+                            InvalidateOwnerDrawButton(g_textColorButton);
+                            ScheduleExactPreviewAsync();
+                        },
+                        g_textColorButton);
+                    g_popupToggleGuard.OnModalPopupDismissed(g_textColorButton, applied);
+                    if (!g_doc || g_closing ||
+                        docGeneration != g_documentGeneration ||
+                        sessionGeneration != g_sessionGeneration ||
+                        layerIndex < 0 ||
+                        static_cast<size_t>(layerIndex) >= g_doc->layerCount()) {
+                        return 0;
+                    }
+                    // Restore baseline before BeginPendingTextEdit snapshots undo state
+                    // or when the user cancels/presses Esc.
+                    {
+                        auto& editable = g_doc->info(static_cast<size_t>(layerIndex));
+                        editable.editedFillR = origR;
+                        editable.editedFillG = origG;
+                        editable.editedFillB = origB;
+                        editable.colorChanged = origColorChanged;
+                        editable.dirty = origDirty;
+                    }
+                    if (applied) {
+                        if (!BeginPendingTextEdit()) {
+                            InvalidateOwnerDrawButton(g_textColorButton);
+                            if (previewed) ScheduleExactPreviewAsync();
+                            return 0;
+                        }
+                        auto& editable = g_doc->info(static_cast<size_t>(layerIndex));
+                        editable.editedFillR = static_cast<double>((chosenRgb >> 16) & 0xFFu) / 255.0;
+                        editable.editedFillG = static_cast<double>((chosenRgb >> 8) & 0xFFu) / 255.0;
+                        editable.editedFillB = static_cast<double>(chosenRgb & 0xFFu) / 255.0;
                         RecomputeTextLayerDirty(editable);
                         RefreshTextOverflowWarningUi();
                         ScheduleExactPreviewAsync();
                         UpdateDirtyStatus();
+                        InvalidateOwnerDrawButton(g_textColorButton);
+                    } else if (previewed) {
+                        RefreshTextOverflowWarningUi();
+                        ScheduleExactPreviewAsync();
+                        UpdateDirtyStatus();
+                        InvalidateOwnerDrawButton(g_textColorButton);
                     }
                     return 0;
                 }
@@ -2202,6 +4212,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (selected >= 0 && selected <= static_cast<int>(LayerViewFilter::Protected)) {
                     g_layerView = static_cast<LayerViewFilter>(selected);
                     g_revealedLayerStack.reset();
+                    if (g_layerFilterButton) InvalidateRect(g_layerFilterButton, nullptr, FALSE);
+                    ApplyLayerFilterPreserveSelection(true);
+                }
+                return 0;
+            }
+            if (id == IDC_LAYER_FILTER_BUTTON && code == BN_CLICKED && PsdCanBrowse()) {
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                const auto addItem = [&](UINT cmdId, const wchar_t* label, LayerViewFilter view) {
+                    const UINT flags = MF_STRING | (g_layerView == view ? MF_CHECKED : 0u);
+                    AppendMenuW(menu, flags, cmdId, label);
+                };
+                addItem(1, L"全部图层", LayerViewFilter::All);
+                addItem(2, L"文字", LayerViewFilter::Text);
+                addItem(3, L"图像", LayerViewFilter::Image);
+                addItem(4, L"智能对象", LayerViewFilter::Smart);
+                RECT r{};
+                GetWindowRect(g_layerFilterButton, &r);
+                const UINT cmd = fasticc::TrackTogglePopupMenuEx(
+                    menu, 0u, r.left, r.bottom, hwnd, g_layerFilterButton, g_popupToggleGuard);
+                DestroyMenu(menu);
+                if (cmd >= 1 && cmd <= 4 && PsdCanBrowse()) {
+                    const LayerViewFilter next = cmd == 1 ? LayerViewFilter::All
+                        : (cmd == 2 ? LayerViewFilter::Text
+                        : (cmd == 3 ? LayerViewFilter::Image : LayerViewFilter::Smart));
+                    g_layerView = next;
+                    if (g_layerViewFilter) {
+                        g_loadingUi = true;
+                        SendMessageW(g_layerViewFilter, CB_SETCURSEL, static_cast<WPARAM>(next), 0);
+                        g_loadingUi = false;
+                    }
+                    g_revealedLayerStack.reset();
+                    InvalidateRect(g_layerFilterButton, nullptr, FALSE);
                     ApplyLayerFilterPreserveSelection(true);
                 }
                 return 0;
@@ -2216,13 +4259,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(menu, MF_STRING, 1, L"加入快速编辑目标 / 常用");
                 AppendMenuW(menu, MF_STRING, 2, L"从快速编辑目标排除");
                 AppendMenuW(menu, MF_STRING, 3, L"恢复自动分类");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 4, L"编辑快速别名…");
                 RECT r{}; GetWindowRect(g_layerTargetMenu, &r);
-                const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
-                    r.left, r.bottom, 0, hwnd, nullptr);
+                const UINT cmd = fasticc::TrackTogglePopupMenuEx(
+                    menu, 0u, r.left, r.bottom, hwnd, g_layerTargetMenu, g_popupToggleGuard);
                 DestroyMenu(menu);
                 if (cmd && PsdCanBrowse() && !g_textEditPending &&
-                    documentGeneration == g_documentGeneration && sessionGeneration == g_sessionGeneration)
-                    SetQuickLayerTarget(*ref, cmd == 3 ? std::nullopt : std::optional<bool>(cmd == 1));
+                    documentGeneration == g_documentGeneration && sessionGeneration == g_sessionGeneration) {
+                    if (cmd == 4) {
+                        const auto existing = g_layerAliases.find(ref->stackIndex);
+                        const std::wstring currentAlias = existing == g_layerAliases.end() ? L"" : existing->second;
+                        std::wstring updatedAlias;
+                        if (PromptLayerAliasDialog(hwnd, UnifiedLayerPrimaryName(*ref), currentAlias, updatedAlias)) {
+                            if (updatedAlias.empty()) g_layerAliases.erase(ref->stackIndex);
+                            else g_layerAliases[ref->stackIndex] = updatedAlias;
+                            if (g_layerAliasEdit) {
+                                const bool wasLoading = g_loadingUi;
+                                g_loadingUi = true;
+                                SetWindowTextW(g_layerAliasEdit, updatedAlias.c_str());
+                                g_loadingUi = wasLoading;
+                            }
+                            g_layerViewPreferencesDirty = true;
+                            SaveLayerViewPreferences();
+                            RefreshUnifiedLayerRow(ref->kind, ref->sourceIndex);
+                        }
+                    } else {
+                        SetQuickLayerTarget(*ref, cmd == 3 ? std::nullopt : std::optional<bool>(cmd == 1));
+                    }
+                }
                 return 0;
             }
             if (id == IDC_LAYER_ALIAS_EDIT && code == EN_CHANGE && !g_loadingUi && PsdCanBrowse()) {
@@ -2323,6 +4388,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (id == IDC_FONT_SIZE_EDIT && code == EN_KILLFOCUS && !g_loadingUi &&
+                g_doc && g_selectedLayer >= 0) {
+                double value = 0.0;
+                if (ParseFontSizeText(GetWindowTextString(g_fontSizeEdit), value))
+                    ApplySelectedFontSize(value, true);
+                if (g_textEditPending) ConfirmPendingTextEdit();
+                return 0;
+            }
             if (id == IDC_FONT_SIZE_EDIT && code == EN_CHANGE && !g_loadingUi) {
                 double value = 0.0;
                 if (ParseFontSizeText(GetWindowTextString(g_fontSizeEdit), value)) {
@@ -2341,6 +4414,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (id == IDC_FONT_COMBO && code == CBN_SELCHANGE) {
                 OnFontSelectionChanged();
+                return 0;
+            }
+            if (IsTextAlignSegmentId(id) && code == BN_CLICKED && !g_loadingUi && g_doc && g_selectedLayer >= 0) {
+                fasticc::ScopedPerformanceStage timing(
+                    fasticc::PerformanceStage::PsdTextInput,
+                    CurrentPsdMetricsContext(
+                        g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
+                if (!BeginPendingTextEdit()) return 0;
+                const int justification = id == IDC_TEXT_ALIGN_RIGHT ? 1 : (id == IDC_TEXT_ALIGN_CENTER ? 2 : 0);
+                auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
+                li.editedJustification = justification;
+                if (g_textAlignCombo) {
+                    const int comboSel = justification == 1 ? 2 : (justification == 2 ? 1 : 0);
+                    SendMessageW(g_textAlignCombo, CB_SETCURSEL, comboSel, 0);
+                }
+                RecomputeTextLayerDirty(li);
+                RefreshTextOverflowWarningUi();
+                ScheduleExactPreviewAsync();
+                UpdateDirtyStatus();
+                InvalidateOwnerDrawButton(g_textAlignLeftButton);
+                InvalidateOwnerDrawButton(g_textAlignCenterButton);
+                InvalidateOwnerDrawButton(g_textAlignRightButton);
                 return 0;
             }
             if (id == IDC_TEXT_ALIGN && code == CBN_SELCHANGE && !g_loadingUi && g_doc && g_selectedLayer >= 0) {
@@ -2443,6 +4538,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (id == IDC_IMAGE_SCALE_EDIT && code == EN_KILLFOCUS && !g_loadingUi && g_doc && g_imageScaleTrack) {
+                double pct = 0.0;
+                if (ParseDoubleControl(g_imageScaleEdit, pct)) {
+                    const int clamped = std::clamp(static_cast<int>(std::lround(pct)), 25, 400);
+                    SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE, clamped);
+                    SendMessageW(hwnd, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, 0),
+                        reinterpret_cast<LPARAM>(g_imageScaleTrack));
+                }
+                return 0;
+            }
             if ((id == IDC_CONTAINER_X || id == IDC_CONTAINER_Y || id == IDC_CONTAINER_W ||
                  id == IDC_CONTAINER_H || id == IDC_CONTAINER_ROTATION) && code == EN_KILLFOCUS && !g_loadingUi) {
                 ApplyContainerControlsAsOperation();
@@ -2472,15 +4577,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     UpdateImageTransformUi();
                     SetPsdDynamicLabelText(g_imageStatus, BuildImageStatus(ii));
-                    if (fast) EndFastImageInteraction(true);
-                    else { RebuildImagePreviewCache(); EndFastImageInteraction(false); }
+                    (void)fast;
+                    UpdateViewportDragPreview();
+                    EndFastImageInteraction(true);
                     UpdateDirtyStatus();
                 }
                 return 0;
             }
 
             if (id == IDC_IMAGE_RESET_BUTTON && code == BN_CLICKED) {
-                ResetCurrentImageTransform();
+                if (g_editorMode == 0 && g_doc && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                    const size_t textIdx = static_cast<size_t>(g_selectedLayer);
+                    UnifiedLayerRef textRef{UnifiedLayerKind::Text, textIdx, g_doc->info(textIdx).stackIndex, 0, false};
+                    RunPsdLayerRowAction(textRef, PsdLayerRowAction::Reset);
+                } else {
+                    ResetCurrentImageTransform();
+                }
+                return 0;
+            }
+
+            if (id == IDC_FIT_VIEW_BUTTON && code == BN_CLICKED) {
+                if (std::fabs(g_canvasZoom - 1.0) > 1e-9) {
+                    g_canvasZoom = 1.0;
+                    QueueViewportRefinement();
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                }
                 return 0;
             }
 
@@ -2493,6 +4615,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SaveOriginalDocument();
                 return 0;
             }
+            if ((code == CBN_DROPDOWN || code == CBN_CLOSEUP) && lParam) {
+                InvalidateRect(reinterpret_cast<HWND>(lParam), nullptr, FALSE);
+            }
             if (id == IDC_SAVE_BUTTON && code == BN_CLICKED) {
                 SaveDocument();
                 return 0;
@@ -2502,6 +4627,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_NOTIFY: {
             auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+            if (hdr && hdr->code == NM_CUSTOMDRAW &&
+                (hdr->hwndFrom == g_imageScaleTrack || hdr->hwndFrom == g_fontSizeTrack ||
+                 hdr->hwndFrom == g_imageRotationTrack || hdr->hwndFrom == g_containerRotationTrack)) {
+                return qiewer::editorshell::DrawPropertyTrackbar(
+                    reinterpret_cast<const NMCUSTOMDRAW*>(lParam),
+                    static_cast<int>(PsdWorkspaceDpi(hwnd)),
+                    qiewer::editorshell::kSurfaceCard);
+            }
             if (hdr && hdr->hwndFrom == g_layerTooltip && hdr->code == TTN_NEEDTEXTW) {
                 auto* display = reinterpret_cast<NMTTDISPINFOW*>(lParam);
                 g_layerTooltipText.clear();
@@ -2590,13 +4723,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     L"PSD 帮助", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
+            if (wParam == VK_RETURN && PsdImageContentAdjustActive()) {
+                SetImageContentAdjustMode(false, true);
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
-                if (g_previewDragging || g_imageInteractionBaseline || g_previewFastInteraction) {
+                if (g_previewDragging || g_imageInteractionBaseline) {
                     CancelPsdImageInteraction();
                     return 0;
                 }
                 if (CanCancelFailedTextEdit()) { CancelPendingTextEdit(); return 0; }
                 if (g_textEditPending) { CancelPendingTextEdit(); return 0; }
+                if (PsdImageContentAdjustActive()) {
+                    SetImageContentAdjustMode(false);
+                    return 0;
+                }
                 if (g_workspaceTool == PsdWorkspaceTool::Batch) {
                     g_batchPending.clear();
                     if (g_batchNewContentEdit) SetWindowTextW(g_batchNewContentEdit, L"");
@@ -2707,6 +4848,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DeleteObject(g_uiFont);
                 g_uiFont = nullptr;
             }
+            if (g_uiBoldFont) {
+                DeleteObject(g_uiBoldFont);
+                g_uiBoldFont = nullptr;
+            }
+            if (g_uiSmallFont) {
+                DeleteObject(g_uiSmallFont);
+                g_uiSmallFont = nullptr;
+            }
+            if (g_uiSmallBoldFont) {
+                DeleteObject(g_uiSmallBoldFont);
+                g_uiSmallBoldFont = nullptr;
+            }
+            if (g_uiItalicFont) {
+                DeleteObject(g_uiItalicFont);
+                g_uiItalicFont = nullptr;
+            }
+            if (g_monoFont) {
+                DeleteObject(g_monoFont);
+                g_monoFont = nullptr;
+            }
             if (g_batchRowImageList) { ImageList_Destroy(g_batchRowImageList); g_batchRowImageList = nullptr; }
             if (g_panelBrush) { DeleteObject(g_panelBrush); g_panelBrush = nullptr; }
             if (g_editBrush) { DeleteObject(g_editBrush); g_editBrush = nullptr; }
@@ -2717,7 +4878,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_exitAnimationStartRect = RECT{};
             g_exitAnimationStartedAt = 0u;
             g_hoveredOwnerDrawButton = nullptr;
+            g_hoveredOwnerDrawCombo = nullptr;
+            g_layerHoverRow = -1;
+            g_layerHoverActionIndex = -1;
+            g_layerHoverEyeRow = -1;
             g_forceClose = false;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+            g_controlledDpiOverride.store(0u, std::memory_order_release);
+#endif
             if (g_parentHwnd && IsWindow(g_parentHwnd)) {
                 PostMessageW(g_parentHwnd, qiewer::psdedit::kMessageQuickEditClosed,
                              static_cast<WPARAM>(closingGeneration), 0);

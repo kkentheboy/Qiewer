@@ -299,6 +299,18 @@ if(WIN32)
     endif()
 
     set(QIEWER_PREVIEW_BUILD_HARNESS OFF CACHE BOOL "" FORCE)
+    add_library(QiewerHslColorPickerObj OBJECT src/ui/hsl_color_picker_popup.cpp)
+    target_compile_features(QiewerHslColorPickerObj PRIVATE cxx_std_17)
+    target_include_directories(QiewerHslColorPickerObj PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerHslColorPickerObj PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    if(MSVC)
+        set_property(TARGET QiewerHslColorPickerObj PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerHslColorPickerObj PRIVATE /W4 /WX /permissive- /utf-8 /UNDEBUG)
+    else()
+        target_compile_options(QiewerHslColorPickerObj PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
     add_subdirectory(external/QiewerAdvancedPreview)
     add_subdirectory(external/PsdQuickEdit)
     add_subdirectory(external/AiElementEdit)
@@ -395,7 +407,6 @@ if(WIN32)
         src/toolbar_layout.cpp
         src/ui/custom_title_bar.cpp
         src/ui/editor_inspector_paint.cpp
-        src/ui/hsl_color_picker_popup.cpp
         src/ui/save_copy_dialog.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
@@ -1024,11 +1035,13 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/png_perceptual.cpp
     src/performance_metrics.cpp
     src/thumbnail_handler_state.cpp
-    src/ui/hsl_color_picker_popup.cpp
 )
 target_compile_features(QiewerCoreTests PRIVATE cxx_std_17)
 target_include_directories(QiewerCoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(QiewerCoreTests PRIVATE QiewerFileIdentityObj QiewerPathUtilsObj)
+if(TARGET QiewerHslColorPickerObj)
+    target_link_libraries(QiewerCoreTests PRIVATE QiewerHslColorPickerObj dwmapi)
+endif()
 if(QIEWER_OPENCV_ENABLED)
     target_compile_definitions(QiewerCoreTests PRIVATE FASTICC_HAVE_OPENCV=1)
     target_include_directories(QiewerCoreTests PRIVATE ${OpenCV_INCLUDE_DIRS})

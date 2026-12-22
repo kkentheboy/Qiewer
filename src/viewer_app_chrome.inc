@@ -179,7 +179,7 @@
             advancedPreviewHost_.Browse2DActive() ||
             advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
-            CurrentBrowseContentIsModel() ||
+            CurrentBrowseContentIsModel() || startupDirectModelEntryPending_ ||
             (startupToolbarPreferencePending_ && startupHasInitialPath_));
     }
 

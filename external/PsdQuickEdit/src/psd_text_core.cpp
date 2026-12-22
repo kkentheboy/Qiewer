@@ -3991,7 +3991,7 @@ const std::vector<LayerAdditionalBlock>& Document::layerAdditionalBlocks(std::si
 std::vector<std::size_t> Document::operationTargets(std::size_t index, LayerOperation operation) const {
     if (index >= layers_.size()) return {};
     std::vector<std::size_t> result{index};
-    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+    if (operation == LayerOperation::ReplaceSource) {
         const auto imageIndex = layers_[index].public_image_index;
         if (!imageIndex) return result;
         const auto& image = image_layers_[*imageIndex].info;
@@ -4015,6 +4015,42 @@ std::vector<std::size_t> Document::operationTargets(std::size_t index, LayerOper
     return result;
 }
 
+bool Document::hasComplexLayerEffects(std::size_t recordIndex) const {
+    if (recordIndex >= layers_.size()) return false;
+    std::size_t cur = recordIndex;
+    for (std::size_t step = 0; step < layers_.size(); ++step) {
+        const auto& layer = layers_[cur];
+        bool hasFx = false;
+        for (const auto& block : layer.blocks) {
+            if (block.key == "lrFX" || block.key == "lfx2" ||
+                block.key == "lmfx" || block.key == "lfxs") {
+                hasFx = true;
+                break;
+            }
+        }
+        if (hasFx) {
+            bool fxSupported = false;
+            (void)previewColorOverlay(cur, fxSupported);
+            if (!fxSupported) return true;
+        }
+        if (!layer.parent_index || *layer.parent_index >= layers_.size()) break;
+        cur = *layer.parent_index;
+    }
+    return false;
+}
+
+OperationCapability Document::textSaveCapability(std::size_t recordIndex, bool fontAvailable,
+    const std::string& missingFontName) const {
+    auto cap = operationCapability(recordIndex, LayerOperation::EditText);
+    if (!fontAvailable) {
+        cap.canSavePSD = false;
+        cap.saveReason = missingFontName.empty()
+            ? "Required font is missing; text rasterization PSD save is refused."
+            : ("Font '" + missingFontName + "' is missing; text rasterization PSD save is refused.");
+    }
+    return cap;
+}
+
 OperationCapability Document::operationCapability(std::size_t index, LayerOperation operation,
     const std::vector<std::size_t>& affected, bool importedContent) const {
     OperationCapability result;
@@ -4025,34 +4061,71 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
     if (index >= layers_.size()) return reject("Layer record does not exist.");
     const auto info = layerRecordInfo(index);
     if (info.section_type == LayerSectionType::GroupEnd) return reject("Structural group marker cannot be edited.");
-    const bool refresh = supportsCompositeRefresh();
-    if (!refresh) result.exportReason = "The merged image cannot be refreshed safely in this format.";
-    auto denyEdit = [&](const std::string& why) {
+    const auto denyEdit = [&](const std::string& why) {
         result.previewReason = result.commitReason = result.saveReason = result.exportReason = why;
         return result;
     };
-    auto allowEdit = [&](bool save) {
-        result.canPreview = result.canCommitEdit = true;
-        result.canSavePSD = save;
-        result.canExportFlattened = refresh;
-        if (!save) result.saveReason = "The merged image cannot be refreshed safely in this format.";
-        return result;
-    };
+    const bool isRgbDoc = color_mode_ == 3 && (depth_ == 8 || depth_ == 16);
     if (operation == LayerOperation::Rename) {
+        if (info.protection_flags & 0x80000000u) return denyEdit("Layer is fully locked.");
         if (!info.text_index && !info.image_index) return denyEdit("Layer has no writable name entry.");
-        return allowEdit(true);
+        result.canPreview = result.canCommitEdit = result.canSavePSD = true;
+        result.canExportFlattened = isRgbDoc;
+        if (!result.canExportFlattened) {
+            result.exportReason = "Flattened export requires 8-bit or 16-bit RGB PSD/PSB.";
+        }
+        return result;
     }
     if (operation == LayerOperation::TextGeometryScale)
         return denyEdit("Native text geometry scaling has not been verified.");
     if (!info.relationships_valid) return denyEdit("Layer grouping or clipping relationships are malformed.");
-    if (!refresh) return denyEdit("The merged image cannot be refreshed safely in this format.");
-
+    if (color_mode_ != 3)
+        return denyEdit("Non-RGB color mode (CMYK/Lab/Indexed/Grayscale) does not support visual writeback; only unlocked layer rename is permitted.");
+    if (depth_ != 8 && depth_ != 16)
+        return denyEdit("Only 8-bit and 16-bit RGB PSD/PSB files are supported for visual editing.");
     if (info.protection_flags & 0x80000000u) return denyEdit("Layer is fully locked.");
+
+    const auto evaluateVisualSaveGate = [&](std::size_t targetIndex, std::string& saveBlockedReason) -> bool {
+        if (negative_layer_count_) {
+            saveBlockedReason = "Negative layer count (merged transparency) PSD supports preview and flattened PNG/JPG export only; native PSD writeback is disabled to avoid distorted merged alpha. Export PNG/JPG or save in Photoshop.";
+            return false;
+        }
+        if (depth_ == 16) {
+            saveBlockedReason = "16-bit RGB visual/text editing supports preview and flattened PNG/JPG export only; native PSD merged-composite writeback requires 8-bit RGB. Export PNG/JPG or save in Photoshop.";
+            return false;
+        }
+        if (!supportsCompositeRefresh()) {
+            saveBlockedReason = "The merged image cannot be refreshed safely in this format; export flattened PNG/JPG or use Photoshop.";
+            return false;
+        }
+        if (hasComplexLayerEffects(targetIndex)) {
+            saveBlockedReason = "Layer contains unmodeled complex effects (fx such as glow/bevel/shadow); supports preview and flattened PNG/JPG export only, native PSD visual writeback is disabled.";
+            return false;
+        }
+        const auto targetInfo = layerRecordInfo(targetIndex);
+        const bool verifiedBlend = targetInfo.blend_mode == "norm" || targetInfo.blend_mode == "mul " ||
+            targetInfo.blend_mode == "scrn" || targetInfo.blend_mode == "over" ||
+            (targetInfo.kind == LayerKind::Group && targetInfo.blend_mode == "pass");
+        if (!verifiedBlend || !previewLayerHasDefaultBlending(targetIndex)) {
+            saveBlockedReason = "Layer uses an unverified blend mode or advanced blending; supports preview and flattened export only, save in Photoshop.";
+            return false;
+        }
+        saveBlockedReason.clear();
+        return true;
+    };
+    const auto allowVisualEdit = [&](std::size_t targetIndex) {
+        result.canPreview = result.canCommitEdit = result.canExportFlattened = true;
+        result.canSavePSD = evaluateVisualSaveGate(targetIndex, result.saveReason);
+        return result;
+    };
+
     if (operation == LayerOperation::MoveGroup && (info.protection_flags & 4u))
         return denyEdit("Group position is locked.");
     if (operation == LayerOperation::MoveGroup && info.kind != LayerKind::Group)
         return denyEdit("The selected layer is not a group.");
     if (operation == LayerOperation::MoveGroup || operation == LayerOperation::MoveLinked) {
+        if (operation == LayerOperation::MoveLinked && (info.protection_flags & 4u))
+            return denyEdit("Layer position is locked.");
         const auto targets = operationTargets(index, operation);
         if (targets.size() <= 1) return denyEdit("The layer has no dependent layers to move.");
         if (!affected.empty()) {
@@ -4060,14 +4133,30 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
                 if (std::find(affected.begin(), affected.end(), target) == affected.end())
                     return denyEdit("The captured target set does not cover the layer dependencies.");
         }
+        std::string saveBlocked;
+        bool allCanSave = evaluateVisualSaveGate(index, saveBlocked);
         for (const auto target : targets) {
             const auto child = layerRecordInfo(target);
-            if (operation == LayerOperation::MoveGroup && child.kind == LayerKind::Group) continue;
+            if (operation == LayerOperation::MoveGroup && child.kind == LayerKind::Group) {
+                std::string groupReason;
+                if (allCanSave && !evaluateVisualSaveGate(target, groupReason)) {
+                    allCanSave = false;
+                    saveBlocked = std::move(groupReason);
+                }
+                continue;
+            }
             const auto capability = operationCapability(target, LayerOperation::MoveContainer, {}, importedContent);
             if (!capability.canCommitEdit)
                 return denyEdit("A dependent layer cannot move. " + capability.commitReason);
+            if (allCanSave && !capability.canSavePSD) {
+                allCanSave = false;
+                saveBlocked = capability.saveReason;
+            }
         }
-        return allowEdit(true);
+        result.canPreview = result.canCommitEdit = result.canExportFlattened = true;
+        result.canSavePSD = allCanSave;
+        result.saveReason = std::move(saveBlocked);
+        return result;
     }
     if (operation == LayerOperation::ImportContent) {
         if (info.kind != LayerKind::Empty || !info.image_index ||
@@ -4078,26 +4167,37 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
         if (info.clipping || info.has_pixel_mask || info.has_vector_mask || info.has_layer_effects ||
             info.parent_index || info.blend_mode != "norm" || info.fill_opacity != 255)
             return denyEdit("Import requires an unmasked normal layer outside groups.");
-        // The existing merged-image compositor can safely place an empty layer
-        // over the saved composite only when no visible layers are above it.
-        for (std::size_t i = index + 1; i < layers_.size(); ++i) {
-            const auto above = layerRecordInfo(i);
-            if (above.visible && above.section_type != LayerSectionType::GroupEnd)
-                return denyEdit("Import below visible layers requires full layer recomposition.");
-        }
-        return allowEdit(true);
+        return allowVisualEdit(index);
     }
     if (operation == LayerOperation::EditText) {
         if (!info.text_index) return denyEdit("The selected layer is not editable text.");
         const auto& text = text_layers_[*info.text_index].info;
-        if (depth_ != 8 || color_mode_ != 3 || !text.visible || (text.protection_flags & 3u) || text.path_text || text.vertical_text ||
+        if (text.protection_flags & 2u) return denyEdit("Layer content is locked.");
+        if (text.protection_flags & 1u) return denyEdit("Layer transparency is locked.");
+        if (!text.visible || text.path_text || text.vertical_text ||
             text.warped_text || text.rotated_or_skewed || text.advanced_text_style)
             return denyEdit("This text layout requires Photoshop.");
-        return allowEdit(true);
+        const bool nativeEightBitRgb = !(depth_ != 8 || color_mode_ != 3);
+        (void)nativeEightBitRgb;
+        return allowVisualEdit(index);
     }
     if (operation == LayerOperation::MoveContainer && info.text_index) {
-        if (!supportsTextTranslation(*info.text_index)) return denyEdit("Text cannot be moved safely.");
-        return allowEdit(true);
+        const auto textIndex = *info.text_index;
+        const auto& text = text_layers_[textIndex].info;
+        if (!text.visible) return denyEdit("Hidden layers cannot be visually edited.");
+        if (info.protection_flags & 4u) return denyEdit("Layer position is locked.");
+        const auto bounds = textLayerBounds(textIndex);
+        if (!bounds) return denyEdit("Text cannot be moved safely.");
+        for (auto v : *bounds) if (v < -1000000 || v > 1000000) return denyEdit("Text cannot be moved safely.");
+        const auto& target = layers_.at(text_layers_[textIndex].layer_record_index);
+        if (!target.text_block_index || target.blocks.at(*target.text_block_index).data.size() < 50)
+            return denyEdit("Text cannot be moved safely.");
+        const auto& tysh = target.blocks.at(*target.text_block_index).data;
+        if (be16(tysh, 0) != 1) return denyEdit("Text cannot be moved safely.");
+        for (size_t p = 2; p < 50; p += 8) if (!std::isfinite(beDouble(tysh, p))) return denyEdit("Text cannot be moved safely.");
+        if (std::fabs(beDouble(tysh, 34)) > 1000000 || std::fabs(beDouble(tysh, 42)) > 1000000)
+            return denyEdit("Text cannot be moved safely.");
+        return allowVisualEdit(index);
     }
     if (!info.image_index) return denyEdit("This operation requires an editable image layer.");
     const auto& image = image_layers_[*info.image_index].info;
@@ -4108,29 +4208,45 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
         return denyEdit("Layer position is locked.");
     if ((operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) &&
         (info.protection_flags & 2u)) return denyEdit("Layer content is locked.");
-    if (image.shape_layer || image.adjustment_or_fill || image.smart_object_external)
+    if (operation == LayerOperation::MoveContainer && image.curves_adjustment && image.curves.valid) {
+        return allowVisualEdit(index);
+    }
+    if (image.shape_layer)
+        return denyEdit("Vector shape layer (vmsk/vogk) geometry reshaping is not modeled; visual writeback is disabled.");
+    if (image.adjustment_or_fill || image.smart_object_external)
         return denyEdit("This layer requires native structure editing.");
     if (image.empty_layer && importedContent) {
         const auto import = operationCapability(index, LayerOperation::ImportContent);
         if (!import.canCommitEdit) return import;
         if (operation == LayerOperation::MoveContainer || operation == LayerOperation::TransformContent ||
-            operation == LayerOperation::ReplaceSource) return allowEdit(true);
+            operation == LayerOperation::ReplaceSource) return allowVisualEdit(index);
     }
     if (!image.replace_supported) return denyEdit(image.unsupported_reason.empty()
         ? "The layer cannot be safely rewritten." : image.unsupported_reason);
-    if (operation == LayerOperation::ReplaceSource || operation == LayerOperation::TransformContent) {
+    if (operation == LayerOperation::ReplaceSource) {
+        std::string saveBlocked;
+        bool allCanSave = evaluateVisualSaveGate(index, saveBlocked);
         for (const auto target : operationTargets(index, operation)) {
             if (target == index) continue;
             const auto& dependent = image_layers_[*layers_[target].public_image_index].info;
             if (!dependent.replace_supported || (dependent.protection_flags & 0x80000002u))
                 return denyEdit("A shared Smart Object instance cannot accept the source update.");
+            std::string depReason;
+            if (allCanSave && !evaluateVisualSaveGate(target, depReason)) {
+                allCanSave = false;
+                saveBlocked = std::move(depReason);
+            }
         }
+        result.canPreview = result.canCommitEdit = result.canExportFlattened = true;
+        result.canSavePSD = allCanSave;
+        result.saveReason = std::move(saveBlocked);
+        return result;
     }
     if (operation == LayerOperation::TransformContent && image.smart_object && !importedContent)
         return denyEdit("Replace the Smart Object source before transforming its content.");
     if (operation != LayerOperation::MoveContainer && operation != LayerOperation::ReplaceSource &&
         operation != LayerOperation::TransformContent) return denyEdit("Unsupported layer operation.");
-    return allowEdit(true);
+    return allowVisualEdit(index);
 }
 
 bool Document::operationCovers(std::size_t index, LayerOperation operation,
@@ -5289,6 +5405,27 @@ void Document::setLayerName(std::size_t index, const std::string& utf8) {
     text_layers_.at(index).new_name_utf8 = utf8;
 }
 
+void Document::setLayerVisible(std::size_t recordIndex, bool visible) {
+    if (recordIndex >= layers_.size()) fail("Layer record does not exist for visibility update.");
+    auto& layer = layers_[recordIndex];
+    if (layer.fixed_prefix.size() < 30u ||
+        std::memcmp(layer.fixed_prefix.data() + layer.fixed_prefix.size() - 12u, "8BIM", 4u) != 0) {
+        fail("PSD layer record is too short for visibility update.");
+    }
+    const bool current = (layer.flags & 0x02u) == 0;
+    if (current == visible) return;
+    if (visible) layer.flags = static_cast<uint8_t>(layer.flags & ~0x02u);
+    else layer.flags = static_cast<uint8_t>(layer.flags | 0x02u);
+    layer.fixed_prefix[layer.fixed_prefix.size() - 2u] = layer.flags;
+    layer.visibility_changed = true;
+    if (layer.public_text_index && *layer.public_text_index < text_layers_.size()) {
+        text_layers_[*layer.public_text_index].info.visible = visible;
+    }
+    if (layer.public_image_index && *layer.public_image_index < image_layers_.size()) {
+        image_layers_[*layer.public_image_index].info.visible = visible;
+    }
+}
+
 void Document::setImageLayerName(std::size_t index, const std::string& utf8) {
     std::u16string check;
     if (!decodeUtf8(utf8, check)) fail("Layer name is not valid UTF-8.");
@@ -5321,6 +5458,155 @@ void Document::setImageLayerBounds(
     edit.info.left = left;
     edit.info.bottom = bottom;
     edit.info.right = right;
+}
+
+void Document::setLayerPixelMaskBounds(
+    std::size_t recordIndex, int32_t docTop, int32_t docLeft, int32_t docBottom, int32_t docRight) {
+    if (recordIndex >= layers_.size()) fail("Layer record does not exist for mask update.");
+    if (docRight <= docLeft || docBottom <= docTop) fail("Pixel mask bounds must have positive dimensions.");
+    const uint64_t newW64 = static_cast<uint64_t>(static_cast<int64_t>(docRight) - docLeft);
+    const uint64_t newH64 = static_cast<uint64_t>(static_cast<int64_t>(docBottom) - docTop);
+    if (newW64 > 32768u || newH64 > 32768u || newW64 * newH64 > 134217728ull) {
+        fail("Pixel mask bounds exceed the PSD editor safety budget.");
+    }
+    auto& layer = layers_[recordIndex];
+    if (layer.fixed_prefix.size() < 18u) fail("PSD layer record is too short for mask update.");
+    auto& extra = layer.extra_prefix;
+    if (extra.size() < 22u) fail("PSD layer record has no writable pixel mask metadata.");
+    const uint32_t maskLen = be32(extra, 0);
+    if (maskLen < 18u || !rangeWithin(extra.size(), 4u, maskLen)) {
+        fail("PSD layer mask metadata length is invalid.");
+    }
+    const std::size_t maskEnd = std::size_t{4u} + maskLen;
+    const int32_t layerTop = bei32(layer.fixed_prefix, 0);
+    const int32_t layerLeft = bei32(layer.fixed_prefix, 4);
+
+    struct MaskSlot {
+        int16_t channelId = 0;
+        std::size_t rectOffset = 0;
+        std::size_t flagsOffset = 0;
+    };
+    std::vector<MaskSlot> slots;
+    slots.push_back(MaskSlot{-2, 4u, 21u});
+    std::size_t paramCursor = 22u;
+    const uint8_t userFlags = extra[21u];
+    if ((userFlags & 0x10u) && paramCursor < maskEnd) {
+        const uint8_t pFlags = extra[paramCursor++];
+        if (pFlags & 1u) { if (paramCursor < maskEnd) ++paramCursor; }
+        if (pFlags & 2u) { if (rangeWithin(maskEnd, paramCursor, 8u)) paramCursor += 8u; }
+        if (pFlags & 4u) { if (paramCursor < maskEnd) ++paramCursor; }
+        if (pFlags & 8u) { if (rangeWithin(maskEnd, paramCursor, 8u)) paramCursor += 8u; }
+    }
+    if (maskLen > 20u && rangeWithin(maskEnd, paramCursor, 18u)) {
+        slots.push_back(MaskSlot{-3, paramCursor + 2u, paramCursor});
+    }
+
+    auto patchChannelLengthTable = [&]() {
+        const int lenBytes = version_ == 2 ? 8 : 4;
+        std::size_t q = 18u;
+        const uint16_t recordedChannelCount = be16(layer.fixed_prefix, 16u);
+        if (recordedChannelCount != layer.channel_lengths.size()) {
+            fail("Layer channel count does not match its serialized record during mask update.");
+        }
+        for (std::size_t ci = 0; ci < layer.channel_lengths.size(); ++ci) {
+            if (q + 2u + static_cast<std::size_t>(lenBytes) > layer.fixed_prefix.size()) {
+                fail("Layer channel record is truncated during mask update.");
+            }
+            q += 2u;
+            if (lenBytes == 8) {
+                patch64(layer.fixed_prefix, q, layer.channel_lengths[ci]);
+            } else {
+                if (layer.channel_lengths[ci] > 0xffffffffull) fail("PSD mask channel exceeds uint32 length.");
+                patch32(layer.fixed_prefix, q, static_cast<uint32_t>(layer.channel_lengths[ci]));
+            }
+            q += static_cast<std::size_t>(lenBytes);
+        }
+    };
+
+    bool updated = false;
+    for (const auto& slot : slots) {
+        std::optional<std::size_t> channelIndex;
+        for (std::size_t ci = 0; ci < layer.channel_ids.size(); ++ci) {
+            if (layer.channel_ids[ci] == slot.channelId) {
+                channelIndex = ci;
+                break;
+            }
+        }
+        if (!channelIndex) continue;
+        const bool relative = (extra[slot.flagsOffset] & 1u) != 0;
+        const int64_t ox = relative ? layerLeft : 0;
+        const int64_t oy = relative ? layerTop : 0;
+        const int64_t tTop = static_cast<int64_t>(docTop) - oy;
+        const int64_t tLeft = static_cast<int64_t>(docLeft) - ox;
+        const int64_t tBottom = static_cast<int64_t>(docBottom) - oy;
+        const int64_t tRight = static_cast<int64_t>(docRight) - ox;
+        if (tTop < INT32_MIN || tTop > INT32_MAX || tLeft < INT32_MIN || tLeft > INT32_MAX ||
+            tBottom < INT32_MIN || tBottom > INT32_MAX || tRight < INT32_MIN || tRight > INT32_MAX) {
+            fail("Updated pixel mask coordinates exceed 32-bit range.");
+        }
+        const int32_t oldTop = bei32(extra, slot.rectOffset);
+        const int32_t oldLeft = bei32(extra, slot.rectOffset + 4u);
+        const int32_t oldBottom = bei32(extra, slot.rectOffset + 8u);
+        const int32_t oldRight = bei32(extra, slot.rectOffset + 12u);
+        if (oldTop == tTop && oldLeft == tLeft && oldBottom == tBottom && oldRight == tRight) continue;
+        if (oldRight <= oldLeft || oldBottom <= oldTop) {
+            fail("Existing pixel mask rectangle is empty and cannot be resampled.");
+        }
+        const uint64_t oldW64 = static_cast<uint64_t>(static_cast<int64_t>(oldRight) - oldLeft);
+        const uint64_t oldH64 = static_cast<uint64_t>(static_cast<int64_t>(oldBottom) - oldTop);
+        if (oldW64 > 32768u || oldH64 > 32768u || oldW64 * oldH64 > 134217728ull) {
+            fail("Existing pixel mask dimensions exceed the PSD editor safety budget.");
+        }
+        const std::size_t oldW = static_cast<std::size_t>(oldW64);
+        const std::size_t oldH = static_cast<std::size_t>(oldH64);
+        const std::size_t newW = static_cast<std::size_t>(newW64);
+        const std::size_t newH = static_cast<std::size_t>(newH64);
+        if (newW != oldW || newH != oldH) {
+            const auto& rawChan = layer.channel_data[*channelIndex];
+            const std::vector<uint8_t> oldAlpha = depth_ == 16
+                ? decode16BitChannelTo8(rawChan, oldW, oldH, version_ == 2)
+                : decode8BitChannel(rawChan, oldW, oldH, version_ == 2);
+            if (oldAlpha.size() != oldW * oldH) {
+                fail("Failed to decode existing pixel mask channel for resampling.");
+            }
+            std::vector<uint8_t> newAlpha(newW * newH);
+            for (std::size_t y = 0; y < newH; ++y) {
+                const double sy = oldH == 1 ? 0.0 : ((static_cast<double>(y) + 0.5) * oldH / newH - 0.5);
+                const double cy = std::clamp(sy, 0.0, static_cast<double>(oldH - 1));
+                const std::size_t y0 = static_cast<std::size_t>(std::floor(cy));
+                const std::size_t y1 = std::min(oldH - 1, y0 + 1);
+                const double fy = cy - static_cast<double>(y0);
+                for (std::size_t x = 0; x < newW; ++x) {
+                    const double sx = oldW == 1 ? 0.0 : ((static_cast<double>(x) + 0.5) * oldW / newW - 0.5);
+                    const double cx = std::clamp(sx, 0.0, static_cast<double>(oldW - 1));
+                    const std::size_t x0 = static_cast<std::size_t>(std::floor(cx));
+                    const std::size_t x1 = std::min(oldW - 1, x0 + 1);
+                    const double fx = cx - static_cast<double>(x0);
+                    const double v00 = oldAlpha[y0 * oldW + x0];
+                    const double v10 = oldAlpha[y0 * oldW + x1];
+                    const double v01 = oldAlpha[y1 * oldW + x0];
+                    const double v11 = oldAlpha[y1 * oldW + x1];
+                    const double topVal = v00 + (v10 - v00) * fx;
+                    const double botVal = v01 + (v11 - v01) * fx;
+                    const double blended = topVal + (botVal - topVal) * fy;
+                    newAlpha[y * newW + x] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended)), 0, 255));
+                }
+            }
+            layer.channel_data[*channelIndex] = depth_ == 16
+                ? encodeRleChannel16From8(newAlpha, newW, newH, version_ == 2)
+                : encodeRleChannel(newAlpha, newW, newH, version_ == 2);
+            layer.channel_lengths[*channelIndex] = layer.channel_data[*channelIndex].size();
+            patchChannelLengthTable();
+        }
+        patch32(extra, slot.rectOffset, static_cast<uint32_t>(static_cast<int32_t>(tTop)));
+        patch32(extra, slot.rectOffset + 4u, static_cast<uint32_t>(static_cast<int32_t>(tLeft)));
+        patch32(extra, slot.rectOffset + 8u, static_cast<uint32_t>(static_cast<int32_t>(tBottom)));
+        patch32(extra, slot.rectOffset + 12u, static_cast<uint32_t>(static_cast<int32_t>(tRight)));
+        updated = true;
+    }
+    if (updated && layer.public_image_index && *layer.public_image_index < image_layers_.size()) {
+        image_layers_[*layer.public_image_index].mask_bounds_replaced = true;
+    }
 }
 
 void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
@@ -7079,7 +7365,8 @@ SaveReport Document::saveAs(
     const JpegEncoder& jpegEncoder,
     bool createNew,
     const RgbRaster* refreshedComposite,
-    const RgbRaster* prevalidatedTextComposite) {
+    const RgbRaster* prevalidatedTextComposite,
+    bool unifiedCompositorVerified) {
     // Prepare the native merged bytes before any file creation. A failed
     // refresh must not leave a seemingly successful stale visual save.
     //
@@ -7102,7 +7389,7 @@ SaveReport Document::saveAs(
     }
     bool hasImageCompositeEdit = false;
     for (const auto& image : image_layers_) {
-        if (image.raster_replaced || image.bounds_replaced) {
+        if (image.raster_replaced || image.bounds_replaced || image.mask_bounds_replaced) {
             hasImageCompositeEdit = true;
             break;
         }
@@ -7110,9 +7397,15 @@ SaveReport Document::saveAs(
     if (!refreshedComposite && std::any_of(image_layers_.begin(), image_layers_.end(), [](const auto& image) {
             return image.info.import_supported && (image.bounds_replaced || image.raster_replaced);
         })) fail("Empty layer import requires a refreshed merged composite.");
+    if (!refreshedComposite && std::any_of(image_layers_.begin(), image_layers_.end(), [](const auto& image) {
+            return image.mask_bounds_replaced;
+        })) fail("Pixel mask update requires a refreshed merged composite.");
+    if (!refreshedComposite && std::any_of(layers_.begin(), layers_.end(), [](const auto& layer) {
+            return layer.visibility_changed;
+        })) fail("Layer visibility update requires a refreshed merged composite.");
     if (translationRequested && !refreshedComposite)
         fail("Text translation requires a refreshed merged composite.");
-    if (refreshedComposite && hasTextCompositeEdit) {
+    if (refreshedComposite && hasTextCompositeEdit && !unifiedCompositorVerified) {
         if (!hasImageCompositeEdit) {
             std::string textNote;
             validateTextCompositeForSave(*refreshedComposite, textNote);
@@ -7216,6 +7509,23 @@ SaveReport Document::saveAs(
     // writing so parse/allocation failure never reports a partial success.
     staging.reset();
     auto committed = parseSerialized(out);
+    if (committed.width() != width_ || committed.height() != height_ ||
+        committed.depth() != depth_ || committed.colorMode() != color_mode_ ||
+        committed.layerRecordCount() != layers_.size() ||
+        committed.textLayerCount() != text_layers_.size() ||
+        committed.imageLayerCount() != image_layers_.size()) {
+        fail("Saved PSD structure verification failed before commit.");
+    }
+    if (refreshedComposite) {
+        std::string verifyNote;
+        const auto reopenedMerged = committed.mergedCompositePreview(0, verifyNote);
+        if (!reopenedMerged ||
+            reopenedMerged->width != refreshedComposite->width ||
+            reopenedMerged->height != refreshedComposite->height ||
+            reopenedMerged->rgb != refreshedComposite->rgb) {
+            fail("Saved PSD merged composite pixel verification failed.");
+        }
+    }
     report.stagedIdentity = writeAll(path, out, createNew);
     *this = std::move(committed);
     return report;

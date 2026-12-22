@@ -53,8 +53,10 @@ void CreateControls(WorkspaceState& s) {
     SendMessageW(s.colorFormatCombo, CB_SETCURSEL, 0, 0);
     s.opacityLabel = label(0, L"透明 100%");
     s.opacity = slider(kIdOpacity, 0, 100, 100);
+    editorshell::AttachPropertyTrackbarFullRepaint(s.opacity);
     s.clusterLabel = label(kIdClusterLabel, L"范围 35");
     s.clusterRange = slider(kIdClusterRange, 0, 100, 35);
+    editorshell::AttachPropertyTrackbarFullRepaint(s.clusterRange);
     s.resetButton = button(kIdReset, L"重置");
 
     s.tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |

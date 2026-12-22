@@ -14588,6 +14588,8 @@
         }
         if (!currentImage_) return {};
         if (editorCanvasLogicalView_) {
+            if (const auto projection = CurrentCanvasScrubProjection())
+                return {static_cast<float>(projection->width), static_cast<float>(projection->height)};
             const UINT width = currentImage_->outputWidth ? currentImage_->outputWidth :
                 (currentImage_->sourceWidth ? currentImage_->sourceWidth : currentImage_->width);
             const UINT height = currentImage_->outputHeight ? currentImage_->outputHeight :
