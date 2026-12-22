@@ -263,13 +263,13 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
 
     section(3);
     text += L"放入要比较的图片\r\n";
-    text += L"• 启用右键手势后，在单图上按住右键向右拖过画面宽度约三分之一，松开进入对比。\r\n";
+    text += L"• 启用右键手势后，在单图上按住右键向右拖动越过视口宽度 32% 并松开进入对比。\r\n";
     text += L"• 也可从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘，进入对应方向的双图对比。\r\n";
-    text += L"• 进入时保留当前图片，最多 4 个分栏；双击空分栏内的缩略图添加图片，滚轮浏览更多。\r\n";
+    text += L"• 进入时保留当前图片，最多 4 个分栏；空分栏会直接显示当前文件夹缩略图，双击添加图片，滚轮浏览更多。\r\n";
     text += L"查看细节与切图\r\n";
     text += L"• 开启“同步”可一起缩放、移动；拖一栏图片到另一栏可交换位置。\r\n";
     text += L"• 按住 " + diff + L" 看差异热力图；" + bw + L" 黑白预览；" + sampler + L" 取色。\r\n";
-    text += L"• " + prev + L" / " + next + L" 切换当前分栏图片；" + cmpPrev + L" / " + cmpNext + L" 切换上一组 / 下一组。\r\n";
+    text += L"• " + prev + L" / " + next + L" 切换当前分栏图片；" + cmpPrev + L" / " + cmpNext + L" 切换上一组 / 下一组（仅按当前组临时切换，不建立或保存版本集合）。\r\n";
     text += L"• " + fit + L" 适应窗口；" + actual + L" 实际大小；Esc 退出对比。\r\n";
 
     section(4);
