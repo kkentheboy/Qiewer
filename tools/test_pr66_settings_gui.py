@@ -1597,6 +1597,10 @@ def run_scroll_measurement(settings: int, artifact_root: Path, process, deadline
 def help_heading_positions(help_text: int, topics: list[int]) -> list[tuple[str, int]]:
     """Return live topic labels and their runtime body offsets."""
     text = window_text(help_text)
+    # RichEdit character positions use one CR per paragraph; WM_GETTEXT can
+    # expand these to CRLF. Standard EDIT retains the CRLF positions.
+    if class_name(help_text).upper().startswith("RICHEDIT"):
+        text = text.replace("\r\n", "\r")
     if len(text) < 400:
         raise AssertionError(f"runtime help body is unexpectedly short ({len(text)} chars)")
     positions: list[tuple[str, int]] = []
@@ -1605,15 +1609,14 @@ def help_heading_positions(help_text: int, topics: list[int]) -> list[tuple[str,
         label = window_text(topic).strip()
         if not label:
             raise AssertionError("runtime Help topic has no label")
-        # WM_GETTEXT retains the native text order and is sufficient for
-        # ordering checks.  RichEdit's private EM_FINDTEXTW ABI varies between
-        # Msftedit builds, so the harness avoids sending that undocumented
-        # pointer-bearing query to the production child.
-        position = text.find(label, search_from)
-        if position < 0:
+        # A mention inside an earlier instruction is not a section heading.
+        heading = next((match for match in re.finditer(r"[^\r\n]+", text)
+                        if match.start() >= search_from and match.group() == label), None)
+        if heading is None:
             raise AssertionError(f"help topic {label!r} is missing from runtime body")
-        positions.append((label, position))
-        search_from = position + len(label)
+        character = len(text[:heading.start()].encode("utf-16-le")) // 2
+        positions.append((label, character))
+        search_from = heading.end()
     return positions
 
 
@@ -1752,7 +1755,8 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
         # exact first visible line is clamped by RichEdit at document ends and
         # is reported for evidence, while the selection/order check remains
         # stable across RichEdit line-wrap differences.
-        if selected_end < selected_start or selected_start <= previous_selection:
+        if (first_line > target_line or selected_start != character or selected_end != character or
+                selected_start <= previous_selection):
             raise AssertionError(
                 f"Help topic switch {label!r} did not reveal its heading: "
                 f"body_order_char={character} selection=({selected_start},{selected_end}) "
@@ -1760,6 +1764,15 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
             )
         previous_selection = selected_start
         first_lines.append(first_line)
+
+    # Revisit earlier sections from the end, including headings whose words
+    # also occur in the instructions above them.
+    for index in reversed(range(len(positions))):
+        label, character = positions[index]
+        post_settings_button(settings, ids["help_nav_base"] + index, topics[index], process, deadline)
+        flush_settings_frame(settings, (help_text,))
+        if help_selection(help_text) != (character, character):
+            raise AssertionError(f"Help reverse jump {label!r} missed its complete heading")
 
     if len(set(first_lines)) < 2:
         raise AssertionError("Help topic buttons all landed on one body position")
@@ -2133,7 +2146,8 @@ def prepare_fixture(root: Path) -> tuple[Path, Path]:
 
 def run(exe: Path, artifact_root: Path,
         scroll_sample_count: int = DEFAULT_SCROLL_SAMPLES,
-        measurement_only: bool = False, shortcuts_only: bool = False) -> int:
+        measurement_only: bool = False, shortcuts_only: bool = False,
+        help_only: bool = False) -> int:
     exe = exe.resolve()
     artifact_root = artifact_root.resolve()
     if not artifact_root.is_relative_to(PROJECT_DIR):
@@ -2279,7 +2293,8 @@ def run(exe: Path, artifact_root: Path,
             if initial_replace_disk != "1":
                 raise AssertionError(
                     f"fixture did not load ReplaceSourceAfterFormatChange=1: {initial_replace_disk!r}")
-            check_replace_source_available(settings, ids, process, deadline, "initial")
+            if not help_only:
+                check_replace_source_available(settings, ids, process, deadline, "initial")
 
             # Verify all source-declared native children exist, without reading
             # text from the OCR Secret fields or invoking any immediate action.
@@ -2294,6 +2309,20 @@ def run(exe: Path, artifact_root: Path,
                 direct_child_for_id(settings, ids[key])
             check_footer(settings, ids, "initial")
             check_navigation(settings, ids, process, deadline)
+            if help_only:
+                for name, width, height in (("wide", 1000, 760), ("narrow", 620, 680)):
+                    resize_settings(settings, round(width * actual_dpi / 96),
+                                    round(height * actual_dpi / 96), process, deadline)
+                    metrics = check_help_layout_and_navigation(settings, ids, process, deadline)
+                    (case / f"settings-help-{name}.json").write_text(
+                        json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    topics = help_topic_controls(settings, ids)
+                    for index, topic in enumerate(topics):
+                        post_settings_button(settings, ids["help_nav_base"] + index,
+                                             topic, process, deadline)
+                        capture_settings(settings, case / f"settings-help-{name}-{index}.png", process.pid)
+                print("PASS: bounded Settings Help headings, navigation and reflow regression")
+                return 0
             if not measurement_only:
                 check_shortcut_paint(settings, ids, case, process, deadline)
                 if shortcuts_only:
@@ -2334,7 +2363,7 @@ def run(exe: Path, artifact_root: Path,
             capture_settings(settings, case / "settings-navigation.png", process.pid)
             topics = help_topic_controls(settings, ids)
             ocr_topic_index = next(index for index, topic in enumerate(topics)
-                                   if window_text(topic).strip() == "OCR")
+                                   if window_text(topic).strip() == "文字识别")
             post_settings_button(settings, ids["help_nav_base"] + ocr_topic_index,
                                  topics[ocr_topic_index], process, deadline)
             capture_settings(settings, case / "settings-help-ocr.png", process.pid)
@@ -2563,16 +2592,21 @@ def main() -> int:
     if len(sys.argv) < 3:
         print(
             "usage: test_pr66_settings_gui.py <Qiewer.exe> <project-artifact-directory> "
-            "[--scroll-cycles N] [--measurement-only] [--shortcuts-only]"
+            "[--scroll-cycles N] [--measurement-only] [--shortcuts-only] [--help-only]"
         )
         return 2
     try:
         sample_count = DEFAULT_SCROLL_SAMPLES
         measurement_only = False
         shortcuts_only = False
+        help_only = False
         index = 3
         while index < len(sys.argv):
             option = sys.argv[index]
+            if option == "--help-only":
+                help_only = True
+                index += 1
+                continue
             if option == "--shortcuts-only":
                 shortcuts_only = True
                 index += 1
@@ -2596,6 +2630,7 @@ def main() -> int:
             return run(
                 Path(sys.argv[1]), Path(sys.argv[2]), sample_count,
                 measurement_only=measurement_only, shortcuts_only=shortcuts_only,
+                help_only=help_only,
             )
     except (AssertionError, OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

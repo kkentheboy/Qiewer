@@ -51,7 +51,54 @@ RECT ImagePreviewDrawRect(HWND hwnd) {
         out.right = out.left + std::max<LONG>(1, static_cast<LONG>(std::lround(zoomedW)));
         out.bottom = out.top + std::max<LONG>(1, static_cast<LONG>(std::lround(zoomedH)));
     }
+    if (std::fabs(g_canvasPanX) > 0.01 || std::fabs(g_canvasPanY) > 0.01) {
+        const LONG dx = static_cast<LONG>(std::lround(g_canvasPanX));
+        const LONG dy = static_cast<LONG>(std::lround(g_canvasPanY));
+        OffsetRect(&out, dx, dy);
+    }
     return qiewer::editorshell::EntryAnimatedRect(out,g_hostImageRect,g_entryAnimationStartedAt);
+}
+
+void PanCanvasToShowDocRect(const RECT& docRect, bool centerAndZoom) {
+    if (!g_doc || !g_imagePreview || g_doc->documentWidth() == 0 || g_doc->documentHeight() == 0) return;
+    RECT canvas = g_canvasRect;
+    if (canvas.right <= canvas.left || canvas.bottom <= canvas.top) GetClientRect(g_imagePreview, &canvas);
+    const int cw = std::max(1, static_cast<int>(canvas.right - canvas.left));
+    const int ch = std::max(1, static_cast<int>(canvas.bottom - canvas.top));
+    const double docW = static_cast<double>(g_doc->documentWidth());
+    const double docH = static_cast<double>(g_doc->documentHeight());
+    const double fitScale = std::min(static_cast<double>(std::max(1, cw - 16)) / docW,
+                                     static_cast<double>(std::max(1, ch - 16)) / docH);
+    const double targetW = std::max(1.0, static_cast<double>(docRect.right - docRect.left));
+    const double targetH = std::max(1.0, static_cast<double>(docRect.bottom - docRect.top));
+    if (centerAndZoom) {
+        const double desiredScale = std::min(static_cast<double>(cw) * 0.55 / targetW,
+                                             static_cast<double>(ch) * 0.55 / targetH);
+        const double newZoom = std::clamp(desiredScale / std::max(1e-6, fitScale), 1.0, 4.0);
+        g_canvasZoom = newZoom;
+        const double effScale = fitScale * g_canvasZoom;
+        const double tcx = (docRect.left + docRect.right) * 0.5;
+        const double tcy = (docRect.top + docRect.bottom) * 0.5;
+        g_canvasPanX = (docW * 0.5 - tcx) * effScale;
+        g_canvasPanY = (docH * 0.5 - tcy) * effScale;
+        InvalidateRect(g_imagePreview, nullptr, FALSE);
+        return;
+    }
+    // Single-click: pan only if target rect is outside the current canvas viewport.
+    const RECT dr = ImagePreviewDrawRect(g_imagePreview);
+    const double sx = static_cast<double>(dr.right - dr.left) / docW;
+    const double sy = static_cast<double>(dr.bottom - dr.top) / docH;
+    const int left = dr.left + static_cast<int>(std::lround(docRect.left * sx));
+    const int top = dr.top + static_cast<int>(std::lround(docRect.top * sy));
+    const int right = dr.left + static_cast<int>(std::lround(docRect.right * sx));
+    const int bottom = dr.top + static_cast<int>(std::lround(docRect.bottom * sy));
+    constexpr int kPad = 12;
+    bool moved = false;
+    if (left < canvas.left + kPad) { g_canvasPanX += (canvas.left + kPad - left); moved = true; }
+    else if (right > canvas.right - kPad) { g_canvasPanX -= (right - (canvas.right - kPad)); moved = true; }
+    if (top < canvas.top + kPad) { g_canvasPanY += (canvas.top + kPad - top); moved = true; }
+    else if (bottom > canvas.bottom - kPad) { g_canvasPanY -= (bottom - (canvas.bottom - kPad)); moved = true; }
+    if (moved) InvalidateRect(g_imagePreview, nullptr, FALSE);
 }
 
 constexpr double kPsdCanvasZoomMinimum = 0.25;
@@ -1537,6 +1584,8 @@ void PreviewWorkerMain() {
             result->layer = job.layer;
             result->viewportRequest = job.viewportRequest;
             result->viewportSampling = job.viewportSampling;
+            result->isBatchTrial = job.isBatchTrial;
+            result->batchDraftSequence = job.batchDraftSequence;
             return result;
         };
         const auto metricsContext = PsdMetricsContext(
@@ -1560,6 +1609,43 @@ void PreviewWorkerMain() {
         fasticc::ScopedPerformanceStage timing(
             fasticc::PerformanceStage::PsdExactPreview, metricsContext);
         try {
+        if (!job.batchImageDecodes.empty()) {
+            auto result = makeResult();
+            for (auto& asset : job.batchImageDecodes) {
+                if (stale()) break;
+                try {
+                    asset.image = std::make_shared<DecodedReplacementImage>(LoadReplacementImageWic(asset.path));
+                    const auto& image = *asset.image;
+                    auto thumb = std::make_shared<LayerThumbBitmap>();
+                    const double scale = 32.0 / std::max(image.width, image.height);
+                    thumb->width = std::max(1u, static_cast<uint32_t>(std::lround(image.width * scale)));
+                    thumb->height = std::max(1u, static_cast<uint32_t>(std::lround(image.height * scale)));
+                    thumb->bgra.resize(static_cast<size_t>(thumb->width) * thumb->height * 4u);
+                    for (uint32_t y = 0; y < thumb->height; ++y) {
+                        for (uint32_t x = 0; x < thumb->width; ++x) {
+                            const size_t src = (static_cast<size_t>(y) * image.height / thumb->height * image.width +
+                                static_cast<size_t>(x) * image.width / thumb->width) * 4u;
+                            const size_t dst = (static_cast<size_t>(y) * thumb->width + x) * 4u;
+                            const unsigned alpha = image.rgba[src + 3u];
+                            const unsigned background = qiewer::editorshell::kSurfaceCard;
+                            thumb->bgra[dst] = static_cast<uint8_t>((image.rgba[src + 2u] * alpha + ((background >> 16u) & 255u) * (255u - alpha)) / 255u);
+                            thumb->bgra[dst + 1u] = static_cast<uint8_t>((image.rgba[src + 1u] * alpha + ((background >> 8u) & 255u) * (255u - alpha)) / 255u);
+                            thumb->bgra[dst + 2u] = static_cast<uint8_t>((image.rgba[src] * alpha + (background & 255u) * (255u - alpha)) / 255u);
+                            thumb->bgra[dst + 3u] = 255u;
+                        }
+                    }
+                    asset.thumbnail = std::move(thumb);
+                } catch (const std::exception& error) {
+                    asset.image.reset();
+                    asset.error = L"无法读取图片：" + Utf8ToWide(error.what());
+                }
+            }
+            result->batchImageDecodes = std::move(job.batchImageDecodes);
+            std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+            if (!stale() && !PostPreviewAsyncResult(job.notifyWindow, std::move(result)))
+                StorePreviewDeliveryFailureLocked(job, L"PSD 替换图片解码结果未能送达工作区。");
+            continue;
+        }
         ITextDocument::ViewportPreparation viewport{viewportResources, stale,
             [&](const std::shared_ptr<const qiewer::psdedit::ViewportScene>& scene) {
                 auto result = makeResult();
@@ -1938,6 +2024,61 @@ void QueueExactPreviewAsync() {
     SetExactPreviewRenderingStatus();
 }
 
+void QueueBatchTrialPreviewAsync(const std::shared_ptr<ITextDocument>& trialDoc, uint64_t draftSequence,
+    std::vector<BatchImageDecode> imageDecodes) {
+    if (!trialDoc || !EnsurePreviewWorkerStarted()) {
+        g_batchSession.trialBusy = false;
+        g_batchSession.trialPreviewReady = false;
+        return;
+    }
+    const PreviewOperation operation = DescribePreviewOperation(*trialDoc);
+    if (!operation.supported && imageDecodes.empty()) {
+        g_batchSession.trialBusy = false;
+        g_batchSession.trialPreviewReady = false;
+        g_batchSession.statusHint = operation.unsupportedReason.empty()
+            ? L"当前试排参数无法生成预览。"
+            : operation.unsupportedReason;
+        return;
+    }
+    PreviewAsyncJob job;
+    job.generation = g_previewGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+        g_previewPendingJob.reset();
+        g_previewDeliveryFailure.reset();
+        g_previewAsyncPending = false;
+    }
+    job.operation = operation;
+    job.sessionGeneration = g_sessionGeneration;
+    job.documentGeneration = g_documentGeneration;
+    job.requestGeneration = job.generation;
+    job.revision = g_currentRevision;
+    job.layer = -1;
+    job.notifyWindow = g_hwnd;
+    job.document = trialDoc;
+    job.nativeBase = g_imageNativeBasePreview;
+    job.path = g_openPath;
+    job.compositeDecoder = g_compositePreviewDecoder;
+    job.previewMaxEdge = CurrentPreviewBudgetEdge();
+    job.viewportSampling = CurrentViewportSampling();
+    job.isBatchTrial = true;
+    job.batchDraftSequence = draftSequence;
+    job.batchImageDecodes = std::move(imageDecodes);
+    if (!g_hwnd || !SetTimer(g_hwnd, IDT_PSD_ASYNC_RECOVERY, 100, nullptr)) {
+        g_batchSession.trialBusy = false;
+        g_batchSession.trialPreviewReady = false;
+        g_batchSession.statusHint = L"无法启动批量试排恢复定时器；请重新编辑或取消批量。";
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+        g_previewPendingJob = std::move(job);
+        g_previewAsyncPending = true;
+    }
+    g_batchSession.trialBusy = true;
+    g_previewWorkerCv.notify_one();
+}
+
 void ScheduleExactPreviewAsync() {
     // A running job for the previous draft is stale immediately, not after the
     // debounce. This also invalidates cached overflow bounds.
@@ -2090,6 +2231,8 @@ void ReleasePreviewD2DTarget() {
     g_previewD2dDashStroke.Reset();
     g_previewD2dOutlineBrush.Reset();
     g_previewD2dExactBitmap.Reset();
+    g_previewD2dBatchTrialBitmap.Reset();
+    g_previewD2dBatchTrialSeq = 0;
     g_textMoveBackgroundBitmap.Reset();
     g_textMoveGlyphBitmap.Reset();
     g_previewD2dTarget.Reset();

@@ -804,8 +804,9 @@ scale; layer scale comes from property numeric fields, the scale trackbar or
 transform controls. The layer panel defaults to the complete stacked tree while
 keeping Quick edit as an explicit filter. Rows show type, visibility, protection,
 fx/mask indicators, clip target and shared row/thumbnail presentation; the
-selected row exposes capability-gated inline actions through the same PSD
-command and transaction owners. Clip-related rows share a secondary highlight.
+selected row keeps its 42-DIP height, while the inspector exposes capability-gated
+actions through the same PSD command and transaction owners. Clip-related rows
+share a secondary highlight. Batch rows use their separate 40-DIP inline layout.
 Text layers keep vector geometry scale and W/H disabled/read-only with a
 `textGeometryScale` reason until native non-destructive write-back is validated
 (Part 2); translation and text-content edits remain separate.
@@ -829,8 +830,9 @@ visible layers) are supported under S3/S4 full-stack recomposition.
 
 `BuildFastInteractionBackdrop` is retired from production paths; interactive
 preview and real-Alpha hit-testing (`HitTestViewportScene`) run on the S3/S4
-`ViewportCompositor` GPU path so transparent text gaps drag the selected text
-without intercepting unselected clicks underneath.
+`ViewportCompositor` GPU path. A transparent text-box gap first selects the
+topmost eligible text layer; another click at the same point cycles to the
+eligible layer underneath. Dragging the selected text's gap moves that text.
 
 PSD save composite verification is edit-domain aware. Text-only visual edits
 recompute the complete `editedTextCompositePreview` and reject a mismatching

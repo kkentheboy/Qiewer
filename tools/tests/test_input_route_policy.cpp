@@ -293,6 +293,18 @@ void TestResolveEnterAction() {
     CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::CollageConfirm);
     ctx.collageActive = false;
 
+    // Thumbnail browser enter opens selected item unless popup or text entry owns it.
+    ctx.thumbnailBrowserActive = true;
+    ctx.thumbnailPopupExpanded = false;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::ThumbnailBrowserOpen);
+    ctx.thumbnailPopupExpanded = true;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::None);
+    ctx.isTextEntryFocused = true;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::TextEntry);
+    ctx.isTextEntryFocused = false;
+    ctx.thumbnailPopupExpanded = false;
+    ctx.thumbnailBrowserActive = false;
+
     // Normal enter PDF
     ctx.normalActive = true;
     ctx.normalCurrentIsPdf = true;

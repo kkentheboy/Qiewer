@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <commdlg.h>
 #include <commctrl.h>
+#include <imm.h>
 #include <dwrite.h>
 #include <dwrite_1.h>
 #include <d2d1.h>
@@ -60,6 +61,7 @@
 #include "text_rasterizer_win.h"
 #include "thumbnail_encoder_win.h"
 #include "image_replace_win.h"
+#include "psd_batch_package.h"
 #include "psd_quick_edit.h"
 
 using Microsoft::WRL::ComPtr;
@@ -136,6 +138,33 @@ constexpr int IDC_BATCH_CHOOSE_IMAGE = 1344;
 constexpr int IDC_BATCH_STAGE = 1345;
 constexpr int IDC_BATCH_CANCEL = 1346;
 constexpr int IDC_BATCH_CONFIRM = 1347;
+constexpr int IDC_BATCH_PACKAGE_MENU = 1370;
+constexpr int IDC_BATCH_COMPARE_BEFORE = 1371;
+constexpr int IDC_BATCH_COMPARE_AFTER = 1372;
+constexpr int IDC_BATCH_TYPE_TEXT = 1373;
+constexpr int IDC_BATCH_TYPE_IMAGE = 1374;
+constexpr int IDC_BATCH_TYPE_ALL = 1375;
+constexpr int IDC_BATCH_REVIEW_FILTER = 1376;
+constexpr int IDC_BATCH_SHOW_ISSUES = 1377;
+constexpr int IDC_BATCH_NEXT_ISSUE = 1378;
+constexpr int IDC_BATCH_PROP_TOGGLE = 1379;
+constexpr int IDC_BATCH_PROP_RESET_ROW = 1380;
+constexpr int IDC_BATCH_FONT_SIZE = 1381;
+constexpr int IDC_BATCH_AUTOFIT = 1382;
+constexpr int IDC_BATCH_MIN_FONT_SIZE = 1383;
+constexpr int IDC_BATCH_IMG_FIT = 1384;
+constexpr int IDC_BATCH_IMG_SCALE_TRACK = 1385;
+constexpr int IDC_BATCH_IMG_SCALE_EDIT = 1386;
+constexpr int IDC_BATCH_IMG_OFFSET_X = 1387;
+constexpr int IDC_BATCH_IMG_OFFSET_Y = 1388;
+constexpr int IDC_BATCH_IMG_ROTATION = 1389;
+constexpr int IDC_BATCH_IMG_RESET_FRAME = 1390;
+constexpr int IDC_BATCH_CANCEL_IMPORT = 1391;
+constexpr int IDC_BATCH_LOCATE_LAYER = 1392;
+constexpr UINT_PTR IDT_BATCH_TRIAL_DEBOUNCE = 2110;
+constexpr UINT BATCH_TRIAL_DEBOUNCE_MS = 150;
+constexpr UINT WM_APP_PSD_BATCH_IMPORT_READY = WM_USER + 41;
+constexpr UINT WM_APP_PSD_BATCH_EDITOR_BLUR = WM_USER + 42;
 constexpr int IDC_IMAGE_OFFSET_X = 1350;
 constexpr int IDC_IMAGE_OFFSET_Y = 1351;
 constexpr int IDC_IMAGE_ROTATION = 1352;
@@ -336,7 +365,34 @@ HWND g_batchChooseImageButton = nullptr;
 HWND g_batchStageButton = nullptr;
 HWND g_batchCancelButton = nullptr;
 HWND g_batchConfirmButton = nullptr;
+HWND g_batchPackageButton = nullptr;
+HWND g_batchCancelImportButton = nullptr;
+HWND g_batchCompareBeforeButton = nullptr;
+HWND g_batchCompareAfterButton = nullptr;
+HWND g_batchTypeTextButton = nullptr;
+HWND g_batchTypeImageButton = nullptr;
+HWND g_batchTypeAllButton = nullptr;
+HWND g_batchReviewFilterCombo = nullptr;
+HWND g_batchShowIssuesButton = nullptr;
+HWND g_batchNextIssueButton = nullptr;
+HWND g_batchPropToggleButton = nullptr;
+HWND g_batchPropResetRowButton = nullptr;
+HWND g_batchLocateButton = nullptr;
+HWND g_batchFontSizeEdit = nullptr;
+HWND g_batchAutoFitCheck = nullptr;
+HWND g_batchMinFontSizeEdit = nullptr;
+HWND g_batchImgFitCombo = nullptr;
+HWND g_batchImgScaleTrack = nullptr;
+HWND g_batchImgScaleEdit = nullptr;
+HWND g_batchImgOffsetXEdit = nullptr;
+HWND g_batchImgOffsetYEdit = nullptr;
+HWND g_batchImgRotationEdit = nullptr;
+HWND g_batchImgResetFrameButton = nullptr;
+HWND g_batchPropScrollBar = nullptr;
 HIMAGELIST g_batchRowImageList = nullptr;
+IDropTarget* g_batchDropTarget = nullptr;
+bool g_batchOleInitialized = false;
+HWND g_batchTooltip = nullptr;
 
 RECT g_leftPanelRect{};
 int g_leftRailDividerY = 0;
@@ -441,6 +497,13 @@ PsdClippingMoveMode g_clippingMoveMode = PsdClippingMoveMode::Independent;
 // Canvas view zoom is presentation only. It never enters g_doc, history, dirty,
 // preview snapshots or PSD save. 1.0 means the Fit-to-canvas presentation.
 double g_canvasZoom = 1.0;
+double g_canvasPanX = 0.0;
+double g_canvasPanY = 0.0;
+bool g_batchContentDragging = false;
+POINT g_batchDragStartPt{};
+double g_batchDragStartOffsetX = 0.0;
+double g_batchDragStartOffsetY = 0.0;
+size_t g_batchDragKey = 0;
 
 struct PsdHistoryNode {
     std::shared_ptr<class ITextDocument> document;
@@ -653,6 +716,8 @@ ComPtr<ID2D1SolidColorBrush> g_previewHistoryEdgeBrush;
 ComPtr<ID2D1SolidColorBrush> g_previewHistorySelectedBrush;
 ComPtr<IDWriteTextFormat> g_previewHistoryTextFormat;
 ComPtr<ID2D1Bitmap> g_previewD2dExactBitmap;
+ComPtr<ID2D1Bitmap> g_previewD2dBatchTrialBitmap;
+uint64_t g_previewD2dBatchTrialSeq = 0;
 ComPtr<ID2D1Bitmap> g_textMoveBackgroundBitmap;
 ComPtr<ID2D1Bitmap> g_textMoveGlyphBitmap;
 ComPtr<ID2D1SolidColorBrush> g_previewD2dOutlineBrush;
@@ -1462,6 +1527,13 @@ struct LayerInfo {
     bool nameChanged = false;
 
     bool paragraphText = false;
+    bool hasTextBox = false;
+    double textBoxLeft = 0.0;
+    double textBoxTop = 0.0;
+    double textBoxRight = 0.0;
+    double textBoxBottom = 0.0;
+    double textBoxDocWidth = 0.0;
+    double textBoxDocHeight = 0.0;
     bool pathText = false;
     bool verticalText = false;
     bool warpedText = false;
@@ -1824,8 +1896,102 @@ struct BatchPendingEdit {
     UnifiedLayerKind kind = UnifiedLayerKind::Other;
     size_t sourceIndex = 0;
     std::wstring newContent;
+    bool explicitClear = false;
+    bool contentOverridden = false;
+    bool fontSizeOverridden = false;
+    double fontSize = 0.0;
+    bool autoFitEnabled = false;
+    double autoFitMinFontSize = 0.0;
+    double autoFitResultSize = 0.0;
+    bool autoFitFailed = false;
+    bool fitModeOverridden = false;
+    ImageFitMode fitMode = ImageFitMode::Cover;
+    bool transformOverridden = false;
+    double userScale = 1.0;
+    double offsetX = 0.0;
+    double offsetY = 0.0;
+    double imageRotation = 0.0;
+    std::shared_ptr<DecodedReplacementImage> decodedImage;
+    std::shared_ptr<LayerThumbBitmap> decodedThumbnail;
+    bool enabled = true;
+    bool fromPackage = false;
+    int excelRow = 0;
+    std::wstring packageMatchStem;
+    std::wstring importError;
 };
+struct BatchRowDiagnostic {
+    bool isError = false;
+    std::wstring shortTag;
+    std::wstring message;
+};
+struct BatchUiLayout {
+    RECT panel{};
+    RECT header{};
+    RECT hint{};
+    RECT compareRow{};
+    RECT typeRow{};
+    RECT searchRow{};
+    RECT issueBanner{};
+    RECT list{};
+    RECT propCard{};
+    RECT footer{};
+    RECT footerSummary{};
+    bool propCollapsed = false;
+    bool propExpandedView = false;
+    bool showCompare = false;
+    bool showHint = false;
+    bool showIssueBanner = false;
+    bool showFooterActions = false;
+    int propScroll = 0;
+    int propScrollMax = 0;
+};
+struct BatchSessionState {
+    bool compareBefore = false;
+    int typeFilter = 0;   // 0=文案, 1=图片, 2=全部
+    int reviewFilter = 0; // 0=全部条目, 1=已修改, 2=仅问题
+    uint64_t draftSequence = 0;
+    uint64_t trialReadySequence = 0;
+    bool trialBusy = false;
+    bool trialPreviewReady = false;
+    bool propertyViewExpanded = false;
+    bool layoutChangedWarning = false;
+    bool exportIncludeHidden = false;
+    std::wstring statusHint;
+    std::filesystem::path lastPackageDir;
+    std::shared_ptr<class ITextDocument> baselineDoc;
+    std::shared_ptr<class ITextDocument> trialDoc;
+    TextOverflowWarnings baselineOverflowWarnings;
+    TextOverflowWarnings trialOverflowWarnings;
+    std::vector<uint8_t> trialBgra;
+    uint32_t trialWidth = 0;
+    uint32_t trialHeight = 0;
+    std::shared_ptr<const qiewer::psdedit::ViewportScene> trialViewportScene;
+    std::unordered_map<std::wstring, std::shared_ptr<DecodedReplacementImage>> decodedAssetCache;
+    std::unordered_map<size_t, std::vector<BatchRowDiagnostic>> diagnostics;
+    std::unordered_set<size_t> checkedForExport;
+    std::unordered_set<size_t> selectedKeys;
+    std::optional<size_t> activeKey;
+    std::unordered_map<size_t, std::wstring> groupPaths;
+    bool importBusy = false;
+    std::atomic<uint64_t> importGeneration{0};
+    std::thread importWorker;
+    BatchUiLayout layout{};
+    int pendingApplyAfterExact = 0;
+    bool imeComposing = false;
+    std::vector<size_t> visibleKeys;
+    bool applyingListSelection = false;
+    // Presentation binding; draft content remains owned by g_batchPending.
+    std::optional<size_t> inlineEditKey;
+    std::optional<size_t> dropHoverKey;
+    bool positioningEditor = false;
+};
+BatchSessionState g_batchSession;
 std::unordered_map<std::size_t, BatchPendingEdit> g_batchPending;
+void PositionBatchInlineEditor();
+void CommitBatchInlineText();
+void EndBatchInlineEdit(bool commit);
+void ClearBatchDropHover();
+bool BeginBatchTextEditAtCanvasPoint(double x, double y);
 
 struct UnifiedLayerRef {
     UnifiedLayerKind kind = UnifiedLayerKind::Text;
@@ -1936,6 +2102,7 @@ public:
     virtual std::optional<psdtext::PositionedImageRaster> currentTextRaster(size_t i) const = 0;
     virtual std::optional<psdtext::TextTranslationProxy> prepareTextTranslationProxy(size_t i) const = 0;
     virtual std::optional<psdtext::RgbRaster> mergedPreview(uint32_t maxEdge, std::string& note) const = 0;
+    virtual std::optional<psdtext::TextRenderSpec> textRenderSpec(size_t i) const = 0;
     struct ViewportPreparation {
         qiewer::psdedit::ViewportResources& resources;
         std::function<bool()> canceled;
@@ -2012,6 +2179,19 @@ public:
             li.originalBounds = doc_->textLayerBounds(i);
             li.editedJustification = li.originalJustification;
             li.paragraphText = src.paragraph_text;
+            li.hasTextBox = initialSpec.paragraph_text && initialSpec.has_text_box;
+            li.textBoxLeft = initialSpec.text_box_left;
+            li.textBoxTop = initialSpec.text_box_top;
+            li.textBoxRight = initialSpec.text_box_right;
+            li.textBoxBottom = initialSpec.text_box_bottom;
+            {
+                const double sx = std::hypot(initialSpec.transform_xx, initialSpec.transform_xy);
+                const double sy = std::hypot(initialSpec.transform_yx, initialSpec.transform_yy);
+                if (li.hasTextBox) {
+                    li.textBoxDocWidth = std::max(0.0, (li.textBoxRight - li.textBoxLeft) * (sx > 1e-6 ? sx : 1.0));
+                    li.textBoxDocHeight = std::max(0.0, (li.textBoxBottom - li.textBoxTop) * (sy > 1e-6 ? sy : 1.0));
+                }
+            }
             li.pathText = src.path_text;
             li.verticalText = src.vertical_text;
             li.warpedText = src.warped_text;
@@ -2168,6 +2348,23 @@ public:
     }
     std::optional<psdtext::RgbRaster> mergedPreview(uint32_t maxEdge, std::string& note) const override {
         return doc_->mergedCompositePreview(maxEdge, note);
+    }
+    std::optional<psdtext::TextRenderSpec> textRenderSpec(size_t i) const override {
+        if (i >= entries_.size()) return std::nullopt;
+        auto spec = doc_->renderSpec(i);
+        const auto& e = entries_[i];
+        spec.text_utf8 = WideToUtf8(e.editedText);
+        if (e.fontChanged && e.chosenFontPs.has_value()) {
+            spec.font_postscript_name = WideToUtf8(*e.chosenFontPs);
+        }
+        if (e.fontSizeChanged) spec.font_size = e.editedFontSize;
+        if (e.colorChanged) {
+            spec.fill_r = e.editedFillR;
+            spec.fill_g = e.editedFillG;
+            spec.fill_b = e.editedFillB;
+        }
+        if (e.alignmentChanged) spec.justification = e.editedJustification;
+        return spec;
     }
 
     void prepareViewport(ViewportPreparation& viewport) const override {
@@ -3254,6 +3451,14 @@ std::optional<PsdOpenDeliveryFailure> g_psdOpenDeliveryFailure;
 bool g_psdOpenWorkerStop = false;
 std::thread g_psdOpenWorker;
 
+struct BatchImageDecode {
+    size_t key = 0;
+    std::wstring path;
+    std::shared_ptr<DecodedReplacementImage> image;
+    std::shared_ptr<LayerThumbBitmap> thumbnail;
+    std::wstring error;
+};
+
 struct PreviewAsyncJob {
     uint64_t generation = 0;
     PreviewOperation operation;
@@ -3271,6 +3476,9 @@ struct PreviewAsyncJob {
     std::optional<psdtext::LayerRasterRequest> viewportSampling;
     std::wstring path;
     qiewer::psdedit::CompositePreviewDecoder compositeDecoder;
+    bool isBatchTrial = false;
+    uint64_t batchDraftSequence = 0;
+    std::vector<BatchImageDecode> batchImageDecodes;
 };
 
 struct PreviewAsyncFailure {
@@ -3281,6 +3489,8 @@ struct PreviewAsyncFailure {
     std::uint64_t revision = 0;
     int layer = -1;
     std::wstring reason;
+    bool isBatchTrial = false;
+    uint64_t batchDraftSequence = 0;
 };
 
 struct PreviewAsyncResult {
@@ -3304,6 +3514,9 @@ struct PreviewAsyncResult {
     // worker hydrates the native merged composite off the UI thread and hands
     // it back for reuse by later edits.
     std::shared_ptr<const psdtext::RgbRaster> nativeBase;
+    bool isBatchTrial = false;
+    uint64_t batchDraftSequence = 0;
+    std::vector<BatchImageDecode> batchImageDecodes;
 };
 
 std::atomic<uint64_t> g_previewGeneration{1};
@@ -3365,6 +3578,8 @@ void StorePreviewDeliveryFailureLocked(const PreviewAsyncJob& job, const wchar_t
     failure.revision = job.revision;
     failure.layer = job.layer;
     failure.reason = reason ? reason : L"PSD 精确预览任务失败。";
+    failure.isBatchTrial = job.isBatchTrial;
+    failure.batchDraftSequence = job.batchDraftSequence;
     g_previewDeliveryFailure = std::move(failure);
 }
 
@@ -3768,6 +3983,22 @@ std::uint64_t Generation(HWND workspace) noexcept {
 }
 
 #if defined(QIEWER_ENABLE_TEST_HOOKS)
+IDropTarget* AcquireControlledBatchDropTarget(HWND workspace) noexcept {
+    if (!workspace || workspace != g_hwnd || !IsWindow(workspace) ||
+        GetWindowThreadProcessId(workspace, nullptr) != GetCurrentThreadId() ||
+        !PsdControlledGuiValidationMode() || !g_batchDropTarget) return nullptr;
+    g_batchDropTarget->AddRef();
+    return g_batchDropTarget;
+}
+
+bool ReadControlledBatchDropHover(HWND workspace, std::size_t& key) noexcept {
+    if (!workspace || workspace != g_hwnd || !IsWindow(workspace) ||
+        GetWindowThreadProcessId(workspace, nullptr) != GetCurrentThreadId() ||
+        !PsdControlledGuiValidationMode() || !g_batchSession.dropHoverKey) return false;
+    key = *g_batchSession.dropHoverKey;
+    return true;
+}
+
 bool ReadControlledCanvasMeasurement(HWND workspace, ControlledCanvasMeasurement& out) noexcept {
     if (!IsWorkspace(workspace) || !g_imagePreview || !PsdControlledGuiValidationMode()) return false;
     out = {g_canvasRect, ImagePreviewDrawRect(g_imagePreview), g_controlledGpuDragPaints,

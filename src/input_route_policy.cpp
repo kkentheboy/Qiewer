@@ -176,6 +176,11 @@ EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept {
             ? EnterActionTarget::ChromaPendingConfirm
             : EnterActionTarget::ChromaFinish;
     }
+    if (ctx.thumbnailBrowserActive) {
+        return ctx.thumbnailPopupExpanded
+            ? EnterActionTarget::None
+            : EnterActionTarget::ThumbnailBrowserOpen;
+    }
     if (ctx.normalActive && ctx.normalCurrentIsPdf) {
         return EnterActionTarget::PdfDocumentOpen;
     }

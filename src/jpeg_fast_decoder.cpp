@@ -47,7 +47,26 @@ struct JpegErrorManager {
     char message[JMSG_LENGTH_MAX]{};
     void* scratch1 = nullptr;
     void* scratch2 = nullptr;
+    const std::function<bool()>* progressCancel = nullptr;
+    bool allowProgressLongjmp = false;
+    bool cancelledByProgress = false;
 };
+
+void JpegProgressMonitor(j_common_ptr common) {
+    if (!common || !common->err) return;
+    auto* manager = reinterpret_cast<JpegErrorManager*>(common->err);
+    if (!manager->allowProgressLongjmp || !manager->progressCancel || !*manager->progressCancel) {
+        return;
+    }
+    if ((*manager->progressCancel)()) {
+        manager->cancelledByProgress = true;
+        std::free(manager->scratch1);
+        std::free(manager->scratch2);
+        manager->scratch1 = nullptr;
+        manager->scratch2 = nullptr;
+        std::longjmp(manager->jump, 2);
+    }
+}
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -729,15 +748,31 @@ bool DecodeOpenedJpeg(
         return false;
     }
     const bool useProgressiveStreaming = isProgressive && static_cast<bool>(onProgressiveDraft);
+    const bool useProgressiveBufferedCancel =
+        isProgressive && !useProgressiveStreaming && static_cast<bool>(shouldCancel);
     if (trace) trace->progressiveStreaming = useProgressiveStreaming;
-    if (useProgressiveStreaming) {
+    if (useProgressiveStreaming || useProgressiveBufferedCancel) {
         info.buffered_image = TRUE;
+    }
+
+    jpeg_progress_mgr progressMgr{};
+    if (shouldCancel && (useProgressiveStreaming || useProgressiveBufferedCancel)) {
+        progressMgr.progress_monitor = JpegProgressMonitor;
+        errors.progressCancel = &shouldCancel;
+        errors.cancelledByProgress = false;
+        errors.allowProgressLongjmp = true;
+        info.progress = &progressMgr;
     }
 
     const auto startDecompressStarted = JpegTraceClock::now();
     const boolean startOk = jpeg_start_decompress(&info);
+    errors.allowProgressLongjmp = false;
     if (trace) trace->startDecompressMs = JpegTraceMilliseconds(startDecompressStarted);
-    if (!startOk) return false;
+    if (!startOk) {
+        info.progress = nullptr;
+        errors.progressCancel = nullptr;
+        return false;
+    }
 
     const UINT decodedWidth = info.output_width;
     const UINT decodedHeight = info.output_height;
@@ -748,34 +783,36 @@ bool DecodeOpenedJpeg(
     if (decodedWidth == 0u || decodedHeight == 0u ||
         static_cast<std::uint64_t>(decodedWidth) * decodedHeight >
             static_cast<std::uint64_t>(SIZE_MAX / 4u)) {
+        info.progress = nullptr;
+        errors.progressCancel = nullptr;
         jpeg_abort_decompress(&info);
         return false;
     }
     const std::size_t unrotatedBytes =
         static_cast<std::size_t>(decodedWidth) * decodedHeight * 4u;
     const bool directOutput = orientation == 1u;
-    const auto allocationStarted = JpegTraceClock::now();
     BYTE* unrotated = nullptr;
-    if (directOutput) {
-        try {
-            if (sourceIsCmyk) output.cmykPixels.resize(unrotatedBytes);
-            else output.bgraPixels.resize(unrotatedBytes);
-        } catch (...) {
-            jpeg_abort_decompress(&info);
-            return false;
+    const auto allocateUnrotated = [&]() -> bool {
+        if (unrotated) return true;
+        const auto allocationStarted = JpegTraceClock::now();
+        if (directOutput) {
+            try {
+                if (sourceIsCmyk) output.cmykPixels.resize(unrotatedBytes);
+                else output.bgraPixels.resize(unrotatedBytes);
+            } catch (...) {
+                return false;
+            }
+            unrotated = sourceIsCmyk ? output.cmykPixels.data() : output.bgraPixels.data();
+        } else {
+            unrotated = static_cast<BYTE*>(std::malloc(unrotatedBytes));
+            if (!unrotated) return false;
+            // Every pixel is overwritten by jpeg_read_scanlines below; on error or
+            // cancellation releaseUnrotated() discards the buffer before returning.
         }
-        unrotated = sourceIsCmyk ? output.cmykPixels.data() : output.bgraPixels.data();
-    } else {
-        unrotated = static_cast<BYTE*>(std::malloc(unrotatedBytes));
-        if (!unrotated) {
-            jpeg_abort_decompress(&info);
-            return false;
-        }
-        // Every pixel is overwritten by jpeg_read_scanlines below; on error or
-        // cancellation releaseUnrotated() discards the buffer before returning.
-    }
-    errors.scratch1 = directOutput ? nullptr : unrotated;
-    if (trace) trace->allocationMs = JpegTraceMilliseconds(allocationStarted);
+        errors.scratch1 = directOutput ? nullptr : unrotated;
+        if (trace) trace->allocationMs += JpegTraceMilliseconds(allocationStarted);
+        return true;
+    };
     const auto releaseUnrotated = [&]() {
         if (directOutput) {
             if (sourceIsCmyk) output.cmykPixels.clear();
@@ -783,6 +820,7 @@ bool DecodeOpenedJpeg(
         } else {
             std::free(unrotated);
         }
+        unrotated = nullptr;
         errors.scratch1 = nullptr;
     };
 
@@ -794,8 +832,12 @@ bool DecodeOpenedJpeg(
         ? JpegTraceSampleThreadCpu() : JpegTraceThreadCpuSample{};
 #endif
     if (useProgressiveStreaming) {
+        errors.allowProgressLongjmp = static_cast<bool>(shouldCancel);
         while (info.input_scan_number == 0 || !jpeg_input_complete(&info)) {
             if (shouldCancel && shouldCancel()) {
+                errors.allowProgressLongjmp = false;
+                info.progress = nullptr;
+                errors.progressCancel = nullptr;
                 output.cancelled = true;
                 jpeg_abort_decompress(&info);
                 releaseUnrotated();
@@ -806,6 +848,7 @@ bool DecodeOpenedJpeg(
                 break;
             }
         }
+        errors.allowProgressLongjmp = false;
 
         // The foreground may already have painted a verified thumbnail while
         // this worker was consuming the first scan. Keep the buffered input
@@ -822,6 +865,8 @@ bool DecodeOpenedJpeg(
                     JSAMPROW rows[kJpegScanlineBatch];
                     while (info.output_scanline < info.output_height) {
                         if (shouldCancel && shouldCancel()) {
+                            info.progress = nullptr;
+                            errors.progressCancel = nullptr;
                             output.cancelled = true;
                             jpeg_finish_output(&info);
                             jpeg_abort_decompress(&info);
@@ -852,6 +897,8 @@ bool DecodeOpenedJpeg(
                     JSAMPROW rows[kJpegScanlineBatch];
                     while (info.output_scanline < info.output_height) {
                         if (shouldCancel && shouldCancel()) {
+                            info.progress = nullptr;
+                            errors.progressCancel = nullptr;
                             output.cancelled = true;
                             jpeg_finish_output(&info);
                             jpeg_abort_decompress(&info);
@@ -873,6 +920,8 @@ bool DecodeOpenedJpeg(
                     if (draftRgb) {
                         while (info.output_scanline < info.output_height) {
                             if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                                info.progress = nullptr;
+                                errors.progressCancel = nullptr;
                                 output.cancelled = true;
                                 std::free(draftRgb);
                                 jpeg_finish_output(&info);
@@ -937,8 +986,12 @@ bool DecodeOpenedJpeg(
             }
         }
 
+        errors.allowProgressLongjmp = static_cast<bool>(shouldCancel);
         while (!jpeg_input_complete(&info)) {
             if (shouldCancel && shouldCancel()) {
+                errors.allowProgressLongjmp = false;
+                info.progress = nullptr;
+                errors.progressCancel = nullptr;
                 output.cancelled = true;
                 jpeg_abort_decompress(&info);
                 releaseUnrotated();
@@ -947,12 +1000,52 @@ bool DecodeOpenedJpeg(
             const int status = jpeg_consume_input(&info);
             if (status == JPEG_REACHED_EOI) break;
         }
+        errors.allowProgressLongjmp = false;
 
         if (!jpeg_start_output(&info, info.input_scan_number)) {
+            info.progress = nullptr;
+            errors.progressCancel = nullptr;
             jpeg_abort_decompress(&info);
             releaseUnrotated();
             return false;
         }
+    } else if (useProgressiveBufferedCancel) {
+        // Even without a progressive draft callback (e.g. zoom-detail upgrade
+        // worker), consume progressive scans in buffered mode so cancellation
+        // is observed during scan decoding instead of blocking inside a single
+        // monolithic jpeg_start_decompress() call.
+        errors.allowProgressLongjmp = true;
+        while (!jpeg_input_complete(&info)) {
+            if (shouldCancel && shouldCancel()) {
+                errors.allowProgressLongjmp = false;
+                info.progress = nullptr;
+                errors.progressCancel = nullptr;
+                output.cancelled = true;
+                jpeg_abort_decompress(&info);
+                return false;
+            }
+            const int status = jpeg_consume_input(&info);
+            if (status == JPEG_REACHED_EOI) break;
+        }
+        if (info.input_scan_number < 1 || !jpeg_start_output(&info, info.input_scan_number)) {
+            errors.allowProgressLongjmp = false;
+            info.progress = nullptr;
+            errors.progressCancel = nullptr;
+            jpeg_abort_decompress(&info);
+            return false;
+        }
+        errors.allowProgressLongjmp = false;
+    }
+
+    info.progress = nullptr;
+    errors.progressCancel = nullptr;
+
+    // Defer final output pixel buffer allocation until progressive scan
+    // consumption (and any draft output buffer) has completed, avoiding holding
+    // unrotated + draftBuffer simultaneously or allocating on scan-stage cancel.
+    if (!allocateUnrotated()) {
+        jpeg_abort_decompress(&info);
+        return false;
     }
 
     if (sourceIsCmyk) {
@@ -1038,13 +1131,13 @@ bool DecodeOpenedJpeg(
 #endif
     if (trace) trace->decodeBodyMs = JpegTraceMilliseconds(decodeBodyStarted);
     if (info.output_scanline != info.output_height) {
-        if (useProgressiveStreaming) jpeg_finish_output(&info);
+        if (useProgressiveStreaming || useProgressiveBufferedCancel) jpeg_finish_output(&info);
         jpeg_abort_decompress(&info);
         releaseUnrotated();
         return false;
     }
     const auto finishStarted = JpegTraceClock::now();
-    if (useProgressiveStreaming) {
+    if (useProgressiveStreaming || useProgressiveBufferedCancel) {
         jpeg_finish_output(&info);
     }
     jpeg_finish_decompress(&info);
@@ -1520,10 +1613,12 @@ bool DecodeJpegFast(
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+        const bool wasCancelled = errors.cancelledByProgress;
         jpeg_destroy_decompress(&info);
         std::fclose(file);
         output = FastJpegDecodeResult{};
-        if (errorMessage) *errorMessage = WidenAscii(errors.message);
+        output.cancelled = wasCancelled;
+        if (!wasCancelled && errorMessage) *errorMessage = WidenAscii(errors.message);
         return false;
     }
     jpeg_create_decompress(&info);
@@ -1603,9 +1698,11 @@ bool DecodeJpegFastMemory(
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+        const bool wasCancelled = errors.cancelledByProgress;
         jpeg_destroy_decompress(&info);
         output = FastJpegDecodeResult{};
-        if (errorMessage) *errorMessage = WidenAscii(errors.message);
+        output.cancelled = wasCancelled;
+        if (!wasCancelled && errorMessage) *errorMessage = WidenAscii(errors.message);
         return false;
     }
     jpeg_create_decompress(&info);

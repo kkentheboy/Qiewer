@@ -162,7 +162,8 @@ std::atomic<std::uint64_t> gSettingsWindowToken{1u};
 
 
 constexpr std::array<const wchar_t*, kHelpNavCount> kHelpSectionHeadings = {
-    L"浏览", L"编辑", L"裁剪", L"对比", L"OCR", L"压缩", L"选片篮", L"快捷键"
+    L"浏览入门", L"修图与打码", L"裁剪与尺寸", L"多图对比",
+    L"文字识别", L"压缩与导出", L"选片篮", L"PDF 与 3D"
 };
 
 std::wstring FormatHelpKey(std::uint16_t binding) {
@@ -212,68 +213,99 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     const std::wstring rollReset = FormatHelpKey(settings.shortcutModelResetRoll);
 
     std::wstring text;
-    text += L"浏览\r\n";
-    text += L"• 当前切换与视图：" + prev + L" / " + next + L" 上一张/下一张、" + first + L" / " + last +
-        L" 首张/末张、" + rotL + L" / " + rotR + L" 向左/向右旋转、" + fit + L" 适应窗口、" + actual +
-        L" 实际大小、" + zoomIn + L" / " + zoomOut + L" 放大/缩小、" + lockZoom + L" 锁定当前比例、" +
-        fullscreen + L" 全屏。\r\n";
-    text += L"• 画面效果与常用操作：" + invert + L" 反相、" + bw + L" 黑白预览、" + undo + L" / " + redo +
-        L" 撤销/重做、" + thumb + L" 缩略图栏、" + details + L" 文件信息、" + rawJpg +
-        L" 切换 RAW/JPEG、" + reload + L" 重新加载、" + del + L" 删除、" + help + L" 打开操作帮助。\r\n";
-    text += L"• GIF 默认在普通浏览模式按原始帧时间自动播放（同样支持 APNG 等动态图像），可用 " + playPause + L" 播放/暂停、" +
-        framePrev + L" / " + frameNext + L" 步进帧；也可手动进入序列帧模式。\r\n";
-    text += L"• " + paste + L" 粘贴图片时按场景提供“取消 / 进入对比 / 替换”，避免直接覆盖当前浏览内容。\r\n";
-    text += L"• 启用右键手势时，在单图上按住右键向右拖动越过视口宽度 32% 并松开可进入双图对比，向上拖动可加入顶部选片篮，圈选闭合区域可快速打码或文字识别。\r\n\r\n";
+    auto section = [&](std::size_t index) {
+        if (!text.empty()) text += L"\r\n";
+        text += kHelpSectionHeadings[index];
+        text += L"\r\n";
+    };
+    section(0);
+    text += L"打开与切图\r\n";
+    text += L"• " + open + L" 打开图片；" + prev + L" / " + next + L" 上一张 / 下一张。\r\n";
+    text += L"• " + first + L" / " + last + L" 首张 / 末张；" + thumb + L" 展开缩略图栏。\r\n";
+    text += L"调整视图\r\n";
+    text += L"• " + fit + L" 适应窗口；" + actual + L" 实际大小；" + zoomIn + L" / " + zoomOut + L" 放大 / 缩小。\r\n";
+    text += L"• " + lockZoom + L" 锁定比例；" + fullscreen + L" 全屏；" + details + L" 文件信息。\r\n";
+    text += L"• " + rotL + L" / " + rotR + L" 向左 / 向右旋转；" + invert + L" 反相；" + bw + L" 黑白预览。\r\n";
+    text += L"动图与文件操作\r\n";
+    text += L"• GIF 默认在普通浏览模式按原始帧时间自动播放，也支持 APNG 等动图。\r\n";
+    text += L"• " + playPause + L" 暂停 / 继续；" + framePrev + L" / " + frameNext + L" 逐帧查看；也可手动进入序列帧模式。\r\n";
+    text += L"• " + rawJpg + L" 切换 RAW / JPEG；" + reload + L" 重新加载；" + del + L" 删除。\r\n";
+    text += L"• " + copy + L" 复制；" + paste + L" 粘贴图片，按提示选择进入对比或替换。\r\n";
+    text += L"查帮助与改快捷键\r\n";
+    text += L"• " + help + L" 查看当前模式帮助；本页键位随“快捷键”设置更新。\r\n";
+    text += L"• 在“快捷键”页点击键位框并按新组合；冲突时可替换、互换或取消。\r\n";
+    text += L"• Esc、Enter、Tab、Alt+F4 等保留键不可覆盖。\r\n";
 
-    text += L"编辑\r\n";
-    text += L"怎么开始\r\n";
-    text += L"• 自动优化：拖动参数先快速预览，松手后完成处理；按住 Space 临时查看原图。\r\n";
-    text += L"• 完整编辑：支持 " + undo + L" / " + redo + L" 撤销与重做、" + save + L" 保存、" + crop +
-        L" 切换裁剪、" + editOrig + L" 切换对比原图、按住 " + diff + L" 查看差异热力图。\r\n";
-    text += L"• 批注打码：选框 / 套索 / 画笔均直接作用于图片；画笔滚轮调节大小；Enter——确认；Esc——退出。\r\n";
-    text += L"• 快速打码：普通浏览时按住右键围出闭合区域并选择“快速打码”，直接以套索马赛克填充圈内。\r\n";
-    text += L"• 取色操作：快捷键 " + sampler + L"，移动鼠标查看颜色，单击复制 HEX；Esc——退出。\r\n";
-    text += L"• 抠像：范围分为“全图同色 / 相连区域”，操作分为“移除 / 恢复”；单击图片只产生本次预览，点“应用”提交，Ctrl+Z——撤销上一条已应用操作；Enter——应用 / 完成；Esc——撤销本次 / 退出。\r\n\r\n";
+    section(1);
+    text += L"调整画面\r\n";
+    text += L"• 自动优化：拖动参数查看预览，松手后完成处理；按住 Space 临时看原图。\r\n";
+    text += L"• 完整编辑：" + undo + L" / " + redo + L" 撤销 / 重做；" + save + L" 保存；" + crop + L" 切换裁剪。\r\n";
+    text += L"• " + editOrig + L" 切换对比原图；按住 " + diff + L" 查看差异热力图。\r\n";
+    text += L"打码与取色\r\n";
+    text += L"• 启用右键手势后，围出闭合区域并选择“快速打码”，即可给圈内加马赛克。\r\n";
+    text += L"• 批注打码支持选框、套索、画笔；画笔滚轮调大小；Enter 确认，Esc 退出。\r\n";
+    text += L"• " + sampler + L" 取色：移动鼠标查看颜色，单击复制 HEX，Esc 退出。\r\n";
+    text += L"抠像\r\n";
+    text += L"• 先选“全图同色 / 相连区域”和“移除 / 恢复”，再单击图片查看预览。\r\n";
+    text += L"• 点“应用”提交；Ctrl+Z 撤销上一条已应用操作。\r\n";
+    text += L"• Enter 应用 / 完成；Esc 撤销本次预览 / 退出。\r\n";
 
-    text += L"裁剪\r\n";
-    text += L"• 浏览时按 " + crop + L" 进入快速裁剪，Ctrl + 滚轮切换裁剪比例。完整编辑的裁剪工具也可从菜单选比例。\r\n";
-    text += L"• 浏览时按 " + resize + L" 进入快速缩放变换，宽高输入框内按 Enter 应用预览；输入框外按 Enter 确认并安全保存，Esc 取消并返回浏览。\r\n";
-    text += L"• 快速裁剪按原图像素裁切，不放大。锁定比例时，尺寸达到图像边界后会按比例限制。\r\n";
-    text += L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n";
-    text += L"• Enter——确认；快速裁剪中按 Esc——取消未确认的裁剪并返回浏览。\r\n\r\n";
+    section(2);
+    text += L"裁掉多余区域\r\n";
+    text += L"• 浏览时按 " + crop + L" 进入快速裁剪；在裁剪框外用 Ctrl + 滚轮切换比例。\r\n";
+    text += L"• 拖动边框或四角调整范围；在四角外侧拖动可旋转，按住 Shift 吸附 15°。\r\n";
+    text += L"• 按原图像素裁切，不放大；锁定比例时，范围受图像边界限制。\r\n";
+    text += L"• Enter 确认；Esc 取消未确认的裁剪并返回浏览。\r\n";
+    text += L"修改宽高\r\n";
+    text += L"• 浏览时按 " + resize + L" 进入快速缩放变换。\r\n";
+    text += L"• 宽高输入框内按 Enter 应用预览；输入框外按 Enter 确认并保存。\r\n";
+    text += L"• Esc 取消并返回浏览；完整编辑的裁剪工具也可从菜单选择比例。\r\n";
 
-    text += L"对比\r\n";
-    text += L"怎么开始\r\n";
-    text += L"• 进入对比：保留当前图片；最多显示 4 个分栏，可通过 ← / → 切换当前窗格单图，或 " + cmpPrev +
-        L" / " + cmpNext + L" 执行显式成组导航（仅按当前组临时切换，不建立或保存版本集合）。\r\n";
-    text += L"• 常用键位：按住 " + diff + L" 查看差异热力图；" + bw + L" 黑白预览；" + sampler +
-        L" 取色；" + copy + L" / " + paste + L" 复制与粘贴；" + fit + L" / " + actual + L" 适应与实际大小；" +
-        thumb + L" 缩略图；" + details + L" 文件信息；Esc——退出对比。\r\n";
-    text += L"• 普通单图浏览时，从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘——进入对应方向的双图对比；拖当前分栏图片到另一分栏——交换。\r\n";
-    text += L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图，图片较多时在空分栏内滚轮浏览。\r\n\r\n";
+    section(3);
+    text += L"放入要比较的图片\r\n";
+    text += L"• 启用右键手势后，在单图上按住右键向右拖过画面宽度约三分之一，松开进入对比。\r\n";
+    text += L"• 也可从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘，进入对应方向的双图对比。\r\n";
+    text += L"• 进入时保留当前图片，最多 4 个分栏；双击空分栏内的缩略图添加图片，滚轮浏览更多。\r\n";
+    text += L"查看细节与切图\r\n";
+    text += L"• 开启“同步”可一起缩放、移动；拖一栏图片到另一栏可交换位置。\r\n";
+    text += L"• 按住 " + diff + L" 看差异热力图；" + bw + L" 黑白预览；" + sampler + L" 取色。\r\n";
+    text += L"• " + prev + L" / " + next + L" 切换当前分栏图片；" + cmpPrev + L" / " + cmpNext + L" 切换上一组 / 下一组。\r\n";
+    text += L"• " + fit + L" 适应窗口；" + actual + L" 实际大小；Esc 退出对比。\r\n";
 
-    text += L"OCR\r\n";
-    text += L"• 默认使用“Windows 本地（默认）”离线识别引擎，识别计算在本机完成，无需任何云端配置，也不会把图像发送到网络。\r\n";
-    text += L"• 如需更高复杂场景精度，可在“编辑与 OCR”中将识别引擎切换为“腾讯云”，展开并填写 SecretId / SecretKey 后使用。\r\n";
-    text += L"• 右键围出区域后选择“文字识别”可只识别圈内区域；PDF 阅读模式支持 " + pdfSearch + L" 全文搜索与内容识别。\r\n\r\n";
+    section(4);
+    text += L"识别局部文字\r\n";
+    text += L"• 启用右键手势后，在图片上围出闭合区域，选择“文字识别”，只识别圈内内容。\r\n";
+    text += L"选择识别引擎\r\n";
+    text += L"• 默认用 Windows 本地引擎：离线识别，无需密钥，图像不发送到云端。\r\n";
+    text += L"• 使用腾讯云：到“编辑与 OCR”切换引擎，填写 SecretId / SecretKey；识别需要联网并发送图像到腾讯云。\r\n";
+    text += L"• PDF 查找已有文字可直接用 " + pdfSearch + L" 搜索，详见“PDF 与 3D”。\r\n";
 
-    text += L"压缩与导出\r\n";
-    text += L"• 快速压缩——结果显示体积变化、输出尺寸和目标文件，确认按钮会说明如何处理原图（压缩对比中按住 " + diff + L" 可查看差异热力图）。\r\n";
-    text += L"• 转换磁盘文件——支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。要导出未保存的编辑，请在编辑器中选择“保存副本”。\r\n";
-    text += L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n";
+    section(5);
+    text += L"减小文件体积\r\n";
+    text += L"• 快速压缩完成后，先查看体积变化、输出尺寸和目标文件。\r\n";
+    text += L"• 压缩对比中按住 " + diff + L" 查看差异；确认按钮会说明如何处理原图。\r\n";
+    text += L"转换格式或导出编辑\r\n";
+    text += L"• 转换磁盘文件支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。\r\n";
+    text += L"• 要导出未保存的编辑，在编辑器中选择“保存副本”。\r\n";
+    text += L"• 转换不会为了满足尺寸主动把小图放大。\r\n";
 
-    text += L"选片篮\r\n";
-    text += L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部选片篮；最多 12 张。\r\n";
-    text += L"• 拖动过程中画面中心偏下会显示“松开：…”提示，真正动作只在松开右键时提交。\r\n";
-    text += L"• 右键临时图片——取消固定；右侧按钮——清空、导出或收起；收起后点击顶部中央的小展开按钮——重新展开。\r\n";
-    text += L"• 选片篮只保存用户主动加入的图片。固定目录请用缩略图侧栏的「常用文件夹」。\r\n\r\n";
+    section(6);
+    text += L"暂存要挑选的图片\r\n";
+    text += L"• 启用右键手势后，在图片上按住右键向上拖，看到“松开：…”提示后松开，加入顶部选片篮。\r\n";
+    text += L"• 最多 12 张，只收集你主动加入的图片。\r\n";
+    text += L"整理与导出\r\n";
+    text += L"• 右键篮内图片取消固定；右侧按钮可清空、导出或收起。\r\n";
+    text += L"• 收起后，点击顶部中央的小展开按钮重新打开。\r\n";
+    text += L"• 要固定常用目录，请用缩略图侧栏的“常用文件夹”。\r\n";
 
-    text += L"快捷键\r\n";
-    text += L"• 所有浏览、图像调整、面板、动图播放及模式专属快捷键均可在“快捷键”页直接点击录入修改；修改发生冲突时将实时提示替换、互换或取消。\r\n";
-    text += L"• 当前文件与编辑：" + open + L" 打开、" + save + L" 保存、" + copy + L" 复制、" + paste + L" 粘贴、" +
-        invert + L" 反相、" + bw + L" 黑白预览、" + undo + L" 撤销、" + redo + L" 重做、" + del + L" 删除、" + reload + L" 重载。\r\n";
-    text += L"• 当前 3D 视口：按住 " + rollHold + L" 拖动鼠标旋转镜头，" + rollReset + L" 重置旋转角，" + fit + L" 适应窗口，" + details + L" 文件信息。\r\n";
-    text += L"• 保留安全键：Esc、Enter、Tab、Alt+F4 以及模式内确认/退出类安全键始终保留，不可被普通快捷键覆盖。\r\n";
+    section(7);
+    text += L"阅读 PDF\r\n";
+    text += L"• " + prev + L" / " + next + L" 上一页 / 下一页；" + first + L" / " + last + L" 首页 / 末页。\r\n";
+    text += L"• " + pdfSearch + L" 搜索文档文字；" + fit + L" 适应窗口；" + details + L" 文件信息。\r\n";
+    text += L"查看 3D 模型\r\n";
+    text += L"• 左键拖动旋转模型，中键拖动平移，Ctrl + 滚轮调焦。\r\n";
+    text += L"• 按住 " + rollHold + L" 拖动鼠标旋转镜头；" + rollReset + L" 重置旋转角。\r\n";
+    text += L"• " + fit + L" 适应窗口；" + details + L" 文件信息；" + help + L" 查看当前模式帮助。\r\n";
     return text;
 }
 
@@ -1013,13 +1045,21 @@ void RecreateSettingsFont(SettingsWindowState& state) {
 
 bool IsHelpSectionHeading(const std::wstring& line) {
     return std::any_of(kHelpSectionHeadings.begin(), kHelpSectionHeadings.end(), [&](const wchar_t* heading) {
-        return heading && (line == heading ||
-            (wcscmp(heading, L"压缩") == 0 && line == L"压缩与导出"));
+        return heading && line == heading;
     });
 }
 
 std::wstring HelpTextBuffer(const SettingsWindowState& state) {
     if (!state.helpText || !IsWindow(state.helpText)) return {};
+    wchar_t className[32]{};
+    GetClassNameW(state.helpText, className, static_cast<int>(std::size(className)));
+    if (_wcsicmp(className, L"EDIT") == 0) {
+        const int length = GetWindowTextLengthW(state.helpText);
+        std::wstring text(static_cast<std::size_t>(length) + 1u, L'\0');
+        const int copied = GetWindowTextW(state.helpText, text.data(), length + 1);
+        text.resize(static_cast<std::size_t>(std::max(0, copied)));
+        return text;
+    }
     GETTEXTLENGTHEX lengthEx{};
     lengthEx.flags = GTL_PRECISE | GTL_NUMCHARS;
     lengthEx.codepage = 1200;
@@ -1133,7 +1173,16 @@ void CacheHelpSectionOffsets(SettingsWindowState& state) {
     for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
         const wchar_t* heading = kHelpSectionHeadings[index];
         if (!heading) continue;
-        const std::size_t position = text.find(heading, searchFrom);
+        // Only a complete paragraph is a heading. Instructions can mention
+        // the same words (for example, editing's comparison with the original).
+        std::size_t position = text.find(heading, searchFrom);
+        while (position != std::wstring::npos) {
+            const std::size_t end = position + wcslen(heading);
+            const bool startsParagraph = position == 0 || text[position - 1] == L'\r' || text[position - 1] == L'\n';
+            const bool endsParagraph = end == text.size() || text[end] == L'\r' || text[end] == L'\n';
+            if (startsParagraph && endsParagraph) break;
+            position = text.find(heading, end);
+        }
         if (position == std::wstring::npos) continue;
         state.helpSectionOffsets[index] = static_cast<LONG>(position);
         searchFrom = position + wcslen(heading);
@@ -1851,7 +1900,7 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
             // compact without making Chinese labels unreadable; one column is
             // the final fallback when the card itself is tiny.
             const int helpColumns = helpCard
-                ? std::clamp((helpInnerWidth + helpButtonGap) / (52 + helpButtonGap), 1, 4)
+                ? std::clamp((helpInnerWidth + helpButtonGap) / (112 + helpButtonGap), 1, 4)
                 : 1;
             const int helpRows = helpCard
                 ? (static_cast<int>(kHelpNavCount) + helpColumns - 1) / helpColumns
@@ -2422,8 +2471,8 @@ void JumpHelpSection(SettingsWindowState& state, int section) {
     if (targetVisualLine >= 0) {
         SendMessageW(state.helpText, EM_LINESCROLL, 0, targetVisualLine - firstLine);
     }
-    CHARRANGE caret{character, character};
-    SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+    // Both RichEdit and the fallback EDIT support this selection message.
+    SendMessageW(state.helpText, EM_SETSEL, character, character);
     for (HWND button : state.helpNavButtons) {
         if (button) InvalidateRect(button, nullptr, TRUE);
     }
@@ -4247,6 +4296,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 StopSettingsEditorDetection(*state, true, false);
                 ReadSettingsControls(*state);
                 if (!ValidateShortcutControls(*state)) return 0;
+                if (!SaveSettings(state->edited, state->ocrSecretExplicitlyEdited)) {
+                    ShowCenteredMessageBox(
+                        hwnd,
+                        L"OCR 配置和其他设置保存失败，请检查配置文件是否被占用或目录权限后重试。",
+                        L"配置保存失败",
+                        MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                if (state->liveSettings) {
+                    *state->liveSettings = state->edited;
+                }
                 state->result.accepted = true;
                 state->result.settingsChanged = true;
                 DestroyWindow(hwnd);
@@ -4712,19 +4772,6 @@ SettingsDialogResult ShowSettingsDialog(
         PostQuitMessage(static_cast<int>(message.wParam));
     }
 
-    if (state.result.accepted) {
-        if (SaveSettings(state.edited, state.ocrSecretExplicitlyEdited)) {
-            settings = state.edited;
-        } else {
-            state.result.accepted = false;
-            state.result.settingsChanged = false;
-            ShowCenteredMessageBox(
-                owner,
-                L"OCR 配置和其他设置保存失败，请检查设置目录权限后重试。",
-                L"配置保存失败",
-                MB_OK | MB_ICONWARNING);
-        }
-    }
     return state.result;
 }
 

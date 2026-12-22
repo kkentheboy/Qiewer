@@ -37,6 +37,7 @@
         std::wstring selectedPath;
         std::optional<std::size_t> hoverItem;
         int scrollRow = 0;
+        int scrollWheelRemainder = 0;
         bool prefetchPending = true;
 
         void Reset(bool keepPrefetchPending = true) {
@@ -51,6 +52,7 @@
             selectedPath.clear();
             hoverItem.reset();
             scrollRow = 0;
+            scrollWheelRemainder = 0;
             prefetchPending = keepPrefetchPending;
         }
     };
@@ -3982,10 +3984,22 @@
     void ApplyThumbnailFilterMutationImpl(bool preserveSelection) {
         pendingThumbnailCompareRestore_.reset();
         std::wstring anchorPath;
-        if (preserveSelection && normalThumbnailSelectionAnchor_.has_value()) {
-            const auto oldCandidates = ThumbnailInputCandidates();
-            if (*normalThumbnailSelectionAnchor_ < oldCandidates.size()) {
-                anchorPath = oldCandidates[*normalThumbnailSelectionAnchor_];
+        std::wstring focusPath;
+        bool focusIsFolder = false;
+        if (preserveSelection) {
+            if (normalThumbnailSelectionAnchor_.has_value()) {
+                if (const auto resolvedAnchor = NormalThumbnailBrowserImagePathForItem(*normalThumbnailSelectionAnchor_)) {
+                    anchorPath = *resolvedAnchor;
+                }
+            }
+            if (normalThumbnailFocusedItem_.has_value()) {
+                const auto& oldFolders = ThumbnailBrowserChildFolders();
+                if (*normalThumbnailFocusedItem_ < oldFolders.size()) {
+                    focusPath = oldFolders[*normalThumbnailFocusedItem_];
+                    focusIsFolder = true;
+                } else if (const auto resolvedFocus = NormalThumbnailBrowserImagePathForItem(*normalThumbnailFocusedItem_)) {
+                    focusPath = *resolvedFocus;
+                }
             }
         }
         if (!preserveSelection) {
@@ -4003,29 +4017,41 @@
         InvalidateNormalThumbnailBrowserCandidateCache();
         if (preserveSelection) {
             PruneThumbnailInputSelection();
+            const auto& newFolders = ThumbnailBrowserChildFolders();
             const auto newCandidates = ThumbnailInputCandidates();
-            const auto findCandidateIndex = [&](const std::wstring& target) -> std::optional<std::size_t> {
+            const auto findGridItemForImage = [&](const std::wstring& target) -> std::optional<std::size_t> {
                 if (target.empty()) return std::nullopt;
                 for (std::size_t i = 0; i < newCandidates.size(); ++i) {
-                    if (SamePath(newCandidates[i], target)) return i;
+                    if (SamePath(newCandidates[i], target)) return newFolders.size() + i;
                 }
                 return std::nullopt;
             };
-            normalThumbnailSelectionAnchor_ = findCandidateIndex(anchorPath);
+            const auto findGridItemForFolder = [&](const std::wstring& target) -> std::optional<std::size_t> {
+                if (target.empty()) return std::nullopt;
+                for (std::size_t i = 0; i < newFolders.size(); ++i) {
+                    if (SamePath(newFolders[i], target)) return i;
+                }
+                return std::nullopt;
+            };
+            normalThumbnailSelectionAnchor_ = findGridItemForImage(anchorPath);
             if (!normalThumbnailSelectionAnchor_.has_value() && !normalThumbnailSelection_.empty()) {
-                normalThumbnailSelectionAnchor_ = findCandidateIndex(normalThumbnailSelection_.front());
+                normalThumbnailSelectionAnchor_ = findGridItemForImage(normalThumbnailSelection_.front());
+            }
+            if (focusIsFolder) {
+                normalThumbnailFocusedItem_ = findGridItemForFolder(focusPath);
+            } else if (!focusPath.empty()) {
+                normalThumbnailFocusedItem_ = findGridItemForImage(focusPath);
             }
             const std::wstring revealTarget = !normalThumbnailSelection_.empty()
                 ? normalThumbnailSelection_.front()
                 : CurrentSourcePath();
-            const auto revealIndex = findCandidateIndex(revealTarget);
-            if (normalThumbnailBrowserState_.visible && revealIndex.has_value()) {
-                const std::size_t itemIndex = ThumbnailBrowserChildFolders().size() + *revealIndex;
-                const auto total = ThumbnailBrowserChildFolders().size() + newCandidates.size();
+            const auto revealItemIndex = findGridItemForImage(revealTarget);
+            if (normalThumbnailBrowserState_.visible && revealItemIndex.has_value()) {
+                const auto total = newFolders.size() + newCandidates.size();
                 normalThumbnailBrowserState_.scrollRow = 0;
                 const auto layout = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), total);
                 const int cols = std::max(1, layout.columns);
-                const int targetRow = static_cast<int>(itemIndex / static_cast<std::size_t>(cols));
+                const int targetRow = static_cast<int>(*revealItemIndex / static_cast<std::size_t>(cols));
                 const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
                 normalThumbnailBrowserState_.scrollRow = std::clamp(targetRow, 0, maxScroll);
             } else {
@@ -4946,12 +4972,20 @@
         thumbnailSidebarTreeScrollRow_ = std::clamp(thumbnailSidebarTreeScrollRow_, 0, maxOffset);
     }
 
+    static int ConsumeThumbnailWheelNotches(int& remainder, int delta) noexcept {
+        remainder += delta;
+        const int steps = remainder / WHEEL_DELTA;
+        remainder %= WHEEL_DELTA;
+        return steps;
+    }
+
     bool ScrollThumbnailSidebarTree(short delta, std::size_t maximumVisibleRows) {
         if (delta == 0 || maximumVisibleRows == 0u) return false;
+        const int steps = ConsumeThumbnailWheelNotches(thumbnailSidebarWheelRemainder_, delta);
+        if (steps == 0) return true;
         const auto allRows = BuildThumbnailSidebarTreeRows();
         const int maxOffset = std::max(0, static_cast<int>(allRows.size()) - static_cast<int>(maximumVisibleRows));
-        const int steps = std::max(1, std::abs(static_cast<int>(delta)) / WHEEL_DELTA);
-        const int next = std::clamp(thumbnailSidebarTreeScrollRow_ + (delta > 0 ? -1 : 1) * steps, 0, maxOffset);
+        const int next = std::clamp(thumbnailSidebarTreeScrollRow_ - steps, 0, maxOffset);
         if (next == thumbnailSidebarTreeScrollRow_) return true;
         thumbnailSidebarTreeScrollRow_ = next;
         InvalidateImageViewport();
@@ -8312,6 +8346,8 @@
 
     bool StepThumbnailSizeByWheel(short delta, bool compareCompact, float gridWidthDip) {
         if (delta == 0) return false;
+        const int steps = ConsumeThumbnailWheelNotches(thumbnailSizeWheelRemainder_, delta);
+        if (steps == 0) return true;
         int currentDip = settings_.thumbnailCustomCellDip;
         if (currentDip <= 0) {
             const auto style = BuildAdaptiveThumbnailGridStyle(UiF(gridWidthDip), compareCompact);
@@ -8321,8 +8357,7 @@
             const float dpiScale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
             currentDip = static_cast<int>(std::lround((preferred / std::max(0.5f, dpiScale)) / (compareCompact ? 0.80f : 1.0f)));
         }
-        const int steps = std::max(1, std::abs(static_cast<int>(delta)) / WHEEL_DELTA);
-        const int nextDip = std::clamp(currentDip + (delta > 0 ? 1 : -1) * steps * 24, 84, 520);
+        const int nextDip = std::clamp(currentDip + steps * 24, 84, 520);
         if (nextDip == settings_.thumbnailCustomCellDip) return true;
         ApplyThumbnailSizeChange(ClassifyThumbnailSizePresetFromDip(nextDip), nextDip);
         return true;
@@ -8400,8 +8435,9 @@
             ? compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(comparePane))]
             : normalThumbnailBrowserState_;
         const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
-        const int steps = std::max(1, std::abs(static_cast<int>(delta)) / WHEEL_DELTA);
-        const int next = std::clamp(state.scrollRow + (delta > 0 ? -1 : 1) * steps, 0, maxScroll);
+        const int steps = ConsumeThumbnailWheelNotches(state.scrollWheelRemainder, delta);
+        if (steps == 0) return true;
+        const int next = std::clamp(state.scrollRow - steps, 0, maxScroll);
         if (next != state.scrollRow) {
         ClearThumbnailFilenameTooltip();
             state.hoverItem.reset();
@@ -11742,10 +11778,15 @@
                 lastMetadataHudText_.clear();
                 lastMetadataHudFormat_ = formatLabel;
             } else {
-            const auto outputDimensions = hdrBrowse
+            auto outputDimensions = hdrBrowse
                 ? std::pair<UINT, UINT>{static_cast<UINT>(previewBrowseSourceSize_.cx),
                     static_cast<UINT>(previewBrowseSourceSize_.cy)}
                 : ResolveDisplayedOutputDimensions();
+            if (!hdrBrowse && currentImage_ && HasExtension(path, {L".svg"}) &&
+                std::max(currentImage_->width, currentImage_->height) >
+                    std::max(outputDimensions.first, outputDimensions.second)) {
+                outputDimensions = {currentImage_->width, currentImage_->height};
+            }
             const UINT width = outputDimensions.first;
             const UINT height = outputDimensions.second;
             if (width == 0u || height == 0u) { SyncAdvancedPreviewToolbarOcclusion(); return; }
@@ -12180,19 +12221,68 @@
                 if (!editInspectionPresentation && IsRedactMode()) DrawRedactOverlay();
                 if (clipToOcrImagePane) renderTarget_->PopAxisAlignedClip();
             } else if (workspaceMode_ == WorkspaceMode::Normal && !files_.empty() && currentIndex_ < files_.size()) {
-                ID2D1Bitmap* thumb = ThumbnailBitmapForPath(files_[currentIndex_]);
-                if (thumb) {
-                    const D2D1_SIZE_U size = thumb->GetPixelSize();
+                if (HasCurrentDecodeFailure()) {
                     const RECT canvas = ImageCanvasRect();
-                    const float cw = static_cast<float>(canvas.right - canvas.left);
-                    const float ch = static_cast<float>(canvas.bottom - canvas.top);
-                    const float scale = std::min(cw / std::max<UINT>(1u, size.width), ch / std::max<UINT>(1u, size.height));
-                    const float dw = size.width * scale;
-                    const float dh = size.height * scale;
-                    const float cx = static_cast<float>(canvas.left + canvas.right) * 0.5f;
-                    const float cy = static_cast<float>(canvas.top + canvas.bottom) * 0.5f;
-                    const D2D1_RECT_F destination = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
-                    DrawBitmapScaled(thumb, destination, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+                    const float left = static_cast<float>(canvas.left);
+                    const float right = static_cast<float>(canvas.right);
+                    const float midY = static_cast<float>(canvas.top + canvas.bottom) * 0.5f;
+                    const float width = std::max(1.0f, right - left);
+                    IDWriteTextFormat* primaryFormat = editorInspectorTitleFormat_
+                        ? editorInspectorTitleFormat_ : timelineTextFormat_;
+                    IDWriteTextFormat* secondaryFormat = timelineTextFormat_;
+                    ID2D1SolidColorBrush* primaryBrush = GetCachedSolidColorBrush(
+                        previewBackdropBlack
+                            ? D2D1::ColorF(0.92f, 0.92f, 0.94f, 0.95f)
+                            : D2D1::ColorF(0.14f, 0.14f, 0.16f, 0.95f));
+                    ID2D1SolidColorBrush* secondaryBrush = GetCachedSolidColorBrush(
+                        previewBackdropBlack
+                            ? D2D1::ColorF(0.70f, 0.72f, 0.76f, 0.90f)
+                            : D2D1::ColorF(0.32f, 0.34f, 0.38f, 0.90f));
+                    if (primaryFormat && primaryBrush) {
+                        const DWRITE_TEXT_ALIGNMENT savedAlign = primaryFormat->GetTextAlignment();
+                        const DWRITE_PARAGRAPH_ALIGNMENT savedPara = primaryFormat->GetParagraphAlignment();
+                        primaryFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        primaryFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        const D2D1_RECT_F msgRect = D2D1::RectF(left + 24.0f, midY - 34.0f,
+                            left + width - 24.0f, midY + 4.0f);
+                        renderTarget_->DrawTextW(
+                            decodeFailureMessage_.c_str(),
+                            static_cast<UINT32>(decodeFailureMessage_.size()),
+                            primaryFormat, msgRect, primaryBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        primaryFormat->SetTextAlignment(savedAlign);
+                        primaryFormat->SetParagraphAlignment(savedPara);
+                    }
+                    const std::wstring fileName = std::filesystem::path(decodeFailurePath_).filename().wstring();
+                    if (!fileName.empty() && secondaryFormat && secondaryBrush) {
+                        const DWRITE_TEXT_ALIGNMENT savedAlign = secondaryFormat->GetTextAlignment();
+                        const DWRITE_PARAGRAPH_ALIGNMENT savedPara = secondaryFormat->GetParagraphAlignment();
+                        secondaryFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        secondaryFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        const D2D1_RECT_F nameRect = D2D1::RectF(left + 24.0f, midY + 6.0f,
+                            left + width - 24.0f, midY + 34.0f);
+                        renderTarget_->DrawTextW(
+                            fileName.c_str(), static_cast<UINT32>(fileName.size()),
+                            secondaryFormat, nameRect, secondaryBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        secondaryFormat->SetTextAlignment(savedAlign);
+                        secondaryFormat->SetParagraphAlignment(savedPara);
+                    }
+                    SafeRelease(secondaryBrush);
+                    SafeRelease(primaryBrush);
+                } else {
+                    ID2D1Bitmap* thumb = ThumbnailBitmapForPath(files_[currentIndex_]);
+                    if (thumb) {
+                        const D2D1_SIZE_U size = thumb->GetPixelSize();
+                        const RECT canvas = ImageCanvasRect();
+                        const float cw = static_cast<float>(canvas.right - canvas.left);
+                        const float ch = static_cast<float>(canvas.bottom - canvas.top);
+                        const float scale = std::min(cw / std::max<UINT>(1u, size.width), ch / std::max<UINT>(1u, size.height));
+                        const float dw = size.width * scale;
+                        const float dh = size.height * scale;
+                        const float cx = static_cast<float>(canvas.left + canvas.right) * 0.5f;
+                        const float cy = static_cast<float>(canvas.top + canvas.bottom) * 0.5f;
+                        const D2D1_RECT_F destination = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+                        DrawBitmapScaled(thumb, destination, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+                    }
                 }
             }
             DrawDeleteFeedbackOverlay();

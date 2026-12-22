@@ -154,6 +154,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept;
 enum class EnterActionTarget : unsigned char {
     None,
     TextEntry,             // 文本编辑框确认
+    ThumbnailBrowserOpen,  // 缩略图网格回车打开当前选中/焦点项
     PdfDocumentOpen,       // 普通模式下选中 PDF 文件回车进入 PDF
     EditCropConfirm,       // 编辑工作区中确认裁剪
     SplitConfirm,          // 分割模式确认导出
@@ -178,6 +179,9 @@ struct EnterContext {
     bool cropActiveWithSelection = false;
     bool chromaActive = false;
     bool chromaHasPendingAction = false;
+
+    bool thumbnailBrowserActive = false;
+    bool thumbnailPopupExpanded = false;
 
     bool normalActive = false;
     bool normalCurrentIsPdf = false;

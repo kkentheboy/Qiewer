@@ -584,6 +584,38 @@ def check_open_output_missing_guard(exe, source, root):
     print("PASS: row Open click and Enter report a missing output without launching a shell app")
 
 
+def check_explorer_png_conversion(exe, root, env):
+    from PIL import Image
+
+    directory = root / "explorer-png-conversion"
+    directory.mkdir()
+    palette = Image.new("P", (8, 8), 1)
+    palette.putpalette([0, 0, 0, 50, 120, 200] + [0] * (768 - 6))
+    palette.info["transparency"] = bytes((255, 96))
+    cases = (
+        ("rgb", Image.new("RGB", (8, 8), (50, 120, 200)), "jpg"),
+        ("opaque-rgba", Image.new("RGBA", (8, 8), (50, 120, 200, 255)), "jpg"),
+        ("gray", Image.new("L", (8, 8), 100), "jpg"),
+        ("transparent-rgba", Image.new("RGBA", (8, 8), (50, 120, 200, 96)), "png"),
+        ("transparent-palette", palette, "png"),
+    )
+    for name, image, extension in cases:
+        source = directory / f"{name}.png"
+        image.save(source)
+        original = source.read_bytes()
+        result = subprocess.run([str(exe), "--quick-compress", str(source)], env=env, timeout=45)
+        assert result.returncode == 0, (name, result.returncode)
+        output = directory / f"{name}_compressed.{extension}"
+        assert output.is_file(), (name, list(directory.iterdir()))
+        with Image.open(output) as converted:
+            assert converted.format == ("JPEG" if extension == "jpg" else "PNG"), name
+            assert converted.size == image.size, name
+            if extension == "png":
+                assert converted.convert("RGBA").getchannel("A").getextrema()[0] < 255, name
+        assert source.read_bytes() == original, name
+    print("PASS: Explorer PNG conversion selects JPG for opaque pixels and PNG for transparency")
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: test_batch_conversion_gui.py <exe> <project output directory>")
@@ -666,6 +698,7 @@ def main():
     env = os.environ.copy()
     env.update(QIEWER_CONTROLLED_GUI_TEST="1", QIEWER_CONTROLLED_GUI_TEST_ROOT=str(root),
         TEMP=str(root), TMP=str(root))
+    check_explorer_png_conversion(exe, root, env)
     result = subprocess.run([str(exe), "--quick-compress", str(jpg)], env=env, timeout=45)
     assert result.returncode == 0
     first_quick = root / "中文 photo_compressed.jpg"
