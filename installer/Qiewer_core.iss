@@ -111,7 +111,7 @@ Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignore
 ; No [Icons] section: the installer intentionally creates no desktop shortcut.
 
 [Run]
-Filename: "ms-settings:defaultapps?registeredAppMachine=Qiewer"; Description: "打开 Windows 默认应用设置"; Flags: shellexec postinstall nowait skipifsilent runasoriginaluser; Check: HasSelectedDefaultAppExtensions
+Filename: "ms-settings:defaultapps?registeredAppMachine=Qiewer"; Description: "打开 Windows 默认应用设置（手动确认未绑定项）"; Flags: shellexec postinstall nowait skipifsilent runasoriginaluser; Check: ShouldOfferOpenDefaultApps
 
 [Messages]
 WizardSelectTasks=选择关联格式
@@ -895,6 +895,9 @@ var
   DocumentTaskCheck: TNewCheckBox;
   SelectedDefaultAppExtensions: String;
   CollectDefaultAppSelection: Boolean;
+  DefaultAppsCheckCompleted: Boolean;
+  DefaultAppsNeedManualConfirm: Boolean;
+  DefaultAppsFinishSummary: String;
 
 function GetSelectedDefaultAppExtensions(Param: String): String;
 begin
@@ -904,6 +907,125 @@ end;
 function HasSelectedDefaultAppExtensions(): Boolean;
 begin
   Result := SelectedDefaultAppExtensions <> '';
+end;
+
+function ShouldOfferOpenDefaultApps(): Boolean;
+begin
+  if not HasSelectedDefaultAppExtensions then
+    Result := False
+  else if DefaultAppsCheckCompleted then
+    Result := DefaultAppsNeedManualConfirm
+  else
+    Result := True;
+end;
+
+function CountSemicolonItems(const Text: String): Integer;
+var
+  I: Integer;
+begin
+  if Text = '' then begin
+    Result := 0;
+    Exit;
+  end;
+  Result := 1;
+  for I := 1 to Length(Text) do begin
+    if Text[I] = ';' then
+      Result := Result + 1;
+  end;
+end;
+
+procedure AppendListToken(var Target: String; var Count: Integer; const Token: String);
+begin
+  if Token = '' then Exit;
+  if Target <> '' then
+    Target := Target + '、';
+  Target := Target + Token;
+  Count := Count + 1;
+end;
+
+procedure InspectInstalledDefaultApps;
+var
+  ReportPath: String;
+  Params: String;
+  ResultCode: Integer;
+  Executed: Boolean;
+  Lines: TArrayOfString;
+  I: Integer;
+  Line: String;
+  PendingList: String;
+  FailedList: String;
+  PendingCount: Integer;
+  FailedCount: Integer;
+  TotalCount: Integer;
+  LoadedReport: Boolean;
+begin
+  DefaultAppsCheckCompleted := False;
+  DefaultAppsNeedManualConfirm := False;
+  DefaultAppsFinishSummary := '';
+  if WizardSilent or (SelectedDefaultAppExtensions = '') then Exit;
+
+  TotalCount := CountSemicolonItems(SelectedDefaultAppExtensions);
+  ReportPath := ExpandConstant('{tmp}\qiewer_default_apps_check.txt');
+  DeleteFile(ReportPath);
+  Params := '--check-default-apps "' + SelectedDefaultAppExtensions + '" --write-pending "' + ReportPath + '"';
+  Executed := False;
+  ResultCode := -1;
+  try
+    Executed := ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'), Params,
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  except
+    Log('[WARNING] ExecAsOriginalUser unavailable for default-app check.');
+    Executed := False;
+  end;
+
+  if not Executed then begin
+    DefaultAppsCheckCompleted := True;
+    DefaultAppsNeedManualConfirm := True;
+    DefaultAppsFinishSummary := '已完成安装。未能以当前用户身份核查默认程序，如需设为默认打开，请勾选下方选项打开 Windows 设置手动确认。';
+    Exit;
+  end;
+
+  DefaultAppsCheckCompleted := True;
+  if ResultCode = 0 then begin
+    DefaultAppsNeedManualConfirm := False;
+    DefaultAppsFinishSummary := '本次勾选的 ' + IntToStr(TotalCount) + ' 项格式均已设为 Qiewer 默认打开，无需额外设置。';
+    DeleteFile(ReportPath);
+    Exit;
+  end;
+
+  PendingList := '';
+  FailedList := '';
+  PendingCount := 0;
+  FailedCount := 0;
+  LoadedReport := False;
+  if LoadStringsFromFile(ReportPath, Lines) then begin
+    LoadedReport := True;
+    for I := 0 to GetArrayLength(Lines) - 1 do begin
+      Line := Trim(Lines[I]);
+      if Pos('PENDING=', Line) = 1 then
+        AppendListToken(PendingList, PendingCount, Copy(Line, 9, Length(Line)))
+      else if Pos('FAILED=', Line) = 1 then
+        AppendListToken(FailedList, FailedCount, Copy(Line, 8, Length(Line)));
+    end;
+  end;
+  DeleteFile(ReportPath);
+
+  DefaultAppsNeedManualConfirm := True;
+  if LoadedReport and ((PendingCount > 0) or (FailedCount > 0)) then begin
+    DefaultAppsFinishSummary := '';
+    if PendingCount > 0 then
+      DefaultAppsFinishSummary := '以下 ' + IntToStr(PendingCount) + ' 项尚未设为 Qiewer 默认打开（其余 ' +
+        IntToStr(TotalCount - PendingCount - FailedCount) + ' 项已绑定）：'#13#10 + PendingList;
+    if FailedCount > 0 then begin
+      if DefaultAppsFinishSummary <> '' then
+        DefaultAppsFinishSummary := DefaultAppsFinishSummary + #13#10;
+      DefaultAppsFinishSummary := DefaultAppsFinishSummary + '以下 ' + IntToStr(FailedCount) +
+        ' 项未能读取当前默认程序：'#13#10 + FailedList;
+    end;
+    DefaultAppsFinishSummary := DefaultAppsFinishSummary + #13#10'可勾选下方选项打开 Windows 设置手动确认。';
+  end else begin
+    DefaultAppsFinishSummary := '本次勾选的格式中有部分尚未设为 Qiewer 默认打开。请勾选下方选项打开 Windows 设置手动确认。';
+  end;
 end;
 
 function InitializeSetup(): Boolean;
@@ -2039,7 +2161,28 @@ begin
     RegWriteStringValue(HKCU,
       'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
       ExpandConstant('{app}\{#MyAppExeName}.FriendlyAppName'), 'Qiewer');
+    if not WizardSilent and HasSelectedDefaultAppExtensions then begin
+      SetInstallProgressStatus('正在检查默认打开程序...', '请稍候，正在筛选尚未设为 Qiewer 默认打开的格式', 99);
+      InspectInstalledDefaultApps;
+    end;
     SetInstallProgressStatus('安装完成', '即将显示完成页', 100);
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Delta: Integer;
+begin
+  if (CurPageID = wpFinished) and (DefaultAppsFinishSummary <> '') then begin
+    WizardForm.FinishedLabel.WordWrap := True;
+    WizardForm.FinishedLabel.Caption := 'Qiewer 已安装到你的电脑。'#13#10#13#10 + DefaultAppsFinishSummary;
+    WizardForm.FinishedLabel.AutoSize := True;
+    if WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12) > WizardForm.RunList.Top then begin
+      Delta := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12) - WizardForm.RunList.Top;
+      WizardForm.RunList.Top := WizardForm.RunList.Top + Delta;
+      if WizardForm.RunList.Height > Delta + ScaleY(24) then
+        WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
+    end;
   end;
 end;
 

@@ -315,8 +315,10 @@ std::string BuildTextSheetXml(const std::vector<BatchExportTextRow>& rows) {
     }
     xml += "</sheetData>";
     xml += "<autoFilter ref=\"A1:H" + std::to_string(lastRow) + "\"/>";
-    xml += "<dataValidations count=\"1\">";
-    xml += "<dataValidation type=\"list\" allowBlank=\"1\" showInputMessage=\"1\" showErrorMessage=\"1\" sqref=\"H2:H" +
+    xml += "<dataValidations count=\"2\">";
+    xml += "<dataValidation type=\"none\" allowBlank=\"1\" showInputMessage=\"1\" promptTitle=\"填写规则\" prompt=\"新文字已预填旧文案：不改=保留，删空=清空，修改=替换。操作列留空会自动识别。\" sqref=\"G2:G" +
+        std::to_string(std::max(2, lastRow + 500)) + "\"/>";
+    xml += "<dataValidation type=\"list\" allowBlank=\"1\" showInputMessage=\"1\" showErrorMessage=\"1\" promptTitle=\"操作说明\" prompt=\"留空自动识别（同原值=保留、删空=清空、改字=替换），也可显式选择。\" sqref=\"H2:H" +
         std::to_string(std::max(2, lastRow + 500)) + "\"><formula1>\"保留,替换,清空\"</formula1></dataValidation>";
     xml += "</dataValidations>";
     xml += "</worksheet>";
@@ -826,14 +828,24 @@ bool CheckPackageSafety(IOpcPackage* package, std::wstring& outError) {
     return true;
 }
 
-TextRowAction ParseTextAction(const std::wstring& actionRaw, bool hasNewText, std::wstring& outError) {
+TextRowAction ParseTextAction(const std::wstring& actionRaw, bool hasCurrentTextCol,
+    const std::wstring& currentText, const std::wstring& newText, std::wstring& outError) {
     const std::wstring act = TrimCopy(actionRaw);
+    const bool hasNewText = !newText.empty();
     if (act.empty()) {
+        if (hasCurrentTextCol) {
+            // Prefilled workbook semantics:
+            //   newText == currentText -> Keep
+            //   newText empty          -> Clear
+            //   otherwise              -> Replace
+            if (!hasNewText) return TextRowAction::Clear;
+            return newText == currentText ? TextRowAction::Keep : TextRowAction::Replace;
+        }
         return hasNewText ? TextRowAction::Replace : TextRowAction::Keep;
     }
     if (act == L"保留") {
-        if (hasNewText) {
-            outError = L"操作为「保留」，但「新文字」列有内容，请修改操作或清空新文字。";
+        if (hasNewText && (!hasCurrentTextCol || newText != currentText)) {
+            outError = L"操作为「保留」，但「新文字」列有内容或与原文字不同，请修改操作或还原新文字。";
             return TextRowAction::Invalid;
         }
         return TextRowAction::Keep;
@@ -1335,6 +1347,7 @@ BatchImportResult ImportBatchPackageXlsx(const std::filesystem::path& workbookPa
             }
             const int colKey = FindHeaderColumn(headers, L"图层键");
             const int colName = FindHeaderColumn(headers, L"图层名");
+            const int colCurr = FindHeaderColumn(headers, L"当前文字");
             const int colNew = FindHeaderColumn(headers, L"新文字");
             const int colAct = FindHeaderColumn(headers, L"操作");
             if (colKey < 0 || colNew < 0 || colAct < 0) {
@@ -1346,6 +1359,7 @@ BatchImportResult ImportBatchPackageXlsx(const std::filesystem::path& workbookPa
                 const auto& r = rows[ri];
                 const auto* kCell = FindCellInRow(r, colKey);
                 const auto* nCell = colName >= 0 ? FindCellInRow(r, colName) : nullptr;
+                const auto* cCell = colCurr >= 0 ? FindCellInRow(r, colCurr) : nullptr;
                 const auto* vCell = FindCellInRow(r, colNew);
                 const auto* aCell = FindCellInRow(r, colAct);
                 const bool anyContent =
@@ -1379,12 +1393,12 @@ BatchImportResult ImportBatchPackageXlsx(const std::filesystem::path& workbookPa
                     out.hasError = true;
                     out.error = out.error.empty() ? cellErr : (out.error + L"；" + cellErr);
                 }
+                const std::wstring currentText = cCell ? NormalizeTextNewlines(cCell->text) : std::wstring{};
                 if (vCell) out.newText = NormalizeTextNewlines(vCell->text);
                 if (aCell) out.actionText = aCell->text;
                 if (!out.hasError) {
-                    const bool hasNewText = !out.newText.empty();
                     std::wstring actErr;
-                    out.action = ParseTextAction(out.actionText, hasNewText, actErr);
+                    out.action = ParseTextAction(out.actionText, colCurr >= 0, currentText, out.newText, actErr);
                     if (out.action == TextRowAction::Invalid) {
                         out.hasError = true;
                         out.error = actErr;

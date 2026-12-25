@@ -491,6 +491,61 @@ bool ApplyContainerControlsAsOperation() {
         EndFastImageInteraction(true);
         return true;
     }
+    if (g_editorMode == 0 && g_selectedLayer >= 0 &&
+        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        const auto& li = g_doc->info(idx);
+        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+        const bool hasXY = ParseDoubleControl(g_containerXEdit, x) && ParseDoubleControl(g_containerYEdit, y);
+        const bool hasWH = CanEditParagraphTextBox(li) &&
+            ParseDoubleControl(g_containerWEdit, w) && ParseDoubleControl(g_containerHEdit, h) &&
+            w >= 1.0 && h >= 1.0;
+        bool moved = false;
+        double nextTx = li.translationX, nextTy = li.translationY;
+        if (hasXY && li.originalBounds && g_doc->textContainerTransformCapability(idx)) {
+            nextTx = x - static_cast<double>((*li.originalBounds)[1]);
+            nextTy = y - static_cast<double>((*li.originalBounds)[0]);
+            moved = std::fabs(nextTx - li.translationX) >= 0.5 || std::fabs(nextTy - li.translationY) >= 0.5;
+        }
+        bool resized = false;
+        std::array<double, 4> nextBox{};
+        if (hasWH && TextVisualEditCapability(*g_doc, idx)) {
+            if (auto spec = g_doc->textRenderSpec(idx)) {
+                const double sx = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+                const double sy = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                const double curW = (spec->text_box_right - spec->text_box_left) * sx;
+                const double curH = (spec->text_box_bottom - spec->text_box_top) * sy;
+                if (std::fabs(w - curW) >= 0.5 || std::fabs(h - curH) >= 0.5) {
+                    nextBox = {spec->text_box_left, spec->text_box_top,
+                               spec->text_box_left + w / sx, spec->text_box_top + h / sy};
+                    resized = true;
+                }
+            }
+        }
+        if (!moved && !resized) return false;
+        if (resized) {
+            auto baseline = SnapshotPsdDocument(g_selectedLayer);
+            if (!baseline) return false;
+            auto& cur = g_doc->info(idx);
+            if (moved) SetTextMoveDraft(cur, nextTx, nextTy);
+            cur.editedTextBox = nextBox;
+            cur.textBoxChanged = true;
+            cur.textBoxLeft = nextBox[0];
+            cur.textBoxTop = nextBox[1];
+            cur.textBoxRight = nextBox[2];
+            cur.textBoxBottom = nextBox[3];
+            RecomputeTextLayerDirty(cur);
+            CommitOperationFromBaseline(std::move(baseline), L"调整文本框");
+            RefreshTextOverflowWarningUi();
+            ScheduleExactPreviewAsync();
+            return true;
+        }
+        if (!BeginPsdTextMoveTransaction()) return false;
+        SetTextMoveDraft(g_doc->info(idx), nextTx, nextTy);
+        UpdateViewportDragPreview();
+        EndFastImageInteraction(true);
+        return true;
+    }
     if (g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
     if (!g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) return false;
@@ -981,9 +1036,8 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         ii.replacementPath = path;
         ii.sourceWidth = decoded->width;
         ii.sourceHeight = decoded->height;
-        // Quick Edit defaults to template-preserving Cover: keep the original
-        // layout bounds and crop the new content inside that frame.
-        ii.fitMode = ImageFitMode::Cover;
+        // Default to aspect-ratio-preserving Contain with center anchor alignment.
+        ii.fitMode = ImageFitMode::Contain;
         SendMessageW(g_imageFitCombo, CB_SETCURSEL, static_cast<WPARAM>(ii.fitMode), 0);
         ii.userScale = 1.0;
         ii.offsetX = 0.0;

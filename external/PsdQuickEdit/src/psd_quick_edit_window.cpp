@@ -161,8 +161,14 @@ constexpr int IDC_BATCH_IMG_ROTATION = 1389;
 constexpr int IDC_BATCH_IMG_RESET_FRAME = 1390;
 constexpr int IDC_BATCH_CANCEL_IMPORT = 1391;
 constexpr int IDC_BATCH_LOCATE_LAYER = 1392;
+constexpr int IDC_BATCH_SORT_MODE = 1393;
+constexpr int IDC_BATCH_FIT_CANVAS = 1394;
+constexpr int IDC_BATCH_AUTO_CLAMP_CANVAS = 1395;
 constexpr UINT_PTR IDT_BATCH_TRIAL_DEBOUNCE = 2110;
 constexpr UINT BATCH_TRIAL_DEBOUNCE_MS = 150;
+constexpr UINT_PTR IDT_BATCH_MODE_TOAST = 2112;
+constexpr UINT BATCH_MODE_TOAST_HOLD_MS = 5000;
+constexpr UINT BATCH_MODE_TOAST_FADE_MS = 600;
 constexpr UINT WM_APP_PSD_BATCH_IMPORT_READY = WM_USER + 41;
 constexpr UINT WM_APP_PSD_BATCH_EDITOR_BLUR = WM_USER + 42;
 constexpr int IDC_IMAGE_OFFSET_X = 1350;
@@ -378,9 +384,17 @@ HWND g_batchNextIssueButton = nullptr;
 HWND g_batchPropToggleButton = nullptr;
 HWND g_batchPropResetRowButton = nullptr;
 HWND g_batchLocateButton = nullptr;
+HWND g_batchFitCanvasButton = nullptr;
+HWND g_batchAutoClampCheck = nullptr;
 HWND g_batchFontSizeEdit = nullptr;
+HWND g_batchFontSizeLabel = nullptr;
+HWND g_batchFontSizeUnitLabel = nullptr;
 HWND g_batchAutoFitCheck = nullptr;
+HWND g_batchMinFontSizeLabel = nullptr;
 HWND g_batchMinFontSizeEdit = nullptr;
+HWND g_batchMinFontSizeUnitLabel = nullptr;
+HWND g_batchAutoFitHintLabel = nullptr;
+HWND g_batchSortButton = nullptr;
 HWND g_batchImgFitCombo = nullptr;
 HWND g_batchImgScaleTrack = nullptr;
 HWND g_batchImgScaleEdit = nullptr;
@@ -504,6 +518,9 @@ POINT g_batchDragStartPt{};
 double g_batchDragStartOffsetX = 0.0;
 double g_batchDragStartOffsetY = 0.0;
 size_t g_batchDragKey = 0;
+ULONGLONG g_batchModeToastStartedAt = 0;
+bool g_batchModeToastActive = false;
+bool g_batchModeToastFading = false;
 
 struct PsdHistoryNode {
     std::shared_ptr<class ITextDocument> document;
@@ -1308,6 +1325,10 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
             localToDocX = std::fabs(refW / boxW);
             localToDocY = std::fabs(refH / boxH);
         }
+    } else if (!spec.rotated_or_skewed && spec.transform_xx > 1e-4 && spec.transform_yy > 1e-4 &&
+               std::isfinite(spec.transform_xx) && std::isfinite(spec.transform_yy)) {
+        localToDocX = std::hypot(spec.transform_xx, spec.transform_xy);
+        localToDocY = std::hypot(spec.transform_yx, spec.transform_yy);
     }
 
     double paragraphTargetPxW = 0.0;
@@ -1377,12 +1398,19 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
 
     const InstalledFont* originalFont = resolveFont(spec.original_font_postscript_name);
     if (originalFont && !spec.original_text_utf8.empty()) {
+        // Seed calibration with localToDoc scale so downscaled paragraph text
+        // (e.g. transform_xx = 0.48) does not falsely wrap inside the document-
+        // pixel layout box before calibration and collapse calibrationY.
+        const double initialCalX = spec.has_reference_raster_ink
+            ? std::clamp(localToDocX, 0.10, 10.0) : 1.0;
+        const double initialCalY = spec.has_reference_raster_ink
+            ? std::clamp(localToDocY, 0.10, 10.0) : 1.0;
         auto uncalibratedOriginal = textraster::Rasterize(makeRequest(
             Utf8ToWide(spec.original_text_utf8),
             *originalFont,
             spec.original_font_size,
-            static_cast<float>(spec.horizontal_scale),
-            static_cast<float>(spec.vertical_scale)));
+            static_cast<float>(spec.horizontal_scale * initialCalX),
+            static_cast<float>(spec.vertical_scale * initialCalY)));
 
         const double dwW = static_cast<double>(
             uncalibratedOriginal.local_ink_right - uncalibratedOriginal.local_ink_left);
@@ -1393,8 +1421,8 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
             const double refW = spec.reference_ink_right - spec.reference_ink_left;
             const double refH = spec.reference_ink_bottom - spec.reference_ink_top;
             if (dwW > 1.0 && dwH > 1.0 && refW > 1.0 && refH > 1.0) {
-                calibrationX = std::clamp(refW / dwW, 0.10, 10.0);
-                calibrationY = std::clamp(refH / dwH, 0.10, 10.0);
+                calibrationX = std::clamp((refW / dwW) * initialCalX, 0.10, 10.0);
+                calibrationY = std::clamp((refH / dwH) * initialCalY, 0.10, 10.0);
 
                 auto calibratedOriginal = textraster::Rasterize(makeRequest(
                     Utf8ToWide(spec.original_text_utf8),
@@ -1524,6 +1552,8 @@ struct LayerInfo {
     bool fontSizeChanged = false;
     bool colorChanged = false;
     bool alignmentChanged = false;
+    bool textBoxChanged = false;
+    std::optional<std::array<double, 4>> editedTextBox;
     bool nameChanged = false;
 
     bool paragraphText = false;
@@ -1562,7 +1592,8 @@ bool HasTextTranslation(const LayerInfo& layer) noexcept {
 
 bool HasTextRasterChange(const LayerInfo& layer) noexcept {
     return layer.editedText != layer.originalText || layer.fontChanged ||
-           layer.fontSizeChanged || layer.colorChanged || layer.alignmentChanged;
+           layer.fontSizeChanged || layer.colorChanged || layer.alignmentChanged ||
+           layer.textBoxChanged;
 }
 
 bool HasVisualTextChange(const LayerInfo& layer) noexcept {
@@ -1860,6 +1891,23 @@ void SetPsdDynamicLabelText(HWND control, const std::wstring& text);
 bool ScrollPropertyWheel(WPARAM wParam, LPARAM lParam);
 void LoadContainerControls();
 void RefreshTextOverflowWarningUi();
+void SyncBatchListItemHeights(HWND hwnd);
+void BatchListEnsureVisible(int row);
+void PositionBatchExpandedControls();
+bool BatchHasDraft() noexcept;
+void PopulateBatchList(bool preserveScrollAndSelection);
+void UpdateBatchPropertyControls();
+void UpdateBatchFooterAndHeaderUi();
+struct BatchSyncChangeItem;
+bool ShowBatchSyncConfirmDialog(
+    HWND owner,
+    const std::vector<BatchSyncChangeItem>& items,
+    bool layoutChanged,
+    const std::wstring& layoutMsg,
+    const std::vector<std::wstring>& globalWarnings = {});
+void JumpPsdHistoryTo(size_t targetUndoCount);
+bool CanEditParagraphTextBox(const LayerInfo& li) noexcept;
+void BuildAndQueueBatchTrial(bool keepCompareMode = true);
 void SetDoubleControl(HWND edit, double value);
 void RebuildImagePreviewCache();
 void RefreshImageBasePreview(bool includeCurrentTextEdits);
@@ -1904,8 +1952,11 @@ struct BatchPendingEdit {
     double autoFitMinFontSize = 0.0;
     double autoFitResultSize = 0.0;
     bool autoFitFailed = false;
+    bool canvasShiftApplied = false;
+    int32_t shiftX = 0;
+    int32_t shiftY = 0;
     bool fitModeOverridden = false;
-    ImageFitMode fitMode = ImageFitMode::Cover;
+    ImageFitMode fitMode = ImageFitMode::Contain;
     bool transformOverridden = false;
     double userScale = 1.0;
     double offsetX = 0.0;
@@ -1945,19 +1996,29 @@ struct BatchUiLayout {
     int propScroll = 0;
     int propScrollMax = 0;
 };
+struct BatchImageFileSignature {
+    std::wstring normalizedPath;
+    uint64_t fileSize = 0;
+    int64_t lastWriteTicks = 0;
+    const DecodedReplacementImage* appliedSourcePtr = nullptr;
+};
 struct BatchSessionState {
     bool compareBefore = false;
-    int typeFilter = 0;   // 0=文案, 1=图片, 2=全部
+    int typeFilter = 0;   // 0=文本, 1=图片
     int reviewFilter = 0; // 0=全部条目, 1=已修改, 2=仅问题
     uint64_t draftSequence = 0;
     uint64_t trialReadySequence = 0;
     bool trialBusy = false;
     bool trialPreviewReady = false;
     bool propertyViewExpanded = false;
+    bool sortByVisualOrder = true;
+    std::unordered_map<size_t, bool> autoClampByKey;
+    std::optional<size_t> expandedKey;
     bool layoutChangedWarning = false;
     bool exportIncludeHidden = false;
     std::wstring statusHint;
     std::filesystem::path lastPackageDir;
+    std::unordered_map<size_t, BatchImageFileSignature> lastSyncedImageSignatures;
     std::shared_ptr<class ITextDocument> baselineDoc;
     std::shared_ptr<class ITextDocument> trialDoc;
     TextOverflowWarnings baselineOverflowWarnings;
@@ -2364,6 +2425,13 @@ public:
             spec.fill_b = e.editedFillB;
         }
         if (e.alignmentChanged) spec.justification = e.editedJustification;
+        if (e.textBoxChanged && e.editedTextBox) {
+            spec.has_text_box = true;
+            spec.text_box_left = (*e.editedTextBox)[0];
+            spec.text_box_top = (*e.editedTextBox)[1];
+            spec.text_box_right = (*e.editedTextBox)[2];
+            spec.text_box_bottom = (*e.editedTextBox)[3];
+        }
         return spec;
     }
 
@@ -2496,6 +2564,10 @@ public:
                 }
                 if (e.colorChanged) previewDoc.setTextColor(i, e.editedFillR, e.editedFillG, e.editedFillB);
                 if (e.alignmentChanged) previewDoc.setTextJustification(i, e.editedJustification);
+                if (e.textBoxChanged && e.editedTextBox) {
+                    const auto& tb = *e.editedTextBox;
+                    previewDoc.setTextBoxBounds(i, tb[0], tb[1], tb[2], tb[3]);
+                }
                 auto renderSpec = previewDoc.renderSpec(i);
                 auto raster = RasterizePsdTextLayer(renderSpec);
                 if (overflow) {
@@ -2582,6 +2654,10 @@ public:
             }
             if (e.colorChanged) working.setTextColor(i, e.editedFillR, e.editedFillG, e.editedFillB);
             if (e.alignmentChanged) working.setTextJustification(i, e.editedJustification);
+            if (e.textBoxChanged && e.editedTextBox) {
+                const auto& tb = *e.editedTextBox;
+                working.setTextBoxBounds(i, tb[0], tb[1], tb[2], tb[3]);
+            }
 
             if (visualChanged) {
                 auto renderSpec = working.renderSpec(i);

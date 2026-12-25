@@ -556,7 +556,8 @@ need('preserveVisibleSurfaceUntilCommit_' in advanced_preview_header and
      'const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();' in advanced_preview_host and
      'preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;' in advanced_preview_host,
      'DeferredPreview2D navigation lacks an explicit retained-presentation owner')
-need('if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;' in advanced_preview_host and
+need('if (preserveVisibleSurfaceUntilCommit_ && SurfaceVisible()) return;' in advanced_preview_host and
+     '(GetWindowLongPtrW(surface_, GWL_STYLE) & WS_VISIBLE) != 0' in advanced_preview_host and
      'preserveVisibleSurfaceUntilCommit_ = false;' in advanced_preview_host,
      'retained HDR/EXR swap-chain surface can still be hidden before target commit')
 need('const bool gpuResize = allowGpuResize &&' in advanced_preview_host and

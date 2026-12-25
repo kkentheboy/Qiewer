@@ -39,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Veri
   this exception never permits a new deployment with a missing transport. Existing
   files keep their normal copy/hash/locking checks. A transport already present
   remains available when restoring a legacy bundle's Viewer and dependencies.
-- A declared `CMAKE_RUNTIME_OUTPUT_DIRECTORY` child of the validated build directory is supported by both `Deploy` and `Verify`. Complete the helper/DLL bundle in that output directory before deployment; the original Release NMake cache and source ownership checks still apply.
+- A declared `CMAKE_RUNTIME_OUTPUT_DIRECTORY` child of the validated build directory is supported by both `Deploy` and `Verify`. Complete the helper/DLL bundle in that output directory before deployment; the original Release NMake or Ninja cache and source ownership checks still apply.
 - `Rollback` restores the complete prior bundle from `last_good/`.
 - If the development runtime is already enabled, double-clicking any file in Explorer immediately executes the newly deployed build. You do not need to redo file associations on each PR.
 
@@ -120,6 +120,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Enab
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Disable
 ```
 
-- `Enable` requires a verified `Qiewer.exe` in `%LOCALAPPDATA%\Programs\QiewerDev\`. It records a snapshot of preexisting HKCU keys before writing overrides.
-- `Disable` only undoes entries created or modified by this mechanism. Preexisting keys and custom commands are preserved.
-- `Inspect` reports the active status of each ProgID and highlights any format whose current `UserChoice` points outside `Qiewer.*` (e.g., custom third-party associations) so they can be reviewed without script interference.
+- `Enable` requires a verified `Qiewer.exe` in `%LOCALAPPDATA%\Programs\QiewerDev\`. It records a snapshot of preexisting HKCU keys before writing overrides, including `HKCU\Software\Classes\Applications\Qiewer.exe\shell\open\command` (so UCPD-protected `.pdf` bindings or "Open with Qiewer" selections resolving to `Applications\qiewer.exe` switch with the ProgIDs).
+- `Disable` only undoes entries created or modified by this mechanism (including `Applications\Qiewer.exe`). Preexisting keys and custom commands are preserved.
+- `Inspect` reports the active status of each ProgID plus `Applications\Qiewer.exe` and highlights any format (derived from `installer/Qiewer_core.iss`) whose current `UserChoice` points outside `Qiewer.*` (e.g., custom third-party associations) so they can be reviewed without script interference.
+- For one-click interactive switching (excluding `.psd`, `.psb`, `.ai` while including `.exr` and all other formal formats), run `switch_qiewer_dev.cmd` at the repository root (delegating to `tools/switch_dev_associations.ps1`, `tools/bind_dev_default_apps.ps1`, `installer/qiewer-dev-switch.ps1`, and optionally `installer/qiewer-dev-conversion.ps1`). The `QiewerOpen` right-click verb's `DropTarget` remains owned by the formal `HKLM` Shell extension.

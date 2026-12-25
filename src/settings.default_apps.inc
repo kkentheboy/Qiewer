@@ -19,9 +19,23 @@ SelectedDefaultAppStatus QuerySelectedDefaultApp(std::wstring_view extension,
     return _wcsicmp(actual.c_str(), expected.c_str()) == 0
         ? SelectedDefaultAppStatus::Ready : SelectedDefaultAppStatus::NeedsConfirmation;
 }
+
+bool WriteAsciiReportFile(std::wstring_view path, const std::string& content) {
+    const std::wstring widePath(path);
+    const HANDLE file = CreateFileW(widePath.c_str(), GENERIC_WRITE, 0u, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0u;
+    const bool ok = content.empty() ||
+        (WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) != FALSE &&
+         written == content.size());
+    CloseHandle(file);
+    return ok;
+}
 } // namespace
 
-int CheckSelectedDefaultApps(std::wstring_view selection) {
+int CheckSelectedDefaultApps(std::wstring_view selection,
+    std::wstring_view pendingOutputPath) {
     std::vector<std::wstring> extensions;
     if (!ParseSelectedDefaultAppExtensions(selection, extensions)) return 2;
     const std::wstring executable = ExecutablePath();
@@ -29,9 +43,22 @@ int CheckSelectedDefaultApps(std::wstring_view selection) {
         return QuerySelectedDefaultApp(ext, executable);
     });
     int code = 0;
+    std::string report;
     for (const auto& result : results) {
-        if (result.status == SelectedDefaultAppStatus::QueryFailed) return 3;
-        if (result.status != SelectedDefaultAppStatus::Ready) code = 1;
+        if (result.status == SelectedDefaultAppStatus::Ready) continue;
+        if (result.status == SelectedDefaultAppStatus::QueryFailed) {
+            code = 3;
+            report += "FAILED=";
+        } else {
+            if (code == 0) code = 1;
+            report += "PENDING=";
+        }
+        // ParseSelectedDefaultAppExtensions already restricts extensions to [.a-z0-9].
+        for (wchar_t ch : result.extension) report.push_back(static_cast<char>(ch));
+        report += "\r\n";
+    }
+    if (!pendingOutputPath.empty() && !WriteAsciiReportFile(pendingOutputPath, report)) {
+        return 3;
     }
     return code;
 }

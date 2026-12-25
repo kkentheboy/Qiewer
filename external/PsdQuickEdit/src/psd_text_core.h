@@ -426,6 +426,7 @@ public:
     void setFontSize(std::size_t index, double size);
     void setTextColor(std::size_t index, double r, double g, double b);
     void setTextJustification(std::size_t index, int justification);
+    void setTextBoxBounds(std::size_t index, double left, double top, double right, double bottom);
     void setLayerName(std::size_t index, const std::string& utf8);
     void setImageLayerName(std::size_t index, const std::string& utf8);
     void setImageLayerBounds(std::size_t index, int32_t top, int32_t left, int32_t bottom, int32_t right);
@@ -540,6 +541,7 @@ private:
         std::optional<double> new_font_size;
         std::optional<std::array<double, 3>> new_fill_rgb;
         std::optional<int> new_justification;
+        std::optional<std::array<double, 4>> new_text_box;
         std::optional<std::string> new_name_utf8;
         std::optional<int32_t> txt2_text_index;
         std::optional<TextRasterSnapshot> original_raster;

@@ -19,16 +19,21 @@ Status: **Current**. Process isolation changes execution location, never busines
 
 Interactive installation tracks only its current checkbox expansion via
 `SelectedDefaultAppExtensions` while registering capabilities; historical
-capabilities and advertise-only DDS/TGA entries do not expand it. When at least
-one format checkbox is selected, the Finish page offers a `postinstall nowait
+capabilities and advertise-only DDS/TGA entries do not expand it. At the end
+of interactive `ssPostInstall`, Setup runs `Qiewer.exe --check-default-apps
+"<exts>" --write-pending "<report>"` as the original user via
+`ExecAsOriginalUser` to filter out formats already bound to the installed
+`Qiewer.exe`. When all checked formats are ready (exit 0), the Finish page
+reports that no manual step is needed and hides the Windows Settings checkbox;
+otherwise it lists only pending/failed formats and offers a `postinstall nowait
 skipifsilent runasoriginaluser` `shellexec` entry that opens
 `ms-settings:defaultapps?registeredAppMachine=Qiewer` directly as the original
 user. No standalone post-install floating window, background worker, or UI
 Automation runs, and neither installation nor uninstallation rewrites protected
-`UserChoice` values. The early `--check-default-apps` CLI branch remains as a
+`UserChoice` values. The early `--check-default-apps` CLI branch remains a
 read-only helper using the same effective Shell executable query without
 initializing Viewer/session startup, UI, or Shell repair (exit 0: all ready;
-1: pending; 2: invalid request; 3: query failure).
+1: pending; 2: invalid request; 3: query or report-write failure).
 
 PDF page failed-post recovery follows the existing host mailbox/timer path
 specified in the resource/async contract. Backend workers do not clear Host

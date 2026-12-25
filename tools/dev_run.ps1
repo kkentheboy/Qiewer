@@ -187,9 +187,10 @@ $cacheText = Get-Content -LiteralPath $cache -Raw
 $cmakeHome = [regex]::Match($cacheText, '(?m)^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$')
 $generator = [regex]::Match($cacheText, '(?m)^CMAKE_GENERATOR:INTERNAL=(.+)$')
 $config = [regex]::Match($cacheText, '(?m)^CMAKE_BUILD_TYPE:STRING=(.+)$')
+$generatorName = $generator.Groups[1].Value.Trim()
 if (-not $cmakeHome.Success -or
-    $generator.Groups[1].Value.Trim() -ne 'NMake Makefiles' -or $config.Groups[1].Value.Trim() -ne 'Release') {
-    throw "$Mode requires a validated Release NMake build directory."
+    $generatorName -notin @('NMake Makefiles', 'Ninja') -or $config.Groups[1].Value.Trim() -ne 'Release') {
+    throw "$Mode requires a validated Release NMake or Ninja build directory."
 }
 $sourceRoot = [IO.Path]::GetFullPath($cmakeHome.Groups[1].Value.Trim())
 $build = Assert-LocalPath $build $sourceRoot

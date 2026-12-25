@@ -21260,7 +21260,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && _wcsicmp(argv[1], L"--check-default-apps") == 0) {
         // Read-only default-app check; never initializes Viewer/session/Shell repair.
-        const int result = argc == 3 ? fasticc::CheckSelectedDefaultApps(argv[2]) : 2;
+        int result = 2;
+        if (argc == 3) {
+            result = fasticc::CheckSelectedDefaultApps(argv[2]);
+        } else if (argc == 5 && _wcsicmp(argv[3], L"--write-pending") == 0) {
+            result = fasticc::CheckSelectedDefaultApps(argv[2], argv[4]);
+        }
         LocalFree(argv);
         return result;
     }
