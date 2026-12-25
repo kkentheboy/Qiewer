@@ -23,8 +23,9 @@ register = ISS[ISS.index("procedure RegisterCapability"):ISS.index("procedure Re
 assert "OpenWithProgids" in register and "SupportedTypes" in register and "Capabilities" in register
 assert "'Software\\Classes\\' + Ext, '', ProgId" not in register
 
-# Successful interactive setup stays on the built-in Finish page and opens
-# Windows Default Apps directly only when at least one format was checked.
+# Successful interactive setup stays on the built-in Finish page, checks real
+# effective defaults as the original user, lists only pending/failed formats,
+# and offers Windows Default Apps only when something still needs confirmation.
 assert "DisableFinishedPage=no" in ISS
 assert "FinishedHeadingLabel=安装完成" in ISS
 assert "ClickFinish=点击“完成”关闭安装向导。" in ISS
@@ -32,19 +33,26 @@ assert "ButtonFinish=完成(&F)" in ISS
 run = ISS[ISS.index("[Run]"):ISS.index("[Messages]")]
 assert 'Filename: "ms-settings:defaultapps?registeredAppMachine=Qiewer"' in run
 assert "shellexec postinstall nowait skipifsilent runasoriginaluser" in run
-assert "Check: HasSelectedDefaultAppExtensions" in run
+assert "Check: ShouldOfferOpenDefaultApps" in run
 assert "--post-install-default-apps" not in run
 assert "ssDone" not in post_install
 assert "--post-install-default-apps" not in post_install
+assert "InspectInstalledDefaultApps;" in post_install
+assert "ExecAsOriginalUser" in ISS
+assert "--write-pending" in ISS
+assert "procedure CurPageChanged(CurPageID: Integer);" in ISS
+assert "DefaultAppsNeedManualConfirm := False;" in ISS
 main_text = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
 settings_text = (ROOT / "src/settings.cpp").read_text(encoding="utf-8")
 assert "--post-install-default-apps" not in main_text
 assert "--check-default-apps" in main_text
+assert "--write-pending" in main_text
 assert "SetPostInstallDefaultApps" not in main_text
 assert "postInstallDefaultApps_" not in main_text
 entry = main_text[main_text.index("int WINAPI wWinMain"):]
 assert entry.index("CheckSelectedDefaultApps") < entry.index("ViewerApp app;")
-assert "argc == 3 ? fasticc::CheckSelectedDefaultApps(argv[2]) : 2" in entry
+assert "fasticc::CheckSelectedDefaultApps(argv[2])" in entry
+assert "fasticc::CheckSelectedDefaultApps(argv[2], argv[4])" in entry
 assert "ms-settings:defaultapps?registeredAppMachine=Qiewer" in settings_text
 assert "UIAutomation.h" not in settings_text
 

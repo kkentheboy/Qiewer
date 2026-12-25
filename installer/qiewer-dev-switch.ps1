@@ -43,6 +43,27 @@ $devRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\QiewerD
 $devExe = Join-Path $devRoot 'Qiewer.exe'
 $backupPath = Join-Path $devRoot 'dev_progid_backup.json'
 $openCommand = '"' + $devExe + '" "%1"'
+$applicationsBaseKey = 'HKCU:\Software\Classes\Applications\Qiewer.exe'
+$issPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'Qiewer_core.iss'))
+
+function Get-FormalInstallerExtensions {
+    if (-not (Test-Path -LiteralPath $issPath -PathType Leaf)) {
+        return @(
+            '.avif', '.bmp', '.dds', '.dib', '.gif', '.hdp', '.heic', '.heif', '.ico',
+            '.jfif', '.jpe', '.jpeg', '.jpg', '.jxr', '.png', '.rle', '.svg', '.tga',
+            '.tif', '.tiff', '.wdp', '.webp', '.psd', '.psb', '.ai', '.pdf', '.fbx',
+            '.obj', '.stl', '.glb', '.gltf', '.hdr', '.exr', '.pic'
+        )
+    }
+    $issText = [IO.File]::ReadAllText($issPath, [Text.Encoding]::UTF8)
+    $exts = New-Object 'System.Collections.Generic.List[string]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in [regex]::Matches($issText, "RegisterCapability\('(\.[a-z0-9]+)',\s*\w+ProgIdName\);")) {
+        $ext = $m.Groups[1].Value.ToLowerInvariant()
+        if ($seen.Add($ext)) { [void]$exts.Add($ext) }
+    }
+    return @($exts)
+}
 
 function Refresh-Shell {
     try {
@@ -73,6 +94,46 @@ function Get-ProgIdState([string]$ProgId) {
         CommandExists = $hasCmd
         Command = $cmdVal
         IsDevOverride = $isDev
+    }
+}
+
+function Get-ApplicationsCommandState {
+    $cmdKey = Join-Path $applicationsBaseKey 'shell\open\command'
+    $hasBase = Test-Path -LiteralPath $applicationsBaseKey
+    $hasCmd = Test-Path -LiteralPath $cmdKey
+    $cmdVal = if ($hasCmd) { [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue).'(default)' } else { '' }
+    $isDev = ($cmdVal -and $cmdVal.Equals($openCommand, [StringComparison]::OrdinalIgnoreCase))
+    return [pscustomobject]@{
+        BaseExists = $hasBase
+        CommandExists = $hasCmd
+        Command = $cmdVal
+        IsDevOverride = $isDev
+    }
+}
+
+function New-ApplicationsCommandBackup {
+    $baseKey = $applicationsBaseKey
+    $shellKey = Join-Path $baseKey 'shell'
+    $openKey = Join-Path $shellKey 'open'
+    $cmdKey = Join-Path $openKey 'command'
+
+    $baseExists = Test-Path -LiteralPath $baseKey
+    $shellExists = Test-Path -LiteralPath $shellKey
+    $openExists = Test-Path -LiteralPath $openKey
+    $cmdExists = Test-Path -LiteralPath $cmdKey
+    $origCmd = if ($cmdExists) { [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue).'(default)' } else { '' }
+
+    if ($origCmd -and $origCmd.Equals($openCommand, [StringComparison]::OrdinalIgnoreCase)) {
+        $cmdExists = $false
+        $origCmd = ''
+    }
+
+    return [pscustomobject]@{
+        BaseExisted = $baseExists
+        ShellExisted = $shellExists
+        OpenExisted = $openExists
+        CommandExisted = $cmdExists
+        OriginalCommand = $origCmd
     }
 }
 
@@ -128,6 +189,26 @@ function Restore-DevProgIdEntry($Entry) {
     }
 }
 
+function Restore-DevApplicationsEntry($Entry) {
+    $baseKey = $applicationsBaseKey
+    $shellKey = Join-Path $baseKey 'shell'
+    $openKey = Join-Path $shellKey 'open'
+    $cmdKey = Join-Path $openKey 'command'
+    if (-not (Test-Path -LiteralPath $cmdKey)) { return }
+    $command = Get-ItemProperty -LiteralPath $cmdKey -ErrorAction Stop
+    $current = [string]$command.'(default)'
+    if (-not $current.Equals($openCommand, [StringComparison]::Ordinal)) { return }
+    if ($Entry.CommandExisted) {
+        Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value ([string]$Entry.OriginalCommand) -Type String -ErrorAction Stop
+    } else {
+        Remove-DevDefaultRegistryValue $cmdKey
+        Remove-EmptyDevRegistryKey $cmdKey
+        if (-not $Entry.OpenExisted) { Remove-EmptyDevRegistryKey $openKey }
+        if (-not $Entry.ShellExisted) { Remove-EmptyDevRegistryKey $shellKey }
+        if (-not $Entry.BaseExisted) { Remove-EmptyDevRegistryKey $baseKey }
+    }
+}
+
 if ($Mode -eq 'Status') {
     Write-Output "DevDirectory=$devRoot"
     Write-Output "DevExecutable=$devExe (Exists=$(Test-Path -LiteralPath $devExe -PathType Leaf))"
@@ -141,14 +222,12 @@ if ($Mode -eq 'Status') {
         Write-Output "  $id : $desc"
     }
     Write-Output "ActiveOverrides=$activeCount/$($formalProgIds.Count)"
+    $appState = Get-ApplicationsCommandState
+    $appDesc = if ($appState.IsDevOverride) { 'ACTIVE (Dev Override)' } elseif ($appState.CommandExists) { "CUSTOM: $($appState.Command)" } else { 'INACTIVE (Fallback to HKLM)' }
+    Write-Output "  Applications\Qiewer.exe : $appDesc"
 
-    # Audit current UserChoice across formal file types to detect non-Qiewer.* exceptions
-    $knownExts = @(
-        '.avif', '.bmp', '.dds', '.dib', '.gif', '.hdp', '.heic', '.heif', '.ico',
-        '.jfif', '.jpe', '.jpeg', '.jpg', '.jxr', '.png', '.rle', '.svg', '.tga',
-        '.tif', '.tiff', '.wdp', '.webp', '.psd', '.ai', '.pdf', '.fbx', '.obj',
-        '.stl', '.glb', '.gltf', '.hdr', '.exr', '.pic'
-    )
+    # Audit current UserChoice across formal file types (derived from Qiewer_core.iss)
+    $knownExts = Get-FormalInstallerExtensions
     $exceptions = @()
     foreach ($ext in $knownExts) {
         $ucKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoice"
@@ -211,6 +290,7 @@ if ($Mode -eq 'Enable') {
                 OriginalCommand = $origCmd
             }
         }
+        Add-Member -InputObject $backup -MemberType NoteProperty -Name 'ApplicationsCommandBackup' -Value (New-ApplicationsCommandBackup) -Force
         $json = $backup | ConvertTo-Json -Depth 5
         New-Item -ItemType Directory -Force -Path $devRoot | Out-Null
         [IO.File]::WriteAllText($backupPath, $json, [Text.Encoding]::UTF8)
@@ -224,6 +304,13 @@ if ($Mode -eq 'Enable') {
                 $backupByProgId[[string]$entry.ProgId] = $entry
             }
         }
+        # Upgrade legacy Schema 1 backups in-place with Applications\Qiewer.exe
+        # baseline before writing the HKCU override for the first time.
+        if (-not $loadedBackup.PSObject.Properties['ApplicationsCommandBackup']) {
+            Add-Member -InputObject $loadedBackup -MemberType NoteProperty -Name 'ApplicationsCommandBackup' -Value (New-ApplicationsCommandBackup) -Force
+            $json = $loadedBackup | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($backupPath, $json, [Text.Encoding]::UTF8)
+        }
     }
 
     $alreadyDesiredState = $true
@@ -233,6 +320,9 @@ if ($Mode -eq 'Enable') {
             $alreadyDesiredState = $false
             break
         }
+    }
+    if ($alreadyDesiredState -and -not (Get-ApplicationsCommandState).IsDevOverride) {
+        $alreadyDesiredState = $false
     }
     if ($alreadyDesiredState) {
         foreach ($id in $skippedProgIds) {
@@ -246,9 +336,9 @@ if ($Mode -eq 'Enable') {
 
     if ($alreadyDesiredState) {
         if ($skippedProgIds.Count -gt 0) {
-            Write-Output "Qiewer Development Runtime is already enabled for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs (excluded: $($skippedProgIds -join ', ')). Preserved existing backup."
+            Write-Output "Qiewer Development Runtime is already enabled for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs + Applications\Qiewer.exe (excluded: $($skippedProgIds -join ', ')). Preserved existing backup."
         } else {
-            Write-Output "Qiewer Development Runtime is already fully enabled ($($formalProgIds.Count)/$($formalProgIds.Count)). Preserved existing backup."
+            Write-Output "Qiewer Development Runtime is already fully enabled ($($formalProgIds.Count)/$($formalProgIds.Count) + Applications\Qiewer.exe). Preserved existing backup."
         }
         exit 0
     }
@@ -260,6 +350,12 @@ if ($Mode -eq 'Enable') {
         }
         Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value $openCommand -Type String
     }
+
+    $appCmdKey = Join-Path $applicationsBaseKey 'shell\open\command'
+    if (-not (Test-Path -LiteralPath $appCmdKey)) {
+        New-Item -Path $appCmdKey -Force | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $appCmdKey -Name '(default)' -Value $openCommand -Type String
 
     foreach ($id in $skippedProgIds) {
         $state = Get-ProgIdState $id
@@ -279,9 +375,9 @@ if ($Mode -eq 'Enable') {
 
     Refresh-Shell
     if ($skippedProgIds.Count -gt 0) {
-        Write-Output "Enabled Qiewer Development Runtime for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs -> $devExe (excluded: $($skippedProgIds -join ', '))"
+        Write-Output "Enabled Qiewer Development Runtime for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs + Applications\Qiewer.exe -> $devExe (excluded: $($skippedProgIds -join ', '))"
     } else {
-        Write-Output "Enabled Qiewer Development Runtime for $($formalProgIds.Count) formal ProgIDs -> $devExe"
+        Write-Output "Enabled Qiewer Development Runtime for $($formalProgIds.Count) formal ProgIDs + Applications\Qiewer.exe -> $devExe"
     }
     exit 0
 }
@@ -291,6 +387,17 @@ if ($Mode -eq 'Disable') {
         $backup = Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json
         foreach ($entry in @($backup.Entries)) {
             Restore-DevProgIdEntry $entry
+        }
+        if ($backup.PSObject.Properties['ApplicationsCommandBackup'] -and $null -ne $backup.ApplicationsCommandBackup) {
+            Restore-DevApplicationsEntry $backup.ApplicationsCommandBackup
+        } else {
+            $appCmdKey = Join-Path $applicationsBaseKey 'shell\open\command'
+            if (Test-Path -LiteralPath $appCmdKey) {
+                $appVal = [string](Get-ItemProperty -LiteralPath $appCmdKey -ErrorAction Stop).'(default)'
+                if ($appVal.Equals($openCommand, [StringComparison]::Ordinal)) {
+                    Remove-DevDefaultRegistryValue $appCmdKey
+                }
+            }
         }
         # Stop-on-error above retains the complete backup for a safe retry.
         Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
@@ -306,8 +413,15 @@ if ($Mode -eq 'Disable') {
                 }
             }
         }
+        $appCmdKey = Join-Path $applicationsBaseKey 'shell\open\command'
+        if (Test-Path -LiteralPath $appCmdKey) {
+            $appVal = [string](Get-ItemProperty -LiteralPath $appCmdKey -ErrorAction Stop).'(default)'
+            if ($appVal.Equals($openCommand, [StringComparison]::Ordinal)) {
+                Remove-DevDefaultRegistryValue $appCmdKey
+            }
+        }
     }
     Refresh-Shell
-    Write-Output "Disabled Qiewer Development Runtime; restored $($formalProgIds.Count) formal ProgIDs to formal installation."
+    Write-Output "Disabled Qiewer Development Runtime; restored $($formalProgIds.Count) formal ProgIDs and Applications\Qiewer.exe to formal installation."
     exit 0
 }

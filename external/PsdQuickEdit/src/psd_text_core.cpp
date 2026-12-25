@@ -3068,6 +3068,128 @@ bool mutateTyShTextJustification(std::vector<uint8_t>& tysh, int justification) 
     return true;
 }
 
+std::string formatPsBoxFloat(double value) {
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::fixed << std::setprecision(3) << value;
+    std::string s = oss.str();
+    while (s.size() > 2 && s.back() == '0' && s[s.size() - 2] != '.') s.pop_back();
+    return s;
+}
+
+bool mutateTyShBoxBounds(
+    std::vector<uint8_t>& tysh,
+    double left,
+    double top,
+    double right,
+    double bottom) {
+    auto span = findEngineSpan(tysh);
+    if (!span) return false;
+    auto payload = slice(tysh, span->value_offset, span->value_offset + span->byte_count);
+    auto shape = firstTextShapeDictionary(payload);
+    if (!shape) return false;
+    const auto [shapeStart, shapeEnd] = *shape;
+    auto keyPos = findExactPsKey(payload, "/BoxBounds", shapeStart, shapeEnd);
+    if (!keyPos) return false;
+    std::size_t open = skipWs(payload, *keyPos + std::string_view("/BoxBounds").size(), shapeEnd);
+    if (open >= shapeEnd || payload[open] != '[') return false;
+    std::size_t close = open + 1;
+    while (close < shapeEnd && payload[close] != ']') ++close;
+    if (close >= shapeEnd) return false;
+
+    const std::string replacement = "[ " +
+        formatPsBoxFloat(left) + " " + formatPsBoxFloat(top) + " " +
+        formatPsBoxFloat(right) + " " + formatPsBoxFloat(bottom) + " ]";
+    std::vector<uint8_t> bytes(replacement.begin(), replacement.end());
+    replaceRange(payload, open, close + 1, bytes);
+    replaceRange(tysh, span->value_offset, span->value_offset + span->byte_count, payload);
+    patch32(tysh, span->length_offset, static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
+bool mutateTxt2BoxBounds(
+    std::vector<uint8_t>& txt2,
+    int32_t textIndex,
+    double left,
+    double top,
+    double right,
+    double bottom) {
+    if (textIndex < 0) return false;
+    std::size_t search = 0;
+    std::size_t arrayOpen = std::string::npos;
+    while (auto k8 = findExactPsKey(txt2, "/8", search, txt2.size())) {
+        search = *k8 + 2;
+        std::size_t p0 = skipWs(txt2, search, txt2.size());
+        if (p0 + 1 >= txt2.size() || txt2[p0] != '<' || txt2[p0 + 1] != '<') continue;
+        std::size_t p1 = skipWs(txt2, p0 + 2, txt2.size());
+        if (p1 + 2 >= txt2.size() || txt2[p1] != '/' || txt2[p1 + 1] != '0') continue;
+        std::size_t p2 = skipWs(txt2, p1 + 2, txt2.size());
+        if (p2 < txt2.size() && txt2[p2] == '[') {
+            arrayOpen = p2 + 1;
+            break;
+        }
+    }
+    if (arrayOpen == std::string::npos) return false;
+    std::size_t p = arrayOpen;
+    int32_t cur = 0;
+    std::size_t elemStart = 0, elemEnd = 0;
+    bool found = false;
+    while (p < txt2.size()) {
+        p = skipWs(txt2, p, txt2.size());
+        if (p >= txt2.size() || txt2[p] == ']') break;
+        if (p + 1 >= txt2.size() || txt2[p] != '<' || txt2[p + 1] != '<') break;
+        const std::size_t start = p;
+        int depth = 1;
+        p += 2;
+        while (p + 1 < txt2.size() && depth > 0) {
+            if (txt2[p] == '<' && txt2[p + 1] == '<') { ++depth; p += 2; continue; }
+            if (txt2[p] == '>' && txt2[p + 1] == '>') { --depth; p += 2; continue; }
+            ++p;
+        }
+        if (depth != 0) return false;
+        if (cur == textIndex) {
+            elemStart = start;
+            elemEnd = p;
+            found = true;
+            break;
+        }
+        ++cur;
+    }
+    if (!found) return false;
+    auto shapeKey = findExactPsKey(txt2, "/1", elemStart, elemEnd);
+    if (!shapeKey) return false;
+    std::size_t s = skipWs(txt2, *shapeKey + 2, elemEnd);
+    if (s + 1 >= elemEnd || txt2[s] != '<' || txt2[s + 1] != '<') return false;
+    auto ptsKey = findExactPsKey(txt2, "/0", s + 2, elemEnd);
+    if (!ptsKey) return false;
+    std::size_t open = skipWs(txt2, *ptsKey + 2, elemEnd);
+    if (open >= elemEnd || txt2[open] != '[') return false;
+    std::size_t close = open + 1;
+    while (close < elemEnd && txt2[close] != ']') ++close;
+    if (close >= elemEnd) return false;
+
+    std::string existing(reinterpret_cast<const char*>(txt2.data() + open + 1), close - open - 1);
+    std::istringstream iss(existing);
+    iss.imbue(std::locale::classic());
+    double num = 0.0;
+    std::size_t count = 0;
+    while (iss >> num) ++count;
+    iss.clear(); iss >> std::ws; if (count != 32u || !iss.eof()) return false;
+
+    const std::string l = formatPsBoxFloat(left);
+    const std::string t = formatPsBoxFloat(top);
+    const std::string r = formatPsBoxFloat(right);
+    const std::string b = formatPsBoxFloat(bottom);
+    const std::string bez = "[ " +
+        l + " " + t + " " + l + " " + t + " " + r + " " + t + " " + r + " " + t + " " +
+        r + " " + t + " " + r + " " + t + " " + r + " " + b + " " + r + " " + b + " " +
+        r + " " + b + " " + r + " " + b + " " + l + " " + b + " " + l + " " + b + " " +
+        l + " " + b + " " + l + " " + b + " " + l + " " + t + " " + l + " " + t + " ]";
+    std::vector<uint8_t> bytes(bez.begin(), bez.end());
+    replaceRange(txt2, open, close + 1, bytes);
+    return true;
+}
+
 std::string extractTyShTextUtf8(const std::vector<uint8_t>& tysh) {
     auto s = parseDescriptorText(tysh);
     return s ? encodeUtf8(s->text) : std::string{};
@@ -5399,6 +5521,16 @@ void Document::setTextJustification(std::size_t index, int justification) {
     text_layers_.at(index).new_justification = justification;
 }
 
+void Document::setTextBoxBounds(std::size_t index, double left, double top, double right, double bottom) {
+    if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(right) || !std::isfinite(bottom) ||
+        !(right > left + 1.0 && bottom > top + 1.0)) {
+        fail("Paragraph text box bounds must be finite and have positive width/height.");
+    }
+    auto& edit = text_layers_.at(index);
+    if (!edit.info.paragraph_text) fail("Only paragraph text layers have editable /BoxBounds.");
+    edit.new_text_box = std::array<double, 4>{left, top, right, bottom};
+}
+
 void Document::setLayerName(std::size_t index, const std::string& utf8) {
     std::u16string check;
     if (!decodeUtf8(utf8, check)) fail("Layer name is not valid UTF-8.");
@@ -5791,6 +5923,13 @@ TextRenderSpec Document::renderSpec(std::size_t index) const {
     if (edit.new_font_size) spec.font_size = *edit.new_font_size;
     if (edit.new_fill_rgb) { spec.fill_r = (*edit.new_fill_rgb)[0]; spec.fill_g = (*edit.new_fill_rgb)[1]; spec.fill_b = (*edit.new_fill_rgb)[2]; }
     if (edit.new_justification) spec.justification = *edit.new_justification;
+    if (edit.new_text_box) {
+        spec.has_text_box = true;
+        spec.text_box_left = (*edit.new_text_box)[0];
+        spec.text_box_top = (*edit.new_text_box)[1];
+        spec.text_box_right = (*edit.new_text_box)[2];
+        spec.text_box_bottom = (*edit.new_text_box)[3];
+    }
     return spec;
 }
 
@@ -6952,7 +7091,7 @@ std::vector<uint8_t> Document::buildFile() {
             // The local TySh bounds and original encoded channel bytes remain unchanged.
         }
         if (!edit.new_text_utf8 && !edit.new_font_postscript && !edit.new_font_size && !edit.new_fill_rgb &&
-            !edit.new_justification && !edit.new_name_utf8 && !edit.rasterized) continue;
+            !edit.new_justification && !edit.new_text_box && !edit.new_name_utf8 && !edit.rasterized) continue;
 
         auto& layer = layers_.at(edit.layer_record_index);
 
@@ -6962,7 +7101,7 @@ std::vector<uint8_t> Document::buildFile() {
         }
 
         if (!edit.new_text_utf8 && !edit.new_font_postscript && !edit.new_font_size && !edit.new_fill_rgb &&
-            !edit.new_justification && !edit.rasterized) continue;
+            !edit.new_justification && !edit.new_text_box && !edit.rasterized) continue;
         if (!layer.text_block_index) continue;
         auto& tysh = layer.blocks.at(*layer.text_block_index).data;
         std::vector<uint8_t> tyshWorking = tysh;
@@ -6994,6 +7133,12 @@ std::vector<uint8_t> Document::buildFile() {
                 fail("Unable to update TySh paragraph alignment for layer: " + edit.info.name_utf8);
             }
         }
+        if (edit.new_text_box) {
+            const auto& b = *edit.new_text_box;
+            if (!mutateTyShBoxBounds(tyshWorking, b[0], b[1], b[2], b[3])) {
+                fail("Unable to update TySh paragraph BoxBounds for layer: " + edit.info.name_utf8);
+            }
+        }
 
         if (txt2BlockIndex) {
             if (!edit.txt2_text_index || *edit.txt2_text_index < 0) {
@@ -7014,6 +7159,10 @@ std::vector<uint8_t> Document::buildFile() {
                 if (!mutateTxt2FontSize(txt2Working, textIndex, *edit.new_font_size)) {
                     fail("Unable to synchronize Txt2 font size for layer: " + edit.info.name_utf8);
                 }
+            }
+            if (edit.new_text_box) {
+                const auto& b = *edit.new_text_box;
+                (void)mutateTxt2BoxBounds(txt2Working, textIndex, b[0], b[1], b[2], b[3]);
             }
         }
 

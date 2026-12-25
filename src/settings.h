@@ -623,6 +623,7 @@ bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExte
 void RepairDevelopmentAssociationBinding();
 bool UnregisterOpenWithCurrentExecutable(HWND owner);
 void OpenWindowsDefaultAppsSettings(HWND owner);
-int CheckSelectedDefaultApps(std::wstring_view selection);
+int CheckSelectedDefaultApps(std::wstring_view selection,
+    std::wstring_view pendingOutputPath = {});
 
 }  // namespace fasticc

@@ -267,7 +267,7 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::Text: icon = Icon::Type; break;
         case ToolGlyph::Image: icon = Icon::Image; break;
         case ToolGlyph::Transform: icon = Icon::Scan; break;
-        case ToolGlyph::Batch: icon = Icon::Copy; break;
+        case ToolGlyph::Batch: icon = Icon::ListChecks; break;
         case ToolGlyph::Cluster: icon = Icon::Shapes; break;
         case ToolGlyph::Undo: icon = Icon::Undo2; break;
         case ToolGlyph::Redo: icon = Icon::Redo2; break;

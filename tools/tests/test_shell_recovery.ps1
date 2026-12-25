@@ -36,8 +36,10 @@ foreach ($definition in $associationAst.FindAll({
 }
 $removeEmptyKeyBlock = Get-ProductionFunction $devSwitchScript 'Remove-EmptyDevRegistryKey'
 $restoreProgIdBlock = Get-ProductionFunction $devSwitchScript 'Restore-DevProgIdEntry'
+$restoreAppsBlock = Get-ProductionFunction $devSwitchScript 'Restore-DevApplicationsEntry'
 . $removeEmptyKeyBlock
 . $restoreProgIdBlock
+. $restoreAppsBlock
 
 $script:FakeKeys = @{}
 $script:FakeReadErrors = @{}
@@ -300,6 +302,7 @@ $script:userChoiceRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explor
 $script:backupRoot = 'HKCU:\Software\Qiewer\Installer\UserChoiceBackup'
 $script:reconcileStateValue = 'ReconciledDesiredChoices'
 $script:openCommand = 'C:\QiewerDev\Qiewer.exe "%1"'
+$script:applicationsBaseKey = 'HKCU:\Software\Classes\Applications\Qiewer.exe'
 
 function Get-UserChoicePath([string]$Extension) {
     return (Join-Path (Join-Path $script:userChoiceRoot $Extension) 'UserChoice')
@@ -537,6 +540,42 @@ function Test-F18DefaultValueDeletionUsesRegistryApi {
         'Remove-DevDefaultRegistryValue must delete the unnamed default value via DeleteValue'
 }
 
+function Test-F18ApplicationsCommandRestore {
+    $base = $script:applicationsBaseKey
+    $shell = Join-Path $base 'shell'
+    $open = Join-Path $shell 'open'
+    $cmd = Join-Path $open 'command'
+
+    # Restores original custom command and preserves unrelated values.
+    Reset-FakeRegistry
+    Add-FakeTree $cmd
+    Set-FakeValue $cmd '(default)' $script:openCommand
+    Set-FakeValue $cmd 'ExternalValue' 'keep'
+    $entry = New-DevEntry 'Applications\Qiewer.exe' $true $true $true $true 'OldQiewer.exe "%1"'
+    Restore-DevApplicationsEntry $entry
+    Assert-Equal (Get-FakeValue $cmd '(default)') 'OldQiewer.exe "%1"' 'Original Applications command must be restored'
+    Assert-Equal (Get-FakeValue $cmd 'ExternalValue') 'keep' 'Unrelated Applications command value must remain'
+
+    # Leaves a newer external command untouched.
+    Reset-FakeRegistry
+    Add-FakeTree $cmd
+    Set-FakeValue $cmd '(default)' 'ThirdParty.exe "%1"'
+    Restore-DevApplicationsEntry $entry
+    Assert-Equal (Get-FakeValue $cmd '(default)') 'ThirdParty.exe "%1"' 'External Applications command must be retained'
+
+    # Removes only created empty nodes while preserving pre-existing SupportedTypes.
+    Reset-FakeRegistry
+    Add-FakeTree $cmd
+    Add-FakeTree (Join-Path $base 'SupportedTypes')
+    Set-FakeValue $cmd '(default)' $script:openCommand
+    $createdEntry = New-DevEntry 'Applications\Qiewer.exe' $true $false $false $false ''
+    Restore-DevApplicationsEntry $createdEntry
+    Assert-KeyMissing $cmd 'Created Applications command key must be pruned'
+    Assert-KeyMissing $open 'Created Applications open key must be pruned'
+    Assert-KeyMissing $shell 'Created Applications shell key must be pruned'
+    Assert-KeyExists $base 'Pre-existing Applications\Qiewer.exe base key must be preserved'
+}
+
 Test-F16GetCurrentChoice
 Test-RawOnlyUpgradePreservesUncheckedAssociations
 Test-F18ExternalCommandRetained
@@ -545,4 +584,5 @@ Test-F18OwnedDefaultRemovalAndKeyOwnership
 Test-F18ExternalValuesAndSubkeysRetained
 Test-F18RestoreFailureRetainsBackupByTopLevelOrdering
 Test-F18DefaultValueDeletionUsesRegistryApi
+Test-F18ApplicationsCommandRestore
 Write-Output 'PASS: shell recovery isolated fake-registry tests'

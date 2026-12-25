@@ -97,4 +97,5 @@
 - 优先复用配置兼容且有效的构建目录；开发阶段先跑低成本静态检查与定向单测，按改动范围选择验证强度；命中 soak scope 时在交付阶段再通过统一入口执行 Soak（可复用有效 PASS）。
 - 涉及文件解码、Provider、色彩或格式行为时须使用真实样本（EXR/HDR/AI 不得仅用合成样本）；本机真实样本默认只读使用 `%USERPROFILE%\Desktop\testfile`，需修改时在 ignored 目录使用副本。
 - 静态检查、编译、独立宿主、受控启动、安装包、真实 Explorer 外观分别报告，禁止互相代替；GUI 测试须受控启动、短时观察、只清理本请求进程。
+- 自动化启动 `build/` 等仓库目录内构建产物时，须使用 `CreateProcess` / `subprocess.Popen(..., shell=False)` / `ProcessStartInfo(UseShellExecute=$false)`，禁止使用默认 `Start-Process`、`ShellExecute` 或 `os.startfile`（仓库根目录继承的 `Low Mandatory Level` 标签会使未签名 exe 走 Shell 时弹出「打开文件 - 安全警告」）；需验证真实 Shell / 文件关联 / Explorer 打开行为时，走固定 DEV 目录或安装包验收。
 - **Dev 交付时机**：界面或用户可见行为改动，在**最终交付阶段或用户明确要求部署时**执行固定 Dev 部署（单阶段中间切片开发不强制每次全量部署）。部署时对同一构建目录依次执行 `tools/dev_run.ps1 -Mode Deploy -BuildDir <目录>` 和 `-Mode Verify -BuildDir <目录>`，校验 `%LOCALAPPDATA%\Programs\QiewerDev\Qiewer.exe` 的 SHA256 后再报告完成；固定版被锁定时报告并等待用户关闭。

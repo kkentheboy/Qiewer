@@ -278,6 +278,7 @@ void EndFastImageInteraction(bool rebuildExact) {
     const bool groupOp = g_imageInteractionLayer == GroupInteractionIdentity;
     const bool groupScale = groupOp && g_groupInteractionScaling;
     const bool textMove = g_imageInteractionLayer < -1 && !groupOp;
+    const bool textBoxResize = textMove && g_previewResizeHandle != PsdResizeHandle::None;
     const bool containerResize = g_previewResizeHandle != PsdResizeHandle::None && !groupOp && !textMove;
     g_psdInteractionCoverage = {};
     g_groupInteractionBaselineBounds.reset();
@@ -287,7 +288,7 @@ void EndFastImageInteraction(bool rebuildExact) {
         auto baseline = std::move(g_imageInteractionBaseline);
         g_imageInteractionLayer = -1;
         const wchar_t* label = groupOp ? (groupScale ? L"缩放图层组" : L"移动图层组")
-                                       : (textMove ? L"移动文字" : (containerResize ? L"调整容器" : L"调整图片"));
+                                       : (textBoxResize ? L"调整文本框" : (textMove ? L"移动文字" : (containerResize ? L"调整容器" : L"调整图片")));
         changed = CommitOperationFromBaseline(std::move(baseline), label);
         if (groupOp) {
             RefreshUnifiedLayerRowsPreserveSelection();
@@ -588,6 +589,8 @@ std::wstring PsdHistoryLabel(int i) {
 
 void DrawPsdHistoryD2D(HWND hwnd) {
     if (!g_previewD2dTarget) return;
+    if (!PsdPanelRectVisible(g_inspectorSplit.header) &&
+        !PsdPanelRectVisible(g_inspectorSplit.divider)) return;
     const float scale=static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f;
     const float fontSize=qiewer::editorshell::kBodyFontLogicalPx*scale;
     if (!g_previewHistoryTextFormat || g_previewHistoryTextFormat->GetFontSize()!=fontSize) {
@@ -1396,17 +1399,27 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
 
             const auto& L = g_batchSession.layout;
             if (PsdPanelRectVisible(L.header) && fmtBold) {
-                const RECT titleRc{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(84 * scale)), L.header.bottom};
+                const RECT titleRc{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(162 * scale)), L.header.bottom};
                 textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kTextPrimary));
                 g_previewD2dTarget->DrawTextW(L"批量", 2, fmtBold.Get(), toF(titleRc), textBrush.Get());
                 const size_t pendingCnt = BatchEnabledCount();
                 if (pendingCnt > 0 && fmtSmallRight) {
                     const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
-                    const RECT badgeRc{L.header.left + static_cast<LONG>(std::lround(42 * scale)), L.header.top,
-                                       L.header.right - static_cast<LONG>(std::lround(82 * scale)), L.header.bottom};
+                    const RECT badgeRc{L.header.left + static_cast<LONG>(std::lround(36 * scale)), L.header.top,
+                                       L.header.right - static_cast<LONG>(std::lround(160 * scale)), L.header.bottom};
                     textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
                     g_previewD2dTarget->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmtSmallRight.Get(), toF(badgeRc), textBrush.Get());
                 }
+            }
+            if (PsdPanelRectVisible(L.typeRow)) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(toF(L.typeRow), 6.0f * scale, 6.0f * scale);
+                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kGroupBg));
+                g_previewD2dTarget->FillRoundedRectangle(rr, textBrush.Get());
+            }
+            if (L.showCompare && PsdPanelRectVisible(L.compareRow)) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(toF(L.compareRow), 6.0f * scale, 6.0f * scale);
+                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kGroupBg));
+                g_previewD2dTarget->FillRoundedRectangle(rr, textBrush.Get());
             }
             if (L.showHint && PsdPanelRectVisible(L.hint) && fmtSmall && !g_batchSession.statusHint.empty()) {
                 textBrush->SetColor(InspectorD2DColor(
@@ -1436,14 +1449,74 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
                     textBrush->SetColor(InspectorD2DColor(
                         errCnt > 0 ? fasticc::UiPalette::kFeedbackError
                         : (warnCnt > 0 ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kNeutralSecondary)));
-                } else {
-                    summary = g_batchSession.checkedForExport.empty()
-                        ? L"点画面文字或搜索原文，直接替换"
-                        : (L"已勾选 " + std::to_wstring(g_batchSession.checkedForExport.size()) + L" 项作为导出范围");
-                    textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
                 }
-                g_previewD2dTarget->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()),
-                    fmtSmall.Get(), toF(L.footerSummary), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if (!summary.empty()) {
+                    g_previewD2dTarget->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()),
+                        fmtSmall.Get(), toF(L.footerSummary), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+            if (g_batchModeToastActive &&
+                g_canvasRect.right - g_canvasRect.left > static_cast<LONG>(std::lround(220 * scale)) &&
+                g_canvasRect.bottom - g_canvasRect.top > static_cast<LONG>(std::lround(80 * scale))) {
+                const ULONGLONG now = GetTickCount64();
+                const ULONGLONG elapsed = now >= g_batchModeToastStartedAt ? (now - g_batchModeToastStartedAt) : 0ull;
+                const ULONGLONG totalMs = static_cast<ULONGLONG>(BATCH_MODE_TOAST_HOLD_MS) + BATCH_MODE_TOAST_FADE_MS;
+                float toastOpacity = 1.0f;
+                if (elapsed >= totalMs) {
+                    toastOpacity = 0.0f;
+                } else if (elapsed > BATCH_MODE_TOAST_HOLD_MS) {
+                    const float fadeT = static_cast<float>(elapsed - BATCH_MODE_TOAST_HOLD_MS) /
+                        static_cast<float>(BATCH_MODE_TOAST_FADE_MS);
+                    toastOpacity = std::clamp(1.0f - fadeT, 0.0f, 1.0f);
+                }
+                if (toastOpacity > 0.004f) {
+                    using Style = fasticc::UiToastStyle;
+                    const std::wstring pillText = BatchHasDraft()
+                        ? L"批量替换模式 · 草稿试排中"
+                        : L"批量替换模式 · 选中行按 Ctrl+V 直接粘贴替换";
+                    ComPtr<IDWriteTextFormat> fmtPill;
+                    dwFactory->CreateTextFormat(Style::fontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, Style::fontSize * scale, L"zh-cn", &fmtPill);
+                    const float maxPillW = std::max(80.0f * scale,
+                        static_cast<float>(g_canvasRect.right - g_canvasRect.left) - 32.0f * scale);
+                    float pillW = std::min(maxPillW, (BatchHasDraft() ? 204.0f : 300.0f) * scale);
+                    ComPtr<IDWriteTextLayout> pillLayout;
+                    if (fmtPill && SUCCEEDED(dwFactory->CreateTextLayout(
+                            pillText.c_str(), static_cast<UINT32>(pillText.size()),
+                            fmtPill.Get(), maxPillW - 28.0f * scale, 48.0f * scale, &pillLayout)) && pillLayout) {
+                        pillLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(pillLayout->GetMetrics(&tm))) {
+                            pillW = std::clamp(std::ceil(tm.widthIncludingTrailingWhitespace + 28.0f * scale),
+                                std::min(maxPillW, Style::minimumWidth * scale), maxPillW);
+                        }
+                    }
+                    const float pillH = std::max(30.0f, Style::minimumHeight) * scale;
+                    const float pillX = (static_cast<float>(g_canvasRect.left) + static_cast<float>(g_canvasRect.right) - pillW) * 0.5f;
+                    const float pillY = static_cast<float>(g_canvasRect.top) + 14.0f * scale;
+                    const D2D1_ROUNDED_RECT pillRr = D2D1::RoundedRect(
+                        D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH),
+                        Style::radius * scale, Style::radius * scale);
+                    textBrush->SetColor(D2D1::ColorF(
+                        Style::backgroundGray, Style::backgroundGray, Style::backgroundGray,
+                        0.86f * toastOpacity));
+                    g_previewD2dTarget->FillRoundedRectangle(pillRr, textBrush.Get());
+                    const auto bCol = Style::borderColor;
+                    textBrush->SetColor(D2D1::ColorF(
+                        bCol.Rf(), bCol.Gf(), bCol.Bf(), 0.85f * toastOpacity));
+                    g_previewD2dTarget->DrawRoundedRectangle(pillRr, textBrush.Get(),
+                        std::max(1.0f, Style::borderWidth * scale));
+                    if (fmtPill) {
+                        fmtPill->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        fmtPill->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        fmtPill->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        const auto tCol = Style::textColor;
+                        textBrush->SetColor(D2D1::ColorF(
+                            tCol.Rf(), tCol.Gf(), tCol.Bf(), Style::textAlpha * toastOpacity));
+                        g_previewD2dTarget->DrawTextW(pillText.c_str(), static_cast<UINT32>(pillText.size()),
+                            fmtPill.Get(), pillRr.rect, textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
             }
         }
     }
@@ -1472,11 +1545,21 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
             if (pendingCnt > 0) {
                 oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
                 SetTextColor(dc, qiewer::editorshell::kBrandLightText);
-                RECT br{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(82 * scale)), L.header.bottom};
+                RECT br{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(160 * scale)), L.header.bottom};
                 const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
                 DrawTextW(dc, badge.c_str(), -1, &br, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 if (oldF) SelectObject(dc, oldF);
             }
+        }
+        if (PsdPanelRectVisible(L.typeRow)) {
+            qiewer::editorshell::PaintSmoothRoundRect(dc, L.typeRow, 6.0f * scale,
+                qiewer::editorshell::kPanelColor, true, qiewer::editorshell::kGroupBg,
+                false, qiewer::editorshell::kDividerColor, 1.0f);
+        }
+        if (L.showCompare && PsdPanelRectVisible(L.compareRow)) {
+            qiewer::editorshell::PaintSmoothRoundRect(dc, L.compareRow, 6.0f * scale,
+                qiewer::editorshell::kPanelColor, true, qiewer::editorshell::kGroupBg,
+                false, qiewer::editorshell::kDividerColor, 1.0f);
         }
         if (L.showHint && PsdPanelRectVisible(L.hint) && !g_batchSession.statusHint.empty()) {
             HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
@@ -1498,22 +1581,22 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
                 summary = std::to_wstring(BatchEnabledCount()) + L" 项待应用";
                 if (errCnt > 0) summary += L" · " + std::to_wstring(errCnt) + L" 项错误";
                 if (warnCnt > 0) summary += L" · " + std::to_wstring(warnCnt) + L" 项需留意";
-            } else {
-                summary = g_batchSession.checkedForExport.empty()
-                    ? L"点画面文字或搜索原文，直接替换"
-                    : (L"已勾选 " + std::to_wstring(g_batchSession.checkedForExport.size()) + L" 项作为导出范围");
             }
-            HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
-            SetTextColor(dc, errCnt > 0 ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
-            RECT sr = L.footerSummary;
-            DrawTextW(dc, summary.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            if (oldF) SelectObject(dc, oldF);
+            if (!summary.empty()) {
+                HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                SetTextColor(dc, errCnt > 0 ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+                RECT sr = L.footerSummary;
+                DrawTextW(dc, summary.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (oldF) SelectObject(dc, oldF);
+            }
         }
     }
-    qiewer::editorshell::DrawHistoryPane(dc,g_inspectorSplit,g_uiFont,g_historyCollapsed,
-        static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1),static_cast<int>(g_undoHistory.size()),
-        g_historyScroll,static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f,
-        PsdHistoryLabel);
+    if (PsdPanelRectVisible(g_inspectorSplit.header) || PsdPanelRectVisible(g_inspectorSplit.divider)) {
+        qiewer::editorshell::DrawHistoryPane(dc,g_inspectorSplit,g_uiFont,g_historyCollapsed,
+            static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1),static_cast<int>(g_undoHistory.size()),
+            g_historyScroll,static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f,
+            PsdHistoryLabel);
+    }
     HBRUSH fill = CreateSolidBrush(qiewer::editorshell::kPanelColor);
     HPEN border = CreatePen(PS_SOLID, std::max(1, PsdUiPx(hwnd, 1)), qiewer::editorshell::kPanelBorderColor);
     const HGDIOBJ oldBrush = SelectObject(dc, fill);
@@ -1579,8 +1662,11 @@ struct PsdSelectionOverlay {
     bool isText = false;
     bool contentAdjustSubmode = false;
     bool showHandles = false;
+    bool hasSecondaryOutline = false;
     D2D1_RECT_F outline{};
+    D2D1_RECT_F secondaryOutline{};
     std::wstring label;
+    std::wstring overflowBadge;
 };
 
 constexpr fasticc::UiRgb kSelectionFrameRgb{0xE0, 0x91, 0x32};
@@ -1597,18 +1683,40 @@ PsdSelectionOverlay BuildPsdSelectionOverlay(HWND hwnd, const RECT& dr) {
         UnifiedLayerKind kind{};
         size_t idx = 0;
         if (!DecodeBatchKey(*g_batchSession.activeKey, kind, idx)) return out;
-        const auto docRc = BatchLayerDocRect(*g_doc, kind, idx);
-        if (!docRc) return out;
-        const double sx = static_cast<double>(dr.right - dr.left) / std::max<uint32_t>(1u, g_doc->documentWidth());
-        const double sy = static_cast<double>(dr.bottom - dr.top) / std::max<uint32_t>(1u, g_doc->documentHeight());
+        const ITextDocument& evalDoc = (g_batchSession.trialDoc && !g_batchSession.compareBefore) ? *g_batchSession.trialDoc : *g_doc;
+        const auto geom = ComputeLayerCanvasGeometry(evalDoc, kind, idx);
+        const auto box = (kind == UnifiedLayerKind::Text && geom.layoutBox)
+            ? geom.layoutBox : (geom.inkBounds ? geom.inkBounds : geom.layoutBox);
+        if (!box) return out;
+        const double sx = static_cast<double>(dr.right - dr.left) / std::max<uint32_t>(1u, evalDoc.documentWidth());
+        const double sy = static_cast<double>(dr.bottom - dr.top) / std::max<uint32_t>(1u, evalDoc.documentHeight());
         out.valid = true;
         out.isText = (kind == UnifiedLayerKind::Text);
         out.isImage = (kind == UnifiedLayerKind::Image);
         out.outline = D2D1::RectF(
-            static_cast<float>(dr.left + docRc->left * sx),
-            static_cast<float>(dr.top + docRc->top * sy),
-            static_cast<float>(dr.left + docRc->right * sx),
-            static_cast<float>(dr.top + docRc->bottom * sy));
+            static_cast<float>(dr.left + box->left * sx),
+            static_cast<float>(dr.top + box->top * sy),
+            static_cast<float>(dr.left + box->right * sx),
+            static_cast<float>(dr.top + box->bottom * sy));
+        if (kind == UnifiedLayerKind::Text && geom.layoutBox && geom.inkBounds &&
+            (std::abs(geom.layoutBox->left - geom.inkBounds->left) > 1 ||
+             std::abs(geom.layoutBox->top - geom.inkBounds->top) > 1 ||
+             std::abs(geom.layoutBox->right - geom.inkBounds->right) > 1 ||
+             std::abs(geom.layoutBox->bottom - geom.inkBounds->bottom) > 1)) {
+            out.hasSecondaryOutline = true;
+            out.secondaryOutline = D2D1::RectF(
+                static_cast<float>(dr.left + geom.inkBounds->left * sx),
+                static_cast<float>(dr.top + geom.inkBounds->top * sy),
+                static_cast<float>(dr.left + geom.inkBounds->right * sx),
+                static_cast<float>(dr.top + geom.inkBounds->bottom * sy));
+        }
+        if (!geom.isFullBleedBackground && geom.outsideCanvas()) {
+            if (geom.outRight > 0) out.overflowBadge += L"右+" + std::to_wstring(geom.outRight) + L"px ";
+            if (geom.outLeft > 0) out.overflowBadge += L"左+" + std::to_wstring(geom.outLeft) + L"px ";
+            if (geom.outBottom > 0) out.overflowBadge += L"下+" + std::to_wstring(geom.outBottom) + L"px ";
+            if (geom.outTop > 0) out.overflowBadge += L"上+" + std::to_wstring(geom.outTop) + L"px";
+            while (!out.overflowBadge.empty() && out.overflowBadge.back() == L' ') out.overflowBadge.pop_back();
+        }
         out.label = BatchRowPrimaryText(kind, idx);
         out.showHandles = false;
         out.contentAdjustSubmode = (kind == UnifiedLayerKind::Image && BatchHasDraft() && !g_batchSession.compareBefore);
@@ -1656,23 +1764,44 @@ PsdSelectionOverlay BuildPsdSelectionOverlay(HWND hwnd, const RECT& dr) {
         static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
         const size_t idx = static_cast<size_t>(g_selectedLayer);
         const auto& layer = g_doc->info(idx);
-        if (layer.originalBounds) {
-            const auto& b = *layer.originalBounds;
+        const auto geom = ComputeLayerCanvasGeometry(*g_doc, UnifiedLayerKind::Text, idx);
+        const auto box = (CanEditParagraphTextBox(layer) && geom.layoutBox) ? geom.layoutBox : (geom.inkBounds ? geom.inkBounds : geom.layoutBox);
+        if (box) {
             const double sx = static_cast<double>(dr.right - dr.left) /
                 std::max<uint32_t>(1u, g_doc->documentWidth());
             const double sy = static_cast<double>(dr.bottom - dr.top) /
                 std::max<uint32_t>(1u, g_doc->documentHeight());
             const D2D1_RECT_F outline = D2D1::RectF(
-                static_cast<float>(dr.left + (b[1] + layer.translationX) * sx),
-                static_cast<float>(dr.top + (b[0] + layer.translationY) * sy),
-                static_cast<float>(dr.left + (b[3] + layer.translationX) * sx),
-                static_cast<float>(dr.top + (b[2] + layer.translationY) * sy));
+                static_cast<float>(dr.left + box->left * sx),
+                static_cast<float>(dr.top + box->top * sy),
+                static_cast<float>(dr.left + box->right * sx),
+                static_cast<float>(dr.top + box->bottom * sy));
             if (outline.right > outline.left && outline.bottom > outline.top) {
                 out.valid = true;
                 out.isText = true;
                 out.outline = outline;
+                if (CanEditParagraphTextBox(layer) && geom.layoutBox && geom.inkBounds &&
+                    (std::abs(geom.layoutBox->left - geom.inkBounds->left) > 1 ||
+                     std::abs(geom.layoutBox->top - geom.inkBounds->top) > 1 ||
+                     std::abs(geom.layoutBox->right - geom.inkBounds->right) > 1 ||
+                     std::abs(geom.layoutBox->bottom - geom.inkBounds->bottom) > 1)) {
+                    out.hasSecondaryOutline = true;
+                    out.secondaryOutline = D2D1::RectF(
+                        static_cast<float>(dr.left + geom.inkBounds->left * sx),
+                        static_cast<float>(dr.top + geom.inkBounds->top * sy),
+                        static_cast<float>(dr.left + geom.inkBounds->right * sx),
+                        static_cast<float>(dr.top + geom.inkBounds->bottom * sy));
+                }
+                if (!geom.isFullBleedBackground && geom.outsideCanvas()) {
+                    if (geom.outRight > 0) out.overflowBadge += L"右+" + std::to_wstring(geom.outRight) + L"px ";
+                    if (geom.outLeft > 0) out.overflowBadge += L"左+" + std::to_wstring(geom.outLeft) + L"px ";
+                    if (geom.outBottom > 0) out.overflowBadge += L"下+" + std::to_wstring(geom.outBottom) + L"px ";
+                    if (geom.outTop > 0) out.overflowBadge += L"上+" + std::to_wstring(geom.outTop) + L"px";
+                    while (!out.overflowBadge.empty() && out.overflowBadge.back() == L' ') out.overflowBadge.pop_back();
+                }
                 out.label = L"T  " + (layer.editedName.empty() ? L"(未命名文字层)" : layer.editedName);
-                out.showHandles = PsdTextGeometryScaleEnabled(*g_doc, idx);
+                out.showHandles = CanEditParagraphTextBox(layer) &&
+                    TextVisualEditCapability(*g_doc, idx).supported;
                 return out;
             }
         }
@@ -1824,7 +1953,7 @@ void DrawPsdSelectionOverlayD2D(HWND hwnd, const RECT& dr) {
     const PsdSelectionOverlay overlay = BuildPsdSelectionOverlay(hwnd, dr);
     if (overlay.valid) {
         const float strokeW = std::max(1.5f, 2.0f * scale);
-        if (overlay.contentAdjustSubmode) {
+        if (overlay.contentAdjustSubmode || (overlay.isText && overlay.hasSecondaryOutline)) {
             if (!g_previewD2dDashStroke && g_previewD2dFactory) {
                 const float dashes[] = {4.0f, 3.0f};
                 D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties();
@@ -1833,12 +1962,44 @@ void DrawPsdSelectionOverlayD2D(HWND hwnd, const RECT& dr) {
                 g_previewD2dFactory->CreateStrokeStyle(
                     dashProps, dashes, 2u, g_previewD2dDashStroke.ReleaseAndGetAddressOf());
             }
-            g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+            g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(
+                overlay.contentAdjustSubmode ? fasticc::UiPalette::kBrandLightText : kSelectionFrameRgb));
             g_previewD2dTarget->DrawRectangle(
                 overlay.outline, g_previewD2dOutlineBrush.Get(), strokeW, g_previewD2dDashStroke.Get());
+            if (overlay.hasSecondaryOutline) {
+                g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
+                g_previewD2dTarget->DrawRectangle(
+                    overlay.secondaryOutline, g_previewD2dOutlineBrush.Get(), std::max(1.0f, strokeW * 0.75f));
+            }
         } else {
             g_previewD2dOutlineBrush->SetColor(InspectorD2DColor(kSelectionFrameRgb));
             g_previewD2dTarget->DrawRectangle(overlay.outline, g_previewD2dOutlineBrush.Get(), strokeW);
+        }
+        if (!overlay.overflowBadge.empty()) {
+            const float badgeFont = 10.5f * scale;
+            ComPtr<IDWriteFactory> dwBadge;
+            ComPtr<IDWriteTextFormat> fmtBadge;
+            if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                    reinterpret_cast<IUnknown**>(dwBadge.GetAddressOf()))) && dwBadge &&
+                SUCCEEDED(dwBadge->CreateTextFormat(fasticc::UiTypography::family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, badgeFont, L"zh-cn", &fmtBadge)) && fmtBadge) {
+                fmtBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                fmtBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                fmtBadge->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                const std::wstring badgeText = L"超画布 " + overlay.overflowBadge;
+                const float bw = std::max(64.0f, static_cast<float>(badgeText.size()) * 8.5f + 16.0f) * scale;
+                const float bh = 20.0f * scale;
+                const float bx = std::clamp(overlay.outline.right - bw, clipRect.left + 4.0f * scale,
+                    std::max(clipRect.left + 4.0f * scale, clipRect.right - bw - 4.0f * scale));
+                const float by = std::clamp(overlay.outline.bottom + 6.0f * scale, clipRect.top + 4.0f * scale,
+                    std::max(clipRect.top + 4.0f * scale, clipRect.bottom - bh - 4.0f * scale));
+                const D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + bw, by + bh), 4.0f * scale, 4.0f * scale);
+                g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(0xC2 / 255.0f, 0x41 / 255.0f, 0x0C / 255.0f, 0.92f));
+                g_previewD2dTarget->FillRoundedRectangle(br, g_previewD2dOutlineBrush.Get());
+                g_previewD2dOutlineBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+                g_previewD2dTarget->DrawTextW(badgeText.c_str(), static_cast<UINT32>(badgeText.size()),
+                    fmtBadge.Get(), br.rect, g_previewD2dOutlineBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
 
         if (overlay.showHandles) {
@@ -2354,6 +2515,32 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
             auto& cur = g_doc->info(i);
             const double totalDx = static_cast<double>(g_previewDragLatest.x - g_previewDragLast.x) / sx;
             const double totalDy = static_cast<double>(g_previewDragLatest.y - g_previewDragLast.y) / sy;
+            if (g_previewResizeHandle != PsdResizeHandle::None && CanEditParagraphTextBox(cur)) {
+                const auto nextBoxDoc = ComputeResizedContainer(
+                    g_previewResizeBaseContainer, g_previewResizeHandle, totalDx, totalDy, false);
+                if (auto spec = g_imageInteractionBaseline->textRenderSpec(i)) {
+                    const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+                    const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                    const double newLocalW = std::max(12.0, nextBoxDoc.width / ex);
+                    const double newLocalH = std::max(12.0, nextBoxDoc.height / ey);
+                    const double dLeft = nextBoxDoc.x - g_previewResizeBaseContainer.x;
+                    const double dTop = nextBoxDoc.y - g_previewResizeBaseContainer.y;
+                    SetTextMoveDraft(cur, before.translationX + dLeft, before.translationY + dTop);
+                    cur.editedTextBox = std::array<double, 4>{
+                        spec->text_box_left, spec->text_box_top,
+                        spec->text_box_left + newLocalW, spec->text_box_top + newLocalH};
+                    cur.textBoxChanged = true;
+                    cur.textBoxLeft = (*cur.editedTextBox)[0];
+                    cur.textBoxTop = (*cur.editedTextBox)[1];
+                    cur.textBoxRight = (*cur.editedTextBox)[2];
+                    cur.textBoxBottom = (*cur.editedTextBox)[3];
+                    RecomputeTextLayerDirty(cur);
+                    SetDoubleControl(g_containerWEdit, nextBoxDoc.width);
+                    SetDoubleControl(g_containerHEdit, nextBoxDoc.height);
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                }
+                return;
+            }
             SetTextMoveDraft(cur, before.translationX + totalDx, before.translationY + totalDy);
             if (cur.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked) {
                 TranslateAttachedChildrenFromBaseline(
@@ -2601,6 +2788,24 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             if (PtInRect(&g_inspectorSplit.divider,chromePoint)) {
                 g_historyCollapsed=false; g_historyDividerDragging=true; SetCapture(hwnd); SetCursor(LoadCursorW(nullptr,IDC_SIZENS)); return 0;
             }
+            if (!g_historyCollapsed && PtInRect(&g_inspectorSplit.history, chromePoint)) {
+                const float scale = static_cast<float>(PsdWorkspaceDpi(GetParent(hwnd))) / 96.0f;
+                const float rowStep = 30.0f * scale;
+                const float relY = static_cast<float>(chromePoint.y - g_inspectorSplit.history.top) + g_historyScroll - 4.0f * scale;
+                if (relY >= 0.0f && rowStep > 0.0f) {
+                    const int rowIndex = static_cast<int>(relY / rowStep);
+                    const float inRowY = relY - static_cast<float>(rowIndex) * rowStep;
+                    const int count = static_cast<int>(g_undoHistory.size() + g_redoHistory.size() + 1);
+                    if (rowIndex >= 0 && rowIndex < count && inRowY <= 26.0f * scale) {
+                        if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                            SetPsdOperationStatus(L"请先应用或取消批量修改");
+                        } else {
+                            JumpPsdHistoryTo(static_cast<size_t>(rowIndex));
+                        }
+                    }
+                }
+                return 0;
+            }
             if (!IsRectEmpty(&g_propertyCardFontSearchLinkRect) &&
                 PtInRect(&g_propertyCardFontSearchLinkRect, chromePoint) && !g_fontSearchName.empty()) {
                 SendMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_FONT_WEB_BUTTON, BN_CLICKED), 0);
@@ -2701,6 +2906,35 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                                 if (GetCapture() != hwnd) CancelPsdImageInteraction();
                             }
                             return 0;
+                        }
+                    } else if (overlay.isText && PsdCanMutate() && g_selectedLayer >= 0 &&
+                        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+                        CanEditParagraphTextBox(g_doc->info(static_cast<size_t>(g_selectedLayer))) &&
+                        TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer)).supported) {
+                        const size_t tIdx = static_cast<size_t>(g_selectedLayer);
+                        const auto& tli = g_doc->info(tIdx);
+                        if (auto spec = g_doc->textRenderSpec(tIdx)) {
+                            const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+                            const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                            auto baseline = SnapshotPsdDocument(g_selectedLayer);
+                            if (baseline) {
+                                g_imageInteractionBaseline = std::move(baseline);
+                                g_imageInteractionLayer = TextInteractionIdentity(g_selectedLayer);
+                                g_previewResizeHandle = handle;
+                                g_previewResizeBaseContainer = LayerContainerState{
+                                    spec->origin_x + spec->text_box_left * ex + tli.translationX,
+                                    spec->origin_y + spec->text_box_top * ey + tli.translationY,
+                                    (spec->text_box_right - spec->text_box_left) * ex,
+                                    (spec->text_box_bottom - spec->text_box_top) * ey,
+                                    0.0};
+                                g_previewDragging = true;
+                                g_previewDragLast = g_previewDragLatest = pt;
+                                g_previewDragFramePending = false;
+                                SetCapture(hwnd);
+                                if (GetCapture() != hwnd) CancelPsdImageInteraction();
+                                SetFocus(hwnd);
+                                return 0;
+                            }
                         }
                     } else if (overlay.isImage && PsdCanMutate() && g_selectedImageLayer >= 0 &&
                         static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount() &&
@@ -2967,6 +3201,33 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             if (wParam==IDT_EDITOR_ENTRY_ANIMATION) {
                 if (qiewer::editorshell::MonotonicMillisecondsNow()-g_entryAnimationStartedAt>=qiewer::editorshell::kEntryAnimationDurationMs) KillTimer(hwnd,IDT_EDITOR_ENTRY_ANIMATION);
                 InvalidateRect(hwnd,&g_canvasRect,FALSE);return 0;
+            }
+            if (wParam == IDT_BATCH_MODE_TOAST) {
+                if (!g_batchModeToastActive || g_workspaceTool != PsdWorkspaceTool::Batch) {
+                    KillTimer(hwnd, IDT_BATCH_MODE_TOAST);
+                    g_batchModeToastActive = false;
+                    g_batchModeToastFading = false;
+                    InvalidateRect(hwnd, &g_canvasRect, FALSE);
+                    return 0;
+                }
+                const ULONGLONG now = GetTickCount64();
+                const ULONGLONG elapsed = now >= g_batchModeToastStartedAt ? (now - g_batchModeToastStartedAt) : 0ull;
+                const ULONGLONG totalMs = static_cast<ULONGLONG>(BATCH_MODE_TOAST_HOLD_MS) + BATCH_MODE_TOAST_FADE_MS;
+                if (elapsed >= totalMs) {
+                    KillTimer(hwnd, IDT_BATCH_MODE_TOAST);
+                    g_batchModeToastActive = false;
+                    g_batchModeToastFading = false;
+                } else if (!g_batchModeToastFading) {
+                    if (elapsed >= BATCH_MODE_TOAST_HOLD_MS) {
+                        g_batchModeToastFading = true;
+                        SetTimer(hwnd, IDT_BATCH_MODE_TOAST, 16, nullptr);
+                    } else {
+                        const UINT remaining = static_cast<UINT>(std::max<ULONGLONG>(16ull, BATCH_MODE_TOAST_HOLD_MS - elapsed));
+                        SetTimer(hwnd, IDT_BATCH_MODE_TOAST, remaining, nullptr);
+                    }
+                }
+                InvalidateRect(hwnd, &g_canvasRect, FALSE);
+                return 0;
             }
             break;
         case WM_MOUSEWHEEL: {
