@@ -451,7 +451,10 @@ for token in ('kToolbarAutoHideDurationMs = 400', 'kToolbarAutoShowDurationMs = 
               'ToolbarPanelBaseRect()', 'ToolbarRevealZoneContainsPoint',
               'SetToolbarAutoHideTarget(true, true)', 'AdvanceToolbarAutoHideAnimation()',
               'toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_',
-              'uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)', 'UiAnimationTickMs()'):
+              'uiFeedbackTicker_.StartUs(hwnd_, kMessageUiFeedbackTick, intervalUs)',
+              'UiFeedbackTickIntervalUs()', 'UiAnimationTickUs()',
+              'SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr)',
+              'UiAnimationTickMs()'):
     require(token in main, f'idle-aware screenshot-safe shared-motion toolbar missing: {token}')
 reveal_zone = block(main, 'bool ToolbarRevealZoneContainsPoint',
                     'void CancelToolbarAutoHideIdleTimer')
@@ -1029,7 +1032,12 @@ require(all(token in help_draw for token in (
         'ms.rowHeights[row] = std::max(ms.rowHeights[row], measured.height)',
         'for (const float rowHeight : ms.rowHeights) y += rowHeight + rowGap;',
         'const float rowHeight = sec.rowHeights[r];',
-        'item.entry.key', 'item.entry.label', 'DWRITE_WORD_WRAPPING_CHARACTER',
+        'measured.label = item.label;', 'measured.key = item.key;',
+        'specHash = hashStr(specHash, item.label);',
+        'specHash = hashStr(specHash, item.key);',
+        'modeGuidanceLayoutCache_.contentHash == specHash',
+        'modeGuidanceLayoutCache_.dpi == layoutDpi',
+        'DWRITE_WORD_WRAPPING_CHARACTER',
         'modeGuidanceScrollOffset_ / modeGuidanceScrollMaximum_',
         'KeepMetadataHudClearOfPersistentOverlays(finalPopupRect, bounds, true)')),
         'help needs measured keycap reflow, consistent scroll geometry and bounded placement')
@@ -1166,11 +1174,15 @@ require('enum class UiToastKind' in ui_theme and
         'fadeInDurationMs = 80u;' in ui_theme and
         'fadeOutDurationMs = 80u;' in ui_theme,
         'UiToastStyle no longer centralizes the unified toast display and fade durations')
+toast_timer_block = block(main, 'if (wParam == kToastTimerId) {', 'ClearColorSamplerCopyFeedback();')
 require('fasticc::UiToastKind kind = fasticc::UiToastKind::Status' in show_toast_block and
         'fasticc::ToastDurationMs(kind)' in show_toast_block and
         'ShowToast(text, fasticc::UiToastKind::ActionSuccess);' in show_toast_block and
         'KillTimer(hwnd_, kToastTimerId);' in show_toast_block and
-        'SetTimer(hwnd_, kToastTimerId, toastDurationMs_, nullptr)' in show_toast_block,
+        'const UINT timerDelayMs = (settings_.uiAnimations && toastDurationMs_ > fadeOutThresholdMs)' in show_toast_block and
+        'SetTimer(hwnd_, kToastTimerId, timerDelayMs, nullptr)' in show_toast_block and
+        'elapsed < toastDurationMs_' in toast_timer_block and
+        'SetTimer(hwnd_, kToastTimerId, remaining, nullptr)' in toast_timer_block,
         'ShowToast/ShowActionToast do not share centralized UiToastKind replacement and timer control')
 require('kActionToastDurationMs' not in main,
         'duplicate action toast duration constant returned to main.cpp')

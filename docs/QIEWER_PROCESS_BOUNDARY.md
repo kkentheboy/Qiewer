@@ -17,6 +17,19 @@ location and synchronization owner.
 
 Status: **Current**. Process isolation changes execution location, never business authority by itself.
 
+Interactive installation tracks only its current checkbox expansion via
+`SelectedDefaultAppExtensions` while registering capabilities; historical
+capabilities and advertise-only DDS/TGA entries do not expand it. When at least
+one format checkbox is selected, the Finish page offers a `postinstall nowait
+skipifsilent runasoriginaluser` `shellexec` entry that opens
+`ms-settings:defaultapps?registeredAppMachine=Qiewer` directly as the original
+user. No standalone post-install floating window, background worker, or UI
+Automation runs, and neither installation nor uninstallation rewrites protected
+`UserChoice` values. The early `--check-default-apps` CLI branch remains as a
+read-only helper using the same effective Shell executable query without
+initializing Viewer/session startup, UI, or Shell repair (exit 0: all ready;
+1: pending; 2: invalid request; 3: query failure).
+
 PDF page failed-post recovery follows the existing host mailbox/timer path
 specified in the resource/async contract. Backend workers do not clear Host
 PageBusy or launch the next page themselves.

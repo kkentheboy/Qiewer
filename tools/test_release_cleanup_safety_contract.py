@@ -7,6 +7,7 @@ import os
 from dataclasses import dataclass
 import ctypes
 from ctypes import wintypes
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,82 @@ PREVIEW_BUILD = ROOT / "external" / "QiewerAdvancedPreview" / "tools" / "vscode_
 def _read(path: Path) -> str:
     with path.open("r", encoding="utf-8-sig", newline="") as stream:
         return stream.read()
+
+
+def validate_release_temp_environment() -> None:
+    """Run the release entry through its first child without building/installing."""
+    if sys.platform != "win32":
+        print("[SKIP] Release TEMP inheritance requires Windows")
+        return
+
+    output_root = ROOT / "out"
+    output_root.mkdir(parents=True, exist_ok=True)
+    source = _read(ROOT / "build_release.bat")
+    preflight = (
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass "
+        "-File tools\\run_validation.ps1 -Mode Preflight"
+    )
+    if source.count(preflight) != 1:
+        raise AssertionError("Release entry must have one initial Preflight invocation")
+    # Replace the first child with a real native TEMP probe, then stop before
+    # any bootstrap, compiler, cleanup, GUI, or installer operation can run.
+    harness = source.replace(
+        preflight,
+        '"%QIEWER_TEST_PYTHON%" "%QIEWER_TEST_TEMP_PROBE%"\r\nexit /b %ERRORLEVEL%',
+        1,
+    )
+    with tempfile.TemporaryDirectory(prefix="release temp ", dir=output_root) as raw_root:
+        root = Path(raw_root)
+        (root / "build_release.bat").write_text(harness, encoding="utf-8")
+        probe = root / "probe.py"
+        probe.write_text(
+            "import ctypes, json, os, tempfile\n"
+            "from pathlib import Path\n"
+            "buf = ctypes.create_unicode_buffer(32768)\n"
+            "assert ctypes.windll.kernel32.GetTempPathW(len(buf), buf)\n"
+            "expected = Path.cwd() / 'tmp' / 'release'\n"
+            "assert Path(buf.value) == expected\n"
+            "if hasattr(ctypes.windll.kernel32, 'GetTempPath2W'):\n"
+            "    assert ctypes.windll.kernel32.GetTempPath2W(len(buf), buf)\n"
+            "    assert Path(buf.value) == expected\n"
+            "assert Path(os.environ['TEMP']) == expected\n"
+            "assert Path(os.environ['TMP']) == expected\n"
+            "with tempfile.TemporaryDirectory() as scratch:\n"
+            "    assert Path(scratch).parent == expected\n"
+            "    (Path(scratch) / 'native-child.txt').write_text('writable')\n"
+            "(Path.cwd() / 'probe-ran.json').write_text(json.dumps(str(expected)))\n"
+            "raise SystemExit(int(os.environ['QIEWER_TEST_PROBE_EXIT']))\n",
+            encoding="utf-8",
+        )
+        caller = root / "caller.bat"
+        caller.write_text(
+            '@echo off\ncall "%~dp0build_release.bat"\n'
+            'set "QIEWER_TEST_RESULT=%ERRORLEVEL%"\n'
+            'if not "%TEMP%"=="%QIEWER_TEST_OLD_TEMP%" exit /b 98\n'
+            'if not "%TMP%"=="%QIEWER_TEST_OLD_TMP%" exit /b 99\n'
+            'exit /b %QIEWER_TEST_RESULT%\n',
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            TEMP=str(root / "unavailable caller temp"),
+            TMP=str(root / "unavailable caller tmp"),
+            QIEWER_TEST_OLD_TEMP=str(root / "unavailable caller temp"),
+            QIEWER_TEST_OLD_TMP=str(root / "unavailable caller tmp"),
+            QIEWER_TEST_PYTHON=sys.executable,
+            QIEWER_TEST_TEMP_PROBE=str(probe),
+        )
+        for exit_code in (0, 7):
+            env["QIEWER_TEST_PROBE_EXIT"] = str(exit_code)
+            result = subprocess.run(
+                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(caller)],
+                cwd=root, env=env, capture_output=True, text=True, timeout=15,
+            )
+            _assert_result_code(result, exit_code, "Release TEMP child/environment restoration")
+            recorded = json.loads((root / "probe-ran.json").read_text(encoding="utf-8"))
+            if Path(recorded) != root / "tmp" / "release":
+                raise AssertionError("Release child did not use project-local TEMP")
+        print("[PASS] Release native TEMP writes, child failures, and caller environment restoration")
 
 
 def validate_static_cleanup_contract() -> None:
@@ -477,6 +554,7 @@ def validate_real_cleanup_subroutines() -> None:
 
 def main() -> int:
     validate_static_cleanup_contract()
+    validate_release_temp_environment()
     validate_preflight_process_behavior()
     validate_real_cleanup_subroutines()
     print("RELEASE CLEANUP SAFETY CONTRACT PASS")

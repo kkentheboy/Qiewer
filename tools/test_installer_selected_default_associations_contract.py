@@ -1,11 +1,12 @@
 from pathlib import Path
+import re
 from contract_effective_sources import read_effective_installer
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ISS = read_effective_installer(ROOT)
 # Setup advertises selected formats; only Windows/user may change defaults.
-assert "勾选的格式将注册 Qiewer 的关联能力；默认打开程序请在 Windows 设置中选择。" in ISS
+assert "勾选的格式将注册 Qiewer 的关联能力；安装完成后可打开 Windows 设置手动确认默认程序。" in ISS
 for token in ("qiewer-associations.ps1", "SFTA.ps1", "ApplySelectedUserChoiceAssociations",
               "RestoreUserChoiceAssociations", "RunUserChoiceAssociationAction", "Set-FTA"):
     assert token not in ISS, token
@@ -22,20 +23,78 @@ register = ISS[ISS.index("procedure RegisterCapability"):ISS.index("procedure Re
 assert "OpenWithProgids" in register and "SupportedTypes" in register and "Capabilities" in register
 assert "'Software\\Classes\\' + Ext, '', ProgId" not in register
 
-# Successful interactive setup stays on the built-in Finish page.
+# Successful interactive setup stays on the built-in Finish page and opens
+# Windows Default Apps directly only when at least one format was checked.
 assert "DisableFinishedPage=no" in ISS
 assert "FinishedHeadingLabel=安装完成" in ISS
 assert "ClickFinish=点击“完成”关闭安装向导。" in ISS
 assert "ButtonFinish=完成(&F)" in ISS
-assert "[Run]" not in ISS
+run = ISS[ISS.index("[Run]"):ISS.index("[Messages]")]
+assert 'Filename: "ms-settings:defaultapps?registeredAppMachine=Qiewer"' in run
+assert "shellexec postinstall nowait skipifsilent runasoriginaluser" in run
+assert "Check: HasSelectedDefaultAppExtensions" in run
+assert "--post-install-default-apps" not in run
 assert "ssDone" not in post_install
 assert "--post-install-default-apps" not in post_install
 main_text = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
 settings_text = (ROOT / "src/settings.cpp").read_text(encoding="utf-8")
-assert "--post-install-default-apps" in main_text
-assert "SetPostInstallDefaultApps" in main_text
-assert "postInstallDefaultApps_" in main_text
+assert "--post-install-default-apps" not in main_text
+assert "--check-default-apps" in main_text
+assert "SetPostInstallDefaultApps" not in main_text
+assert "postInstallDefaultApps_" not in main_text
+entry = main_text[main_text.index("int WINAPI wWinMain"):]
+assert entry.index("CheckSelectedDefaultApps") < entry.index("ViewerApp app;")
+assert "argc == 3 ? fasticc::CheckSelectedDefaultApps(argv[2]) : 2" in entry
 assert "ms-settings:defaultapps?registeredAppMachine=Qiewer" in settings_text
+assert "UIAutomation.h" not in settings_text
+
+assert "SelectedDefaultAppExtensions := '';" in configure
+assert "SelectedDefaultAppExtensions := SelectedDefaultAppExtensions + Ext" in register
+dds = configure.index("RegisterCapability('.dds'")
+tga = configure.index("RegisterCapability('.tga'")
+assert configure.rfind("CollectDefaultAppSelection := False", 0, dds) > configure.rfind("CollectDefaultAppSelection := True", 0, dds)
+assert configure.index("CollectDefaultAppSelection := True", tga) < configure.index("if ProfessionalTaskChecks")
+
+# Evaluate the small checkbox/registration subset of the actual Pascal source.
+# This catches alias expansion, accidental unconditional types, and selection
+# leakage without executing an installer or changing the machine's registry.
+def selected_extensions(checked):
+    result, guard, collecting = [], None, False
+    for source_line in configure.splitlines():
+        line = source_line.strip()
+        if line.startswith("//"):
+            continue
+        block = re.fullmatch(r"if (\w+(?:\[\d+\])?)\.Checked then begin", line)
+        if block:
+            assert guard is None
+            guard = block[1]
+            continue
+        if line == "end;":
+            guard = None
+            continue
+        if line.startswith("CollectDefaultAppSelection :="):
+            collecting = "True" in line
+        call = re.fullmatch(r"(?:if (\w+(?:\[\d+\])?)\.Checked then )?RegisterCapability\('([^']+)', \w+\);", line)
+        if call and collecting and (call[1] or guard) in (None, *checked):
+            result.append(call[2])
+    return result
+
+assert selected_extensions(set()) == []
+assert selected_extensions({"ProfessionalTaskChecks[2]"}) == [".exr"]
+assert selected_extensions({"CommonTaskChecks[0]", "ProfessionalTaskChecks[2]", "HdrTaskCheck", "DocumentTaskCheck"}) == [
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".exr", ".hdr", ".pic", ".pdf"]
+all_checks = {*(f"CommonTaskChecks[{i}]" for i in range(10)),
+              *(f"ProfessionalTaskChecks[{i}]" for i in range(4)),
+              "HdrTaskCheck", "DocumentTaskCheck", "ModelTaskCheck"}
+all_selected = selected_extensions(all_checks)
+assert len(all_selected) == len(set(all_selected))
+assert ".dds" not in all_selected and ".tga" not in all_selected
+assert {".exr", ".hdr", ".pdf", ".fbx", ".glb", ".psd"} <= set(all_selected)
+setup_helper = (ROOT / "src/settings.default_apps.inc").read_text(encoding="utf-8")
+assert "AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE" in setup_helper
+for forbidden in ("RegSet", "RegDelete", "SetAppAsDefault", "SendInput", "UserChoice\\\\",
+                  "IUIAutomation", "CreateWindowExW", "DefaultAppsSetupProc", "std::thread"):
+    assert forbidden not in setup_helper, forbidden
 
 # Ready-page format summary and post-install feedback contract
 assert "function UpdateReadyMemo" in ISS
@@ -46,4 +105,4 @@ assert "正在注册缩略图服务组件..." in ISS
 assert "正在配置缩略图接管策略..." in ISS
 assert "正在刷新系统视图与角标缓存..." in ISS
 
-print("PASS: selected installer formats register capabilities without changing explicit Windows defaults")
+print("PASS: simplified default-apps settings launch, read-only --check-default-apps, and no UIA/floating window")

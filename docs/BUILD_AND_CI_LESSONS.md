@@ -236,3 +236,17 @@
 2. 若 Runner 与 Viewer 均在 Session 0、Window Station 不可见且活动控制台位于其他 Session，明确标记 GUI 环境无交互桌面；不得把测试失败简单归因于产品 renderer，也不得把它报告为 GUI 通过。
 3. 不延长等待、不伪造 raster session ready、不跳过 GUI assertion、不更改系统桌面/服务配置。恢复真实交互式 Runner 后，重新运行同一 GUI harness 和完整交互回归。
 4. 在有效交互桌面恢复前，继续执行不依赖 GUI 的源码验证、构建、单元测试和文档检查，但真实 GUI 与截图仍保持未验收。
+
+## 已踩坑 25：发布子进程继承不可写的用户 Temp
+
+- 2026-12-22 的发布记录中，12 项原生测试访问默认用户 Temp 报 `Access is denied`，只给构建/测试子进程重定向 `TEMP/TMP` 后全部通过。当前用户在目录 ACL 中有完全控制权限，不能证明受限子进程具有同样的有效访问权限。
+- `build_release.bat` 在现有 `setlocal` 范围内使用 ignored 的 `tmp/release`，让构建、验证和打包子进程继承相同目录；该目录不在流程会重建的 `build/dist` 内。脚本退出即恢复调用方环境，不写永久环境变量、不修改用户 Temp ACL。
+- 回归执行真实 BAT 入口的初始化和原生子进程，检查 Windows 临时路径 API、实际创建文件，以及成功/失败时调用方环境恢复。此修复只覆盖发布进程环境；独立启动的安装包不继承它，不能据此宣称安装器 Error 5 或 SmartScreen 已修复。
+
+## 已踩坑 26：工作区带沙箱 Low Mandatory Level 导致 `dist\` 安装包双击触发 SmartScreen 与 Error 5
+
+- **现象**：普通双击 `dist\Qiewer_Setup_*.exe` 同时触发 SmartScreen 蓝窗拦截，点击“仍要运行”后在 UAC 提权前报 `Error 5 (Access is denied)`；右键“以管理员身份运行”可启动。用鼠标同盘拖拽到桌面后 Error 5 消失，但仍触发 SmartScreen（文件无 `Zone.Identifier` 流）。用本机普通 PowerShell 执行 `Copy-Item` 复制到项目外桌面后，新文件双击无 SmartScreen 也无 Error 5。
+- **根因**：Codex Windows 沙箱会给项目根目录打上可继承的 NTFS 完整性标签 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`，导致 `dist\` 下生成的 `Qiewer_Setup_*.exe` 自动继承 `Mandatory Label\Low Mandatory Level:(I)(NW)`（`icacls` 已证实）。带 Low 标签的 `.exe` 普通双击时以低完整性权限启动，被禁止写入 Medium 级别的 `%LOCALAPPDATA%\Temp`（触发 Error 5），并被系统视为不可信来源触发 SmartScreen。同盘拖拽属于移动（rename），会保留异常状态；复制到干净目录会重建文件并继承目标目录的正常完整性级别。安装包本身及 `.iss` 配置无问题。
+- **规避方式**：不要修改项目目录或 `dist\` 的 NTFS 权限/继承标签（避免破坏沙箱写权限）。`build_release.bat` 在打包校验完成后通过 `whoami /groups` 检测当前进程完整性级别（按 SID `S-1-16-4096` / `S-1-16-0` 及标签名判断）：
+  - 在非沙箱本机终端运行时，自动用 `copy /Y`（禁止 `move`）将 `dist\Qiewer_Setup_*.exe` 复制到项目外干净目录 `%USERPROFILE%\Desktop\Qiewer_Releases\`，并用 `icacls` 校验副本不含 `Low Mandatory Level` / `Untrusted Mandatory Level`。
+  - 在沙箱（Low/Untrusted）环境下运行时，跳过外部导出并在末尾提示不要直接双击或拖拽 `dist\` 下的安装包，同时输出一行本机 PowerShell 的 `Copy-Item` 导出命令。

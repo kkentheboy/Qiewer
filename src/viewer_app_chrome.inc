@@ -84,6 +84,9 @@
         if (!dwriteFactory_) {
             return;
         }
+        ReleaseToastTextLayoutCache();
+        ReleaseModeGuidanceLayoutCache();
+        SafeRelease(imageInfoEllipsisSign_);
         SafeRelease(imageInfoTextFormat_);
         SafeRelease(timelineEllipsisSign_);
         SafeRelease(timelineTextFormat_);
@@ -117,6 +120,7 @@
             imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &imageInfoEllipsisSign_);
         }
         const auto createInspectorFormat = [&](FLOAT sizeDip, IDWriteTextFormat** format) {
             if (SUCCEEDED(dwriteFactory_->CreateTextFormat(

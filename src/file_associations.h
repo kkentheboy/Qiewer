@@ -2,11 +2,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace fasticc {
+
+// The installer supplies the current request, not all historical capabilities.
+bool ParseSelectedDefaultAppExtensions(std::wstring_view text,
+    std::vector<std::wstring>& extensions);
+enum class SelectedDefaultAppStatus { Ready, NeedsConfirmation, QueryFailed };
+struct SelectedDefaultAppResult {
+    std::wstring extension;
+    SelectedDefaultAppStatus status = SelectedDefaultAppStatus::QueryFailed;
+};
+std::vector<SelectedDefaultAppResult> InspectSelectedDefaultApps(
+    const std::vector<std::wstring>& extensions,
+    const std::function<SelectedDefaultAppStatus(std::wstring_view)>& query);
 
 enum class AssociationGroup : std::size_t {
     StaticImages = 0,

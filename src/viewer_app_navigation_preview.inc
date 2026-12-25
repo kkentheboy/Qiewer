@@ -11338,7 +11338,11 @@
             static_cast<UINT>(std::max(0, completion->prepared.image.width));
         const UINT sourceHeight = completion->sourceHeight != 0u ? completion->sourceHeight :
             static_cast<UINT>(std::max(0, completion->prepared.image.height));
-        const bool applied = advancedPreviewHost_.ApplyCompletion(*completion, generation, path, snapshotIdentity);
+        const bool deferHdrBrowse2DPresent =
+            kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D &&
+            !stageOnly && success && IsPreviewCoreHdrPath(path);
+        const bool applied = advancedPreviewHost_.ApplyCompletion(
+            *completion, generation, path, snapshotIdentity, !deferHdrBrowse2DPresent);
         if (applied && kind == fasticc::AdvancedPreviewHost::CompletionKind::Environment) {
             UpdateToolbarState();
         }
@@ -11479,6 +11483,8 @@
                 }
 
                 const FileIdentityRecord identity = completion->identity;
+                displayedSourceIdentity_ = identity;
+                displayedSourceIdentityPath_ = path;
                 if (IsPreviewCoreHdrPath(path)) {
                     previewBrowseSourceSize_ = {static_cast<LONG>(sourceWidth), static_cast<LONG>(sourceHeight)};
                     if (previewBrowseViewGeneration_ != generation) {
@@ -11495,9 +11501,10 @@
                                 previewBrowseSourceSize_.cy > canvas.bottom - canvas.top;
                         }
                     }
+                    if (deferHdrBrowse2DPresent) {
+                        advancedPreviewHost_.PresentBrowse2DInRect(CurrentBrowse2DPresentationRect(), true);
+                    }
                 }
-                displayedSourceIdentity_ = identity;
-                displayedSourceIdentityPath_ = path;
                 RefreshCurrentImageFileInfo(&identity);
                 BeginImagePresentationEpoch(
                     browseViewportReady
@@ -15263,7 +15270,7 @@
         bool wakeSourceReady = true;
         if (zoomUsingFallbackTimer_) {
             wakeSourceReady = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
-        } else if (!zoomTicker_.Running() && !zoomTicker_.Start(hwnd_, kMessageZoomTick, UiAnimationTickMs())) {
+        } else if (!zoomTicker_.Running() && !zoomTicker_.StartUs(hwnd_, kMessageZoomTick, UiAnimationTickUs())) {
             zoomUsingFallbackTimer_ = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
             wakeSourceReady = zoomUsingFallbackTimer_;
         } else if (zoomTicker_.Running()) {

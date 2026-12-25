@@ -9330,7 +9330,10 @@ public:
         ReleaseOwnerButtonPresentationCaches();
         customTitleBar_.ReleaseResources();
         ReleaseCompareHudFilenameLayouts();
+        ReleaseToastTextLayoutCache();
+        ReleaseModeGuidanceLayoutCache();
         ReleaseCropRotateCursors();
+        SafeRelease(imageInfoEllipsisSign_);
         SafeRelease(imageInfoTextFormat_);
         SafeRelease(timelineEllipsisSign_);
         SafeRelease(timelineTextFormat_);
@@ -9613,15 +9616,11 @@ public:
         }
     }
 
-    void SetPostInstallDefaultApps(bool enabled) noexcept {
-        postInstallDefaultApps_ = enabled;
-    }
-
     int Run(const std::wstring& initialPath) {
         // An explicit launch path always wins.  Only an otherwise-empty launch may
         // restore the last viewed file, and a stale/missing path is ignored silently.
         std::wstring startupPath = initialPath;
-        if (!postInstallDefaultApps_ && startupPath.empty() && settings_.openLastSessionOnStartup &&
+        if (startupPath.empty() && settings_.openLastSessionOnStartup &&
             !settings_.lastViewedPath.empty()) {
             // Existence probing belongs to StartInitialPathResolve's worker. A cold
             // network/removable path must never sit in front of the first WM_PAINT.
@@ -12086,9 +12085,6 @@ private:
                 if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();
                 if (PsdQuickEditActive()) LayoutPsdQuickEdit();
                 if (AiElementEditActive()) LayoutAiElementEdit();
-                if (advancedPreviewHost_.SurfaceReady()) {
-                    advancedPreviewHost_.Resize(ImageCanvasRect(), true);
-                }
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     for (auto& state : compareThumbnailBrowserStates_) state.prefetchPending = true;
                     RefreshUiFeedbackTicker();
@@ -12105,6 +12101,7 @@ private:
                 ResetOverscrollRuntime(false);
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
+                ResizeAdvancedPreviewSurface(true);
                 if (colorSamplerActive_) {
                     if (workspaceMode_ == WorkspaceMode::Compare) {
                         UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
@@ -12199,13 +12196,11 @@ private:
                 ReleaseToolbarLiveResizeSnapshot();
                 if (PsdQuickEditActive()) LayoutPsdQuickEdit();
                 if (AiElementEditActive()) LayoutAiElementEdit();
-                if (advancedPreviewHost_.SurfaceReady()) {
-                    advancedPreviewHost_.Resize(ImageCanvasRect(), true);
-                }
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                 ResetOverscrollRuntime(false);
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
+                ResizeAdvancedPreviewSurface(true);
                 if (colorSamplerActive_) {
                     if (workspaceMode_ == WorkspaceMode::Compare) {
                         UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
@@ -12236,7 +12231,6 @@ private:
                 deferredStartupMessageQueued_ = false;
                 if (!deferredStartupInitialized_) {
                     deferredStartupInitialized_ = true;
-                    postInstallDefaultApps_ = false;
                     // These tasks are useful but not required to display the first
                     // image. Keeping them here prevents shell/registry/temp-group IO
                     // from competing with the launch decode.
@@ -12617,7 +12611,7 @@ private:
                     // rectangle and present immediately on activation instead of waiting
                     // for the next mouse move or wheel event to make HDR/3D visible again.
                     if (advancedPreviewHost_.SurfaceReady() && advancedPreviewHost_.InteractiveContentActive()) {
-                        advancedPreviewHost_.Resize(ImageCanvasRect(), true);
+                        ResizeAdvancedPreviewSurface(true);
                     }
                     ImmAssociateContext(hwnd_, nullptr);
                     if (!IsTextEntryFocused()) {
@@ -13196,10 +13190,27 @@ private:
                 }
                 if (wParam == kToastTimerId) {
                     KillTimer(hwnd_, kToastTimerId);
+                    const ULONGLONG nowMs = UiMotionNowMs();
+                    const ULONGLONG elapsed = nowMs >= toastStartedAt_ ? nowMs - toastStartedAt_ : 0u;
+                    if (settings_.uiAnimations && toastActive_ && !toastText_.empty() &&
+                        elapsed < toastDurationMs_) {
+                        const UINT remaining = static_cast<UINT>(std::max<ULONGLONG>(1u, toastDurationMs_ - elapsed));
+                        if (SetTimer(hwnd_, kToastTimerId, remaining, nullptr) != 0u) {
+                            RefreshUiFeedbackTicker();
+                            if (toastPaintRect_.right > toastPaintRect_.left &&
+                                toastPaintRect_.bottom > toastPaintRect_.top) {
+                                InvalidateOverlayRect(toastPaintRect_);
+                            } else {
+                                InvalidateImageViewport();
+                            }
+                            return 0;
+                        }
+                    }
                     ClearColorSamplerCopyFeedback();
                     ClearEditorSaveFeedback();
                     toastText_.clear();
                     toastActive_ = false;
+                    ReleaseToastTextLayoutCache();
                     RefreshUiFeedbackTicker();
                     InvalidateImageViewport();
                     return 0;
@@ -17722,13 +17733,26 @@ private:
         return 1.0f - eased;
     }
 
+    bool ToastMotionAnimating(ULONGLONG nowMs) const noexcept {
+        if (!settings_.uiAnimations || !toastActive_ || toastText_.empty()) return false;
+        const ULONGLONG elapsed = nowMs >= toastStartedAt_ ? nowMs - toastStartedAt_ : 0u;
+        if (elapsed >= toastDurationMs_) return false;
+        constexpr ULONGLONG kSettleMarginMs = 24u;
+        const bool inFadeIn = elapsed < static_cast<ULONGLONG>(fasticc::UiToastStyle::fadeInDurationMs) + kSettleMarginMs;
+        const bool inFadeOut =
+            toastDurationMs_ <= fasticc::UiToastStyle::fadeOutDurationMs + kSettleMarginMs ||
+            elapsed + static_cast<ULONGLONG>(fasticc::UiToastStyle::fadeOutDurationMs) + kSettleMarginMs >= toastDurationMs_;
+        return inFadeIn || inFadeOut;
+    }
+
     bool UiFeedbackNeedsTicks() const {
         if (PendingModelOrbitReady() || advancedPreviewHost_.ModelOrbitFramePending()) return true;
         if (pdfRuntime_.InactiveRecordCount() != 0u) return true;
-        if (SplitBoundaryFeedbackActive(UiMotionNowMs())) return true;
+        const ULONGLONG nowMs = UiMotionNowMs();
+        if (SplitBoundaryFeedbackActive(nowMs)) return true;
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
-        const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
+        const bool toastAnimating = ToastMotionAnimating(nowMs);
         // Manual guidance no longer expires. Its open/close animation must be
         // eligible for UI ticks regardless of the former 60s expiry timestamp.
         const bool guidanceAnimating = settings_.uiAnimations && modeGuidancePopupAnimating_;
@@ -17807,6 +17831,11 @@ private:
         return UiFeedbackNeedsHighRefresh() ? monitorInterval : std::max<UINT>(16u, monitorInterval);
     }
 
+    UINT UiFeedbackTickIntervalUs() const {
+        const UINT monitorIntervalUs = UiAnimationTickUs();
+        return UiFeedbackNeedsHighRefresh() ? monitorIntervalUs : std::max<UINT>(16667u, monitorIntervalUs);
+    }
+
     bool NavigationFeedbackVisualsExpired() const noexcept {
         if (!navigationProcessFeedbackActive_) return true;
         return NavigationMetadataBandOpacity() <= 0.01f;
@@ -17853,6 +17882,7 @@ private:
             uiFeedbackTimerArmed_ = false;
         }
         uiFeedbackTickerIntervalMs_ = 0u;
+        uiFeedbackTickerIntervalUs_ = 0u;
         uiFeedbackLastAdvanceAt_ = 0u;
     }
 
@@ -17869,8 +17899,9 @@ void EnsureUiFeedbackTickerRunning() {
             return;
         }
         const UINT interval = UiFeedbackTickIntervalMs();
+        const UINT intervalUs = UiFeedbackTickIntervalUs();
         if ((uiFeedbackTicker_.Running() || uiFeedbackTimerArmed_) &&
-            uiFeedbackTickerIntervalMs_ != interval) {
+            uiFeedbackTickerIntervalUs_ != intervalUs) {
             uiFeedbackTicker_.Stop();
             if (uiFeedbackTimerArmed_) {
                 KillTimer(hwnd_, kUiFeedbackTimerId);
@@ -17878,11 +17909,12 @@ void EnsureUiFeedbackTickerRunning() {
             }
         }
         if (!uiFeedbackTicker_.Running() && !uiFeedbackTimerArmed_) {
-            if (!uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)) {
+            if (!uiFeedbackTicker_.StartUs(hwnd_, kMessageUiFeedbackTick, intervalUs)) {
                 uiFeedbackTimerArmed_ =
                     SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr) != 0u;
             }
             uiFeedbackTickerIntervalMs_ = interval;
+            uiFeedbackTickerIntervalUs_ = intervalUs;
             uiFeedbackLastAdvanceAt_ = 0u;
         }
     }
@@ -18590,7 +18622,7 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F pane = rects[static_cast<std::size_t>(compareDropFeedbackPane_)];
             InvalidateTemporaryGroupAnimationRect(pane, pane);
         }
-        if (toastActive_ && !toastText_.empty()) {
+        if (ToastMotionAnimating(UiMotionNowMs())) {
             if (toastPaintRect_.right > toastPaintRect_.left &&
                 toastPaintRect_.bottom > toastPaintRect_.top) {
                 InvalidateOverlayRect(toastPaintRect_);
@@ -18782,15 +18814,18 @@ void RefreshUiFeedbackTicker() {
         if (rotationVisualActive_ && feedbackNow - rotationVisualStartedAt_ >= kRotationVisualDurationMs) {
             rotationVisualActive_ = false;
             rotationVisualStartedAt_ = 0u;
+            InvalidateImageViewport();
         }
         if (flipVisualActive_ && feedbackNow - flipVisualStartedAt_ >= kFlipVisualDurationMs) {
             flipVisualActive_ = false;
             flipVisualStartedAt_ = 0u;
+            InvalidateImageViewport();
         }
         if (normalRectVisualActive_ &&
             feedbackNow - normalRectVisualStartedAt_ >= normalRectVisualDurationMs_) {
             normalRectVisualActive_ = false;
             normalRectVisualStartedAt_ = 0u;
+            InvalidateImageViewport();
         }
         if (normalThumbnailBrowserState_.transitionStartedAt != 0u &&
             feedbackNow - normalThumbnailBrowserState_.transitionStartedAt >= kThumbnailBrowserTransitionDurationMs) {
@@ -18834,12 +18869,15 @@ void RefreshUiFeedbackTicker() {
             compareEnterVisualStartedAt_ = 0u;
             if (workspaceMode_ == WorkspaceMode::CompressionCompare && compareSession_.PaneImage()[1]) {
                 StartCompressionResultRevealAnimation();
+            } else {
+                InvalidateVisibleComparePanes();
             }
         }
         if (compressionResultRevealActive_ && compressionResultRevealStartedAt_ != 0u &&
             feedbackNow - compressionResultRevealStartedAt_ >= kCompareModeVisualDurationMs) {
             compressionResultRevealActive_ = false;
             compressionResultRevealStartedAt_ = 0u;
+            InvalidateVisibleComparePanes();
         }
         if (editWorkspaceEnterVisualActive_) {
             if (feedbackNow - editWorkspaceEnterVisualStartedAt_ >= kEditWorkspaceEnterVisualDurationMs) {
@@ -19011,9 +19049,86 @@ private:
     IDWriteTextFormat* editorInspectorTitleFormat_ = nullptr;
     IDWriteTextFormat* editorInspectorHintFormat_ = nullptr;
     IDWriteTextFormat* imageInfoTextFormat_ = nullptr;
+    IDWriteInlineObject* imageInfoEllipsisSign_ = nullptr;
+    struct ToastTextLayoutCache {
+        std::wstring text;
+        float maximumWidth = 0.0f;
+        float textMaxHeight = 0.0f;
+        UINT dpi = 0u;
+        IDWriteTextLayout* layout = nullptr;
+        float width = 0.0f;
+        float textHeight = 0.0f;
+        float height = 0.0f;
+    };
+    ToastTextLayoutCache toastLayoutCache_{};
+    struct ModeGuidanceCachedNote {
+        std::wstring text;
+        float height = 0.0f;
+        IDWriteTextLayout* layout = nullptr;
+    };
+    struct ModeGuidanceCachedItem {
+        std::wstring label;
+        std::wstring key;
+        float labelWidth = 0.0f;
+        float labelHeight = 0.0f;
+        float keyWidth = 0.0f;
+        float keyHeight = 0.0f;
+        float keyTextHeight = 0.0f;
+        float height = 0.0f;
+        bool stacked = false;
+        IDWriteTextLayout* labelLayout = nullptr;
+        IDWriteTextLayout* keyLayout = nullptr;
+    };
+    struct ModeGuidanceCachedSection {
+        std::wstring heading;
+        float headingHeight = 0.0f;
+        IDWriteTextLayout* headingLayout = nullptr;
+        std::vector<ModeGuidanceCachedItem> items;
+        std::vector<float> rowHeights;
+        std::vector<ModeGuidanceCachedNote> notes;
+        int columns = 1;
+        float colWidth = 0.0f;
+    };
+    struct ModeGuidanceLayoutCache {
+        std::uint64_t contentHash = 0u;
+        float innerWidth = 0.0f;
+        UINT dpi = 0u;
+        float titleHeight = 0.0f;
+        float totalContentHeight = 0.0f;
+        IDWriteTextLayout* titleLayout = nullptr;
+        std::vector<ModeGuidanceCachedSection> sections;
+        bool valid = false;
+    };
+    ModeGuidanceLayoutCache modeGuidanceLayoutCache_{};
+    void ReleaseToastTextLayoutCache() noexcept {
+        SafeRelease(toastLayoutCache_.layout);
+        toastLayoutCache_.text.clear();
+        toastLayoutCache_.maximumWidth = 0.0f;
+        toastLayoutCache_.textMaxHeight = 0.0f;
+        toastLayoutCache_.dpi = 0u;
+    }
+    void ReleaseModeGuidanceLayoutCache() noexcept {
+        SafeRelease(modeGuidanceLayoutCache_.titleLayout);
+        for (auto& sec : modeGuidanceLayoutCache_.sections) {
+            SafeRelease(sec.headingLayout);
+            for (auto& item : sec.items) {
+                SafeRelease(item.labelLayout);
+                SafeRelease(item.keyLayout);
+            }
+            for (auto& note : sec.notes) {
+                SafeRelease(note.layout);
+            }
+        }
+        modeGuidanceLayoutCache_.sections.clear();
+        modeGuidanceLayoutCache_.contentHash = 0u;
+        modeGuidanceLayoutCache_.innerWidth = 0.0f;
+        modeGuidanceLayoutCache_.dpi = 0u;
+        modeGuidanceLayoutCache_.valid = false;
+    }
     ID2D1RenderTarget* renderTarget_ = nullptr;
     HWND d2dCanvasHwnd_ = nullptr;
     std::vector<RECT> lastD2dCanvasCutouts_;
+    std::vector<RECT> d2dCanvasCutoutsScratch_;
     SIZE lastD2dCanvasSize_{};
     ID3D11Device* d3dDevice_ = nullptr;
     ID3D11DeviceContext* d3dContext_ = nullptr;
@@ -19178,6 +19293,7 @@ private:
     fasticc::PlaybackTicker uiFeedbackTicker_;
     bool uiFeedbackTimerArmed_ = false;
     UINT uiFeedbackTickerIntervalMs_ = 0u;
+    UINT uiFeedbackTickerIntervalUs_ = 0u;
     ULONGLONG uiFeedbackLastAdvanceAt_ = 0u;
     bool settingsSavePending_ = false;
     int compareDropFeedbackPane_ = -1;
@@ -20468,7 +20584,6 @@ private:
 
     std::vector<std::wstring> startupComparePaths_;
     bool startupCompareStarted_ = false;
-    bool postInstallDefaultApps_ = false;
 
     bool blackWhitePreview_ = false;
     std::vector<BYTE> blackWhiteFrameScratch_;
@@ -21143,6 +21258,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 2 && _wcsicmp(argv[1], L"--check-default-apps") == 0) {
+        // Read-only default-app check; never initializes Viewer/session/Shell repair.
+        const int result = argc == 3 ? fasticc::CheckSelectedDefaultApps(argv[2]) : 2;
+        LocalFree(argv);
+        return result;
+    }
     if (argv && argc >= 2 && _wcsicmp(argv[1], L"--qiewer-loader-smoke") == 0) {
         LocalFree(argv);
         return 0;
@@ -21270,12 +21391,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     std::wstring initialPath;
     std::vector<std::wstring> startupComparePaths;
-    bool postInstallDefaultApps = false;
     if (argv) {
         for (int index = 1; index < argc; ++index) {
-            if (argv[index] && _wcsicmp(argv[index], L"--post-install-default-apps") == 0) {
-                postInstallDefaultApps = true;
-            }
             if (argv[index] && _wcsicmp(argv[index], L"--benchmark-direct-native") == 0) {
                 gBenchmarkDirectNativeLaunch = true;
             }
@@ -21288,11 +21405,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         } else if (argc >= 3 && _wcsicmp(argv[1], L"--benchmark-direct-native") == 0) {
             initialPath = argv[2];
         } else if (argc >= 2) {
-            if (_wcsicmp(argv[1], L"--post-install-default-apps") != 0) {
-                initialPath = argv[1];
-            } else if (argc >= 3 && argv[2] && *argv[2]) {
-                initialPath = argv[2];
-            }
+            initialPath = argv[1];
         }
         LocalFree(argv);
     }
@@ -21333,7 +21446,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (GetEnvironmentVariableW(L"QIEWER_TEST_ORDER_HWND", source, static_cast<DWORD>(std::size(source))) > 0u)
             app.SetPossibleExplorerSource(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(_wcstoui64(source, nullptr, 10))));
     }
-    if (postInstallDefaultApps) app.SetPostInstallDefaultApps(true);
     if (startupComparePaths.size() >= 2u) app.SetStartupComparePaths(std::move(startupComparePaths));
     const HRESULT hr = app.Initialize(instance);
     if (FAILED(hr)) {

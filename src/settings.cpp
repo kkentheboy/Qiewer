@@ -22,6 +22,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <dpapi.h>
 #include <algorithm>
 #include <array>
@@ -4810,15 +4811,22 @@ bool UnregisterOpenWithCurrentExecutable(HWND owner) {
     return result.success;
 }
 
-void OpenWindowsDefaultAppsSettings(HWND owner) {
-    HINSTANCE result = ShellExecuteW(owner, L"open",
+namespace {
+bool TryOpenQiewerDefaultAppsSettings(HWND owner) {
+    const HINSTANCE result = ShellExecuteW(owner, L"open",
         L"ms-settings:defaultapps?registeredAppMachine=Qiewer", nullptr, nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(result) <= 32) {
-        result = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    return reinterpret_cast<INT_PTR>(result) > 32;
+}
+} // namespace
+
+void OpenWindowsDefaultAppsSettings(HWND owner) {
+    if (TryOpenQiewerDefaultAppsSettings(owner)) return;
+    const HINSTANCE result = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
         ShowCenteredMessageBox(owner, L"无法打开 Windows 默认应用设置。", L"Qiewer", MB_OK | MB_ICONWARNING);
     }
 }
+
+#include "settings.default_apps.inc"
 
 }  // namespace fasticc

@@ -4,9 +4,9 @@
 
 namespace fasticc {
 
-UINT UiMotionRuntime::TickIntervalMs(HWND hwnd) {
+UINT UiMotionRuntime::TickIntervalUs(HWND hwnd) {
     HMONITOR monitor = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
-    if (cachedIntervalMs_ != 0u && monitor == cachedMonitor_) return cachedIntervalMs_;
+    if (cachedIntervalUs_ != 0u && monitor == cachedMonitor_) return cachedIntervalUs_;
 
     UINT hz = 60u;
     if (monitor) {
@@ -30,14 +30,22 @@ UINT UiMotionRuntime::TickIntervalMs(HWND hwnd) {
     }
 
     cachedMonitor_ = monitor;
-    // 60Hz -> 16ms, 120Hz -> 8ms, 144Hz -> 7ms. Progress remains time-based.
+    // Exact microsecond frame period aligned to monitor VSync (60Hz -> 16667us,
+    // 120Hz -> 8333us, 144Hz -> 6944us, 240Hz -> 4167us) to avoid ms-quantization beat drift.
+    cachedIntervalUs_ = std::clamp<UINT>((1000000u + hz / 2u) / hz, 2777u, 16667u);
     cachedIntervalMs_ = std::clamp<UINT>((1000u + hz / 2u) / hz, 4u, 16u);
+    return cachedIntervalUs_;
+}
+
+UINT UiMotionRuntime::TickIntervalMs(HWND hwnd) {
+    (void)TickIntervalUs(hwnd);
     return cachedIntervalMs_;
 }
 
 void UiMotionRuntime::InvalidateDisplayTiming() noexcept {
     cachedMonitor_ = nullptr;
     cachedIntervalMs_ = 0u;
+    cachedIntervalUs_ = 0u;
 }
 
 std::uint64_t UiMotionRuntime::MonotonicMicrosecondsNow() noexcept {

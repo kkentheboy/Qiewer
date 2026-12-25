@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace fasticc {
 
@@ -622,5 +623,6 @@ bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExte
 void RepairDevelopmentAssociationBinding();
 bool UnregisterOpenWithCurrentExecutable(HWND owner);
 void OpenWindowsDefaultAppsSettings(HWND owner);
+int CheckSelectedDefaultApps(std::wstring_view selection);
 
 }  // namespace fasticc

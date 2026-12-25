@@ -2,6 +2,17 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+rem Native build/test children may not have access to the caller's profile Temp.
+rem Keep scratch files outside build/dist, which the release flow recreates.
+rem SETLOCAL restores the caller's TEMP/TMP on every exit path.
+set "TEMP=%CD%\tmp\release"
+set "TMP=%TEMP%"
+if not exist "%TEMP%\" mkdir "%TEMP%"
+if not exist "%TEMP%\" (
+  echo [ERROR] Could not create project-local release temporary directory: "%TEMP%"
+  exit /b 1
+)
+
 rem Formal Restore SDK shipping wrapper. The complete historical Qiewer release
 rem build/test/package flow remains in build_release_core.bat; this wrapper only
 rem establishes the exact Restore authority runtime before that flow starts.
@@ -13,6 +24,7 @@ set "FASTICC_NO_PAUSE=1"
 rem G0 rejects stale validation references before bootstrap, Restore staging, build, or soak.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
 if errorlevel 1 goto :failed
+set "QIEWER_PREFLIGHT_COMPLETE=1"
 
 rem Restore staging runs before build_release_core.bat, so initialize the same
 rem x64 MSVC environment it uses before CMake configures the bundled SDK.
@@ -83,8 +95,85 @@ if not exist "dist\QiewerRestoreWorker.exe" goto :failed
 
 echo.
 echo [PASS] Qiewer release includes formal Restore SDK authority runtime.
+
+rem Check current process integrity level before exporting installers outside the repo.
+rem Never modify NTFS permissions or inheritance labels on the repository or dist directory.
+set "QIEWER_IS_LOW_INTEGRITY=0"
+set "QIEWER_WHOAMI_OK=0"
+set "QIEWER_WHOAMI_TMP=%TEMP%\qiewer_whoami_%RANDOM%.txt"
+whoami /groups >"%QIEWER_WHOAMI_TMP%" 2>nul
+if not errorlevel 1 (
+  set "QIEWER_WHOAMI_OK=1"
+  findstr /I /C:"S-1-16-4096" /C:"S-1-16-0" /C:"Low Mandatory Level" /C:"Untrusted Mandatory Level" "%QIEWER_WHOAMI_TMP%" >nul 2>&1
+  if not errorlevel 1 set "QIEWER_IS_LOW_INTEGRITY=1"
+)
+if exist "%QIEWER_WHOAMI_TMP%" del /Q "%QIEWER_WHOAMI_TMP%" >nul 2>&1
+
+set "QIEWER_RELEASE_EXPORT_DIR=%USERPROFILE%\Desktop\Qiewer_Releases"
+if "%QIEWER_WHOAMI_OK%"=="0" (
+  echo.
+  echo [WARN] Could not determine process integrity level; skipping automatic external export.
+  echo [WARN] Do not double-click or drag dist\Qiewer_Setup_*.exe directly if it inherits Low Mandatory Level.
+  echo [INFO] Export with a local PowerShell terminal:
+  echo   Copy-Item -Path "%CD%\dist\Qiewer_Setup_*.exe" -Destination ^(New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\Desktop\Qiewer_Releases"^).FullName -Force
+) else if "%QIEWER_IS_LOW_INTEGRITY%"=="1" (
+  echo.
+  echo [WARN] Sandbox / Low integrity environment detected; skipping automatic external export.
+  echo [WARN] Do not double-click or drag dist\Qiewer_Setup_*.exe directly ^(may trigger SmartScreen and Error 5^).
+  echo [INFO] Run this command in a local PowerShell terminal to export a clean copy:
+  echo   Copy-Item -Path "%CD%\dist\Qiewer_Setup_*.exe" -Destination ^(New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\Desktop\Qiewer_Releases"^).FullName -Force
+) else (
+  call :export_clean_installers "dist" "%QIEWER_RELEASE_EXPORT_DIR%"
+  if errorlevel 1 goto :failed
+)
+
 if not defined QIEWER_CALLER_NO_OPEN start "" "%~dp0dist"
 if not defined QIEWER_CALLER_NO_PAUSE pause
+exit /b 0
+
+:export_clean_installers
+set "QIEWER_EXPORT_SRC=%~1"
+set "QIEWER_EXPORT_DST=%~2"
+set "QIEWER_EXPORT_COUNT=0"
+if not exist "%QIEWER_EXPORT_SRC%\Qiewer_Setup_*.exe" (
+  echo [WARN] No installer matched "%QIEWER_EXPORT_SRC%\Qiewer_Setup_*.exe"; skipping clean export.
+  exit /b 0
+)
+if not exist "%QIEWER_EXPORT_DST%\" mkdir "%QIEWER_EXPORT_DST%"
+if not exist "%QIEWER_EXPORT_DST%\" (
+  echo [ERROR] Could not create clean release export directory: "%QIEWER_EXPORT_DST%"
+  exit /b 1
+)
+for %%F in ("%QIEWER_EXPORT_SRC%\Qiewer_Setup_*.exe") do (
+  call :copy_and_verify_installer "%%~fF" "%QIEWER_EXPORT_DST%\%%~nxF"
+  if errorlevel 1 exit /b 1
+  set /a QIEWER_EXPORT_COUNT+=1
+)
+echo [PASS] Exported %QIEWER_EXPORT_COUNT% clean installer^(s^) to "%QIEWER_EXPORT_DST%"
+exit /b 0
+
+:copy_and_verify_installer
+copy /Y "%~1" "%~2" >nul
+if errorlevel 1 (
+  echo [ERROR] Failed to copy installer "%~1" to "%~2"
+  exit /b 1
+)
+set "QIEWER_ICACLS_TMP=%TEMP%\qiewer_icacls_%RANDOM%.txt"
+icacls "%~2" >"%QIEWER_ICACLS_TMP%" 2>&1
+if errorlevel 1 (
+  if exist "%QIEWER_ICACLS_TMP%" del /Q "%QIEWER_ICACLS_TMP%" >nul 2>&1
+  echo [ERROR] Failed to inspect integrity label for "%~2"
+  exit /b 1
+)
+findstr /I /C:"Low Mandatory Level" /C:"Untrusted Mandatory Level" "%QIEWER_ICACLS_TMP%" >nul 2>&1
+if not errorlevel 1 (
+  type "%QIEWER_ICACLS_TMP%"
+  if exist "%QIEWER_ICACLS_TMP%" del /Q "%QIEWER_ICACLS_TMP%" >nul 2>&1
+  echo [ERROR] Exported installer still carries Low/Untrusted Mandatory Level: "%~2"
+  exit /b 1
+)
+if exist "%QIEWER_ICACLS_TMP%" del /Q "%QIEWER_ICACLS_TMP%" >nul 2>&1
+echo [PASS] Verified clean integrity label: "%~2"
 exit /b 0
 
 :restore_missing

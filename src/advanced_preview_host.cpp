@@ -1704,7 +1704,8 @@ bool AdvancedPreviewHost::CompletionStillCurrent(
 
 bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
                                            const std::wstring& currentPath,
-                                           const FileIdentityRecord& currentIdentity) {
+                                           const FileIdentityRecord& currentIdentity,
+                                           bool presentImmediately) {
     if (!CompletionStillCurrent(completion, currentGeneration, currentPath, currentIdentity)) return false;
     if (completion.kind == CompletionKind::Export) return completion.success;
     if (completion.hasProbe) {
@@ -1741,7 +1742,9 @@ bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t 
     // Only here may stale-while-revalidate release the previous swap-chain frame.
     preserveVisibleSurfaceUntilCommit_ = false;
     RefreshSurfaceVisibility();
-    bridge_.Render();
+    if (presentImmediately) {
+        bridge_.Render();
+    }
     return true;
 }
 
@@ -1753,7 +1756,8 @@ bool AdvancedPreviewHost::HasStagedAdvanced(std::uint64_t currentGeneration,
         stagedAdvanced_->success;
 }
 
-void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
+void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize,
+                                 const RECT* browse2DPresentationRect) {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     const int width = std::max<LONG>(1, viewport.right - viewport.left);
     const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
@@ -1782,6 +1786,13 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
             generation = currentGeneration_;
         }
         bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height), generation);
+    }
+    if (browse2DPresentationRect && Browse2DActive()) {
+        RECT mapped = *browse2DPresentationRect;
+        if (!IsRectEmpty(&mapped)) {
+            MapWindowPoints(owner_, surface_, reinterpret_cast<POINT*>(&mapped), 2);
+        }
+        bridge_.SetBrowse2DPresentationRect(mapped);
     }
     RefreshSurfaceVisibility();
     // A real resize discards the presented back buffer. Re-present immediately
@@ -1948,7 +1959,7 @@ void AdvancedPreviewHost::RefreshSurfaceVisibility() {
         // Source authority is intentionally invalid while a new DeferredPreview2D
         // target decodes, but presentation authority remains with the last complete
         // swap-chain frame. Do not expose the stale parent D2D raster underneath.
-        if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;
+        if (preserveVisibleSurfaceUntilCommit_ && SurfaceVisible()) return;
         ShowWindow(surface_, SW_HIDE);
         return;
     }
@@ -2003,7 +2014,8 @@ void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
 }
 
 bool AdvancedPreviewHost::SurfaceVisible() const noexcept {
-    return surface_ && IsWindow(surface_) && IsWindowVisible(surface_);
+    return surface_ && IsWindow(surface_) &&
+        (GetWindowLongPtrW(surface_, GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
 std::shared_ptr<const qiewer::preview::HdrImageData> AdvancedPreviewHost::RetainedHdrPixels(
@@ -2024,12 +2036,14 @@ bool AdvancedPreviewHost::Browse2DImageBounds(RECT& bounds) const {
     return true;
 }
 
-void AdvancedPreviewHost::PresentBrowse2DInRect(RECT rect) {
-    if (!SurfaceVisible() || !Browse2DActive()) return;
-    if (!IsRectEmpty(&rect)) {
+void AdvancedPreviewHost::PresentBrowse2DInRect(RECT rect, bool forceRender) {
+    if (!Browse2DActive()) return;
+    if (!forceRender && !SurfaceVisible()) return;
+    if (!IsRectEmpty(&rect) && surface_ && IsWindow(surface_)) {
         MapWindowPoints(owner_, surface_, reinterpret_cast<POINT*>(&rect), 2);
     }
-    if (bridge_.SetBrowse2DPresentationRect(rect)) Render();
+    const bool changed = bridge_.SetBrowse2DPresentationRect(rect);
+    if (forceRender || changed) Render();
 }
 
 void AdvancedPreviewHost::ApplyPbrPreviewState(const qiewer::preview::pbr::PreviewState& state) {
