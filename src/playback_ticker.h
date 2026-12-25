@@ -20,6 +20,7 @@ public:
     PlaybackTicker& operator=(const PlaybackTicker&) = delete;
 
     bool Start(HWND target, UINT message, UINT intervalMs);
+    bool StartUs(HWND target, UINT message, UINT intervalUs);
     void Stop();
     bool Acknowledge(std::uint64_t generation) noexcept;
     bool Running() const noexcept { return running_.load(std::memory_order_acquire); }

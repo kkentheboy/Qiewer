@@ -1238,7 +1238,7 @@
         bool wakeSourceReady = true;
         if (zoomUsingFallbackTimer_) {
             wakeSourceReady = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
-        } else if (!zoomTicker_.Running() && !zoomTicker_.Start(hwnd_, kMessageZoomTick, UiAnimationTickMs())) {
+        } else if (!zoomTicker_.Running() && !zoomTicker_.StartUs(hwnd_, kMessageZoomTick, UiAnimationTickUs())) {
             zoomUsingFallbackTimer_ = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
             wakeSourceReady = zoomUsingFallbackTimer_;
         } else if (zoomTicker_.Running()) {

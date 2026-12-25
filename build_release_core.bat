@@ -21,8 +21,10 @@ if not defined PYTHON_EXE (
   echo Install Python or make python.exe available on PATH.
   goto :failed
 )
+if "%QIEWER_PREFLIGHT_COMPLETE%"=="1" goto :preflight_done
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
 if errorlevel 1 goto :failed
+:preflight_done
 if exist "tools\test_v499_ai_element_workspace_contract.py" (
   "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
   if errorlevel 1 goto :failed
@@ -80,11 +82,30 @@ if not defined ISCC_EXE (
 )
 
 
-call :remove_dir_strict "build"
-if errorlevel 1 goto :failed
+set "NINJA_EXE="
+for /f "delims=" %%I in ('where ninja.exe 2^>nul') do if not defined NINJA_EXE set "NINJA_EXE=%%I"
+if not defined NINJA_EXE if exist "%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" (
+  set "NINJA_EXE=%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+  set "PATH=%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
+)
+set "QIEWER_CMAKE_GENERATOR=NMake Makefiles"
+if defined NINJA_EXE set "QIEWER_CMAKE_GENERATOR=Ninja"
+echo [INFO] Using CMake generator: %QIEWER_CMAKE_GENERATOR%
+
+if /I not "%QIEWER_INCREMENTAL_RELEASE%"=="1" (
+  call :remove_dir_strict "build"
+  if errorlevel 1 goto :failed
+) else if exist "build\CMakeCache.txt" (
+  findstr /B /L /C:"CMAKE_GENERATOR:INTERNAL=%QIEWER_CMAKE_GENERATOR%" "build\CMakeCache.txt" >nul
+  if errorlevel 1 (
+    echo [INFO] Incremental build cache generator differs from %QIEWER_CMAKE_GENERATOR%; cleaning build.
+    call :remove_dir_strict "build"
+    if errorlevel 1 goto :failed
+  )
+)
 call :remove_dir_strict "dist"
 if errorlevel 1 goto :failed
-mkdir build 2>nul
+if not exist build mkdir build 2>nul
 if not exist build (
   echo [ERROR] Could not create clean release build directory.
   goto :failed
@@ -119,16 +140,17 @@ echo [ERROR] Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\boot
 goto :failed
 :preview_deps_ready
 
-rem Use the x64 developer environment with the single-config NMake generator.
-rem This avoids the VS generator's HostX86 CompilerId/MSBuild deadlock while
-rem retaining the same MSVC compiler, linker, manifest, and release flags.
-"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DQIEWER_ENABLE_TEST_HOOKS=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+rem Use the x64 developer environment with Ninja when available (parallel builds
+rem and immune to NMake's Chinese showIncludes compiler_depend.make bug), falling
+rem back to NMake Makefiles. Both retain identical MSVC, manifest, and release flags.
+"%CMAKE_EXE%" -S . -B build -G "%QIEWER_CMAKE_GENERATOR%" -DCMAKE_BUILD_TYPE=Release -DQIEWER_ENABLE_TEST_HOOKS=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 if errorlevel 1 goto :failed
 set "QIEWER_EXE=build\Qiewer.exe"
 
-rem Build every C++ test executable through the CMake target authority before
-rem running CTest. CTest does not build missing test executables itself.
-call :build_target QiewerReleaseValidationTargets
+rem Build every C++ test executable and the GUI together so Ninja parallelizes
+rem compilation across all CPU cores before CTest starts.
+echo [INFO] Building targets QiewerReleaseValidationTargets and Qiewer
+"%CMAKE_EXE%" --build build --target QiewerReleaseValidationTargets Qiewer
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerCoreTests.exe"
 if errorlevel 1 goto :failed
@@ -169,10 +191,6 @@ if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerPdfWorkerFacadeTests.exe"
 if errorlevel 1 goto :failed
 
-rem Compile the GUI before runtime CTest. This makes any remaining /WX or link
-rem failure surface in the same validation pass instead of after all tests finish.
-call :build_target Qiewer
-if errorlevel 1 goto :failed
 call :require_artifact "%QIEWER_EXE%"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerPdfWorker.exe"
@@ -186,9 +204,6 @@ rem Reconfigure and rebuild shipping binaries without test hooks.
 if errorlevel 1 goto :failed
 "%CMAKE_EXE%" --build build --target Qiewer QiewerPdfWorker QiewerShellDropHost QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerMediaWorker QiewerModelPreviewHost QiewerModelWorker QiewerRestoreWorker QiewerStageOpenCV QiewerStageRestoreForViewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd
 if errorlevel 1 goto :failed
-rem Only build the GUI after the portable core target is warning-clean.
-"%CMAKE_EXE%" --build build --target Qiewer
-if errorlevel 1 goto :failed
 call :require_artifact "%QIEWER_EXE%"
 if errorlevel 1 goto :failed
 
@@ -201,10 +216,6 @@ if errorlevel 1 goto :failed
 call :require_artifact "build\opencv_haarcascades\haarcascade_frontalface_alt2.xml"
 if errorlevel 1 goto :failed
 call :require_artifact "build\opencv_haarcascades\haarcascade_eye.xml"
-if errorlevel 1 goto :failed
-
-rem Build the Explorer thumbnail provider as a small, independent in-process DLL.
-"%CMAKE_EXE%" --build build --target QiewerThumbnail
 if errorlevel 1 goto :failed
 
 rem TaskDialogIndirect is ordinal 345 and requires ComCtl32 v6.  Verify the

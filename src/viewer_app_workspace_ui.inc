@@ -9583,11 +9583,7 @@
         return true;
     }
 
-    void PresentPreviewGestureVisuals(bool drawOverlay) {
-        if (!CurrentStaticPreview2D()) {
-            previewGestureOverlay_.reset();
-            return;
-        }
+    RECT CurrentBrowse2DPresentationRect() const {
         RECT image{};
         if (edgeCompareGestureTracking_ || edgeCompareDragTracking_ || edgeComparePreviewAnimating_) {
             const auto dest = EdgeComparePreviewDestination();
@@ -9599,7 +9595,25 @@
             image = {std::lround(dest.left), std::lround(dest.top),
                 std::lround(dest.right), std::lround(dest.bottom)};
         }
-        advancedPreviewHost_.PresentBrowse2DInRect(image);
+        return image;
+    }
+
+    void ResizeAdvancedPreviewSurface(bool allowGpuResize) {
+        if (!advancedPreviewHost_.SurfaceReady()) return;
+        if (allowGpuResize && CurrentHdrBrowse2D()) {
+            const RECT image = CurrentBrowse2DPresentationRect();
+            advancedPreviewHost_.Resize(ImageCanvasRect(), true, &image);
+            return;
+        }
+        advancedPreviewHost_.Resize(ImageCanvasRect(), allowGpuResize);
+    }
+
+    void PresentPreviewGestureVisuals(bool drawOverlay) {
+        if (!CurrentStaticPreview2D()) {
+            previewGestureOverlay_.reset();
+            return;
+        }
+        advancedPreviewHost_.PresentBrowse2DInRect(CurrentBrowse2DPresentationRect());
         if (!drawOverlay) {
             previewGestureOverlay_.reset();
             if (!edgeComparePreviewAnimating_ && edgeComparePreviewZone_ == EdgeCompareDropZone::None) {
@@ -11788,7 +11802,8 @@
 
         const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
         const RECT bounds{0, 0, clientW, clientH};
-        std::vector<RECT> cutouts;
+        auto& cutouts = d2dCanvasCutoutsScratch_;
+        cutouts.clear();
         const LONG titleBarH = std::min<LONG>(clientH, CustomTitleBarHeightPx());
         if (titleBarH > 0) {
             cutouts.push_back(RECT{0, 0, clientW, titleBarH});
@@ -11863,7 +11878,7 @@
                     DeleteObject(visible);
                 } else {
                     lastD2dCanvasSize_ = {clientW, clientH};
-                    lastD2dCanvasCutouts_ = std::move(cutouts);
+                    lastD2dCanvasCutouts_ = cutouts;
                 }
             }
         }
@@ -12282,9 +12297,20 @@
     }
 
     bool IsInteractivePresentation() const noexcept {
+        const bool compareInfoAnimating = std::any_of(
+            compareInfoExpansionAnimating_.begin(), compareInfoExpansionAnimating_.end(),
+            [](bool animating) { return animating; });
         return zoomAnimating_ || panning_ || compareSession_.Panning() ||
             windowMoveSizeActive_ || liveWindowResizeActive_ ||
-            rotationVisualActive_ || flipVisualActive_ || normalRectVisualActive_;
+            rotationVisualActive_ || flipVisualActive_ || normalRectVisualActive_ ||
+            toolbarAutoHideAnimating_ || compareEnterVisualActive_ || compressionResultRevealActive_ ||
+            editWorkspaceEnterVisualActive_ || editWorkspaceExitVisualActive_ ||
+            temporaryGroupAnimationActive_ || temporaryGroupGapAnimationActive_ ||
+            compareDropPreviewAnimating_ || edgeCompareCommitFadeActive_ ||
+            modeGuidancePopupAnimating_ || currentImageInfoExpansionAnimating_ || compareInfoAnimating ||
+            thumbnailSidebarAnimationActive_ || pdfSelectionTransitionActive_ ||
+            NormalThumbnailBrowserTransitionAnimating() || CompareThumbnailBrowserTransitionAnimating() ||
+            deleteVisualState_ == DeleteVisualState::ExitAnimating;
     }
 
     D2D1_INTERPOLATION_MODE ResolveD2dInterpolation(
@@ -12561,6 +12587,10 @@
 
     UINT UiAnimationTickMs() const {
         return uiMotionRuntime_.TickIntervalMs(hwnd_);
+    }
+
+    UINT UiAnimationTickUs() const {
+        return uiMotionRuntime_.TickIntervalUs(hwnd_);
     }
 
     void InvalidateImageViewportOnly() {

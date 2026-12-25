@@ -11,6 +11,7 @@ namespace fasticc {
 class UiMotionRuntime {
 public:
     UINT TickIntervalMs(HWND hwnd);
+    UINT TickIntervalUs(HWND hwnd);
     void InvalidateDisplayTiming() noexcept;
 
     static std::uint64_t MonotonicMicrosecondsNow() noexcept;
@@ -34,6 +35,7 @@ public:
 private:
     HMONITOR cachedMonitor_ = nullptr;
     UINT cachedIntervalMs_ = 0u;
+    UINT cachedIntervalUs_ = 0u;
 };
 
 }  // namespace fasticc

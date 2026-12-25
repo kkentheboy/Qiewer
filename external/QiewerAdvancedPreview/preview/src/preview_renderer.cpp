@@ -773,7 +773,7 @@ void D3D11PreviewRenderer::CommitImage(PreparedImage&&img){ClearEnvironment();Re
 D3D11PreviewRenderer::FlatImagePresentation D3D11PreviewRenderer::CaptureFlatImage() const {
     if (mode_ != Mode::Image || image360_ || !imageSRV_) return {};
     return {{imageTexture_, imageSRV_, imageWidth_, imageHeight_, false, imageSuggested360_, imageHdr_},
-            imageZoom_, imagePanX_, imagePanY_};
+            imageZoom_, imagePanX_, imagePanY_, image2DPresentationRect_};
 }
 
 void D3D11PreviewRenderer::RestoreFlatImage(FlatImagePresentation&& presentation) {
@@ -781,6 +781,7 @@ void D3D11PreviewRenderer::RestoreFlatImage(FlatImagePresentation&& presentation
     imageZoom_ = presentation.zoom;
     imagePanX_ = presentation.panX;
     imagePanY_ = presentation.panY;
+    image2DPresentationRect_ = presentation.presentationRect;
     ClampImagePan();
 }
 void D3D11PreviewRenderer::CommitEnvironment(PreparedImage&&img){ClearEnvironment();if(!img.equirectangular&&!img.suggestedEquirectangular)return;envTexture_=std::move(img.texture);envSRV_=std::move(img.srv);envWidth_=img.width;envHeight_=img.height;BakeEnvironmentIbl();}
@@ -905,6 +906,10 @@ bool D3D11PreviewRenderer::Image2DAtFit() const noexcept{return mode_==Mode::Ima
 bool D3D11PreviewRenderer::Image2DBounds(RECT& bounds) const noexcept {
     if (mode_ != Mode::Image || image360_ || !imageSRV_ ||
         imageWidth_ <= 0 || imageHeight_ <= 0 || width_ == 0 || height_ == 0) return false;
+    if (!IsRectEmpty(&image2DPresentationRect_)) {
+        bounds = image2DPresentationRect_;
+        return true;
+    }
     const float width = static_cast<float>(width_);
     const float height = static_cast<float>(height_);
     const float fit = std::min(width / imageWidth_, height / imageHeight_);

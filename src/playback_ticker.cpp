@@ -27,9 +27,9 @@ public:
         std::uint64_t generation,
         HWND target,
         UINT message,
-        UINT intervalMs) {
+        UINT intervalUs) {
         if (!owner || !target || message < WM_APP) return false;
-        intervalMs = std::clamp<UINT>(intervalMs, 1u, 33u);
+        intervalUs = std::clamp<UINT>(intervalUs, 1000u, 33334u);
         EnsureThread();
         if (!worker_.joinable()) return false;
         {
@@ -43,8 +43,8 @@ public:
                 generation,
                 target,
                 message,
-                intervalMs,
-                PlaybackClock::now() + std::chrono::milliseconds(intervalMs)});
+                intervalUs,
+                PlaybackClock::now() + std::chrono::microseconds(intervalUs)});
         }
         Wake();
         return true;
@@ -68,7 +68,7 @@ private:
         std::uint64_t generation = 0u;
         HWND target = nullptr;
         UINT message = 0u;
-        UINT intervalMs = 16u;
+        UINT intervalUs = 16667u;
         PlaybackClock::time_point nextDue{};
     };
 
@@ -117,7 +117,7 @@ private:
                 const auto now = PlaybackClock::now();
                 for (auto& entry : entries_) {
                     if (entry.nextDue <= now) {
-                        const auto interval = std::chrono::milliseconds(entry.intervalMs);
+                        const auto interval = std::chrono::microseconds(entry.intervalUs);
                         do { entry.nextDue += interval; } while (entry.nextDue <= now);
                         PlaybackTicker* owner = entry.owner;
                         if (owner && owner->running_.load(std::memory_order_acquire) &&
@@ -180,12 +180,17 @@ PlaybackTicker::~PlaybackTicker() {
 }
 
 bool PlaybackTicker::Start(HWND target, UINT message, UINT intervalMs) {
+    const UINT clampedMs = std::clamp<UINT>(intervalMs, 1u, 33u);
+    return StartUs(target, message, clampedMs * 1000u);
+}
+
+bool PlaybackTicker::StartUs(HWND target, UINT message, UINT intervalUs) {
     Stop();
     if (!target || message < WM_APP) return false;
     messagePending_.store(false, std::memory_order_release);
     const std::uint64_t generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     running_.store(true, std::memory_order_release);
-    if (!PlaybackTickerScheduler::Instance().Add(this, generation, target, message, intervalMs)) {
+    if (!PlaybackTickerScheduler::Instance().Add(this, generation, target, message, intervalUs)) {
         running_.store(false, std::memory_order_release);
         return false;
     }

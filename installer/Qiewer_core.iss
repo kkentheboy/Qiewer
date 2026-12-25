@@ -110,9 +110,12 @@ Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignore
 
 ; No [Icons] section: the installer intentionally creates no desktop shortcut.
 
+[Run]
+Filename: "ms-settings:defaultapps?registeredAppMachine=Qiewer"; Description: "打开 Windows 默认应用设置"; Flags: shellexec postinstall nowait skipifsilent runasoriginaluser; Check: HasSelectedDefaultAppExtensions
+
 [Messages]
 WizardSelectTasks=选择关联格式
-SelectTasksDesc=勾选的格式将注册 Qiewer 的关联能力；默认打开程序请在 Windows 设置中选择。
+SelectTasksDesc=勾选的格式将注册 Qiewer 的关联能力；安装完成后可打开 Windows 设置手动确认默认程序。
 SelectTasksLabel2=
 FinishedHeadingLabel=安装完成
 FinishedLabelNoIcons=Qiewer 已安装到你的电脑。
@@ -850,9 +853,9 @@ Root: HKLM; Subkey: "Software\Qiewer"
 Root: HKLM; Subkey: "Software\Qiewer\InstallState"; ValueType: string; ValueName: "InstalledVersion"; ValueData: "{#MyAppVersion}"
 
 [Code]
-// Format selection advertises Qiewer and makes it the current Windows default.
-// The original per-user choices are backed up once and restored on uninstall
-// only while Qiewer still owns the corresponding UserChoice.
+// Format selection advertises Qiewer. Interactive setup offers to open Windows
+// Default Apps directly as the original user only when formats were checked.
+// Neither installation nor uninstallation rewrites protected UserChoice values.
 
 const
   ImageProgIdName = '{#ImageProgId}';
@@ -890,6 +893,18 @@ var
   ProfessionalTaskChecks: array[0..3] of TNewCheckBox;
   HdrTaskCheck: TNewCheckBox;
   DocumentTaskCheck: TNewCheckBox;
+  SelectedDefaultAppExtensions: String;
+  CollectDefaultAppSelection: Boolean;
+
+function GetSelectedDefaultAppExtensions(Param: String): String;
+begin
+  Result := SelectedDefaultAppExtensions;
+end;
+
+function HasSelectedDefaultAppExtensions(): Boolean;
+begin
+  Result := SelectedDefaultAppExtensions <> '';
+end;
 
 function InitializeSetup(): Boolean;
 begin
@@ -1117,6 +1132,12 @@ end;
 
 procedure RegisterCapability(const Ext: String; const ProgId: String);
 begin
+  // Carry the exact current checkbox expansion, never historical capabilities.
+  if CollectDefaultAppSelection then begin
+    if SelectedDefaultAppExtensions <> '' then
+      SelectedDefaultAppExtensions := SelectedDefaultAppExtensions + ';';
+    SelectedDefaultAppExtensions := SelectedDefaultAppExtensions + Ext;
+  end;
   // Capability/OpenWith registration is discoverability only. Never write the
   // extension default value and never delete the user's OpenWithList/UserChoice.
   // Windows owns current-default selection; Qiewer only advertises itself.
@@ -1334,6 +1355,8 @@ end;
 
 procedure ConfigureSelectedCapabilities;
 begin
+  SelectedDefaultAppExtensions := '';
+  CollectDefaultAppSelection := True;
   // Add the selected format capabilities without removing earlier registrations.
   RegisterModelThumbnailBindings;
 
@@ -1370,8 +1393,11 @@ begin
     RegisterCapability('.svg', ImageProgIdName);
   end;
 
+  // Advertised legacy capabilities have no checkbox; they are not requested defaults.
+  CollectDefaultAppSelection := False;
   RegisterCapability('.dds', ImageProgIdName);
   RegisterCapability('.tga', ImageProgIdName);
+  CollectDefaultAppSelection := True;
 
   if ProfessionalTaskChecks[0].Checked then begin
     RegisterCapability('.psd', PsdProgIdName);
@@ -1423,6 +1449,7 @@ begin
     RegisterCapability('.pic', PicProgIdName);
   end;
   if DocumentTaskCheck.Checked then RegisterCapability('.pdf', PdfProgIdName);
+  CollectDefaultAppSelection := False;
 end;
 
 

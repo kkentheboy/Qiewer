@@ -198,6 +198,16 @@ Only after installation through the intended package/integration path:
 - Change the PSB real default, disable thumbnail takeover, upgrade, and uninstall. Verify the derived value is restored only while it still equals Qiewer's saved `DerivedValue`, with the original value and registry type restored otherwise; a later external replacement remains untouched.
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
+- Default-app post-install GUI acceptance is **NOT RUN** for the current change;
+  compiler, read-only CLI and simulated-selection tests do not substitute for it.
+  Install selecting only EXR, then a mixed subset, and confirm the Finish page
+  offers to open `ms-settings:defaultapps?registeredAppMachine=Qiewer` as the
+  original user (no standalone floating window or UI Automation runs). Repeat
+  with no checkbox selected and with silent install: the Settings launch option
+  must not appear or run, and no unrelated format or other account's default
+  may change. Verify `--check-default-apps` returns 0/1/2/3 accurately against
+  actual effective defaults (stale ProgID/command or OpenWith alone must not
+  count as ready).
 - Through the installed selection verbs, verify an oversized complete selection returns promptly with the independent, non-activating 1.6-second toast (shared Viewer style, no caption or buttons) and starts no partial Viewer/conversion task. Verify normal multi-selection still arrives intact; an isolated DropTarget probe alone does not satisfy this installed-Explorer check.
 
 ## L. 4K / DPI / multi-display

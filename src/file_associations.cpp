@@ -119,6 +119,42 @@ AssociationPlan BuildStableImageIconBindingPlan(bool iconHandlerPresent) {
 
 }  // namespace
 
+bool ParseSelectedDefaultAppExtensions(std::wstring_view text,
+    std::vector<std::wstring>& extensions) {
+    extensions.clear();
+    if (text.empty() || text.size() > 4096u) return false;
+    std::vector<std::wstring> parsed;
+    while (!text.empty()) {
+        const auto separator = text.find(L';');
+        const auto token = text.substr(0u, separator);
+        if (token.size() < 2u || token.size() > 17u || token.front() != L'.') return false;
+        std::wstring extension(1u, L'.');
+        for (std::size_t index = 1u; index < token.size(); ++index) {
+            const wchar_t ch = token[index];
+            if (!((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+                (ch >= L'0' && ch <= L'9'))) return false;
+            extension.push_back(static_cast<wchar_t>(std::towlower(ch)));
+        }
+        if (std::find(parsed.begin(), parsed.end(), extension) == parsed.end())
+            parsed.push_back(std::move(extension));
+        if (parsed.size() > 128u) return false;
+        if (separator == std::wstring_view::npos) break;
+        text.remove_prefix(separator + 1u);
+        if (text.empty()) return false;
+    }
+    extensions = std::move(parsed);
+    return true;
+}
+
+std::vector<SelectedDefaultAppResult> InspectSelectedDefaultApps(
+    const std::vector<std::wstring>& extensions,
+    const std::function<SelectedDefaultAppStatus(std::wstring_view)>& query) {
+    std::vector<SelectedDefaultAppResult> results;
+    results.reserve(extensions.size());
+    for (const auto& extension : extensions) results.push_back({extension, query(extension)});
+    return results;
+}
+
 bool CurrentUserRegistryBackend::SetString(
     const std::wstring& subkey,
     const std::wstring& valueName,

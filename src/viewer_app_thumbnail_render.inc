@@ -8175,8 +8175,11 @@
                 const float dh = size.height * scale;
                 const float cx = (imageRect.left + imageRect.right) * 0.5f;
                 const float cy = (imageRect.top + imageRect.bottom) * 0.5f;
+                const bool thumbnailAnimating = NormalThumbnailBrowserTransitionAnimating() ||
+                    CompareThumbnailBrowserTransitionAnimating() || thumbnailSidebarAnimationActive_ ||
+                    pointerInteractionOwner_ == fasticc::PointerInteractionOwner::ThumbnailScrollbar;
                 DrawBitmapScaled(thumb, D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f),
-                    progress, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    progress, thumbnailAnimating ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 if (sourceMissing) DrawThumbnailMissingBadge(imageRect, progress);
             } else if (sourceMissing) {
                 DrawThumbnailMissingPlaceholder(imageRect, progress);
@@ -11376,10 +11379,8 @@
             spec.formatButtonEnabled ? UiF(156.0f) : UiF(132.0f))) : 0.0f;
         const float maximumTextWidth = std::min(UiF(spec.modelActive ? 460.0f : 360.0f), std::max(UiF(1.0f),
             availableWidth - formatBadgeWidth - activeFormatGap - horizontalPadding * 2.0f));
-        Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
-        if (dwriteFactory_) dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &ellipsis);
         const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
-        if (badgeLayout && ellipsis) badgeLayout->SetTrimming(&trimming, ellipsis.Get());
+        if (badgeLayout && imageInfoEllipsisSign_) badgeLayout->SetTrimming(&trimming, imageInfoEllipsisSign_);
 
         IDWriteTextLayout* layout = nullptr;
         DWRITE_TEXT_METRICS metrics{};
@@ -11392,7 +11393,7 @@
                 : hasFormatLabel ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER);
             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if (ellipsis) layout->SetTrimming(&trimming, ellipsis.Get());
+            if (imageInfoEllipsisSign_) layout->SetTrimming(&trimming, imageInfoEllipsisSign_);
             layout->GetMetrics(&metrics);
         }
         const float layoutMeasuredWidth = layout
@@ -11463,7 +11464,7 @@
             detailLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             detailLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             detailLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if (ellipsis) detailLayout->SetTrimming(&trimming, ellipsis.Get());
+            if (imageInfoEllipsisSign_) detailLayout->SetTrimming(&trimming, imageInfoEllipsisSign_);
             detailLayout->SetFontSize(UiF(fasticc::UiTypography::auxiliary), {0u, static_cast<UINT32>(spec.detailText.size())});
             detailLayout->SetIncrementalTabStop(UiF(53.0f));
             detailLayout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, UiF(18.0f), UiF(13.0f));
@@ -11548,9 +11549,8 @@
                 shootingLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 shootingLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 DWRITE_TRIMMING shootingTrimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
-                Microsoft::WRL::ComPtr<IDWriteInlineObject> shootingEllipsis;
-                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(imageInfoTextFormat_, &shootingEllipsis)))
-                    shootingLayout->SetTrimming(&shootingTrimming, shootingEllipsis.Get());
+                if (imageInfoEllipsisSign_)
+                    shootingLayout->SetTrimming(&shootingTrimming, imageInfoEllipsisSign_);
                 const auto cameraLineEnd = spec.shootingText.find(L'\n');
                 if (cameraLineEnd != std::wstring_view::npos) {
                     shootingLayout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL,
@@ -11936,7 +11936,7 @@
         if (SUCCEEDED(hr)) {
             editorChromeGdiPaintedThisFrame_ = false;
             if (usingFlipModelPipeline_) {
-                SyncD2dCanvasRegion();
+                if (!titleBarPainted) SyncD2dCanvasRegion();
                 const bool gdiEditorChrome = EditorInspectorSurfaceVisible() && editWorkspacePresentationReady_ &&
                     !toolbarSuppressedForLiveWindowResize_ && !lightweightLiveResizePaint;
                 if (gdiEditorChrome) {
@@ -12272,7 +12272,7 @@
                     ID2D1Bitmap* thumb = ThumbnailBitmapForPath(files_[currentIndex_]);
                     if (thumb) {
                         const D2D1_SIZE_U size = thumb->GetPixelSize();
-                        const RECT canvas = ImageCanvasRect();
+                        const RECT canvas = ImageFitViewportRect();
                         const float cw = static_cast<float>(canvas.right - canvas.left);
                         const float ch = static_cast<float>(canvas.bottom - canvas.top);
                         const float scale = std::min(cw / std::max<UINT>(1u, size.width), ch / std::max<UINT>(1u, size.height));
@@ -13364,13 +13364,20 @@
         ClearEditorSaveFeedback();
         toastText_ = text;
         toastKind_ = kind;
+        ReleaseToastTextLayoutCache();
         KillTimer(hwnd_, kToastTimerId);
         if (!toastText_.empty()) {
             toastStartedAt_ = UiMotionNowMs();
             toastDurationMs_ = std::max<UINT>(420u, fasticc::ToastDurationMs(kind));
             toastActive_ = true;
             RefreshUiFeedbackTicker();
-            if (SetTimer(hwnd_, kToastTimerId, toastDurationMs_, nullptr) == 0u) {
+            constexpr UINT kFadeOutWakeLeadMs = 16u;
+            const UINT fadeOutThresholdMs = fasticc::UiToastStyle::fadeInDurationMs +
+                fasticc::UiToastStyle::fadeOutDurationMs + kFadeOutWakeLeadMs + 32u;
+            const UINT timerDelayMs = (settings_.uiAnimations && toastDurationMs_ > fadeOutThresholdMs)
+                ? (toastDurationMs_ - fasticc::UiToastStyle::fadeOutDurationMs - kFadeOutWakeLeadMs)
+                : toastDurationMs_;
+            if (SetTimer(hwnd_, kToastTimerId, timerDelayMs, nullptr) == 0u) {
                 // Never leave a notification permanently painted if the expiry timer
                 // cannot be created. The operation itself has already completed.
                 toastText_.clear();
@@ -13407,26 +13414,46 @@
         const float maxHeight = static_cast<float>(viewport.bottom - viewport.top) - UiF(16.0f);
         if (maximumWidth <= UiF(contentInset + 12.0f) || maxHeight < UiF(Style::minimumHeight)) return {};
         const float textMaxHeight = std::min(UiF(120.0f), maxHeight - UiF(2.0f * Style::verticalPadding));
-        IDWriteTextLayout* layout = nullptr;
-        if (FAILED(dwriteFactory_->CreateTextLayout(
-                toastText_.c_str(), static_cast<UINT32>(toastText_.size()), timelineTextFormat_,
-                maximumWidth - UiF(contentInset), textMaxHeight, &layout)) || !layout) return {};
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        if (timelineEllipsisSign_) {
-            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
-            layout->SetTrimming(&trimming, timelineEllipsisSign_);
+        const UINT layoutDpi = currentDpi_ == 0u ? 96u : currentDpi_;
+        if (!toastLayoutCache_.layout || toastLayoutCache_.text != toastText_ ||
+            toastLayoutCache_.dpi != layoutDpi ||
+            std::fabs(toastLayoutCache_.maximumWidth - maximumWidth) > 0.5f ||
+            std::fabs(toastLayoutCache_.textMaxHeight - textMaxHeight) > 0.5f) {
+            ReleaseToastTextLayoutCache();
+            IDWriteTextLayout* created = nullptr;
+            if (FAILED(dwriteFactory_->CreateTextLayout(
+                    toastText_.c_str(), static_cast<UINT32>(toastText_.size()), timelineTextFormat_,
+                    maximumWidth - UiF(contentInset), textMaxHeight, &created)) || !created) return {};
+            created->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            created->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            created->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            if (timelineEllipsisSign_) {
+                const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+                created->SetTrimming(&trimming, timelineEllipsisSign_);
+            }
+            DWRITE_TEXT_METRICS metrics{};
+            if (FAILED(created->GetMetrics(&metrics))) { SafeRelease(created); return {}; }
+            const float measuredWidth = std::clamp(
+                std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(contentInset)),
+                std::min(UiF(Style::minimumWidth), maximumWidth), maximumWidth);
+            const float measuredTextHeight = std::min(metrics.height, textMaxHeight);
+            const float measuredHeight = std::max(UiF(Style::minimumHeight),
+                measuredTextHeight + UiF(2.0f * Style::verticalPadding));
+            created->SetMaxWidth(std::max(UiF(1.0f), measuredWidth - UiF(contentInset)));
+            created->SetMaxHeight(std::max(UiF(1.0f), measuredTextHeight));
+            toastLayoutCache_.text = toastText_;
+            toastLayoutCache_.maximumWidth = maximumWidth;
+            toastLayoutCache_.textMaxHeight = textMaxHeight;
+            toastLayoutCache_.dpi = layoutDpi;
+            toastLayoutCache_.layout = created;
+            toastLayoutCache_.width = measuredWidth;
+            toastLayoutCache_.textHeight = measuredTextHeight;
+            toastLayoutCache_.height = measuredHeight;
         }
-        DWRITE_TEXT_METRICS metrics{};
-        if (FAILED(layout->GetMetrics(&metrics))) { SafeRelease(layout); return {}; }
-        const float width = std::clamp(
-            std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(contentInset)),
-            std::min(UiF(Style::minimumWidth), maximumWidth), maximumWidth);
-        const float textHeight = std::min(metrics.height, textMaxHeight);
-        const float height = std::max(UiF(Style::minimumHeight), textHeight + UiF(2.0f * Style::verticalPadding));
-        layout->SetMaxWidth(std::max(UiF(1.0f), width - UiF(contentInset)));
-        layout->SetMaxHeight(std::max(UiF(1.0f), textHeight));
+        IDWriteTextLayout* layout = toastLayoutCache_.layout;
+        const float width = toastLayoutCache_.width;
+        const float textHeight = toastLayoutCache_.textHeight;
+        const float height = toastLayoutCache_.height;
         const float centerX = static_cast<float>(viewport.left + viewport.right) * 0.5f;
         float bottom = static_cast<float>(viewport.bottom) - UiF(Style::bottomMargin);
         // Keep bottom toast placement stable. The version display is top-anchored
@@ -13485,7 +13512,6 @@
         }
         SafeRelease(text);
         SafeRelease(background);
-        SafeRelease(layout);
         return rect;
     }
 
@@ -14094,124 +14120,104 @@
             return layout;
         };
 
-        // Use the same font roles for measuring and painting. Do not estimate keycap
-        // width from a different text format or truncate a remapped shortcut.
-        const auto measureText = [&](const std::wstring& text, float width, float fontSize,
-                                     DWRITE_WORD_WRAPPING wrap) {
-            DWRITE_TEXT_METRICS metrics{};
-            IDWriteTextLayout* layout = createTextLayout(text, width, fontSize,
-                DWRITE_FONT_WEIGHT_NORMAL, wrap);
-            if (layout) {
-                layout->GetMetrics(&metrics);
-                SafeRelease(layout);
+        // Compute a lightweight content signature so repeated animation/scroll frames
+        // reuse cached DirectWrite layouts instead of recreating ~100+ layouts per frame.
+        auto hashStr = [](std::uint64_t h, const std::wstring& s) noexcept -> std::uint64_t {
+            for (wchar_t ch : s) {
+                h ^= static_cast<std::uint64_t>(ch);
+                h *= 1099511628211ull;
             }
-            return metrics;
+            h ^= 0xffull;
+            h *= 1099511628211ull;
+            return h;
         };
-        const auto naturalWidth = [&](const std::wstring& text, float fontSize) {
-            return measureText(text, 32768.0f, fontSize,
-                DWRITE_WORD_WRAPPING_NO_WRAP).widthIncludingTrailingWhitespace;
-        };
-        std::size_t totalItems = 0u;
-        float maxItemNeed = 0.0f;
-        float maxNoteNatural = 0.0f;
-        float maxHeadingWidth = 0.0f;
-        const float titleWidth = naturalWidth(spec.title, titleFont);
+        std::uint64_t specHash = 14695981039346656037ull;
+        specHash = hashStr(specHash, spec.title);
         for (const auto& section : spec.sections) {
-            if (!section.heading.empty()) {
-                maxHeadingWidth = std::max(maxHeadingWidth,
-                    naturalWidth(section.heading, sectionFont));
-            }
-            totalItems += section.items.size();
+            specHash = hashStr(specHash, section.heading);
             for (const auto& item : section.items) {
-                const float labelW = naturalWidth(item.label, baseFont);
-                const float keyW = naturalWidth(item.key, keyFont) + keyPadH * 2.0f;
-                maxItemNeed = std::max(maxItemNeed, labelW + UiF(12.0f) + keyW);
+                specHash = hashStr(specHash, item.label);
+                specHash = hashStr(specHash, item.key);
             }
             for (const auto& note : section.notes) {
-                maxNoteNatural = std::max(maxNoteNatural,
-                    naturalWidth(note, noteFont) + UiF(8.0f));
+                specHash = hashStr(specHash, note);
             }
         }
-
+        const UINT layoutDpi = currentDpi_ == 0u ? 96u : currentDpi_;
         const float maxInner = std::max(UiF(1.0f), std::min(UiF(560.0f), availableWidth) - padH * 2.0f);
-        float innerWidth = 0.0f;
-        if (maxInner >= UiF(400.0f) && totalItems >= 3u) {
-            const float colNatural = std::max(UiF(190.0f), std::min((maxInner - colGap) * 0.5f, maxItemNeed));
-            innerWidth = std::min(maxInner, std::max(colNatural * 2.0f + colGap,
-                std::min(maxInner, std::max(titleWidth, maxNoteNatural))));
-        } else {
-            const float singleNeed = std::max({titleWidth, maxHeadingWidth, maxItemNeed,
-                std::min(maxInner, maxNoteNatural)});
-            innerWidth = std::min(maxInner, std::max(UiF(210.0f), singleNeed));
-        }
 
-        struct MeasuredNote {
-            std::wstring text;
-            float height = 0.0f;
-        };
-        struct MeasuredItem {
-            ModeGuidanceEntry entry;
-            float labelWidth = 0.0f;
-            float labelHeight = 0.0f;
-            float keyWidth = 0.0f;
-            float keyHeight = 0.0f;
-            float height = 0.0f;
-            bool stacked = false;
-        };
-        struct MeasuredSection {
-            std::wstring heading;
-            float headingHeight = 0.0f;
-            std::vector<MeasuredItem> items;
-            std::vector<float> rowHeights;
-            std::vector<MeasuredNote> notes;
-            int columns = 1;
-            float colWidth = 0.0f;
-        };
-        auto measureSections = [&](float layoutInnerWidth, std::vector<MeasuredSection>& outSections,
-                                   float& outTitleHeight) -> float {
-            outSections.clear();
+        auto buildGuidanceCacheForWidth = [&](float layoutInnerWidth) {
+            ReleaseModeGuidanceLayoutCache();
+            auto measureText = [&](const std::wstring& text, float width, float fontSize,
+                                   DWRITE_WORD_WRAPPING wrap) {
+                DWRITE_TEXT_METRICS metrics{};
+                IDWriteTextLayout* layout = createTextLayout(text, width, fontSize,
+                    DWRITE_FONT_WEIGHT_NORMAL, wrap);
+                if (layout) {
+                    layout->GetMetrics(&metrics);
+                    SafeRelease(layout);
+                }
+                return metrics;
+            };
+            auto naturalWidth = [&](const std::wstring& text, float fontSize) {
+                return measureText(text, 32768.0f, fontSize,
+                    DWRITE_WORD_WRAPPING_NO_WRAP).widthIncludingTrailingWhitespace;
+            };
+
             IDWriteTextLayout* titleLayout = createTextLayout(
                 spec.title, layoutInnerWidth, titleFont, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_WORD_WRAPPING_WRAP);
             DWRITE_TEXT_METRICS tm{};
-            if (titleLayout) {
-                titleLayout->GetMetrics(&tm);
-                SafeRelease(titleLayout);
-            }
-            outTitleHeight = std::max(UiF(18.0f), tm.height);
+            if (titleLayout) titleLayout->GetMetrics(&tm);
+            const float outTitleHeight = std::max(UiF(18.0f), tm.height);
             float y = padV + outTitleHeight + UiF(8.0f);
             const bool twoCols = layoutInnerWidth >= UiF(400.0f);
+
+            modeGuidanceLayoutCache_.titleLayout = titleLayout;
+            modeGuidanceLayoutCache_.titleHeight = outTitleHeight;
 
             for (std::size_t sIdx = 0u; sIdx < spec.sections.size(); ++sIdx) {
                 const auto& src = spec.sections[sIdx];
                 if (src.items.empty() && src.notes.empty()) continue;
-                MeasuredSection ms;
+                ModeGuidanceCachedSection ms;
                 ms.heading = src.heading;
                 ms.columns = (twoCols && src.items.size() >= 2u) ? 2 : 1;
                 ms.colWidth = ms.columns == 2
                     ? std::max(UiF(1.0f), (layoutInnerWidth - colGap) * 0.5f)
                     : layoutInnerWidth;
 
-                if (!outSections.empty()) y += sectionGap;
+                if (!modeGuidanceLayoutCache_.sections.empty()) y += sectionGap;
                 if (!ms.heading.empty()) {
-                    ms.headingHeight = std::max(UiF(18.0f), measureText(ms.heading,
-                        layoutInnerWidth, sectionFont, DWRITE_WORD_WRAPPING_CHARACTER).height);
+                    ms.headingLayout = createTextLayout(ms.heading, layoutInnerWidth, sectionFont,
+                        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_CHARACTER);
+                    DWRITE_TEXT_METRICS hm{};
+                    if (ms.headingLayout) ms.headingLayout->GetMetrics(&hm);
+                    ms.headingHeight = std::max(UiF(18.0f), hm.height);
                     y += ms.headingHeight + UiF(3.0f);
                 }
                 for (const auto& item : src.items) {
-                    MeasuredItem measured;
-                    measured.entry = item;
+                    ModeGuidanceCachedItem measured;
+                    measured.label = item.label;
+                    measured.key = item.key;
                     const float naturalKey = naturalWidth(item.key, keyFont) + 2.0f * keyPadH;
                     const float naturalLabel = naturalWidth(item.label, baseFont);
                     measured.stacked = naturalKey + naturalLabel + UiF(10.0f) > ms.colWidth;
                     measured.keyWidth = std::min(ms.colWidth, std::max(UiF(24.0f), naturalKey));
                     measured.labelWidth = measured.stacked ? ms.colWidth :
                         std::max(UiF(1.0f), ms.colWidth - measured.keyWidth - UiF(8.0f));
-                    measured.labelHeight = std::max(baseFont, measureText(item.label,
-                        measured.labelWidth, baseFont, DWRITE_WORD_WRAPPING_CHARACTER).height);
-                    measured.keyHeight = std::max(minimumKeyHeight, measureText(item.key,
+                    measured.labelLayout = createTextLayout(item.label, measured.labelWidth, baseFont,
+                        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_CHARACTER);
+                    DWRITE_TEXT_METRICS lm{};
+                    if (measured.labelLayout) measured.labelLayout->GetMetrics(&lm);
+                    measured.labelHeight = std::max(baseFont, lm.height);
+                    measured.keyLayout = createTextLayout(item.key,
                         std::max(UiF(1.0f), measured.keyWidth - 2.0f * keyPadH), keyFont,
-                        DWRITE_WORD_WRAPPING_CHARACTER).height + UiF(4.0f));
+                        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_CHARACTER,
+                        DWRITE_TEXT_ALIGNMENT_CENTER);
+                    DWRITE_TEXT_METRICS km{};
+                    if (measured.keyLayout) measured.keyLayout->GetMetrics(&km);
+                    measured.keyTextHeight = km.height;
+                    measured.keyHeight = std::max(minimumKeyHeight, km.height + UiF(4.0f));
                     measured.height = std::max(minimumRowHeight, measured.stacked
                         ? measured.labelHeight + UiF(3.0f) + measured.keyHeight
                         : std::max(measured.labelHeight, measured.keyHeight));
@@ -14226,22 +14232,76 @@
                         note, layoutInnerWidth, noteFont, DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_WORD_WRAPPING_CHARACTER);
                     DWRITE_TEXT_METRICS nm{};
-                    if (nl) {
-                        nl->GetMetrics(&nm);
-                        SafeRelease(nl);
-                    }
+                    if (nl) nl->GetMetrics(&nm);
                     const float nh = std::max(UiF(15.0f), nm.height);
-                    ms.notes.push_back(MeasuredNote{note, nh});
+                    ms.notes.push_back(ModeGuidanceCachedNote{note, nh, nl});
                     y += nh + UiF(3.0f);
                 }
-                outSections.push_back(std::move(ms));
+                modeGuidanceLayoutCache_.sections.push_back(std::move(ms));
             }
-            return y + padV;
+            modeGuidanceLayoutCache_.contentHash = specHash;
+            modeGuidanceLayoutCache_.innerWidth = layoutInnerWidth;
+            modeGuidanceLayoutCache_.dpi = layoutDpi;
+            modeGuidanceLayoutCache_.totalContentHeight = y + padV;
+            modeGuidanceLayoutCache_.valid = true;
         };
 
-        std::vector<MeasuredSection> measuredSections;
-        float titleHeight = 0.0f;
-        float totalContentHeight = measureSections(innerWidth, measuredSections, titleHeight);
+        const bool cacheHitForMaxInner = modeGuidanceLayoutCache_.valid &&
+            modeGuidanceLayoutCache_.contentHash == specHash &&
+            modeGuidanceLayoutCache_.dpi == layoutDpi &&
+            modeGuidanceLayoutCache_.innerWidth <= maxInner + 0.5f;
+        float innerWidth = cacheHitForMaxInner ? modeGuidanceLayoutCache_.innerWidth : 0.0f;
+        if (!cacheHitForMaxInner) {
+            auto measureText = [&](const std::wstring& text, float width, float fontSize,
+                                   DWRITE_WORD_WRAPPING wrap) {
+                DWRITE_TEXT_METRICS metrics{};
+                IDWriteTextLayout* layout = createTextLayout(text, width, fontSize,
+                    DWRITE_FONT_WEIGHT_NORMAL, wrap);
+                if (layout) {
+                    layout->GetMetrics(&metrics);
+                    SafeRelease(layout);
+                }
+                return metrics;
+            };
+            auto naturalWidth = [&](const std::wstring& text, float fontSize) {
+                return measureText(text, 32768.0f, fontSize,
+                    DWRITE_WORD_WRAPPING_NO_WRAP).widthIncludingTrailingWhitespace;
+            };
+            std::size_t totalItems = 0u;
+            float maxItemNeed = 0.0f;
+            float maxNoteNatural = 0.0f;
+            float maxHeadingWidth = 0.0f;
+            const float titleWidth = naturalWidth(spec.title, titleFont);
+            for (const auto& section : spec.sections) {
+                if (!section.heading.empty()) {
+                    maxHeadingWidth = std::max(maxHeadingWidth,
+                        naturalWidth(section.heading, sectionFont));
+                }
+                totalItems += section.items.size();
+                for (const auto& item : section.items) {
+                    const float labelW = naturalWidth(item.label, baseFont);
+                    const float keyW = naturalWidth(item.key, keyFont) + keyPadH * 2.0f;
+                    maxItemNeed = std::max(maxItemNeed, labelW + UiF(12.0f) + keyW);
+                }
+                for (const auto& note : section.notes) {
+                    maxNoteNatural = std::max(maxNoteNatural,
+                        naturalWidth(note, noteFont) + UiF(8.0f));
+                }
+            }
+            if (maxInner >= UiF(400.0f) && totalItems >= 3u) {
+                const float colNatural = std::max(UiF(190.0f), std::min((maxInner - colGap) * 0.5f, maxItemNeed));
+                innerWidth = std::min(maxInner, std::max(colNatural * 2.0f + colGap,
+                    std::min(maxInner, std::max(titleWidth, maxNoteNatural))));
+            } else {
+                const float singleNeed = std::max({titleWidth, maxHeadingWidth, maxItemNeed,
+                    std::min(maxInner, maxNoteNatural)});
+                innerWidth = std::min(maxInner, std::max(UiF(210.0f), singleNeed));
+            }
+            buildGuidanceCacheForWidth(innerWidth);
+        }
+
+        float titleHeight = modeGuidanceLayoutCache_.titleHeight;
+        float totalContentHeight = modeGuidanceLayoutCache_.totalContentHeight;
 
         const float width = std::min(innerWidth + padH * 2.0f, availableWidth);
         const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelBaseRect();
@@ -14269,7 +14329,12 @@
             const float visibleWidth = std::min(width, std::max(UiF(1.0f), canvasRight - anchor.x));
             if (visibleWidth + 0.5f < width) {
                 innerWidth = std::max(UiF(1.0f), visibleWidth - padH * 2.0f);
-                totalContentHeight = measureSections(innerWidth, measuredSections, titleHeight);
+                if (!modeGuidanceLayoutCache_.valid ||
+                    std::fabs(modeGuidanceLayoutCache_.innerWidth - innerWidth) > 0.5f) {
+                    buildGuidanceCacheForWidth(innerWidth);
+                }
+                titleHeight = modeGuidanceLayoutCache_.titleHeight;
+                totalContentHeight = modeGuidanceLayoutCache_.totalContentHeight;
                 height = std::min(maxPopupHeight, std::max(UiF(28.0f), totalContentHeight));
             }
             const float left = std::min(anchor.x, canvasRight - visibleWidth);
@@ -14374,22 +14439,16 @@
 
         const float contentLeft = finalPopupRect.left + padH;
         float cursorY = finalPopupRect.top + padV - modeGuidanceScrollOffset_;
-        if (titleBrush) {
-            IDWriteTextLayout* titleLayout = createTextLayout(
-                spec.title, innerWidth, titleFont, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_WORD_WRAPPING_WRAP);
-            if (titleLayout) {
-                if (headingBrush) {
-                    renderTarget_->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(contentLeft, cursorY + UiF(2.0f),
-                            contentLeft + UiF(3.0f), cursorY + titleHeight - UiF(2.0f)),
-                            UiF(1.5f), UiF(1.5f)), headingBrush);
-                }
-                renderTarget_->DrawTextLayout(
-                    D2D1::Point2F(contentLeft + UiF(10.0f), cursorY),
-                    titleLayout, titleBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                SafeRelease(titleLayout);
+        if (titleBrush && modeGuidanceLayoutCache_.titleLayout) {
+            if (headingBrush) {
+                renderTarget_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(contentLeft, cursorY + UiF(2.0f),
+                        contentLeft + UiF(3.0f), cursorY + titleHeight - UiF(2.0f)),
+                        UiF(1.5f), UiF(1.5f)), headingBrush);
             }
+            renderTarget_->DrawTextLayout(
+                D2D1::Point2F(contentLeft + UiF(10.0f), cursorY),
+                modeGuidanceLayoutCache_.titleLayout, titleBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         cursorY += titleHeight + UiF(4.0f);
         if (dividerBrush) {
@@ -14400,8 +14459,8 @@
         }
         cursorY += UiF(4.0f);
 
-        for (std::size_t sIdx = 0u; sIdx < measuredSections.size(); ++sIdx) {
-            const auto& sec = measuredSections[sIdx];
+        for (std::size_t sIdx = 0u; sIdx < modeGuidanceLayoutCache_.sections.size(); ++sIdx) {
+            const auto& sec = modeGuidanceLayoutCache_.sections[sIdx];
             if (sIdx > 0u) {
                 if (dividerBrush) renderTarget_->DrawLine(
                     D2D1::Point2F(contentLeft, cursorY + sectionGap * 0.5f),
@@ -14410,16 +14469,10 @@
                 cursorY += sectionGap;
             }
             if (!sec.heading.empty()) {
-                if (headingBrush) {
-                    IDWriteTextLayout* headLayout = createTextLayout(
-                        sec.heading, innerWidth, sectionFont, DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_WORD_WRAPPING_CHARACTER);
-                    if (headLayout) {
-                        renderTarget_->DrawTextLayout(
-                            D2D1::Point2F(contentLeft, cursorY),
-                            headLayout, headingBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        SafeRelease(headLayout);
-                    }
+                if (headingBrush && sec.headingLayout) {
+                    renderTarget_->DrawTextLayout(
+                        D2D1::Point2F(contentLeft, cursorY),
+                        sec.headingLayout, headingBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 cursorY += sec.headingHeight + UiF(3.0f);
             }
@@ -14443,45 +14496,24 @@
                         const auto pillRRect = D2D1::RoundedRect(pillRect, UiF(4.0f), UiF(4.0f));
                         if (keyBgBrush) renderTarget_->FillRoundedRectangle(pillRRect, keyBgBrush);
                         if (keyBorderBrush) renderTarget_->DrawRoundedRectangle(pillRRect, keyBorderBrush, UiF(1.0f));
-                        if (itemTextBrush) {
-                            IDWriteTextLayout* labelLayout = createTextLayout(
-                                item.entry.label, item.labelWidth, baseFont, DWRITE_FONT_WEIGHT_NORMAL,
-                                DWRITE_WORD_WRAPPING_CHARACTER);
-                            if (labelLayout) {
-                                renderTarget_->DrawTextLayout(D2D1::Point2F(cellLeft, labelY),
-                                    labelLayout, itemTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                                SafeRelease(labelLayout);
-                            }
+                        if (itemTextBrush && item.labelLayout) {
+                            renderTarget_->DrawTextLayout(D2D1::Point2F(cellLeft, labelY),
+                                item.labelLayout, itemTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         }
-                        if (keyTextBrush) {
-                            IDWriteTextLayout* keyLayout = createTextLayout(
-                                item.entry.key, std::max(UiF(1.0f), item.keyWidth - 2.0f * keyPadH),
-                                keyFont, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_CHARACTER,
-                                DWRITE_TEXT_ALIGNMENT_CENTER);
-                            if (keyLayout) {
-                                DWRITE_TEXT_METRICS km{};
-                                keyLayout->GetMetrics(&km);
-                                const float ky = pillTop + std::max(0.0f, (item.keyHeight - km.height) * 0.5f);
-                                renderTarget_->DrawTextLayout(D2D1::Point2F(pillLeft + keyPadH, ky),
-                                    keyLayout, keyTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                                SafeRelease(keyLayout);
-                            }
+                        if (keyTextBrush && item.keyLayout) {
+                            const float ky = pillTop + std::max(0.0f, (item.keyHeight - item.keyTextHeight) * 0.5f);
+                            renderTarget_->DrawTextLayout(D2D1::Point2F(pillLeft + keyPadH, ky),
+                                item.keyLayout, keyTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         }
                     }
                     cursorY += rowHeight + rowGap;
                 }
             }
             for (const auto& note : sec.notes) {
-                if (noteBrush) {
-                    IDWriteTextLayout* noteLayout = createTextLayout(
-                        note.text, innerWidth, noteFont, DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_WORD_WRAPPING_CHARACTER);
-                    if (noteLayout) {
-                        renderTarget_->DrawTextLayout(
-                            D2D1::Point2F(contentLeft, cursorY),
-                            noteLayout, noteBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        SafeRelease(noteLayout);
-                    }
+                if (noteBrush && note.layout) {
+                    renderTarget_->DrawTextLayout(
+                        D2D1::Point2F(contentLeft, cursorY),
+                        note.layout, noteBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 cursorY += note.height + UiF(3.0f);
             }

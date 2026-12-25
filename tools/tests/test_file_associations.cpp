@@ -75,6 +75,39 @@ bool HasOperation(const fasticc::AssociationPlan& plan, fasticc::AssociationOper
 }  // namespace
 
 int main() {
+    // The installation request is its exact current selection, including formats
+    // outside the older in-app mask. Never expand it from saved capabilities.
+    std::vector<std::wstring> selected;
+    CHECK(fasticc::ParseSelectedDefaultAppExtensions(L".EXR;.pdf;.exr;.hdr;.glb", selected));
+    CHECK((selected == std::vector<std::wstring>{L".exr", L".pdf", L".hdr", L".glb"}));
+    for (const auto* invalid : {L"", L"exr", L".exr;", L";.exr", L".exr;;.pdf",
+        L".exr .pdf", L".exr;--other-command", L".a/b", L".a\\b", L".a\"b"}) {
+        CHECK(!fasticc::ParseSelectedDefaultAppExtensions(invalid, selected));
+        CHECK(selected.empty());
+    }
+    CHECK(!fasticc::ParseSelectedDefaultAppExtensions(std::wstring(4097u, L'a'), selected));
+    CHECK(fasticc::ParseSelectedDefaultAppExtensions(L".exr;.pdf;.hdr", selected));
+    using Status = fasticc::SelectedDefaultAppStatus;
+    std::vector<std::wstring> queried;
+    auto inspect = [&](bool confirmed) {
+        queried.clear();
+        return fasticc::InspectSelectedDefaultApps(selected, [&](std::wstring_view ext) {
+            queried.emplace_back(ext);
+            if (ext == L".hdr") return Status::QueryFailed;
+            return ext == L".exr" && !confirmed ? Status::NeedsConfirmation : Status::Ready;
+        });
+    };
+    auto inspected = inspect(false);
+    CHECK(queried == selected); // No unselected type queried or processed.
+    CHECK(inspected.size() == 3u);
+    CHECK(inspected[0].extension == L".exr" && inspected[0].status == Status::NeedsConfirmation);
+    CHECK(inspected[1].extension == L".pdf" && inspected[1].status == Status::Ready);
+    CHECK(inspected[2].status == Status::QueryFailed); // Failures cannot become success.
+    inspected = inspect(true);
+    CHECK(queried == selected);
+    CHECK(inspected[0].status == Status::Ready); // Confirmation is observed by a fresh query.
+    CHECK(inspected[2].status == Status::QueryFailed);
+
     CHECK(fasticc::AssociationExtensionCount() == 55u);
     CHECK(fasticc::AssociationGroupCount() == 5u);
     CHECK(fasticc::AssociationExtensionAt(19u) == L".psd");

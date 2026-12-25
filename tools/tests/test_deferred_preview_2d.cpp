@@ -343,12 +343,12 @@ static void TestSurfaceZOrderAboveBackdrop() {
         while (PeekMessageW(&msg, owner, kCompletionMsg, kCompletionMsg, PM_REMOVE)) {
             if (msg.wParam == 2u && msg.lParam == 0) {
                 if (auto retained = host.TakeRetainedWorkCompletion()) {
-                    if (host.ApplyCompletion(*retained, 1u, sample)) committed = true;
+                    if (host.ApplyCompletion(*retained, 1u, sample, {}, false)) committed = true;
                 }
             } else if (msg.lParam != 0) {
                 std::unique_ptr<AdvancedPreviewHost::Completion> completion(
                     reinterpret_cast<AdvancedPreviewHost::Completion*>(msg.lParam));
-                if (host.ApplyCompletion(*completion, 1u, sample)) committed = true;
+                if (host.ApplyCompletion(*completion, 1u, sample, {}, false)) committed = true;
             }
         }
         if (!committed) Sleep(10u);
@@ -358,6 +358,27 @@ static void TestSurfaceZOrderAboveBackdrop() {
     assert(GetWindow(backdrop, GW_HWNDNEXT) == nullptr);
     assert(GetWindow(backdrop, GW_HWNDPREV) == surface);
     assert(GetWindow(surface, GW_HWNDPREV) == button);
+
+    // Deferred initial present: apply the exact destination rect before the
+    // first render so Browse2D never flashes full-bleed before WM_PAINT.
+    const RECT expectedRect{18, 18, 282, 202};
+    host.PresentBrowse2DInRect(expectedRect, true);
+    RECT bounds{};
+    assert(host.Browse2DImageBounds(bounds));
+    assert(EqualRect(&bounds, &expectedRect));
+
+    // Resize must apply the new presentation rect before rendering.
+    const RECT resizedRect{20, 20, 290, 210};
+    host.Resize(RECT{0, 0, 310, 230}, true, &resizedRect);
+    assert(host.Browse2DImageBounds(bounds));
+    assert(EqualRect(&bounds, &resizedRect));
+
+    // HDR360 promotion + exit back to Browse2D must restore the exact rect.
+    assert(host.PromoteBrowse2DToHdr360());
+    host.LeaveAdvanced(true);
+    assert(host.Browse2DActive());
+    assert(host.Browse2DImageBounds(bounds));
+    assert(EqualRect(&bounds, &resizedRect));
 
     // Repeated Zoom/Render calls must never demote surface behind backdrop or
     // invalidate backdrop.

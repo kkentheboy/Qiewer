@@ -113,6 +113,11 @@ assert 'legacy_.DecodeBrowse2DBoundedFor' in MODEL_BRIDGE, "bounded Browse2D mus
 assert 'kRadianceBrowseFirstFrameEdge = 720u' in ADV_CPP, "Radiance HDR first-frame edge contract regressed"
 assert 'browseViewportReady = completion->browseViewportReady' in MAIN, "UI cannot distinguish bounded target first-frame from final viewport quality"
 assert 'viewportReady=" +' in MAIN, "navigation first-present diagnostics must report bounded-vs-viewport quality"
+assert 'bool presentImmediately = true' in ADV_H and 'if (presentImmediately)' in ADV_CPP, "ApplyCompletion must allow deferring the initial HDR Browse2D present"
+assert 'bool forceRender = false' in ADV_H and 'if (forceRender || changed) Render();' in ADV_CPP, "PresentBrowse2DInRect must support forceRender for the deferred initial present"
+assert 'deferHdrBrowse2DPresent' in completion, "HandleAdvancedPreviewCompletion must defer the initial HDR Browse2D present"
+assert completion.index('displayedSourceIdentityPath_ = path;') < completion.index('if (IsPreviewCoreHdrPath(path))'), "displayedSourceIdentityPath_ must be updated before HDR view-lock and presentation-rect calculation"
+assert 'advancedPreviewHost_.PresentBrowse2DInRect(CurrentBrowse2DPresentationRect(), true);' in completion, "HandleAdvancedPreviewCompletion must present HDR Browse2D with CurrentBrowse2DPresentationRect()"
 
 LOADERS = (ROOT / 'external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp').read_text(encoding='utf-8')
 assert 'kExrCancelChunkRows = 256' in LOADERS, "OpenEXR reads are too small to use the configured internal thread pool effectively"

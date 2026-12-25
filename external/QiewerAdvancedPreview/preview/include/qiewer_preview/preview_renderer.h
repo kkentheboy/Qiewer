@@ -73,6 +73,7 @@ public:
         float zoom = 1.0f;
         float panX = 0.0f;
         float panY = 0.0f;
+        RECT presentationRect{};
     };
 
     FlatImagePresentation CaptureFlatImage() const;

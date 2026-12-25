@@ -161,7 +161,8 @@ public:
 
     bool ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
                          const std::wstring& currentPath,
-                         const FileIdentityRecord& currentIdentity = {});
+                         const FileIdentityRecord& currentIdentity = {},
+                         bool presentImmediately = true);
     bool CompletionStillCurrent(const Completion& completion, std::uint64_t currentGeneration,
                                 const std::wstring& currentPath,
                                 const FileIdentityRecord& currentIdentity = {}) const;
@@ -170,7 +171,8 @@ public:
             completion.serial == workSerial_.load(std::memory_order_acquire);
     }
 
-    void Resize(const RECT& viewport, bool allowGpuResize = true);
+    void Resize(const RECT& viewport, bool allowGpuResize = true,
+                const RECT* browse2DPresentationRect = nullptr);
     // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise
     // be hidden behind that child even when child-HWND controls are ordered above it.
     // Exclude all parent-painted overlay footprints from the child region so parent
@@ -186,7 +188,7 @@ public:
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return bridge_.ActiveMode(); }
     bool Browse2DActive() const { return bridge_.Browse2DActive(); }
     bool Browse2DImageBounds(RECT& bounds) const;
-    void PresentBrowse2DInRect(RECT rect);
+    void PresentBrowse2DInRect(RECT rect, bool forceRender = false);
     bool PromoteBrowse2DToHdr360();
     bool InteractiveContentActive() const { return bridge_.InteractiveContentActive(); }
     bool AdvancedActive() const { return bridge_.AdvancedActive(); }
