@@ -38,7 +38,12 @@ if(MSVC)
     set_property(TARGET QiewerAiElementEdit PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerAiElementEdit PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
-target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32 advapi32 d2d1 dwrite)
+target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32 advapi32 d2d1 dwrite dwmapi)
+if(TARGET QiewerHslColorPickerObj)
+    target_link_libraries(QiewerAiElementEdit PUBLIC QiewerHslColorPickerObj)
+else()
+    target_sources(QiewerAiElementEdit PRIVATE ../../src/ui/hsl_color_picker_popup.cpp)
+endif()
 
 if(WIN32)
     add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp ../../src/diagnostics.cpp

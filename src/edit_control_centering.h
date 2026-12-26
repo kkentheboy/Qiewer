@@ -130,7 +130,7 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 qiewer::editorshell::PaintSmoothRoundRect(
                     dc,
                     bounds,
-                    5.0f * scale,
+                    static_cast<float>(qiewer::editorshell::kInputRadius) * scale,
                     baseColor,
                     true,
                     RGB(255, 255, 255),

@@ -152,6 +152,7 @@ struct SaveCopyDialogState {
     RECT extPillRect{};
     RECT dividerRect{};
     HWND hoveredButton = nullptr;
+    HWND hoveredCombo = nullptr;
     bool trackingMouseLeave = false;
 };
 
@@ -425,6 +426,147 @@ void SyncControlsForFormat(SaveCopyDialogState& state) {
     if (state.hwnd) InvalidateRect(state.hwnd, &state.extPillRect, FALSE);
 }
 
+bool DrawSaveCopyComboItem(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& draw) {
+    if (draw.CtlType != ODT_COMBOBOX || draw.CtlID != kIdFormatCombo || !draw.hDC) return false;
+    const bool selected = (draw.itemState & ODS_SELECTED) != 0;
+    const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+    const COLORREF bg = selected ? qiewer::editorshell::kToolSelectedFill : kCardBgColor;
+    HBRUSH fill = CreateSolidBrush(bg);
+    if (fill) {
+        FillRect(draw.hDC, &draw.rcItem, fill);
+        DeleteObject(fill);
+    }
+    if (draw.itemID != static_cast<UINT>(-1)) {
+        const LRESULT len = SendMessageW(draw.hwndItem, CB_GETLBTEXTLEN, draw.itemID, 0);
+        if (len > 0 && len < 256) {
+            std::wstring text(static_cast<std::size_t>(len) + 1u, L'\0');
+            SendMessageW(draw.hwndItem, CB_GETLBTEXT, draw.itemID,
+                reinterpret_cast<LPARAM>(text.data()));
+            text.resize(static_cast<std::size_t>(len));
+            RECT textRc = draw.rcItem;
+            textRc.left += ScaleDip(state, 10);
+            textRc.right -= ScaleDip(state, 8);
+            SetBkMode(draw.hDC, TRANSPARENT);
+            SetTextColor(draw.hDC, disabled ? qiewer::editorshell::kTextDisabled
+                : (selected ? qiewer::editorshell::kToolSelectedText : kBodyTextColor));
+            const HGDIOBJ oldFont = SelectObject(draw.hDC, state.font);
+            DrawTextW(draw.hDC, text.c_str(), -1, &textRc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(draw.hDC, oldFont);
+        }
+    }
+    return true;
+}
+
+LRESULT CALLBACK SaveCopyComboSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+    LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* state = reinterpret_cast<SaveCopyDialogState*>(refData);
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc && state) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dc);
+                HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+                HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+                const bool offscreen = memDc && memBmp && oldBmp;
+                if (memDc && !offscreen) {
+                    if (memBmp) DeleteObject(memBmp);
+                    DeleteDC(memDc);
+                    memDc = nullptr;
+                    memBmp = nullptr;
+                }
+                HDC targetDc = offscreen ? memDc : dc;
+                const RECT surface{0, 0, w, h};
+                const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+                const bool dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+                const bool focused = enabled && (GetFocus() == hwnd || dropped);
+                const bool hovered = enabled && state->hoveredCombo == hwnd;
+                const COLORREF fill = enabled ? kCardBgColor : qiewer::editorshell::kPanelColor;
+                const COLORREF border = !enabled ? kCardBorderColor
+                    : focused ? kFocusBorderColor
+                    : hovered ? qiewer::editorshell::kToolSelectedBorder : kPillBorderColor;
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    targetDc, surface,
+                    static_cast<float>(ScaleDip(*state, qiewer::editorshell::kInputRadius)),
+                    kCardBgColor, true, fill,
+                    true, border, std::max(1.0f, static_cast<float>(state->dpi) / 96.0f));
+                const LRESULT sel = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) {
+                    const LRESULT len = SendMessageW(hwnd, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+                    if (len > 0 && len < 256) {
+                        std::wstring itemText(static_cast<std::size_t>(len) + 1u, L'\0');
+                        SendMessageW(hwnd, CB_GETLBTEXT, static_cast<WPARAM>(sel),
+                            reinterpret_cast<LPARAM>(itemText.data()));
+                        itemText.resize(static_cast<std::size_t>(len));
+                        RECT textRc = surface;
+                        textRc.left += ScaleDip(*state, 10);
+                        textRc.right -= ScaleDip(*state, 24);
+                        SetBkMode(targetDc, TRANSPARENT);
+                        SetTextColor(targetDc, enabled ? kBodyTextColor : qiewer::editorshell::kTextDisabled);
+                        const HGDIOBJ oldFont = SelectObject(targetDc, state->font);
+                        DrawTextW(targetDc, itemText.c_str(), -1, &textRc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        SelectObject(targetDc, oldFont);
+                    }
+                }
+                const int iconSize = ScaleDip(*state, 14);
+                const int iconX = surface.right - ScaleDip(*state, 7) - iconSize;
+                const int iconY = (surface.bottom - iconSize) / 2;
+                const RECT iconRc{iconX, iconY, iconX + iconSize, iconY + iconSize};
+                qiewer::lucide::Draw(targetDc, iconRc, qiewer::lucide::Icon::ChevronDown,
+                    enabled ? qiewer::editorshell::kNeutralIcon : qiewer::editorshell::kTextDisabled);
+                if (offscreen) {
+                    BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                    DeleteObject(memBmp);
+                    DeleteDC(memDc);
+                }
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (state && state->hoveredCombo != hwnd) {
+            state->hoveredCombo = hwnd;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (state && state->hoveredCombo == hwnd) {
+            state->hoveredCombo = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_ENABLE:
+    case CB_SETCURSEL:
+    case CB_SHOWDROPDOWN: {
+        const LRESULT res = DefSubclassProc(hwnd, message, wParam, lParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return res;
+    }
+    case WM_NCDESTROY:
+        if (state && state->hoveredCombo == hwnd) state->hoveredCombo = nullptr;
+        RemoveWindowSubclass(hwnd, SaveCopyComboSubclassProc, subclassId);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
 void DrawOwnerButton(const SaveCopyDialogState& state, const DRAWITEMSTRUCT& draw) {
     FillRect(draw.hDC, &draw.rcItem, state.bgBrush);
     RECT rc = draw.rcItem;
@@ -681,8 +823,15 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             makeChild(L"STATIC", L"图片格式", SS_LEFT | SS_CENTERIMAGE, 0,
                 l.labelX, l.formatRowY, l.labelW, 28, 0);
             state->formatCombo = makeChild(WC_COMBOBOXW, L"",
-                WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
+                WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, 0,
                 l.fieldX, l.formatRowY, l.comboW, 180, kIdFormatCombo);
+            if (state->formatCombo) {
+                const int itemH = std::max(20, ScaleDip(*state, qiewer::editorshell::kInputHeight));
+                SendMessageW(state->formatCombo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), itemH);
+                SendMessageW(state->formatCombo, CB_SETITEMHEIGHT, 0, itemH);
+                SetWindowSubclass(state->formatCombo, SaveCopyComboSubclassProc, 1u,
+                    reinterpret_cast<DWORD_PTR>(state));
+            }
             for (const auto& info : kSaveCopyFormats) {
                 SendMessageW(state->formatCombo, CB_ADDSTRING, 0,
                     reinterpret_cast<LPARAM>(info.label));
@@ -914,8 +1063,18 @@ LRESULT CALLBACK SaveCopyDialogWndProc(HWND hwnd, UINT message, WPARAM wParam, L
             return reinterpret_cast<INT_PTR>(onBackground ? state->bgBrush : state->cardBrush);
         }
 
+        case WM_MEASUREITEM: {
+            auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (measure && measure->CtlType == ODT_COMBOBOX && measure->CtlID == kIdFormatCombo) {
+                measure->itemHeight = static_cast<UINT>(std::max(20, ScaleDip(*state, 26)));
+                return TRUE;
+            }
+            break;
+        }
+
         case WM_DRAWITEM: {
             const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (draw && DrawSaveCopyComboItem(*state, *draw)) return TRUE;
             if (draw && draw->CtlType == ODT_BUTTON &&
                 (draw->CtlID == kIdSaveCopyConfirm || draw->CtlID == kIdSaveCopyCancel)) {
                 DrawOwnerButton(*state, *draw);

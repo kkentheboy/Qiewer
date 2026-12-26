@@ -61,6 +61,8 @@
 #include "ui/popup_toggle_guard.h"
 #include "ui/numeric_scrub_edit.h"
 #include "ui/save_copy_dialog.h"
+#include "ui/onboarding_tips.h"
+#include "ui/onboarding_welcome_dialog.h"
 #include "editor_shell_theme.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
@@ -344,6 +346,7 @@ constexpr UINT32 AnnotationPenSampleCount(UINT32 available, std::size_t capacity
 constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
 constexpr UINT_PTR kEditorTransformInstantApplyTimerId = 144;
 constexpr UINT_PTR kRawStatusExpiryTimerId = 145;
+constexpr UINT_PTR kOnboardingEditSettleTimerId = 146;
 constexpr std::uint64_t kRawPreviewHoldMs = 900u;
 constexpr std::uint64_t kRawPreviewFadeDownMs = 300u;
 constexpr std::uint64_t kRawReadyHoldMs = 900u;
@@ -907,6 +910,7 @@ constexpr UINT kMessageThumbnailReclaimIntent = WM_APP + 79;
 constexpr UINT kMessageCollagePreviewReady = WM_APP + 91;
 constexpr UINT kMessageCollageExportReady = WM_APP + 92;
 constexpr UINT kMessageRawJpegPreviewNotice = WM_APP + 93;
+constexpr UINT kMessageOnboardingWelcome = WM_APP + 94;
 constexpr UINT kMessagePostPaintBrowseHousekeeping = WM_APP + 80;
 constexpr UINT kMessageNavigationFirstFrameUnavailable = WM_APP + 81;
 // Clipboard, compression, and external-edit workers carry heap results through
@@ -9236,6 +9240,7 @@ public:
         KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
         KillTimer(hwnd_, kThumbnailSearchDebounceTimerId);
         KillTimer(hwnd_, kRawStatusExpiryTimerId);
+        KillTimer(hwnd_, kOnboardingEditSettleTimerId);
         uiFeedbackTicker_.Stop();
         KillTimer(hwnd_, kUiFeedbackTimerId);
         uiFeedbackTimerArmed_ = false;
@@ -10634,6 +10639,24 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->originalButtonProc_ : nullptr;
         if (app) {
+            if (app->onboardingTipActive_) {
+                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ||
+                    message == WM_LBUTTONUP || message == WM_RBUTTONDOWN ||
+                    message == WM_RBUTTONUP || message == WM_MOUSEWHEEL ||
+                    message == WM_MOUSEHWHEEL) {
+                    return 0;
+                }
+                if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+                    if (wParam == VK_RETURN &&
+                        (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) == 0u) {
+                        app->DismissOnboardingTipAsRead();
+                    }
+                    if (wParam != VK_F4) return 0;
+                } else if (message == WM_SETCURSOR) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    return TRUE;
+                }
+            }
             if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP) &&
                 app->popupToggleGuard_.HandleButtonMouseMessage(hwnd, message)) {
                 return 0;
@@ -10988,6 +11011,10 @@ private:
 
             case kMessageRawJpegPreviewNotice:
                 MaybeShowRawJpegPreviewNotice();
+                return 0;
+
+            case kMessageOnboardingWelcome:
+                MaybeShowOnboardingWelcome();
                 return 0;
 
             case kMessagePostPaintBrowseHousekeeping:
@@ -11479,6 +11506,7 @@ private:
             }
 
             case WM_CONTEXTMENU: {
+                if (onboardingTipActive_) return 0;
                 if (previewEnvironmentButton_ && reinterpret_cast<HWND>(wParam) == previewEnvironmentButton_ &&
                     advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
                     ShowModelEnvironmentMenu();
@@ -11542,6 +11570,15 @@ private:
                 return 0;
 
             case WM_SETCURSOR:
+                if (LOWORD(lParam) == HTCLIENT && onboardingTipActive_) {
+                    POINT point{};
+                    GetCursorPos(&point);
+                    ScreenToClient(hwnd_, &point);
+                    const bool overInteractive =
+                        HitTestOnboardingTipPart(point.x, point.y) != 0;
+                    SetCursor(LoadCursorW(nullptr, overInteractive ? IDC_HAND : IDC_ARROW));
+                    return TRUE;
+                }
                 if (LOWORD(lParam) == HTCLIENT &&
                     (workspaceMode_ == WorkspaceMode::Compare || CanSwitchImageFormatBadge() || normalViewLockActive_)) {
                     POINT point{};
@@ -11923,6 +11960,7 @@ private:
                     }
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
+                if (onboardingTipActive_) SyncOnboardingTipOverlayWindow();
                 ArmViewportInteractionSettle(180u);
                 return 0;
             }
@@ -12033,6 +12071,7 @@ private:
                         // expensive DXGI ResizeBuffers + re-render until mouse-up.
                         advancedPreviewHost_.Resize(ImageCanvasRect(), false);
                     }
+                    if (onboardingTipOverlayHwnd_) HideOnboardingTipOverlay();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
@@ -12043,6 +12082,7 @@ private:
                 // presentation gate wait for the final viewport.
                 DemoteCompareDetailToInteractiveProxiesForGesture();
                 if (wParam == SIZE_MINIMIZED) {
+                    HideOnboardingTipOverlay();
                     toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
                         toolbarAutoHideProgress_ >= 0.5f;
                     toolbarRestoreActivationPending_ = true;
@@ -12102,6 +12142,7 @@ private:
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
                 ResizeAdvancedPreviewSurface(true);
+                if (onboardingTipActive_) SyncOnboardingTipOverlayWindow();
                 if (colorSamplerActive_) {
                     if (workspaceMode_ == WorkspaceMode::Compare) {
                         UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
@@ -12110,6 +12151,7 @@ private:
                     }
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
+                if (onboardingTipActive_) SyncOnboardingTipOverlayWindow();
                 ArmViewportInteractionSettle(180u);
                 if (restoring) {
                     // The stable-commit timer may have fired while minimized and
@@ -12139,6 +12181,9 @@ private:
                 if (!windowMoveSizeActive_) {
                     ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                     if (ToolbarUsesLayeredAnimationOverlay()) UpdateToolbarAnimationOverlay();
+                    if (onboardingTipOverlayHwnd_ && IsWindowVisible(onboardingTipOverlayHwnd_)) {
+                        SyncOnboardingTipOverlayPosition();
+                    }
                 }
                 break;
 
@@ -12201,6 +12246,7 @@ private:
                 ClampPdfViewAfterResize();
                 if (!PdfContinuousView()) ClampPan();
                 ResizeAdvancedPreviewSurface(true);
+                if (onboardingTipActive_) SyncOnboardingTipOverlayWindow();
                 if (colorSamplerActive_) {
                     if (workspaceMode_ == WorkspaceMode::Compare) {
                         UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
@@ -12271,6 +12317,7 @@ private:
                         fasticc::AppendDiagnosticLogVerbose(
                             L"STARTUP", fasticc::PerformanceMetrics::Global().FormatSummary());
                     }
+                    ScheduleStartupOnboardingWelcome();
                 }
                 return 0;
 
@@ -12581,8 +12628,17 @@ private:
                             : ((returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_) ||
                                toolbarAutoHideTarget_ >= 0.5f || toolbarAutoHideProgress_ >= 0.5f);
                         if (preserveHidden) {
-                            if (inRevealZone) toolbarRevealBlockedUntilZoneExit_ = true;
-                            toolbarRevealWaitsForMovement_ = false;
+                            if (inRevealZone) {
+                                // Require real pointer motion rather than forcing a full
+                                // exit/re-entry after returning from another app.
+                                toolbarRevealBlockedUntilZoneExit_ = false;
+                                toolbarRevealWaitsForMovement_ = true;
+                                toolbarIdleHideCursor_ = point;
+                                toolbarRevealMovementTolerancePx_ = 0;
+                            } else {
+                                toolbarRevealBlockedUntilZoneExit_ = false;
+                                toolbarRevealWaitsForMovement_ = false;
+                            }
                             toolbarCursorWasInRevealZone_ = false;
                             SetToolbarAutoHideStateImmediate(true, false);
                         } else {
@@ -12624,6 +12680,7 @@ private:
             }
 
             case WM_COMMAND:
+                if (onboardingTipActive_) return 0;
                 if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
                     reinterpret_cast<HWND>(lParam) == modeHelpButton_ &&
                     HIWORD(wParam) == BN_CLICKED) {
@@ -12720,10 +12777,10 @@ private:
                 if (control == thumbnailSearchEdit_) {
                     SetBkMode(dc, OPAQUE);
                     const bool appliedSearch = ThumbnailSearchApplied();
-                    SetBkColor(dc, appliedSearch ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kPanelColor);
+                    SetBkColor(dc, appliedSearch ? qiewer::editorshell::kBrandLightFill : RGB(255, 255, 255));
                     SetTextColor(dc, qiewer::editorshell::kTextPrimary);
-                    HBRUSH brush = appliedSearch ? thumbnailSearchActiveBrush_ : panelControlBrush_;
-                    if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH));
+                    HBRUSH brush = appliedSearch ? thumbnailSearchActiveBrush_ : editControlBrush_;
+                    if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(appliedSearch ? LTGRAY_BRUSH : WHITE_BRUSH));
                     return reinterpret_cast<LRESULT>(brush);
                 }
                 if (control == collageOutputMultiplyLabel_ || control == collageMultiplyLabel_ ||
@@ -12781,6 +12838,15 @@ private:
                 ServiceResourceBudgetObservation(GetTickCount64());
                 if (wParam == kRawStatusExpiryTimerId) {
                     HandleRawStatusTimer();
+                    return 0;
+                }
+                if (wParam == kOnboardingEditSettleTimerId) {
+                    KillTimer(hwnd_, kOnboardingEditSettleTimerId);
+                    onboardingEditDelayActive_ = false;
+                    onboardingEditDelayReady_ = true;
+                    if (!ControlledGuiValidationMode() && hwnd_ && IsWindow(hwnd_)) {
+                        InvalidateImageViewport();
+                    }
                     return 0;
                 }
                 if (wParam == kOwnerCompletionTimerId) {
@@ -13228,6 +13294,19 @@ private:
                 }
                 navigationKeyAutoRepeat_ =
                     (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                if (onboardingTipActive_) {
+                    if (!navigationKeyAutoRepeat_) {
+                        if (actualKey == VK_ESCAPE) {
+                            DismissOnboardingTipAsRead();
+                        } else if (actualKey == VK_LEFT) {
+                            StepOnboardingTip(-1);
+                        } else if (actualKey == VK_RIGHT || actualKey == VK_RETURN) {
+                            AdvanceOrDismissOnboardingTip();
+                        }
+                    }
+                    navigationKeyAutoRepeat_ = false;
+                    return 0;
+                }
                 diagLastKeyDownQpc_ = fasticc::QueryPerformanceTicks();
                 HandleKey(actualKey);
                 navigationKeyAutoRepeat_ = false;
@@ -13246,6 +13325,7 @@ private:
             }
 
             case WM_SYSKEYDOWN: {
+                if (onboardingTipActive_ && wParam != VK_F4) return 0;
                 lastSysKeyDownHandled_ = false;
                 if (wParam == 'Z' &&
                     (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
@@ -13314,6 +13394,7 @@ private:
                 break;
 
             case WM_MOUSEWHEEL: {
+                if (onboardingTipActive_) return 0;
                 if (IsRedactMode() && (redactGestureActive_ || editorAnnotationMoveActive_)) return 0;
                 lastWheelInteractionTime_ = GetTickCount64();
                 MarkFullResolutionViewInteraction();
@@ -13541,6 +13622,7 @@ private:
             }
 
             case WM_MOUSEHWHEEL: {
+                if (onboardingTipActive_) return 0;
                 const bool preview2D = CurrentStaticPreview2D() && !CurrentHdrBrowse2D();
                 if (SequenceBufferingInteractionLocked() || pdfRuntime_.DocumentActive() ||
                     advancedPreviewHost_.AdvancedActive() || IsCompareVisualMode() ||
@@ -13594,6 +13676,7 @@ private:
             }
 
             case WM_RBUTTONDOWN:
+                if (onboardingTipActive_) return 0;
                 if (advancedPreviewMiddlePan_) return 0;
                 if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
                     modeGuidanceConsumedRightMouseDown_ = true;
@@ -13650,6 +13733,7 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (onboardingTipActive_) return 0;
                 if (advancedPreviewMiddlePan_) return 0;
                 if (modeGuidanceConsumedRightMouseDown_) {
                     modeGuidanceConsumedRightMouseDown_ = false;
@@ -13668,6 +13752,7 @@ private:
 
             case WM_XBUTTONDOWN:
             case WM_XBUTTONDBLCLK: {
+                if (onboardingTipActive_) return TRUE;
                 const WORD button = GET_XBUTTON_WPARAM(wParam);
                 if ((button == XBUTTON1 || button == XBUTTON2) && !GetCapture() &&
                     !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) &&
@@ -13689,6 +13774,10 @@ private:
                 return TRUE;
 
             case WM_LBUTTONDBLCLK: {
+                if (onboardingTipActive_) {
+                    HandleOnboardingTipClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                    return 0;
+                }
                 // Windows Ink can promote nearby consecutive pen taps to a
                 // mouse double-click. In annotation, every contact is a new stroke.
                 if (IsRedactMode() && !EditorChromeContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) &&
@@ -13920,6 +14009,10 @@ private:
             }
 
             case WM_GESTURE: {
+                if (onboardingTipActive_) {
+                    CloseGestureInfoHandle(reinterpret_cast<HGESTUREINFO>(lParam));
+                    return 0;
+                }
                 GESTUREINFO info{};
                 info.cbSize = sizeof(info);
                 if (!GetGestureInfo(reinterpret_cast<HGESTUREINFO>(lParam), &info)) {
@@ -13998,6 +14091,7 @@ private:
             }
 
             case WM_MBUTTONDOWN: {
+                if (onboardingTipActive_) return 0;
                 if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) ||
                     ViewportThumbnailBrowserActive() || modeGuidancePopupOpen_) return 0;
                 const bool active = advancedPreviewHost_.AdvancedActive();
@@ -14101,6 +14195,11 @@ private:
                 const int y = GET_Y_LPARAM(lParam);
                 modeGuidanceConsumedMainMouseDown_ = false;
                 if (toolbarAutoHideAnimating_ && ToolbarPanelContainsPoint(x, y)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
+                if (HandleOnboardingTipClick(x, y)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
                     if (GetCapture() != hwnd_) SetCapture(hwnd_);
                     return 0;
@@ -14224,6 +14323,7 @@ private:
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
                 if (HandleModelViewRollMouseMove(x, y)) return 0;
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
+                UpdateOnboardingTipHover(x, y);
                 UpdateCompareHudFilenameHover(x, y);
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
@@ -14450,6 +14550,11 @@ private:
             }
 
             case WM_DESTROY:
+                DestroyOnboardingTipOverlay();
+                if (editWorkspaceEntryHandoffCover_) {
+                    if (IsWindow(editWorkspaceEntryHandoffCover_)) DestroyWindow(editWorkspaceEntryHandoffCover_);
+                    editWorkspaceEntryHandoffCover_ = nullptr;
+                }
                 CancelCompareNativeUpload();
                 RetireCompressionPreviewUpload();
                 CloseEditPreviewMailboxes();
@@ -14609,6 +14714,77 @@ private:
         }
         if (oldButtonFont) DeleteObject(oldButtonFont);
         if (oldControlFont) DeleteObject(oldControlFont);
+    }
+
+    static LRESULT CALLBACK OnboardingTipOverlayWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        if (message == WM_NCCREATE) {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* app = reinterpret_cast<ViewerApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        switch (message) {
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_MOUSEMOVE:
+                if (app && app->onboardingTipActive_) {
+                    const int x = GET_X_LPARAM(lParam);
+                    const int y = GET_Y_LPARAM(lParam) + app->CustomTitleBarHeightPx();
+                    app->UpdateOnboardingTipHover(x, y);
+                    SetCursor(LoadCursorW(nullptr,
+                        app->onboardingTipHoveredPart_ != 0 ? IDC_HAND : IDC_ARROW));
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                }
+                return 0;
+            case WM_MOUSELEAVE:
+                if (app && app->onboardingTipHoveredPart_ != 0) {
+                    app->onboardingTipHoveredPart_ = 0;
+                    app->onboardingTipAckHovered_ = false;
+                    app->SyncOnboardingTipOverlayWindow();
+                }
+                return 0;
+            case WM_LBUTTONUP:
+                if (app && app->onboardingTipActive_) {
+                    const int x = GET_X_LPARAM(lParam);
+                    const int y = GET_Y_LPARAM(lParam) + app->CustomTitleBarHeightPx();
+                    app->HandleOnboardingTipClick(x, y);
+                }
+                return 0;
+            case WM_LBUTTONDOWN:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_LBUTTONDBLCLK:
+            case WM_RBUTTONDBLCLK:
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+                return 0;
+            case WM_SETCURSOR:
+                SetCursor(LoadCursorW(nullptr,
+                    (app && app->onboardingTipHoveredPart_ != 0) ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_CLOSE:
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    static bool RegisterOnboardingTipOverlayClass(HINSTANCE instance) {
+        static const wchar_t kClassName[] = L"QiewerOnboardingTipOverlay";
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = OnboardingTipOverlayWndProc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kClassName;
+        if (RegisterClassExW(&wc) != 0) return true;
+        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
 
     HWND CreateOwnerButton(const wchar_t* caption, UINT id, int width = kButtonSize) {
@@ -15423,6 +15599,7 @@ private:
 
 
     bool ToolbarCursorAutoHideEligible() const noexcept {
+        if (onboardingTipActive_) return false;
         // Operation workspaces retain their controls. Standalone models use
         // the same idle and reveal behavior as the other browsing surfaces.
         const WorkspaceSurface surface = ActiveWorkspaceSurface();
@@ -15450,7 +15627,7 @@ private:
             if (GetClassNameW(focus, className, static_cast<int>(std::size(className))) &&
                 _wcsicmp(className, L"Edit") == 0) return true;
         }
-        if (modeGuidancePopupOpen_) return true;
+        if (modeGuidancePopupOpen_ || onboardingTipActive_) return true;
         return contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
     }
 
@@ -15495,7 +15672,7 @@ private:
             std::max(static_cast<float>(client.left), centerX - width * 0.5f),
             std::max(static_cast<float>(client.top), centerY - height * 0.5f),
             std::min(static_cast<float>(client.right), centerX + width * 0.5f),
-            std::min(static_cast<float>(client.bottom), centerY + height * 0.5f));
+            static_cast<float>(client.bottom));
         return IsPointInsideRect(hold, static_cast<float>(x), static_cast<float>(y));
     }
 
@@ -15533,6 +15710,12 @@ private:
             return;
         }
         if (ToolbarInteractionOwnsFocusOrCapture()) return;
+        if (toolbarAutoHideAnimating_ && toolbarAutoHideTarget_ < 0.5f) {
+            // Never retract the toolbar before its reveal animation lands and
+            // exposes native hit targets (important when auto-hide delay is short).
+            ScheduleToolbarAutoHideAfterIdle(true);
+            return;
+        }
         POINT point{};
         const bool havePoint = GetCursorPos(&point) && ScreenToClient(hwnd_, &point);
         if (havePoint && ToolbarStationaryHoldZoneContainsPoint(point.x, point.y)) {
@@ -15702,6 +15885,10 @@ private:
         if (!overlay.visible) {
             ShowWindow(overlay.window, SW_SHOWNOACTIVATE);
             overlay.visible = true;
+            if (onboardingTipActive_ && onboardingTipOverlayHwnd_ && IsWindow(onboardingTipOverlayHwnd_)) {
+                SetWindowPos(onboardingTipOverlayHwnd_, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         overlay.lastPos = position;
         overlay.lastSrcY = srcY;
@@ -15884,6 +16071,10 @@ private:
                 BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
                 if (UpdateLayeredWindow(frame, nullptr, &position, &size, memory, &source, 0, &blend, ULW_ALPHA)) {
                     ShowWindow(frame, SW_SHOWNOACTIVATE);
+                    if (onboardingTipActive_ && onboardingTipOverlayHwnd_ && IsWindow(onboardingTipOverlayHwnd_)) {
+                        SetWindowPos(onboardingTipOverlayHwnd_, HWND_TOP, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
                     DwmFlush();
                 } else {
                     DestroyWindow(frame);
@@ -15967,7 +16158,9 @@ private:
             return;
         }
         if (honorEligibility && !ToolbarAutoHideEligible()) hidden = false;
-        if (toolbarSuppressedForLiveWindowResize_ || (toolbarRevealBlockedUntilZoneExit_ && !hidden)) hidden = true;
+        if (OnboardingTipRequiresExpandedToolbar()) hidden = false;
+        if (toolbarSuppressedForLiveWindowResize_ ||
+            (toolbarRevealBlockedUntilZoneExit_ && !hidden && !OnboardingTipRequiresExpandedToolbar())) hidden = true;
         const float target = hidden ? 1.0f : 0.0f;
         CancelToolbarAutoHideIdleTimer();
         ReleaseToolbarAnimationSnapshot();
@@ -15985,7 +16178,9 @@ private:
 
     void SetToolbarAutoHideTarget(bool hidden, bool force = false) {
         if (!ToolbarAutoHideEligible() && !toolbarContentTransitionOverride_) hidden = false;
-        if (toolbarSuppressedForLiveWindowResize_ || (toolbarRevealBlockedUntilZoneExit_ && !hidden)) hidden = true;
+        if (OnboardingTipRequiresExpandedToolbar()) hidden = false;
+        if (toolbarSuppressedForLiveWindowResize_ ||
+            (toolbarRevealBlockedUntilZoneExit_ && !hidden && !OnboardingTipRequiresExpandedToolbar())) hidden = true;
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None &&
             !toolbarContentTransitionOverride_) {
             // A mode/content transition owns the toolbar presentation until the
@@ -16104,9 +16299,13 @@ private:
     void UpdateToolbarAutoHideFromCursor() {
         UpdatePdfScrollIndicatorFromCursor();
         if (toolbarSuppressedForLiveWindowResize_) return;
-        if (modeGuidancePopupOpen_) {
+        if (modeGuidancePopupOpen_ || OnboardingTipRequiresExpandedToolbar()) {
             CancelToolbarAutoHideIdleTimer();
             SetToolbarAutoHideTarget(false);
+            return;
+        }
+        if (onboardingTipActive_) {
+            CancelToolbarAutoHideIdleTimer();
             return;
         }
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None ||
@@ -16361,6 +16560,12 @@ private:
             // cover did not already present the settled frame.
             if (!toolbarLastLayoutUsedHandoff_) {
                 InvalidateImagePresentation();
+            }
+            if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+                settings_.toolbarAutoHideEnabled && ToolbarCursorAutoHideEligible()) {
+                // Start a fresh idle countdown once the native toolbar controls
+                // have actually landed and become interactive.
+                ScheduleToolbarAutoHideAfterIdle(true);
             }
             if (preserveOverlayForReveal) {
                 if (!toolbarLastLayoutUsedHandoff_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
@@ -17804,7 +18009,10 @@ private:
             deleteVisualState_ == DeleteVisualState::AcceptedPulse || deleteVisualState_ == DeleteVisualState::ExitAnimating ||
             overscrollState_ == OverscrollState::Arming || overscrollState_ == OverscrollState::Rearming ||
             compareEnterVisualActive_ || compressionResultRevealActive_ || editWorkspaceEnterVisualActive_ || editWorkspaceExitVisualActive_ ||
-            thumbnailSidebarAnimationActive_;
+            thumbnailSidebarAnimationActive_ ||
+            compressionPreviewUpload_.has_value() ||
+            (pendingForeground_.active && !pendingForeground_.waitingForStableView) ||
+            compareNativeUpload_.has_value();
     }
 
     bool UiFeedbackNeedsHighRefresh() const noexcept {
@@ -17820,7 +18028,10 @@ private:
             deleteVisualState_ == DeleteVisualState::AcceptedPulse || deleteVisualState_ == DeleteVisualState::ExitAnimating ||
             overscrollState_ == OverscrollState::Arming || overscrollState_ == OverscrollState::Rearming ||
             compareEnterVisualActive_ || compressionResultRevealActive_ || editWorkspaceEnterVisualActive_ || editWorkspaceExitVisualActive_ ||
-            thumbnailSidebarAnimationActive_;
+            thumbnailSidebarAnimationActive_ ||
+            compressionPreviewUpload_.has_value() ||
+            (pendingForeground_.active && !pendingForeground_.waitingForStableView) ||
+            compareNativeUpload_.has_value();
     }
 
     UINT UiFeedbackTickIntervalMs() const {
@@ -18726,6 +18937,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     void AdvanceUiFeedbackFrame(ULONGLONG nowMs) {
+        if (compressionPreviewUpload_) StepCompressionPreviewUpload();
+        if (pendingForeground_.active && !pendingForeground_.waitingForStableView) {
+            StepCooperativeForegroundPresentation();
+        }
+        if (compareNativeUpload_) StepCompareNativeUpload();
         ServiceModelOrbitFrame();
         pdfRuntime_.MaintainCache();
         const ULONGLONG feedbackNow = nowMs;
@@ -20082,6 +20298,46 @@ private:
     HWND modeHelpConsumedMouseButton_ = nullptr;
     bool modeGuidanceConsumedMainMouseDown_ = false;
     bool modeGuidanceConsumedRightMouseDown_ = false;
+    bool startupOnboardingScheduled_ = false;
+    bool onboardingWelcomeOpen_ = false;
+    bool onboardingTipActive_ = false;
+    bool onboardingTipToolbarRevealPending_ = false;
+    bool onboardingTipEditSyncPending_ = false;
+    bool onboardingEditDelayActive_ = false;
+    bool onboardingEditDelayReady_ = false;
+    std::optional<fasticc::OnboardingTipBit> onboardingDelayTargetBit_;
+    bool onboardingTipOverlaySyncPending_ = false;
+    bool onboardingSavedEditStateValid_ = false;
+    fasticc::EditTool onboardingSavedEditTool_ = fasticc::EditTool::None;
+    fasticc::CropTransformSubMode onboardingSavedTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
+    bool onboardingSavedInspectorVisible_ = true;
+    HWND onboardingTipOverlayHwnd_ = nullptr;
+    struct OnboardingOverlayRenderKey {
+        bool valid = false;
+        fasticc::OnboardingTipBit bit = fasticc::OnboardingTipBit::PsdFile;
+        std::size_t stepIndex = 0u;
+        int screenX = 0;
+        int screenY = 0;
+        int width = 0;
+        int height = 0;
+        UINT dpi = 96u;
+        bool hasSpot = false;
+        D2D1_RECT_F spot = D2D1::RectF();
+        int hoveredPart = 0;
+        bool candidateStripOpen = false;
+    } onboardingTipOverlayCache_{};
+    fasticc::OnboardingTipBit onboardingTipBit_ = fasticc::OnboardingTipBit::PsdFile;
+    std::size_t onboardingTipStepIndex_ = 0u;
+    std::size_t onboardingTipStepCount_ = 0u;
+    std::uint64_t onboardingTipShownAtMs_ = 0u;
+    D2D1_RECT_F onboardingTipCardRect_ = D2D1::RectF();
+    D2D1_RECT_F onboardingTipAckRect_ = D2D1::RectF();
+    D2D1_RECT_F onboardingTipSecondaryRect_ = D2D1::RectF();
+    std::vector<D2D1_RECT_F> onboardingTipDotRects_;
+    int onboardingTipHoveredPart_ = 0;
+    bool onboardingTipAckHovered_ = false;
+    bool onboardingTipSuppressDuringF1_ = false;
+    std::uint32_t onboardingSessionDismissedMask_ = 0u;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
@@ -20239,6 +20495,7 @@ private:
     std::vector<std::wstring> compareFamilyDirectoryFiles_;
     fasticc::EditCommitCoordinator editCommitCoordinator_{};
     bool editWorkspacePresentationReady_ = false;
+    HWND editWorkspaceEntryHandoffCover_ = nullptr;
     std::uint64_t editWorkspacePresentationEpoch_ = 0u;
     // Once this session overwrites the source, keep the pre-commit disk image
     // as the immutable full-resolution Original until the workspace exits.

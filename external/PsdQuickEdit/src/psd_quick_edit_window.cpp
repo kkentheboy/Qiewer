@@ -91,6 +91,13 @@ constexpr int IDC_IMAGE_TRANSFORM_STATUS = 1109;
 constexpr int IDC_IMAGE_RESET_BUTTON = 1110;
 constexpr int IDC_IMAGE_EXPORT_BUTTON = 1111;
 constexpr int IDC_IMAGE_PREVIEW_HINT = 1112;
+constexpr int IDC_IMAGE_EXPORT_BITMAP_BUTTON = 1113;
+constexpr int IDC_IMAGE_CHOOSE_FRAME_BUTTON = 1114;
+constexpr int IDC_IMAGE_BOUNDARY_FREE = 1115;
+constexpr int IDC_IMAGE_BOUNDARY_FRAME = 1116;
+constexpr int IDC_IMAGE_FIT_OPT_0 = 1117;
+constexpr int IDC_IMAGE_FIT_OPT_1 = 1118;
+constexpr int IDC_IMAGE_FIT_OPT_2 = 1119;
 constexpr int IDC_LAYER_SEARCH_EDIT = 1201;
 constexpr int IDC_LAYER_VIEW_FILTER = 1212;
 constexpr int IDC_LAYER_TARGET_MENU = 1213;
@@ -164,6 +171,13 @@ constexpr int IDC_BATCH_LOCATE_LAYER = 1392;
 constexpr int IDC_BATCH_SORT_MODE = 1393;
 constexpr int IDC_BATCH_FIT_CANVAS = 1394;
 constexpr int IDC_BATCH_AUTO_CLAMP_CANVAS = 1395;
+constexpr int IDC_BATCH_IMG_BOUNDARY_FREE = 1396;
+constexpr int IDC_BATCH_IMG_BOUNDARY_FRAME = 1397;
+constexpr int IDC_BATCH_IMG_FIT_OPT_0 = 1398;
+constexpr int IDC_BATCH_IMG_FIT_OPT_1 = 1399;
+constexpr int IDC_BATCH_IMG_FIT_OPT_2 = 1400;
+constexpr int IDC_TEXT_AUTOFIT_CHECK = 1401;
+constexpr int IDC_TEXT_AUTOFIT_MIN_EDIT = 1402;
 constexpr UINT_PTR IDT_BATCH_TRIAL_DEBOUNCE = 2110;
 constexpr UINT BATCH_TRIAL_DEBOUNCE_MS = 150;
 constexpr UINT_PTR IDT_BATCH_MODE_TOAST = 2112;
@@ -245,6 +259,13 @@ HWND g_imageNameEdit = nullptr;
 HWND g_imageReplaceLabel = nullptr;
 HWND g_imagePathEdit = nullptr;
 HWND g_imageChooseButton = nullptr;
+HWND g_imageExportBitmapButton = nullptr;
+HWND g_imageChooseFrameButton = nullptr;
+HWND g_imageBoundaryFreeButton = nullptr;
+HWND g_imageBoundaryFrameButton = nullptr;
+HWND g_imageFitOpt0Button = nullptr;
+HWND g_imageFitOpt1Button = nullptr;
+HWND g_imageFitOpt2Button = nullptr;
 HWND g_imageFitLabel = nullptr;
 HWND g_imageFitCombo = nullptr;
 HWND g_imageStatus = nullptr;
@@ -363,6 +384,10 @@ HWND g_textAlignCombo = nullptr;
 HWND g_textAlignLeftButton = nullptr;
 HWND g_textAlignCenterButton = nullptr;
 HWND g_textAlignRightButton = nullptr;
+HWND g_textAutoFitCheck = nullptr;
+HWND g_textAutoFitMinLabel = nullptr;
+HWND g_textAutoFitMinEdit = nullptr;
+HWND g_textAutoFitMinUnitLabel = nullptr;
 HWND g_batchList = nullptr;
 HWND g_batchSearchEdit = nullptr;
 HWND g_batchFilterCombo = nullptr;
@@ -396,6 +421,11 @@ HWND g_batchMinFontSizeUnitLabel = nullptr;
 HWND g_batchAutoFitHintLabel = nullptr;
 HWND g_batchSortButton = nullptr;
 HWND g_batchImgFitCombo = nullptr;
+HWND g_batchImgBoundaryFreeButton = nullptr;
+HWND g_batchImgBoundaryFrameButton = nullptr;
+HWND g_batchImgFitOpt0Button = nullptr;
+HWND g_batchImgFitOpt1Button = nullptr;
+HWND g_batchImgFitOpt2Button = nullptr;
 HWND g_batchImgScaleTrack = nullptr;
 HWND g_batchImgScaleEdit = nullptr;
 HWND g_batchImgOffsetXEdit = nullptr;
@@ -412,6 +442,7 @@ RECT g_leftPanelRect{};
 int g_leftRailDividerY = 0;
 RECT g_topPanelRect{};
 RECT g_rightPanelRect{};
+RECT g_inspectorHeaderRect{};
 RECT g_rightLayersRect{};
 RECT g_rightPropertiesRect{};
 RECT g_inspectorMetaRect{};
@@ -442,7 +473,9 @@ enum class PsdInspectorItemKind : uint8_t {
     ScaleTicks,
     OverviewRow,
     ParamLabel,
+    SectionCard,
 };
+bool g_inspectorUsesSectionCards = false;
 enum class PsdSemanticTone : uint8_t {
     Neutral = 0,
     Success,
@@ -1286,7 +1319,12 @@ std::wstring MissingGlyphPreview(const std::vector<uint32_t>& cps) {
     return out;
 }
 
-psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spec) {
+psdtext::RasterizedText RasterizePsdTextLayer(
+    const psdtext::TextRenderSpec& spec,
+    double* outAnchorShiftX = nullptr,
+    double* outAnchorShiftY = nullptr) {
+    if (outAnchorShiftX) *outAnchorShiftX = 0.0;
+    if (outAnchorShiftY) *outAnchorShiftY = 0.0;
     if (!spec.horizontal) {
         throw std::runtime_error("v36 raster refresh currently supports horizontal Photoshop text layers only.");
     }
@@ -1296,7 +1334,7 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
     if (spec.warped_text) {
         throw std::runtime_error("This Photoshop text layer uses text warp. v36 preserves the PSD metadata but will not rasterize a wrong unwarped cache.");
     }
-    if (spec.rotated_or_skewed) {
+    if (spec.rotated_or_skewed && !spec.has_geometry_transform) {
         throw std::runtime_error("This Photoshop text layer uses rotation/skew/reflection. v36 refuses to rasterize it incorrectly. Positive axis-aligned text scaling is supported.");
     }
     if (spec.advanced_text_style) {
@@ -1474,12 +1512,34 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
         return out;
     }
 
-    auto rendered = textraster::Rasterize(makeRequest(
+    auto finalReq = makeRequest(
         Utf8ToWide(spec.text_utf8),
         *targetFont,
         spec.font_size,
         static_cast<float>(spec.horizontal_scale * calibrationX),
-        static_cast<float>(spec.vertical_scale * calibrationY)));
+        static_cast<float>(spec.vertical_scale * calibrationY));
+    double origCenterX = 0.0, origCenterY = 0.0;
+    bool preserveCenter = false;
+    if (spec.has_geometry_transform) {
+        const double sx = spec.user_scale_x;
+        const double sy = spec.user_scale_y;
+        const double rad = spec.user_rotation_degrees * 3.14159265358979323846 / 180.0;
+        const double c = std::cos(rad);
+        const double s = std::sin(rad);
+        const double calSx = spec.horizontal_scale * calibrationX * sx;
+        const double calSy = spec.vertical_scale * calibrationY * sy;
+        finalReq.use_affine_matrix = true;
+        finalReq.m11 = static_cast<float>(calSx * c);
+        finalReq.m12 = static_cast<float>(calSx * s);
+        finalReq.m21 = static_cast<float>(-calSy * s);
+        finalReq.m22 = static_cast<float>(calSy * c);
+        if (spec.has_reference_raster_ink) {
+            origCenterX = (spec.reference_ink_left + spec.reference_ink_right) * 0.5;
+            origCenterY = (spec.reference_ink_top + spec.reference_ink_bottom) * 0.5;
+            preserveCenter = true;
+        }
+    }
+    auto rendered = textraster::Rasterize(finalReq);
 
     const int width = rendered.local_crop_right - rendered.local_crop_left;
     const int height = rendered.local_crop_bottom - rendered.local_crop_top;
@@ -1493,8 +1553,17 @@ psdtext::RasterizedText RasterizePsdTextLayer(const psdtext::TextRenderSpec& spe
     const double absInkRight = documentAnchorX + rendered.local_ink_right;
     const double absInkBottom = documentAnchorY + rendered.local_ink_bottom;
 
-    out.left = static_cast<int32_t>(std::floor(documentAnchorX + rendered.local_crop_left));
-    out.top = static_cast<int32_t>(std::floor(documentAnchorY + rendered.local_crop_top));
+    double shiftX = 0.0, shiftY = 0.0;
+    if (preserveCenter) {
+        const double newCx = documentAnchorX + (rendered.local_ink_left + rendered.local_ink_right) * 0.5;
+        const double newCy = documentAnchorY + (rendered.local_ink_top + rendered.local_ink_bottom) * 0.5;
+        shiftX = std::round(origCenterX - newCx);
+        shiftY = std::round(origCenterY - newCy);
+        if (outAnchorShiftX) *outAnchorShiftX = shiftX;
+        if (outAnchorShiftY) *outAnchorShiftY = shiftY;
+    }
+    out.left = static_cast<int32_t>(std::floor(documentAnchorX + shiftX + rendered.local_crop_left));
+    out.top = static_cast<int32_t>(std::floor(documentAnchorY + shiftY + rendered.local_crop_top));
     out.right = out.left + width;
     out.bottom = out.top + height;
 
@@ -1547,6 +1616,12 @@ struct LayerInfo {
     std::optional<std::array<int32_t, 4>> originalBounds;
     int32_t translationX = 0;
     int32_t translationY = 0;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+    double rotationDegrees = 0.0;
+    bool aspectLocked = true;
+    bool autoFitEnabled = true;
+    double autoFitMinFontSize = 0.0;
     bool dirty = false;
     bool fontChanged = false;
     bool fontSizeChanged = false;
@@ -1590,10 +1665,16 @@ bool HasTextTranslation(const LayerInfo& layer) noexcept {
     return layer.translationX != 0 || layer.translationY != 0;
 }
 
+bool HasTextGeometryTransform(const LayerInfo& layer) noexcept {
+    return std::fabs(layer.scaleX - 1.0) > 1e-6 ||
+           std::fabs(layer.scaleY - 1.0) > 1e-6 ||
+           std::fabs(layer.rotationDegrees) > 1e-6;
+}
+
 bool HasTextRasterChange(const LayerInfo& layer) noexcept {
     return layer.editedText != layer.originalText || layer.fontChanged ||
            layer.fontSizeChanged || layer.colorChanged || layer.alignmentChanged ||
-           layer.textBoxChanged;
+           layer.textBoxChanged || HasTextGeometryTransform(layer);
 }
 
 bool HasVisualTextChange(const LayerInfo& layer) noexcept {
@@ -1765,6 +1846,19 @@ std::optional<qiewer::psdedit::ViewportRect> ComputeImageMaskBounds(const ImageL
             static_cast<float>(mb.left), static_cast<float>(mb.top),
             static_cast<float>(mb.right), static_cast<float>(mb.bottom)};
     }
+    // In free-bounds (整图显示) mode, keep the original pixel mask size and
+    // only follow the layer center shift so aspect-ratio changes do not warp it.
+    if (image.containerMode == ContainerMode::Removed) {
+        const double origCx = image.originalContainer.x + image.originalContainer.width * 0.5;
+        const double origCy = image.originalContainer.y + image.originalContainer.height * 0.5;
+        const double curCx = image.currentContainer.x + image.currentContainer.width * 0.5;
+        const double curCy = image.currentContainer.y + image.currentContainer.height * 0.5;
+        const double dx = curCx - origCx;
+        const double dy = curCy - origCy;
+        return qiewer::psdedit::ViewportRect{
+            static_cast<float>(mb.left + dx), static_cast<float>(mb.top + dy),
+            static_cast<float>(mb.right + dx), static_cast<float>(mb.bottom + dy)};
+    }
     const double ow = std::max(1.0, image.originalContainer.width);
     const double oh = std::max(1.0, image.originalContainer.height);
     const double sx = image.currentContainer.width / ow;
@@ -1807,15 +1901,46 @@ std::optional<qiewer::psdedit::ViewportPlacement> ViewportImagePlacement(const I
         rotation};
 }
 
+void ApplyFreeBoundsFitPlacement(ImageLayerUiInfo& ii, ImageFitMode mode, bool preserveCurrentCenter) {
+    const auto [srcW, srcH] = ImageIntrinsicSize(ii);
+    const double refW = std::max(1.0, ii.originalContainer.width);
+    const double refH = std::max(1.0, ii.originalContainer.height);
+    const double cx = preserveCurrentCenter
+        ? (ii.currentContainer.x + ii.currentContainer.width * 0.5)
+        : (ii.originalContainer.x + ii.originalContainer.width * 0.5);
+    const double cy = preserveCurrentCenter
+        ? (ii.currentContainer.y + ii.currentContainer.height * 0.5)
+        : (ii.originalContainer.y + ii.originalContainer.height * 0.5);
+    const ImageFitMode safeMode = (mode == ImageFitMode::Stretch) ? ImageFitMode::Contain : mode;
+    const ImagePlacement placed = ResolveImagePlacement(srcW, srcH, refW, refH, safeMode, 1.0, 0.0, 0.0);
+    ii.fitMode = safeMode;
+    ii.containerMode = ContainerMode::Removed;
+    ii.currentContainer.x = cx - placed.width * 0.5;
+    ii.currentContainer.y = cy - placed.height * 0.5;
+    ii.currentContainer.width = placed.width;
+    ii.currentContainer.height = placed.height;
+    ii.removedBaseContainer = ii.currentContainer;
+    ii.removedBaseValid = true;
+    ii.removedScale = 1.0;
+    ii.userScale = 1.0;
+    ii.offsetX = 0.0;
+    ii.offsetY = 0.0;
+    ii.pendingRaster.reset();
+    SyncImageBoundsFromContainer(ii);
+}
+
 void BakeImageIntoRemovedContainer(ImageLayerUiInfo& ii) {
+    const ImageFitMode savedFit = ii.sourceImage ? ii.fitMode : ImageFitMode::Stretch;
+    const double rot = ii.currentContainer.rotation + ii.imageRotation;
     ii.currentContainer = CurrentImageContentFrame(ii);
+    ii.currentContainer.rotation = rot;
     ii.removedBaseContainer = ii.currentContainer;
     ii.removedBaseValid = true;
     ii.removedScale = 1.0;
     ii.containerMode = ContainerMode::Removed;
-    // The image now *is* its own container. Content-local transforms are baked
-    // into the new frame so later move/scale/rotate operations follow that frame.
-    ii.fitMode = ImageFitMode::Stretch;
+    // Preserve fitMode when a replacement image exists so users can toggle
+    // fit modes (Contain/Cover/Center) or boundary mode losslessly in place.
+    ii.fitMode = ii.sourceImage ? savedFit : ImageFitMode::Stretch;
     ii.userScale = 1.0;
     ii.offsetX = 0.0;
     ii.offsetY = 0.0;
@@ -1948,15 +2073,18 @@ struct BatchPendingEdit {
     bool contentOverridden = false;
     bool fontSizeOverridden = false;
     double fontSize = 0.0;
-    bool autoFitEnabled = false;
+    bool autoFitEnabled = true;
+    bool autoFitOverridden = false;
     double autoFitMinFontSize = 0.0;
     double autoFitResultSize = 0.0;
     bool autoFitFailed = false;
     bool canvasShiftApplied = false;
     int32_t shiftX = 0;
     int32_t shiftY = 0;
+    bool freeBoundsOverridden = false;
+    bool freeBounds = false;
     bool fitModeOverridden = false;
-    ImageFitMode fitMode = ImageFitMode::Contain;
+    ImageFitMode fitMode = ImageFitMode::Cover;
     bool transformOverridden = false;
     double userScale = 1.0;
     double offsetX = 0.0;
@@ -2184,6 +2312,7 @@ public:
     virtual bool hasVisibilityEdit() const = 0;
     virtual const std::unordered_map<size_t, bool>& visibilityOverrides() const = 0;
     virtual LayerCapability imageSourceReplacementCapability(size_t i) const = 0;
+    virtual bool canRewriteSmartObjectBounds(size_t i, std::string* reason = nullptr) const = 0;
     virtual LayerCapability imageContainerTransformCapability(size_t i) const = 0;
     virtual LayerCapability imageContentTransformCapability(size_t i) const = 0;
     virtual LayerCapability textContainerTransformCapability(size_t i) const = 0;
@@ -2450,8 +2579,26 @@ public:
             std::unordered_map<const DecodedReplacementImage*,
                 std::shared_ptr<const qiewer::psdedit::ViewportPixels>> sharedPixels;
             for (const auto& text : entries_) {
-                if (HasTextTranslation(text))
+                const bool geomChanged = HasTextGeometryTransform(text);
+                if (geomChanged && text.originalBounds) {
+                    const auto& ob = *text.originalBounds;
+                    const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+                    const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+                    const double cx = (static_cast<double>(ob[1] + ob[3]) * 0.5) + text.translationX;
+                    const double cy = (static_cast<double>(ob[0] + ob[2]) * 0.5) + text.translationY;
+                    const double dw = origW * text.scaleX;
+                    const double dh = origH * text.scaleY;
+                    qiewer::psdedit::ViewportLayerOverride ov;
+                    ov.recordIndex = text.stackIndex;
+                    ov.placement = qiewer::psdedit::ViewportPlacement{
+                        {static_cast<float>(cx - dw * 0.5), static_cast<float>(cy - dh * 0.5),
+                         static_cast<float>(cx + dw * 0.5), static_cast<float>(cy + dh * 0.5)},
+                        std::nullopt,
+                        static_cast<float>(text.rotationDegrees)};
+                    overrides.push_back(std::move(ov));
+                } else if (HasTextTranslation(text)) {
                     translations.push_back({text.stackIndex, text.translationX, text.translationY});
+                }
             }
             for (const auto& image : image_entries_) {
                 const bool replaced = image.sourceImage != nullptr;
@@ -2659,9 +2806,20 @@ public:
                 working.setTextBoxBounds(i, tb[0], tb[1], tb[2], tb[3]);
             }
 
+            if (HasTextGeometryTransform(e)) {
+                requireSavePsdCapability(
+                    operationCapability(e.stackIndex, psdtext::LayerOperation::TextGeometryScale),
+                    "text geometry transform");
+                working.setTextTransform(i, e.scaleX, e.scaleY, e.rotationDegrees);
+            }
             if (visualChanged) {
                 auto renderSpec = working.renderSpec(i);
-                working.setRasterizedText(i, RasterizePsdTextLayer(renderSpec));
+                double anchorShiftX = 0.0, anchorShiftY = 0.0;
+                auto rasterized = RasterizePsdTextLayer(renderSpec, &anchorShiftX, &anchorShiftY);
+                if (HasTextGeometryTransform(e)) {
+                    working.setTextTransform(i, e.scaleX, e.scaleY, e.rotationDegrees, anchorShiftX, anchorShiftY);
+                }
+                working.setRasterizedText(i, std::move(rasterized));
             }
         }
 
@@ -2784,6 +2942,14 @@ public:
                 transform.offset_x = e.offsetX;
                 transform.offset_y = e.offsetY;
                 transform.rotation_degrees = e.imageRotation + e.currentContainer.rotation;
+                if (e.containerMode == ContainerMode::Removed) {
+                    // In free-bounds mode, e.left/top/right/bottom already holds
+                    // the placed image rectangle, so rasterize it 1:1 into tw x th.
+                    transform.fit_mode = ImageFitMode::Stretch;
+                    transform.scale = 1.0;
+                    transform.offset_x = 0.0;
+                    transform.offset_y = 0.0;
+                }
                 const uint32_t tw = static_cast<uint32_t>(e.right - e.left);
                 const uint32_t th = static_cast<uint32_t>(e.bottom - e.top);
                 std::shared_ptr<DecodedReplacementImage> effectiveSource = e.sourceImage;
@@ -2798,13 +2964,13 @@ public:
                     transform.fit_mode = ImageFitMode::Stretch;
                 }
                 const auto pendingRaster = TransformReplacementImage(*effectiveSource, tw, th, transform);
-                if (!e.hasAlpha && !e.emptyLayer) {
+                if (!e.hasAlpha && !e.emptyLayer && (e.protectionFlags & 1u) != 0) {
                     bool transparent = false;
                     for (size_t px = 3; px < pendingRaster.rgba.size(); px += 4) {
                         if (pendingRaster.rgba[px] != 255) { transparent = true; break; }
                     }
                     if (transparent) {
-                        throw std::runtime_error("Image replacement exposes transparency but the target PSD layer has no alpha channel.");
+                        throw std::runtime_error("Image replacement exposes transparency but the target PSD layer has transparency locked (e.g. Background layer).");
                     }
                 }
 
@@ -2822,18 +2988,20 @@ public:
                         e.smartObjectId.empty() ||
                         embeddedSmartSourcesWritten.insert(e.smartObjectId).second;
                     if (writeSharedSource) {
+                        const bool rewriteFreeBounds =
+                            e.containerMode == ContainerMode::Removed &&
+                            working.canRewriteSmartObjectBounds(i);
+                        const uint32_t outSrcW = rewriteFreeBounds ? tw : e.smartObjectSourceWidth;
+                        const uint32_t outSrcH = rewriteFreeBounds ? th : e.smartObjectSourceHeight;
                         ImageTransform sourceTransform = transform;
-                        if (tw > 0 && th > 0) {
+                        if (!rewriteFreeBounds && tw > 0 && th > 0) {
                             sourceTransform.offset_x =
-                                e.offsetX * static_cast<double>(e.smartObjectSourceWidth) / tw;
+                                e.offsetX * static_cast<double>(outSrcW) / tw;
                             sourceTransform.offset_y =
-                                e.offsetY * static_cast<double>(e.smartObjectSourceHeight) / th;
+                                e.offsetY * static_cast<double>(outSrcH) / th;
                         }
                         auto sourceCanvas = TransformReplacementImage(
-                            *e.sourceImage,
-                            e.smartObjectSourceWidth,
-                            e.smartObjectSourceHeight,
-                            sourceTransform);
+                            *e.sourceImage, outSrcW, outSrcH, sourceTransform);
                         auto pngBytes = EncodePngRgbaWic(sourceCanvas);
 
                         std::filesystem::path replacementPath(e.replacementPath);
@@ -2842,7 +3010,10 @@ public:
                         embeddedNameW += L".png";
                         working.replaceEmbeddedSmartObject(
                             i, pngBytes, WideToUtf8(embeddedNameW), "PNG ",
-                            e.smartObjectSourceWidth, e.smartObjectSourceHeight);
+                            outSrcW, outSrcH);
+                        if (rewriteFreeBounds) {
+                            working.setSmartObjectBoundsTransform(i, e.top, e.left, e.bottom, e.right);
+                        }
                     }
                 }
 
@@ -2917,6 +3088,10 @@ public:
 
     const std::unordered_map<size_t, bool>& visibilityOverrides() const override {
         return visibility_overrides_;
+    }
+
+    bool canRewriteSmartObjectBounds(size_t i, std::string* reason = nullptr) const override {
+        return doc_ ? doc_->canRewriteSmartObjectBounds(i, reason) : false;
     }
 
     LayerCapability imageSourceReplacementCapability(size_t i) const override {
@@ -3182,8 +3357,11 @@ bool GroupScaleCapability(const UnifiedLayerRef& group, std::wstring* reason) {
     }
     for (const auto& child : descendants) {
         if (child.kind == UnifiedLayerKind::Text) {
-            if (reason) *reason = L"组内包含文字图层；textGeometryScale 未开放，当前仅支持整体移动。";
-            return false;
+            if (!PsdTextGeometryScaleEnabled(*g_doc, child.sourceIndex)) {
+                if (reason) *reason = L"组内包含受限文字图层，当前仅支持整体移动。";
+                return false;
+            }
+            continue;
         }
         if (child.kind == UnifiedLayerKind::Image) {
             const auto& ii = g_doc->imageInfo(child.sourceIndex);
@@ -3277,7 +3455,24 @@ void ScaleGroupDescendantsFromBaseline(const UnifiedLayerRef& group, const IText
     const double sx = std::max(0.05, newBounds.width / oldBounds.width);
     const double sy = std::max(0.05, newBounds.height / oldBounds.height);
     for (const auto& child : CollectGroupDescendantLayers(group)) {
-        if (child.kind == UnifiedLayerKind::Image &&
+        if (child.kind == UnifiedLayerKind::Text &&
+            child.sourceIndex < g_doc->layerCount() && child.sourceIndex < baseline.layerCount()) {
+            const auto& base = baseline.info(child.sourceIndex);
+            auto& li = g_doc->info(child.sourceIndex);
+            if (!base.originalBounds) continue;
+            const auto& ob = *base.originalBounds;
+            const double baseCx = (static_cast<double>(ob[1] + ob[3]) * 0.5) + base.translationX;
+            const double baseCy = (static_cast<double>(ob[0] + ob[2]) * 0.5) + base.translationY;
+            const double newCx = newBounds.x + (baseCx - oldBounds.x) * sx;
+            const double newCy = newBounds.y + (baseCy - oldBounds.y) * sy;
+            const double origCx = static_cast<double>(ob[1] + ob[3]) * 0.5;
+            const double origCy = static_cast<double>(ob[0] + ob[2]) * 0.5;
+            li.scaleX = std::clamp(base.scaleX * sx, 0.05, 20.0);
+            li.scaleY = std::clamp(base.scaleY * sy, 0.05, 20.0);
+            li.translationX = std::clamp<int32_t>(static_cast<int32_t>(std::lround(newCx - origCx)), -1000000, 1000000);
+            li.translationY = std::clamp<int32_t>(static_cast<int32_t>(std::lround(newCy - origCy)), -1000000, 1000000);
+            li.dirty = li.nameChanged || HasVisualTextChange(li);
+        } else if (child.kind == UnifiedLayerKind::Image &&
             child.sourceIndex < g_doc->imageLayerCount() && child.sourceIndex < baseline.imageLayerCount()) {
             const auto& base = baseline.imageInfo(child.sourceIndex);
             auto& ii = g_doc->imageInfo(child.sourceIndex);

@@ -13,6 +13,7 @@
 #include "edit_control_centering.h"
 #include "ui/numeric_scrub_edit.h"
 #include "ui/lucide_icons.h"
+#include "ui/onboarding_welcome_dialog.h"
 #include "operation_gate.h"
 #include "save_policy.h"
 #include "ipc/isolated_process_launch.h"
@@ -86,6 +87,8 @@ constexpr UINT kIdConfirmDelete = 2075;
 constexpr UINT kIdAutoRefreshExternalChanges = 2076;
 constexpr UINT kIdUiAnimations = 2077;
 constexpr UINT kIdClearTemporaryGroup = 2079;
+constexpr UINT kIdOpenOnboardingGuide = 2120;
+constexpr UINT kIdResetOnboardingState = 2121;
 constexpr UINT kIdToolbarShowOnStartup = 2080;
 constexpr UINT kIdStartMaximized = 2081;
 constexpr UINT kIdOpenLastSessionOnStartup = 2082;
@@ -232,6 +235,7 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     text += L"• " + playPause + L" 暂停 / 继续；" + framePrev + L" / " + frameNext + L" 逐帧查看；也可手动进入序列帧模式。\r\n";
     text += L"• " + rawJpg + L" 切换 RAW / JPEG；" + reload + L" 重新加载；" + del + L" 删除。\r\n";
     text += L"• " + copy + L" 复制；" + paste + L" 粘贴图片，按提示选择进入对比或替换。\r\n";
+    text += L"• 打开 PSD / AI 点工具栏“编辑”可免装快编；右键上划加入选片篮，右划进入对比。\r\n";
     text += L"查帮助与改快捷键\r\n";
     text += L"• " + help + L" 查看当前模式帮助；本页键位随“快捷键”设置更新。\r\n";
     text += L"• 在“快捷键”页点击键位框并按新组合；冲突时可替换、互换或取消。\r\n";
@@ -289,6 +293,7 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     text += L"• 转换磁盘文件支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。\r\n";
     text += L"• 要导出未保存的编辑，在编辑器中选择“保存副本”。\r\n";
     text += L"• 转换不会为了满足尺寸主动把小图放大。\r\n";
+    text += L"• 看图时点击右下角 RGB / CMYK 标签可一键互转色彩；CMYK 图可在“保存副本”导出 RGB（sRGB）。\r\n";
 
     section(6);
     text += L"暂存要挑选的图片\r\n";
@@ -303,6 +308,7 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     text += L"阅读 PDF\r\n";
     text += L"• " + prev + L" / " + next + L" 上一页 / 下一页；" + first + L" / " + last + L" 首页 / 末页。\r\n";
     text += L"• " + pdfSearch + L" 搜索文档文字；" + fit + L" 适应窗口；" + details + L" 文件信息。\r\n";
+    text += L"• 含 RGB 图片的 PDF 点击右下角 PDF · RGB 标签可一键转 CMYK。\r\n";
     text += L"查看 3D 模型\r\n";
     text += L"• 左键拖动旋转模型，中键拖动平移，Ctrl + 滚轮调焦。\r\n";
     text += L"• 按住 " + rollHold + L" 拖动鼠标旋转镜头；" + rollReset + L" 重置旋转角。\r\n";
@@ -579,6 +585,10 @@ struct SettingsWindowState {
     std::map<HWND, std::wstring> tooltipTexts;
     std::vector<HWND> switchControls;
     std::array<HWND, kHelpNavCount> helpNavButtons{};
+    HWND openOnboardingGuide = nullptr;
+    HWND resetOnboardingState = nullptr;
+    HWND onboardingStatusLabel = nullptr;
+    bool onboardingReset = false;
     HWND helpText = nullptr;
     int activeHelpSection = 0;
     std::array<LONG, kHelpNavCount> helpSectionOffsets{};
@@ -1363,7 +1373,7 @@ void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
         const int inset = std::max(0, borderWidth / 2);
         // GDI RoundRect takes the corner ellipse diameter, not a radius.
         // The previous 5-DIP value produced almost square 2.5-DIP corners.
-        const int cornerDiameter = std::max(2, ScaleForSettings(state, 10));
+        const int cornerDiameter = std::max(2, ScaleForSettings(state, qiewer::editorshell::kInputRadius * 2));
         RoundRect(dc, inset, inset, std::max(inset + 1, width - inset),
             std::max(inset + 1, height - inset), cornerDiameter, cornerDiameter);
         SelectObject(dc, oldBrush);
@@ -1386,7 +1396,8 @@ void PaintSettingsComboField(SettingsWindowState& state, HWND hwnd, HDC dc) {
     const COLORREF border = !enabled ? SettingsColor(UiPalette::kDivider)
         : focused ? SettingsColor(UiPalette::kToolAccent)
         : hovered ? SettingsColor(UiPalette::kToolSelectedBorder) : SettingsColor(UiPalette::kControlBorder);
-    state.controlSurfaceCache.Paint(dc, client, static_cast<float>(ScaleForSettings(state, 5)),
+    state.controlSurfaceCache.Paint(dc, client,
+        static_cast<float>(ScaleForSettings(state, qiewer::editorshell::kInputRadius)),
         card, true, fill, true, border, static_cast<float>(std::max(1, ScaleForSettings(state, 1))));
 
     const int iconSize = std::max(1, ScaleForSettings(state, 14));
@@ -1892,7 +1903,7 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
             card.y = nextCardY;
             card.width = cardWidth;
             int cursor = nextCardY + 34;
-            const bool helpCard = tab == kSettingsHelpTab;
+            const bool helpCard = tab == kSettingsHelpTab && originalCard.y >= 80;
             const int helpButtonGap = 6;
             const int helpButtonHeight = 28;
             const int helpInnerWidth = std::max(1, cardWidth - 24);
@@ -1923,6 +1934,30 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                     original.y >= originalCard.y + originalCard.height) continue;
                 ControlPlacement& item = state.measuredControls[i];
 
+                if (tab == kSettingsHelpTab && !helpCard) {
+                    if (original.hwnd == state.openOnboardingGuide) {
+                        item.x = left + 12;
+                        item.y = cursor;
+                        item.width = 124;
+                        item.height = 28;
+                        continue;
+                    }
+                    if (original.hwnd == state.resetOnboardingState) {
+                        item.x = left + 12 + 124 + 10;
+                        item.y = cursor;
+                        item.width = 124;
+                        item.height = 28;
+                        continue;
+                    }
+                    if (original.hwnd == state.onboardingStatusLabel) {
+                        const int statusX = left + 12 + 124 + 10 + 124 + 12;
+                        item.x = statusX;
+                        item.y = cursor;
+                        item.width = std::max(80, left + cardWidth - 12 - statusX);
+                        item.height = 28;
+                        continue;
+                    }
+                }
                 if (helpCard) {
                     const auto helpButton = std::find(
                         state.helpNavButtons.begin(), state.helpNavButtons.end(), original.hwnd);
@@ -2824,7 +2859,7 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
         // Narrow-layout measurement already includes the viewport-sized help
         // body.  Adding the tall-window extension a second time would leave a
         // large empty tail below the card and inflate the scroll range.
-        const int cardExtraY = section.tab == kSettingsHelpTab && !state.narrowLayout
+        const int cardExtraY = section.tab == kSettingsHelpTab && section.y >= 80 && !state.narrowLayout
             ? extraY : 0;
         RECT card{
             ScaleForSettings(state, section.x) - state.scrollX,
@@ -3773,16 +3808,23 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->shortcutSafetyText = AddControl(*state, L"STATIC",
                 L"• 保留键：Esc（取消/退出）、Enter（确认）、Tab（切换焦点）、Alt+F4（关闭窗口）始终保留，不可覆盖。\n"
                 L"• 辅助键：裁剪旋转按住 Shift 吸附 15°；裁剪框外 Ctrl+滚轮 切换比例；自动优化按住 Space 临时查看原图。\n"
-                L"• 鼠标：右键手势支持水平拖进入对比、画圈快速打码与竖直拖调对比度；3D 视口左键旋转、中键平移、Ctrl+滚轮调焦。",
+                L"• 鼠标：右键手势支持右划进入对比、上划加入选片篮与画圈文字识别/快速打码；3D 视口左键旋转、中键平移、Ctrl+滚轮调焦。",
                 SS_LEFT, 0, 200, nextShortcutCardY + 34, 668, 74, 0);
 
             // Section 5: 帮助 (Help)
             state->creationTab = kSettingsHelpTab;
-            AddSectionCard(*state, L"使用帮助 · Qiewer " QIEWER_VERSION_WIDE, 184, 12, 696, 520, kSettingsHelpTab);
+            AddSectionCard(*state, L"功能引导", 184, 12, 696, 74, kSettingsHelpTab);
+            state->openOnboardingGuide = AddControl(*state, L"BUTTON", L"查看功能引导",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 196, 44, 124, 28, kIdOpenOnboardingGuide);
+            state->resetOnboardingState = AddControl(*state, L"BUTTON", L"重置首次引导",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 330, 44, 124, 28, kIdResetOnboardingState);
+            state->onboardingStatusLabel = AddControl(*state, L"STATIC", L"",
+                SS_LEFT | SS_CENTERIMAGE, 0, 466, 44, 394, 28, 0);
+            AddSectionCard(*state, L"使用帮助 · Qiewer " QIEWER_VERSION_WIDE, 184, 98, 696, 450, kSettingsHelpTab);
             for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
                 HWND button = AddControl(*state, L"BUTTON", kHelpSectionHeadings[index],
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    196, 40 + static_cast<int>(index) * 43, 140, 35,
+                    196, 128 + static_cast<int>(index) * 43, 140, 35,
                     kIdHelpNavBase + static_cast<UINT>(index));
                 state->helpNavButtons[index] = button;
             }
@@ -3790,8 +3832,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             const wchar_t* helpClass = richEditModule ? L"RICHEDIT50W" : L"EDIT";
             const std::wstring initialHelpText = BuildSettingsHelpText(state->edited);
             state->helpText = AddControl(*state, helpClass, initialHelpText.c_str(),
-                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | WS_VSCROLL,
-                WS_EX_STATICEDGE, 348, 40, 520, 474, 0);
+                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | WS_VSCROLL | WS_BORDER,
+                0, 348, 128, 520, 406, 0);
             CacheHelpSectionOffsets(*state);
             if (state->helpText && richEditModule) {
                 ApplyHelpTextFormatting(*state);
@@ -3826,8 +3868,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->searchClear = AddControl(*state, L"BUTTON", L"清空",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 16, 0, 136, 24, kIdSettingsSearchClear);
             state->searchResults = AddControl(*state, L"LISTBOX", L"",
-                WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                WS_EX_CLIENTEDGE, 16, 0, 136, 180, kIdSettingsSearchResults);
+                WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_BORDER,
+                0, 16, 0, 136, 180, kIdSettingsSearchResults);
             if (state->searchEdit) {
                 SendMessageW(state->searchEdit, 0x1501u /* EM_SETCUEBANNER */, TRUE,
                     reinterpret_cast<LPARAM>(L"搜索设置"));
@@ -4171,6 +4213,26 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     }
                     return 0;
                 }
+            }
+            if (id == kIdOpenOnboardingGuide && HIWORD(wParam) == BN_CLICKED) {
+                ShowOnboardingWelcomeDialog(hwnd, state->instance);
+                return 0;
+            }
+            if (id == kIdResetOnboardingState && HIWORD(wParam) == BN_CLICKED) {
+                const bool ok = ResetOnboardingState(state->edited);
+                if (ok) {
+                    state->onboardingReset = true;
+                    if (state->liveSettings) {
+                        state->liveSettings->onboardingWelcomeVersion = 0u;
+                        state->liveSettings->onboardingModeTipsMask = 0u;
+                    }
+                    if (state->onboardingStatusLabel) {
+                        SetWindowTextW(state->onboardingStatusLabel, L"已重置，下次启动或进入对应模式将重新提示。");
+                    }
+                } else if (state->onboardingStatusLabel) {
+                    SetWindowTextW(state->onboardingStatusLabel, L"重置失败，请检查设置文件权限。");
+                }
+                return 0;
             }
             if (id >= kIdHelpNavBase && id < kIdHelpNavBase + kHelpNavCount &&
                 HIWORD(wParam) == BN_CLICKED) {
@@ -4645,6 +4707,18 @@ bool ClaimRawJpegPreviewNotice(AppSettings& settings) {
     return ApplicationSettingsStore().ClaimRawJpegPreviewNotice(settings);
 }
 
+bool PersistOnboardingWelcomeVersion(AppSettings& settings, std::uint32_t version) {
+    return ApplicationSettingsStore().PersistOnboardingWelcomeVersion(settings, version);
+}
+
+bool PersistOnboardingModeTipRead(AppSettings& settings, std::uint32_t bitMask) {
+    return ApplicationSettingsStore().PersistOnboardingModeTipRead(settings, bitMask);
+}
+
+bool ResetOnboardingState(AppSettings& settings) {
+    return ApplicationSettingsStore().ResetOnboardingState(settings);
+}
+
 bool SettingsSaveCanRetry() noexcept {
     return ApplicationSettingsStore().saveCanRetry();
 }
@@ -4773,6 +4847,7 @@ SettingsDialogResult ShowSettingsDialog(
         PostQuitMessage(static_cast<int>(message.wParam));
     }
 
+    state.result.onboardingReset = state.onboardingReset;
     return state.result;
 }
 

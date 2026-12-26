@@ -350,6 +350,12 @@ struct TextRenderSpec {
     double reference_ink_top = 0.0;
     double reference_ink_right = 0.0;
     double reference_ink_bottom = 0.0;
+
+    // Optional user geometric transform applied cleanly on top of calibrated TySh axes.
+    bool has_geometry_transform = false;
+    double user_scale_x = 1.0;
+    double user_scale_y = 1.0;
+    double user_rotation_degrees = 0.0;
 };
 
 struct RasterizedText {
@@ -427,6 +433,11 @@ public:
     void setTextColor(std::size_t index, double r, double g, double b);
     void setTextJustification(std::size_t index, int justification);
     void setTextBoxBounds(std::size_t index, double left, double top, double right, double bottom);
+    // Apply geometric scale and clockwise rotation (degrees) around the layer
+    // visual center. Serialized natively into TySh xx/xy/yx/yy/tx/ty on save.
+    void setTextTransform(std::size_t index, double scaleX, double scaleY, double rotationDegrees,
+                          double anchorShiftX = 0.0, double anchorShiftY = 0.0);
+    std::optional<std::array<double, 6>> textTransformMatrix(std::size_t index) const;
     void setLayerName(std::size_t index, const std::string& utf8);
     void setImageLayerName(std::size_t index, const std::string& utf8);
     void setImageLayerBounds(std::size_t index, int32_t top, int32_t left, int32_t bottom, int32_t right);
@@ -444,6 +455,11 @@ public:
         const std::string& fileTypeFourCC,
         uint32_t sourceWidth,
         uint32_t sourceHeight);
+    // Returns true for single-instance, axis-aligned, non-warped embedded Smart Objects
+    // whose SoLd/PlLd 8-point Trnf quad can be safely rewritten to match new bounds.
+    bool canRewriteSmartObjectBounds(std::size_t index, std::string* reason = nullptr) const;
+    void setSmartObjectBoundsTransform(
+        std::size_t index, int32_t top, int32_t left, int32_t bottom, int32_t right);
 
     TextRenderSpec renderSpec(std::size_t index) const;
     void setRasterizedText(std::size_t index, RasterizedText raster);
@@ -547,6 +563,12 @@ private:
         std::optional<TextRasterSnapshot> original_raster;
         std::optional<RasterizedText> rasterized;
         std::array<int32_t, 2> translation = {0, 0};
+        bool has_geometry_transform = false;
+        double user_scale_x = 1.0;
+        double user_scale_y = 1.0;
+        double user_rotation_degrees = 0.0;
+        double anchor_shift_x = 0.0;
+        double anchor_shift_y = 0.0;
     };
 
 

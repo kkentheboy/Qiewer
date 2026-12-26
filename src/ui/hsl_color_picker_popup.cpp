@@ -239,6 +239,9 @@ struct PickerState {
     bool syncingHex = false;
     bool done = false;
     bool applied = false;
+    bool explicitCancel = false;
+    bool dismissedInactive = false;
+    bool dismissedByTrigger = false;
 
     HslColor hsl{};
     std::function<void(std::uint32_t)> onPreview;
@@ -714,6 +717,7 @@ LRESULT CALLBACK HexEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPA
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
+                st->explicitCancel = true;
                 st->done = true;
                 return 0;
             }
@@ -779,6 +783,7 @@ LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         }
         case WM_ACTIVATE:
             if (st && LOWORD(wParam) == WA_INACTIVE) {
+                st->dismissedInactive = true;
                 st->done = true;
             }
             return 0;
@@ -837,6 +842,7 @@ LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             if (GetCapture() == hwnd) ReleaseCapture();
             if (wasPressed != HitKind::None && st->HitTestButtonOrPreset(x, y) == wasPressed) {
                 if (wasPressed == HitKind::Cancel) {
+                    st->explicitCancel = true;
                     st->applied = false;
                     st->done = true;
                 } else if (wasPressed == HitKind::Apply) {
@@ -905,7 +911,7 @@ LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_KEYDOWN:
-            if (st && wParam == VK_ESCAPE) { st->done = true; return 0; }
+            if (st && wParam == VK_ESCAPE) { st->explicitCancel = true; st->done = true; return 0; }
             if (st && wParam == VK_RETURN) { st->applied = true; st->done = true; return 0; }
             break;
         case WM_GETDLGCODE:
@@ -1048,9 +1054,10 @@ bool ShowHslColorPicker(
     st.EmitPreview();
 
     MSG msg{};
+    bool quitReceived = false;
     while (!st.done && IsWindow(st.hwnd) && (!owner || IsWindow(owner))) {
         const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got == 0) { PostQuitMessage(static_cast<int>(msg.wParam)); break; }
+        if (got == 0) { quitReceived = true; PostQuitMessage(static_cast<int>(msg.wParam)); break; }
         if (got < 0) break;
         if (st.done) {
             // WM_ACTIVATE(WA_INACTIVE) fired synchronously inside GetMessageW
@@ -1058,6 +1065,7 @@ bool ShowHslColorPicker(
             // click on triggerButton so clicking the same button toggles closed.
             if (triggerButton && msg.hwnd == triggerButton &&
                 (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)) {
+                st.dismissedByTrigger = true;
                 break;
             }
             TranslateMessage(&msg);
@@ -1066,6 +1074,20 @@ bool ShowHslColorPicker(
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    if (!st.applied && !st.explicitCancel && st.dismissedInactive && !st.dismissedByTrigger &&
+        !quitReceived && (!owner || IsWindow(owner)) && st.CurrentRgb() != initialRgb) {
+        bool pointerOnTrigger = false;
+        if (triggerButton && IsWindow(triggerButton)) {
+            POINT cursor{};
+            RECT triggerRect{};
+            if (GetCursorPos(&cursor) && GetWindowRect(triggerButton, &triggerRect) &&
+                PtInRect(&triggerRect, cursor) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                pointerOnTrigger = true;
+            }
+        }
+        if (!pointerOnTrigger) st.applied = true;
     }
 
     if (GetCapture() == st.hwnd) ReleaseCapture();

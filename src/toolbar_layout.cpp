@@ -390,8 +390,8 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             {EditorCardId::CropModule, L"裁剪", true, {
                 transformTabsRow, imageParametersHeading, imageOriginalRow, imageOutputRow,
                 ActionRow(Shape::Full, {Action::CropAspect}),
-                ActionRow(Shape::CropDimensions,
-                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight}),
+                LabeledActionRow(Shape::CropDimensions,
+                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::TwoColumns,
                     {Action::CropFlipHorizontal, Action::CropFlipVertical}),
                 ActionRow(Shape::TwoColumns,
@@ -402,15 +402,15 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 transformTabsRow, imageParametersHeading, imageOriginalRow, imageOutputRow, unitDpiRow,
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
-                ActionRow(Shape::CropDimensions,
-                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                LabeledActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::TwoColumns, {Action::CropCancel, Action::TransformApply})}}};
         result[4] = {
             {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 transformTabsRow, imageParametersHeading, imageOriginalRow, imageOutputRow, unitDpiRow,
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
-                ActionRow(Shape::CropDimensions,
-                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                LabeledActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
@@ -419,8 +419,8 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 transformTabsRow, imageParametersHeading, imageOriginalRow, imageOutputRow, unitDpiRow,
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
-                ActionRow(Shape::CropDimensions,
-                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                LabeledActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
                 ActionRow(Shape::TwoColumns, {Action::CropCancel, Action::TransformApply})}}};
         result[6] = {
@@ -703,6 +703,44 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
             cardId, ids[0], labelBounds, labelBounds.right > labelBounds.left && visibleRow});
         layout.actions.push_back(EditorInspectorActionLayout{
             cardId, ids[1], valueBounds, valueBounds.right > valueBounds.left && visibleRow});
+        return;
+    }
+
+    if (shape == InspectorActionRowShape::CropDimensions && count == 3u &&
+        ((fieldLabels[0] && *fieldLabels[0]) || (fieldLabels[1] && *fieldLabels[1]))) {
+        const float labelWidth = std::min(Scale(16.0f, uiScale), std::max(0.0f, boundedWidth * 0.12f));
+        const float labelGap = std::min(Scale(2.0f, uiScale), std::max(0.0f, boundedWidth * 0.02f));
+        const float innerGap = std::min(gap, Scale(4.0f, uiScale));
+        const float lockWidth = std::min(Scale(26.0f, uiScale),
+            std::max(0.0f, (boundedWidth - 2.0f * (labelWidth + labelGap + innerGap)) * 0.25f));
+        const float editWidth = std::max(0.0f,
+            (boundedWidth - 2.0f * (labelWidth + labelGap) - lockWidth - 2.0f * innerGap) * 0.5f);
+        float x = innerLeft;
+        const ToolbarRectF leftLabelBounds{x, y, x + labelWidth, y + rowHeight};
+        if (fieldLabels[0] && *fieldLabels[0]) {
+            layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
+                cardId, leftLabelBounds, fieldLabels[0],
+                leftLabelBounds.right > leftLabelBounds.left && visibleRow});
+        }
+        x = leftLabelBounds.right + labelGap;
+        const ToolbarRectF widthBounds{x, y, x + editWidth, y + rowHeight};
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[0], widthBounds, widthBounds.right > widthBounds.left && visibleRow});
+        x = widthBounds.right + innerGap;
+        const ToolbarRectF lockBounds{x, y, x + lockWidth, y + rowHeight};
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[1], lockBounds, lockBounds.right > lockBounds.left && visibleRow});
+        x = lockBounds.right + innerGap;
+        const ToolbarRectF rightLabelBounds{x, y, x + labelWidth, y + rowHeight};
+        if (fieldLabels[1] && *fieldLabels[1]) {
+            layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
+                cardId, rightLabelBounds, fieldLabels[1],
+                rightLabelBounds.right > rightLabelBounds.left && visibleRow});
+        }
+        x = rightLabelBounds.right + labelGap;
+        const ToolbarRectF heightBounds{x, y, std::max(x, innerLeft + boundedWidth), y + rowHeight};
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[2], heightBounds, heightBounds.right > heightBounds.left && visibleRow});
         return;
     }
 

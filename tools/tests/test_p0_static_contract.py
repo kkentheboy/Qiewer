@@ -163,9 +163,31 @@ check('SetScrollInfo(state.hwnd, SB_VERT, &info, FALSE)' in settings_scroll and
 # AI/PSD share shell grammar for common controls and avoid ordinary whole-workspace erase.
 check('enum class ToolGlyph' in theme and 'BuildInspectorSplit' in theme and 'DrawHistoryPane' in theme,
       'shared Editor Shell icons/history layout are missing')
-check('s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton' in ai_ui and
-      's.bottomPanelRect = RECT{};' in ai_ui and 'editorshell::BuildInspectorSplit' in ai_ui,
-      'AI does not use the shared icon rail and fixed Inspector history')
+ai_rail = ai_ui[ai_ui.index('// Left icon rail'):ai_ui.index('// Right inspector dock')]
+ai_header = ai_ui[ai_ui.index('// Unified inspector header'):ai_ui.index('const int contentTop = rightTop + headerH;')]
+ai_history = ai_ui[ai_ui.index('const auto split = editorshell::BuildInspectorSplit'):ai_ui.index('// Unified inspector header')]
+ai_tool_glyphs = {
+    'SelectTool': 'Select', 'ColorTool': 'Color', 'ClusterTool': 'Cluster',
+    'TransformTool': 'Transform', 'Undo': 'Undo', 'Redo': 'Redo',
+    'MoreCommands': 'Menu', 'Close': 'Exit',
+}
+check(all(f'move(s.{name}ToolButton, leftX + 6, ly, leftW - 12, editorshell::kToolButtonHeight, TRUE);' in ai_rail
+          for name in ('select', 'color', 'cluster', 'transform')) and
+      all(f'move(s.{name}Button,' in ai_header for name in ('undo', 'redo')) and
+      'const HWND actions[]{s.moreCommandsButton,s.closeButton};' in ai_ui and
+      'move(control, 6, actionY, leftW - 12, editorshell::kToolButtonHeight, TRUE);' in ai_ui and
+      all(re.search(rf'case kId{button}:\s*glyph = editorshell::ToolGlyph::{glyph};\s*break;', ai_ui)
+          for button, glyph in ai_tool_glyphs.items()) and
+      'editorshell::DrawToolGlyph(dis->hDC,glyphRect,visual.text,glyph);' in ai_ui,
+      'AI tool rail and Inspector actions do not use the shared icon controls')
+check('s.bottomPanelRect = RECT{};' in ai_ui and
+      's.historyHeight, s.historyCollapsed' in ai_history and
+      's.inspectorSplit = {makeRect(split.upper' in ai_history and
+      'makeRect(split.header.left' in ai_history and 'makeRect(split.history.left' in ai_history and
+      re.search(r'editorshell::DrawHistoryPane\(dc,s\.inspectorSplit,s\.uiFont,s\.historyCollapsed,\s*'
+                r'static_cast<int>\(s\.history\.size\(\)\+1\),static_cast<int>\(s\.historyCursor\)', ai_ui) and
+      'PtInRect(&s->inspectorSplit.header,p)' in ai_ui and 's->historyCollapsed=!s->historyCollapsed;' in ai_ui,
+      'AI does not use the fixed Inspector history split and shared history renderer')
 check('g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton' in psd_ui and
       'g_bottomPanelRect = RECT{};' in psd_ui and 'editorshell::BuildInspectorSplit' in psd_ui,
       'PSD does not use the shared icon rail and fixed Inspector history')

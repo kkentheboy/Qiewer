@@ -1,6 +1,10 @@
 #include "../../src/toolbar_layout.h"
 #include "../../src/ui_theme.h"
 #include "../../src/ui/numeric_scrub_edit.h"
+#ifdef _WIN32
+#include "../../src/ui/onboarding_tips.h"
+#include "../../src/ui/onboarding_welcome_layout.h"
+#endif
 #include <utility>
 
 #include <algorithm>
@@ -565,9 +569,21 @@ void TestEditorInspectorGeometryAndStableIds() {
         CHECK(cropReset->bounds.bottom <= cropConfirm->bounds.top);
         CHECK(NearlyEqual(cropConfirm->bounds.top, cropCancel->bounds.top));
     }
-    CHECK(crop.fieldLabels.size() == 1u);
-    if (crop.fieldLabels.size() == 1u) {
+    CHECK(crop.fieldLabels.size() == 3u);
+    if (crop.fieldLabels.size() == 3u) {
         CHECK(std::wstring(crop.fieldLabels[0].text) == L"图像参数" && crop.fieldLabels[0].sectionHeading);
+        CHECK(std::wstring(crop.fieldLabels[1].text) == L"宽" && crop.fieldLabels[1].visible);
+        CHECK(std::wstring(crop.fieldLabels[2].text) == L"高" && crop.fieldLabels[2].visible);
+        const auto* cropW = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropWidth);
+        const auto* cropLock = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspectLock);
+        const auto* cropH = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropHeight);
+        CHECK(cropW && cropLock && cropH);
+        if (cropW && cropLock && cropH) {
+            CHECK(crop.fieldLabels[1].bounds.right <= cropW->bounds.left + 0.01f);
+            CHECK(cropW->bounds.right <= cropLock->bounds.left + 0.01f);
+            CHECK(cropLock->bounds.right <= crop.fieldLabels[2].bounds.left + 0.01f);
+            CHECK(crop.fieldLabels[2].bounds.right <= cropH->bounds.left + 0.01f);
+        }
     }
 
     input.cropTransformMode = fasticc::CropTransformSubMode::FixedSize;
@@ -592,13 +608,25 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformReset) == nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply)->visible);
-    CHECK(cropFixedExact.fieldLabels.size() == 2u);
-    if (cropFixedExact.fieldLabels.size() == 2u) {
+    CHECK(cropFixedExact.fieldLabels.size() == 4u);
+    if (cropFixedExact.fieldLabels.size() == 4u) {
         CHECK(std::wstring(cropFixedExact.fieldLabels[0].text) == L"图像参数");
         CHECK(cropFixedExact.fieldLabels[1].cardId == fasticc::EditorCardId::CanvasTransformModule);
         CHECK(std::wstring(cropFixedExact.fieldLabels[1].text) == L"DPI");
         CHECK(cropFixedExact.fieldLabels[1].visible);
         CHECK(cropFixedExact.fieldLabels[1].bounds.right > cropFixedExact.fieldLabels[1].bounds.left);
+        CHECK(std::wstring(cropFixedExact.fieldLabels[2].text) == L"宽" && cropFixedExact.fieldLabels[2].visible);
+        CHECK(std::wstring(cropFixedExact.fieldLabels[3].text) == L"高" && cropFixedExact.fieldLabels[3].visible);
+        const auto* resizeW = FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeWidth);
+        const auto* resizeLock = FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeLock);
+        const auto* resizeH = FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeHeight);
+        CHECK(resizeW && resizeLock && resizeH);
+        if (resizeW && resizeLock && resizeH) {
+            CHECK(cropFixedExact.fieldLabels[2].bounds.right <= resizeW->bounds.left + 0.01f);
+            CHECK(resizeW->bounds.right <= resizeLock->bounds.left + 0.01f);
+            CHECK(resizeLock->bounds.right <= cropFixedExact.fieldLabels[3].bounds.left + 0.01f);
+            CHECK(cropFixedExact.fieldLabels[3].bounds.right <= resizeH->bounds.left + 0.01f);
+        }
     }
 
     input.cropTransformResizeNeedsFitChoice = true;
@@ -1592,6 +1620,83 @@ void TestUiToastTiming() {
 
 }  // namespace
 
+#ifdef _WIN32
+void TestOnboardingWelcomeGeometry() {
+    using namespace fasticc;
+    const auto inside = [](const RECT& r, int width, int height) {
+        return r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height &&
+            r.right > r.left && r.bottom > r.top;
+    };
+    const auto separate = [](const RECT& a, const RECT& b) {
+        return a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+    };
+    for (UINT dpi : {96u, 120u, 144u, 168u, 192u, 288u, 336u}) {
+        const auto scale = [dpi](int dip) { return OnboardingWelcomeScale(dip, dpi); };
+        for (const POINT work : {POINT{1366, 728}, POINT{1024, 560}, POINT{640, 360},
+                                 POINT{320, 240}, POINT{320, 180}}) {
+            const int width = std::max(1, std::min(scale(848), static_cast<int>(work.x) - scale(24)));
+            const int height = std::max(1, std::min(scale(520), static_cast<int>(work.y) - scale(24)));
+            const UINT fitted = OnboardingWelcomeLayoutDpi(dpi, width, height);
+            for (int lines : {1, 3, 8}) {
+                const int textHeight = OnboardingWelcomeScale(16, fitted) * lines;
+                const auto layout = BuildOnboardingWelcomeContentLayout(width, height, fitted, textHeight);
+                CHECK(inside(layout.heading, width, height));
+                CHECK(inside(layout.body, width, height));
+                CHECK(inside(layout.primary, width, height));
+                CHECK(inside(layout.back, width, height));
+                CHECK(inside(layout.close, width, height));
+                CHECK(separate(layout.stage, layout.body));
+                CHECK(separate(layout.stage, layout.primary));
+                CHECK(separate(layout.stage, layout.back));
+                CHECK(separate(layout.body, layout.primary));
+                CHECK(separate(layout.body, layout.back));
+                CHECK(separate(layout.heading, layout.close));
+                CHECK(separate(layout.primary, layout.back));
+                if (textHeight > layout.body.bottom - layout.body.top)
+                    CHECK(inside(layout.scrollTrack, width, height));
+            }
+        }
+    }
+    const auto reported = BuildOnboardingWelcomeContentLayout(1324, 686, 168u,
+        OnboardingWelcomeScale(32, 168u));
+    CHECK(reported.body.bottom > reported.body.top);
+    CHECK(separate(reported.stage, reported.primary));
+    CHECK(separate(reported.stage, reported.back));
+}
+
+void TestOnboardingShortcutGuidance() {
+    using namespace fasticc;
+    AppSettings settings{};
+    auto tip = BuildOnboardingTipContent(OnboardingTipBit::NormalToolbar, settings);
+    CHECK(tip.steps.back().description.find(L"C：裁剪图片") != std::wstring::npos);
+
+    settings.shortcutQuickCrop = MakeShortcutBinding('X', kShortcutModifierCtrl);
+    tip = BuildOnboardingTipContent(OnboardingTipBit::NormalToolbar, settings);
+    CHECK(tip.steps.back().description.find(L"Ctrl+X：裁剪图片") != std::wstring::npos);
+    settings.shortcutQuickCrop = 0u;
+    tip = BuildOnboardingTipContent(OnboardingTipBit::NormalToolbar, settings);
+    CHECK(tip.steps.back().description.find(L"C：裁剪图片") == std::wstring::npos);
+    CHECK(tip.steps.back().description.find(L"裁剪图片（快捷键未绑定）") != std::wstring::npos);
+
+    // The sampler has a fixed fallback while its default key remains free.
+    settings.shortcutColorSampler = 0u;
+    CHECK(OnboardingKeyLabel(settings, ShortcutAction::ColorSampler) == L"I");
+    settings.shortcutQuickCrop = MakeShortcutBinding('I');
+    CHECK(OnboardingKeyLabel(settings, ShortcutAction::ColorSampler).empty());
+    settings.shortcutQuickCrop = settings.shortcutQuickResize;
+    CHECK(OnboardingKeyLabel(settings, ShortcutAction::QuickCrop).empty());
+
+    settings.shortcutModeHelp = 0u;
+    settings.shortcutPdfSearch = 0u;
+    settings.shortcutDifferencePreview = 0u;
+    const auto pdf = BuildOnboardingTipContent(OnboardingTipBit::PdfDocument, settings);
+    const auto compare = BuildOnboardingTipContent(OnboardingTipBit::CompareMode, settings);
+    CHECK(pdf.footerHint.find(L"快捷键未绑定") != std::wstring::npos);
+    CHECK(pdf.steps[1].description.find(L"Ctrl+F") == std::wstring::npos);
+    CHECK(compare.steps.back().title.find(L"快捷键未绑定") != std::wstring::npos);
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--numeric-scrub-hwnd") {
         TestNumericScrubMessageLifecycle();
@@ -1616,5 +1721,9 @@ int main(int argc, char** argv) {
     TestSharedParameterTrackSpan();
     TestUiToastTiming();
     TestNumericScrubMathAcrossDpi();
+#ifdef _WIN32
+    TestOnboardingWelcomeGeometry();
+    TestOnboardingShortcutGuidance();
+#endif
     return gFailures == 0 ? 0 : 1;
 }

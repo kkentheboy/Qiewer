@@ -5463,8 +5463,7 @@
             FailCompressionPreviewUpload();
             return;
         }
-        if (windowMinimized_ || windowMoveSizeActive_ || compareSession_.Panning() ||
-            imageCache_.IsViewportPrefetchPaused()) return;
+        if (windowMinimized_ || windowMoveSizeActive_ || compareSession_.Panning()) return;
         const auto started = fasticc::QueryPerformanceTicks();
         {
             fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::D2dUpload,
@@ -5610,6 +5609,10 @@
             return;
         }
         compressionPreviewUpload_.emplace(std::move(upload));
+        // Drive cooperative upload through the UI feedback ticker as well so
+        // 60 Hz overlay-lease paints cannot starve low-priority WM_TIMER ticks.
+        RefreshUiFeedbackTicker();
+        StepCompressionPreviewUpload();
     }
 
     void HandleCompressionTerminal(std::uint64_t generation) {
@@ -8035,12 +8038,21 @@
     std::optional<std::uint16_t> PromptModelShadingAngleDeg(std::uint16_t currentDeg) {
         struct DialogState {
             HWND edit = nullptr;
+            HWND okBtn = nullptr;
+            HWND cancelBtn = nullptr;
+            HWND hoveredBtn = nullptr;
             HFONT font = nullptr;
+            HBRUSH bgBrush = nullptr;
+            HBRUSH cardBrush = nullptr;
+            UINT dpi = 96u;
             bool accepted = false;
             std::uint16_t angleDeg = qiewer::preview::kDefaultModelShadingAngleDeg;
             bool closed = false;
         } state{};
         state.angleDeg = std::min<std::uint16_t>(currentDeg, qiewer::preview::kMaxModelShadingAngleDeg);
+        state.dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+        state.bgBrush = CreateSolidBrush(qiewer::editorshell::kPanelColor);
+        state.cardBrush = CreateSolidBrush(qiewer::editorshell::kSurfaceCard);
 
         static constexpr wchar_t kClassName[] = L"QiewerShadingAngleDialog";
         const HINSTANCE hInst = GetModuleHandleW(nullptr);
@@ -8056,7 +8068,96 @@
                     return TRUE;
                 }
                 if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+                const auto s = [st](int px) { return MulDiv(px, static_cast<int>(st->dpi), 96); };
                 switch (msg) {
+                case WM_PAINT: {
+                    PAINTSTRUCT ps{};
+                    HDC dc = BeginPaint(hwnd, &ps);
+                    RECT client{};
+                    GetClientRect(hwnd, &client);
+                    if (st->bgBrush) FillRect(dc, &client, st->bgBrush);
+                    RECT card{s(14), s(14), client.right - s(14), s(84)};
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, card, static_cast<float>(s(10)),
+                        qiewer::editorshell::kPanelColor, true, qiewer::editorshell::kSurfaceCard,
+                        true, qiewer::editorshell::kDividerColor,
+                        std::max(1.0f, static_cast<float>(st->dpi) / 96.0f));
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                case WM_CTLCOLORSTATIC: {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, qiewer::editorshell::kTextPrimary);
+                    return reinterpret_cast<INT_PTR>(st->cardBrush ? st->cardBrush : GetStockObject(WHITE_BRUSH));
+                }
+                case WM_CTLCOLOREDIT: {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, qiewer::editorshell::kSurfaceCard);
+                    SetTextColor(hdc, qiewer::editorshell::kTextPrimary);
+                    return reinterpret_cast<INT_PTR>(st->cardBrush ? st->cardBrush : GetStockObject(WHITE_BRUSH));
+                }
+                case WM_DRAWITEM: {
+                    const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+                    if (!draw || draw->CtlType != ODT_BUTTON) break;
+                    if (st->bgBrush) FillRect(draw->hDC, &draw->rcItem, st->bgBrush);
+                    RECT rc = draw->rcItem;
+                    InflateRect(&rc, -s(1), -s(1));
+                    const bool primary = draw->CtlID == IDOK;
+                    const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+                    const bool hovered = st->hoveredBtn == draw->hwndItem;
+                    const COLORREF fill = primary
+                        ? (pressed ? qiewer::editorshell::kPrimarySubmitPress
+                            : hovered ? qiewer::editorshell::kPrimarySubmitHover
+                            : qiewer::editorshell::kPrimarySubmit)
+                        : (pressed ? qiewer::editorshell::kBrandPressedFill
+                            : hovered ? qiewer::editorshell::kBrandHoverFill
+                            : qiewer::editorshell::kSurfaceCard);
+                    const COLORREF border = primary
+                        ? fill
+                        : ((draw->itemState & ODS_FOCUS) ? qiewer::editorshell::kToolAccent
+                            : hovered ? qiewer::editorshell::kToolSelectedBorder
+                            : qiewer::editorshell::kControlBorder);
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        draw->hDC, rc, static_cast<float>(s(7)),
+                        qiewer::editorshell::kPanelColor, true, fill, true, border,
+                        std::max(1.0f, static_cast<float>(st->dpi) / 96.0f));
+                    wchar_t label[32]{};
+                    GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
+                    SetBkMode(draw->hDC, TRANSPARENT);
+                    SetTextColor(draw->hDC, primary ? RGB(255, 255, 255) : qiewer::editorshell::kTextPrimary);
+                    const HGDIOBJ oldFont = st->font ? SelectObject(draw->hDC, st->font) : nullptr;
+                    DrawTextW(draw->hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (oldFont) SelectObject(draw->hDC, oldFont);
+                    if ((draw->itemState & ODS_FOCUS) != 0) {
+                        RECT focus = rc;
+                        InflateRect(&focus, -s(3), -s(3));
+                        DrawFocusRect(draw->hDC, &focus);
+                    }
+                    return TRUE;
+                }
+                case WM_MOUSEMOVE: {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    HWND child = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE);
+                    HWND next = (child == st->okBtn || child == st->cancelBtn) ? child : nullptr;
+                    if (next != st->hoveredBtn) {
+                        HWND prev = st->hoveredBtn;
+                        st->hoveredBtn = next;
+                        if (prev) InvalidateRect(prev, nullptr, FALSE);
+                        if (next) InvalidateRect(next, nullptr, FALSE);
+                    }
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    break;
+                }
+                case WM_MOUSELEAVE:
+                    if (st->hoveredBtn) {
+                        HWND prev = st->hoveredBtn;
+                        st->hoveredBtn = nullptr;
+                        InvalidateRect(prev, nullptr, FALSE);
+                    }
+                    break;
                 case WM_COMMAND: {
                     const WORD id = LOWORD(wParam);
                     if (id == IDOK) {
@@ -8106,10 +8207,9 @@
                     DestroyWindow(hwnd);
                     return 0;
                 case WM_NCDESTROY:
-                    if (st->font) {
-                        DeleteObject(st->font);
-                        st->font = nullptr;
-                    }
+                    if (st->font) { DeleteObject(st->font); st->font = nullptr; }
+                    if (st->bgBrush) { DeleteObject(st->bgBrush); st->bgBrush = nullptr; }
+                    if (st->cardBrush) { DeleteObject(st->cardBrush); st->cardBrush = nullptr; }
                     st->closed = true;
                     break;
                 default:
@@ -8119,17 +8219,17 @@
             };
             wc.hInstance = hInst;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.hbrBackground = nullptr;
             wc.lpszClassName = kClassName;
             RegisterClassExW(&wc);
         }
 
-        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+        const UINT dpi = state.dpi;
         auto scale = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
-        const int clientW = scale(300);
-        const int clientH = scale(122);
+        const int clientW = scale(316);
+        const int clientH = scale(140);
         RECT winRect{0, 0, clientW, clientH};
-        const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
         AdjustWindowRectExForDpi(&winRect, style, FALSE, exStyle, dpi);
         const int winW = winRect.right - winRect.left;
@@ -8142,32 +8242,37 @@
 
         HWND dlg = CreateWindowExW(exStyle, kClassName, L"平滑着色角度", style, x, y, winW, winH,
             hwnd_, nullptr, hInst, &state);
-        if (!dlg) return std::nullopt;
+        if (!dlg) {
+            if (state.bgBrush) DeleteObject(state.bgBrush);
+            if (state.cardBrush) DeleteObject(state.cardBrush);
+            return std::nullopt;
+        }
 
-        state.font = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        state.font = CreateFontW(-scale(fasticc::UiTypography::body), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, fasticc::UiTypography::family);
         HFONT font = state.font ? state.font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
         HWND label = CreateWindowExW(0, L"STATIC", L"平滑夹角阈值（0–180°）：",
-            WS_CHILD | WS_VISIBLE, scale(16), scale(16), scale(268), scale(20),
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, scale(28), scale(24), scale(260), scale(20),
             dlg, nullptr, hInst, nullptr);
-        state.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(state.angleDeg).c_str(),
+        state.edit = CreateWindowExW(0, L"EDIT", std::to_wstring(state.angleDeg).c_str(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-            scale(16), scale(40), scale(268), scale(26),
+            scale(28), scale(48), scale(260), scale(qiewer::editorshell::kInputHeight),
             dlg, nullptr, hInst, nullptr);
-        HWND okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            scale(128), scale(78), scale(74), scale(28),
-            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
-        HWND cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            scale(210), scale(78), scale(74), scale(28),
+        state.cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            scale(140), scale(96), scale(76), scale(30),
             dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst, nullptr);
+        state.okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            scale(226), scale(96), scale(76), scale(30),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
 
-        for (HWND ctrl : {label, state.edit, okBtn, cancelBtn}) {
+        for (HWND ctrl : {label, state.edit, state.cancelBtn, state.okBtn}) {
             if (ctrl) SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         }
+        if (state.edit) fasticc::EnableCenteredEditRoundedBorder(state.edit, qiewer::editorshell::kSurfaceCard);
 
         const bool ownerWasEnabled = IsWindowEnabled(hwnd_) != FALSE;
         if (ownerWasEnabled) EnableWindow(hwnd_, FALSE);

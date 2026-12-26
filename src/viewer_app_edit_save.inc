@@ -6601,6 +6601,11 @@
     void SelectEditTool(fasticc::EditTool tool) {
         if (!editWorkspaceRuntime_.Active() || tool == editActiveTool_ ||
             (QuickResizeInspectorVisible() && tool != fasticc::EditTool::CropTransform)) return;
+        for (std::size_t i = 1; i < kEditorParameterCount; ++i) {
+            if (editorParameterWidgets_[i].valueDraftDirty) {
+                CommitEditorParameterInput(static_cast<EditorParameterKind>(i));
+            }
+        }
         EndEditorParameterScrub();
         editWorkspaceRuntime_.CancelRestoreRequest();
         if (tool == fasticc::EditTool::AutoOptimize) {
@@ -7008,14 +7013,27 @@
         return true;
     }
 
+    void DestroyEditWorkspaceEntryHandoffCover() noexcept {
+        if (editWorkspaceEntryHandoffCover_) {
+            if (IsWindow(editWorkspaceEntryHandoffCover_)) DestroyWindow(editWorkspaceEntryHandoffCover_);
+            editWorkspaceEntryHandoffCover_ = nullptr;
+        }
+    }
+
     void BeginEditWorkspacePresentationBarrier() {
         ++editWorkspacePresentationEpoch_;
         if (editWorkspacePresentationEpoch_ == 0u) ++editWorkspacePresentationEpoch_;
         editWorkspacePresentationReady_ = false;
-        // Capture the complete browse toolbar before any editor HWND is exposed.
-        // If setup causes a paint, D2D can keep presenting this immutable snapshot
-        // rather than a half-built editor surface.
+        DestroyEditWorkspaceEntryHandoffCover();
+        // Capture the complete browse frame BEFORE hiding browse buttons or
+        // creating editor child HWNDs so no intermediate gap or chaotic toolbar
+        // frame can reach DWM during entry.
         if (editorPresentation_ == EditorPresentation::FullEditor) {
+            RECT client{};
+            if (hwnd_ && IsWindow(hwnd_) && GetClientRect(hwnd_, &client)) {
+                editWorkspaceEntryHandoffCover_ = ShowEditorInspectorHandoffCover(client);
+            }
+            editorLayoutRedrawBarrierActive_ = true;
             const auto targetPresentation = editorPresentation_;
             editorPresentation_ = EditorPresentation::Browse;
             CaptureToolbarAnimationSnapshot();
@@ -7024,12 +7042,18 @@
     }
 
     void CommitEditWorkspacePresentationBarrier() {
-        if (!editWorkspaceRuntime_.Active() || editWorkspacePresentationReady_) return;
+        if (!editWorkspaceRuntime_.Active() || editWorkspacePresentationReady_) {
+            editorLayoutRedrawBarrierActive_ = false;
+            DestroyEditWorkspaceEntryHandoffCover();
+            return;
+        }
 
+        editorLayoutRedrawBarrierActive_ = true;
         if (hwnd_ && IsWindow(hwnd_)) SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
         editWorkspacePresentationReady_ = true;
 
         if (!FullEditorVisible()) {
+            editorLayoutRedrawBarrierActive_ = false;
             SetToolbarAutoHideStateImmediate(false, false);
             editWorkspaceEnterVisualActive_ = false;
             LayoutToolbarButtons(); UpdateToolbarState(); UpdateTitle();
@@ -7037,15 +7061,24 @@
                 SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
                 RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
             }
+            DestroyEditWorkspaceEntryHandoffCover();
             return;
         }
 
         fitMode_ = true; panX_ = 0.0f; panY_ = 0.0f;
         StartNormalRectVisualAnimation(editWorkspaceEnterSourceRect_, 280u);
 
-        // Docked sides appear together after the existing preparation barrier.
-        // Sliding just the footer would briefly break the continuous frame.
-        SetToolbarAutoHideStateImmediate(false, false);
+        // Reset toolbar auto-hide state directly instead of calling
+        // SetToolbarAutoHideStateImmediate(), which would run a redundant
+        // premature LayoutToolbarButtons() + per-control RDW_UPDATENOW.
+        CancelToolbarAutoHideIdleTimer();
+        ReleaseToolbarAnimationSnapshot();
+        toolbarAutoHideAnimating_ = false;
+        toolbarAutoHideStartProgress_ = 0.0f;
+        toolbarAutoHideTarget_ = 0.0f;
+        toolbarAutoHideProgress_ = 0.0f;
+        toolbarAnimationControls_.clear();
+
         editWorkspaceEnterVisualActive_ = false;
         editWorkspaceEnterVisualStartedAt_ = 0u;
         LayoutEditorToolRailForVisualTick();
@@ -7053,10 +7086,18 @@
         UpdateToolbarState();
         UpdateTitle();
 
+        editorLayoutRedrawBarrierActive_ = false;
+        if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
         if (hwnd_ && IsWindow(hwnd_)) {
             SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
             RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        }
+        if (editWorkspaceEntryHandoffCover_) {
+            GdiFlush();
+            if (usingFlipModelPipeline_) DwmFlush();
+            DwmFlush();
+            DestroyEditWorkspaceEntryHandoffCover();
         }
         RefreshUiFeedbackTicker();
     }
@@ -7304,6 +7345,8 @@
         if (editorSaveFeedbackButton_ != saveButton_) ClearEditorSaveFeedback();
         editorCardResetFeedback_ = fasticc::EditorCardId::None;
         EndEditorParameterScrub();
+        DestroyEditWorkspaceEntryHandoffCover();
+        editorLayoutRedrawBarrierActive_ = false;
         const bool runQueuedCommitUndo = editCommitCoordinator_.ShouldRunUndoAfterWorkspaceExit();
         CancelEditWorkspacePreparation();
         DeactivateEditorTool(EditorToolExitReason::WorkspaceExit);

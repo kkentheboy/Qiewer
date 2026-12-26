@@ -408,6 +408,7 @@ if(WIN32)
         src/ui/custom_title_bar.cpp
         src/ui/editor_inspector_paint.cpp
         src/ui/save_copy_dialog.cpp
+        src/ui/onboarding_welcome_dialog.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
         src/input_route_policy.cpp

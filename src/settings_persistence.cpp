@@ -527,6 +527,18 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.preferRasterCompanion = document.GetInt(L"General", L"PreferRasterCompanion", 1) != 0;
     settings.openPreferredRawJpegMember = document.GetInt(L"General", L"OpenPreferredRawJpegMember", 1) != 0;
     settings.rawJpegPreviewNoticeShown = document.GetInt(L"General", L"RawJpegPreviewNoticeShown", 0) != 0;
+    {
+        const auto parseUint32 = [&](const wchar_t* key) -> std::uint32_t {
+            const std::wstring raw = Trim(document.Get(L"General", key));
+            if (raw.empty()) return 0u;
+            wchar_t* end = nullptr;
+            const unsigned long parsed = std::wcstoul(raw.c_str(), &end, 10);
+            if (!end || end == raw.c_str() || *end != L'\0') return 0u;
+            return static_cast<std::uint32_t>(parsed);
+        };
+        settings.onboardingWelcomeVersion = parseUint32(L"OnboardingWelcomeVersion");
+        settings.onboardingModeTipsMask = parseUint32(L"OnboardingModeTipsMask");
+    }
     const int defaultsRevision = document.GetInt(L"General", L"DefaultsRevision", 0);
     // Migrate the old opt-in default once. Later explicit opt-outs are retained.
     settings.rawJpegGroupBrowse = defaultsRevision < 540 ||
@@ -694,6 +706,8 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"General", L"RawJpegGroupBrowse", settings.rawJpegGroupBrowse ? L"1" : L"0");
     document.Set(L"General", L"OpenPreferredRawJpegMember", settings.openPreferredRawJpegMember ? L"1" : L"0");
     document.Set(L"General", L"RawJpegPreviewNoticeShown", settings.rawJpegPreviewNoticeShown ? L"1" : L"0");
+    document.Set(L"General", L"OnboardingWelcomeVersion", std::to_wstring(settings.onboardingWelcomeVersion));
+    document.Set(L"General", L"OnboardingModeTipsMask", std::to_wstring(settings.onboardingModeTipsMask));
     document.Set(L"General", L"DefaultsRevision", L"550");
     document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & AllAssociationExtensionMask()));
 #undef QIEWER_STORE
@@ -704,6 +718,18 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     AppSettings merged = baseline ? disk : current;
     QIEWER_MERGE_FIELD(openPreferredRawJpegMember);
     merged.rawJpegPreviewNoticeShown = current.rawJpegPreviewNoticeShown || disk.rawJpegPreviewNoticeShown;
+    // A stale window must not restore values cleared by another window. Only
+    // additions relative to this store's loaded snapshot are local changes.
+    if (baseline) {
+        merged.onboardingWelcomeVersion = current.onboardingWelcomeVersion > baseline->onboardingWelcomeVersion
+            ? (std::max)(current.onboardingWelcomeVersion, disk.onboardingWelcomeVersion)
+            : disk.onboardingWelcomeVersion;
+        merged.onboardingModeTipsMask = disk.onboardingModeTipsMask |
+            (current.onboardingModeTipsMask & ~baseline->onboardingModeTipsMask);
+    } else {
+        merged.onboardingWelcomeVersion = (std::max)(current.onboardingWelcomeVersion, disk.onboardingWelcomeVersion);
+        merged.onboardingModeTipsMask = current.onboardingModeTipsMask | disk.onboardingModeTipsMask;
+    }
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(lastSaveCopyDirectory);
@@ -843,15 +869,28 @@ AppSettings SettingsPersistenceStore::Load() {
 }
 
 bool SettingsPersistenceStore::Save(AppSettings& settings, bool ocrSecretExplicitlyEdited) {
-    return SaveImpl(settings, ocrSecretExplicitlyEdited, nullptr);
+    return SaveImpl(settings, ocrSecretExplicitlyEdited, nullptr, false);
 }
 
 bool SettingsPersistenceStore::ClaimRawJpegPreviewNotice(AppSettings& settings) {
     bool claimed = false;
-    return SaveImpl(settings, false, &claimed) && claimed;
+    return SaveImpl(settings, false, &claimed, false) && claimed;
 }
 
-bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExplicitlyEdited, bool* noticeClaimed) {
+bool SettingsPersistenceStore::PersistOnboardingWelcomeVersion(AppSettings& settings, std::uint32_t version) {
+    return SaveImpl(settings, false, nullptr, false, version);
+}
+
+bool SettingsPersistenceStore::PersistOnboardingModeTipRead(AppSettings& settings, std::uint32_t bitMask) {
+    return SaveImpl(settings, false, nullptr, false, std::nullopt, bitMask);
+}
+
+bool SettingsPersistenceStore::ResetOnboardingState(AppSettings& settings) {
+    return SaveImpl(settings, false, nullptr, true);
+}
+
+bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExplicitlyEdited, bool* noticeClaimed,
+    bool resetOnboarding, std::optional<std::uint32_t> welcomeVersion, std::optional<std::uint32_t> tipMask) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastError_ = ERROR_SUCCESS;
     saveCanRetry_ = true;
@@ -891,6 +930,17 @@ bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExp
     AppSettings merged = recoverInvalidIni ? settings :
         MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
     if (noticeClaimed) merged.rawJpegPreviewNoticeShown = true;
+    if (welcomeVersion || tipMask) {
+        // Explicit acknowledgements apply only the supplied intent to disk.
+        // The caller's snapshot may still contain values from before a reset.
+        merged.onboardingWelcomeVersion = disk.onboardingWelcomeVersion;
+        merged.onboardingModeTipsMask = disk.onboardingModeTipsMask;
+        if (welcomeVersion) merged.onboardingWelcomeVersion = (std::max)(disk.onboardingWelcomeVersion, *welcomeVersion);
+        if (tipMask) merged.onboardingModeTipsMask |= *tipMask;
+    } else if (resetOnboarding) {
+        merged.onboardingWelcomeVersion = 0u;
+        merged.onboardingModeTipsMask = 0u;
+    }
     if (ocrSecretExplicitlyEdited) merged.ocrSecretKey = settings.ocrSecretKey;
     std::wstring protectedSecret;
     const bool secretUnchanged = baseline_

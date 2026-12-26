@@ -65,7 +65,12 @@ checks = {
     'PSD preview helper declared before early reload use': ui.find('void RefreshImageBasePreview(bool includeCurrentTextEdits);') < ui.find('void ReloadWorkspaceAfterSnapshot('),
     'batch thumbnail uses async request API': 'if (!thumb) RequestLayerThumbAsync(ref);' in ui and 'RequestLayerThumb(ref)' not in ui,
     'single WM_NOTIFY switch case': ui.count('case WM_NOTIFY:') == 1,
-    'batch thumbnail sizing normalizes Win32 LONG to int': 'const int cellHeight = static_cast<int>(cell.bottom - cell.top);' in ui and 'const int cellWidth = static_cast<int>(cell.right - cell.left);' in ui,
+    'batch thumbnail sizing uses bounded integer dimensions':
+        'const int headerH = BatchRowHeaderHeightPx(g_hwnd);' in ui and
+        'const int iconSz = px(30);' in ui and
+        'const int maxSide = std::max(16, std::min(headerH - 6, iconSz));' in ui and
+        'const int dw = std::max(1, static_cast<int>(std::lround(thumb->width * sc)));' in ui and
+        'const int dh = std::max(1, static_cast<int>(std::lround(thumb->height * sc)));' in ui,
     'batch table has real thumbnail draw': 'NM_CUSTOMDRAW' in ui and 'CachedLayerThumb(ref)' in ui and 'StretchDIBits' in ui,
     'pending text blocks layer switch': 'g_textEditPending' in ui and 'g_pendingTextLayerIndex' in ui and 'SetFocus(g_textEdit)' in ui,
     'text confirm is one operation': 'ConfirmPendingTextEdit' in ui and 'CommitOperationFromBaseline' in ui,
@@ -108,13 +113,20 @@ checks = {
     'container aspect lock enforced': 'containerAspectLocked' in ui and 'const double aspect' in ui,
     'remove container makes image own frame': all(x in ui for x in ('BakeImageIntoRemovedContainer','removedBaseContainer','MoveRemovedImageContainer','ScaleRemovedImageContainer')),
     'removed container stays reversible': 'ii.currentContainer = ii.originalContainer' in ui and 'ii.removedBaseValid = false' in ui,
+    'dual-mode image replace and SectionCard inspector':
+        all(x in ui for x in ('IDC_IMAGE_CHOOSE_FRAME_BUTTON', 'IDC_IMAGE_BOUNDARY_FREE',
+                              'IDC_IMAGE_BOUNDARY_FRAME', 'IDC_IMAGE_FIT_OPT_0',
+                              'PsdInspectorItemKind::SectionCard', 'g_inspectorUsesSectionCards',
+                              'ApplyFreeBoundsFitPlacement', 'SwitchCurrentImageBoundaryMode')) and
+        'if (image.containerMode == ContainerMode::Removed)' in ui[ui.index('ComputeImageMaskBounds'):ui.index('ViewportImagePlacement')] and
+        'rebuildChannelTableWithAlpha' in core,
     'shared smart source keeps instance transforms local': 'Placed-instance transforms are intentionally local' in ui and 'copySourceImage' in ui,
     'batch rejects conflicting shared smart source replacements': 'stagedSmartSources' in ui and '这些实例共享源内容' in ui,
     'operation history survives save': 'g_savedRevision = g_currentRevision' in ui and 'g_undoHistory' in ui and 'g_redoHistory' in ui,
     'batch confirm one undo node': 'CommitOperationFromBaseline(std::move(baseline), L"批量修改")' in ui,
     'preview budgets 1024/1600': 'IMAGE_INTERACTION_SOURCE_MAX_EDGE = 1024' in ui and 'IMAGE_PREVIEW_MAX_EDGE = 1600' in ui,
     'embedded thumbnail fallback is disclosed in the inspector':
-        'row(g_imagePreviewHint, 40);' in ui and '当前为内嵌缩略图预览，清晰度受限。' in ui,
+        'addSectionRow(g_imagePreviewHint, 40);' in ui and '当前为内嵌缩略图预览，清晰度受限。' in ui,
     'save PSD stays in workspace': 'void SaveOriginalDocument()' in ui and 'DestroyWindow(g_hwnd)' not in ui[ui.find('void SaveOriginalDocument()'):ui.find('void OnFontSelectionChanged()')],
     'render then normal image edit message': 'kMessageQuickEditRenderAsImage' in api and 'RenderAsImageAndEdit' in ui and 'pendingEditWorkspaceRequestPath_ = FullPath(*rendered);' in main and 'pendingPsdRenderedEditPath_' not in main,
     'queued ready cannot reveal an accepted closing workspace':

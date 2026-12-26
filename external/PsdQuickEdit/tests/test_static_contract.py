@@ -551,10 +551,11 @@ check(ui.find('row(g_fontStatus,') < ui.find('pairControlsRow(g_textCancelButton
       'PSD text Confirm/Cancel actions must remain the final Inspector rows')
 text_case_start = layout.index('switch (inspectorState)')
 text_case = layout[layout.index('case PsdInspectorState::TextLayer:', text_case_start):]
-check('row(g_layerNameEdit, 26);' in text_case and
-      text_case.find('row(g_layerNameEdit, 26);') <
-      text_case.find('if (showEmbeddedHint) row(g_imagePreviewHint, 40);'),
-      'PSD text layer-name field is not prioritized above transient inspector rows')
+check('addSectionRow(g_textEdit, textEditH);' in text_case and
+      'std::clamp(wrappedLines, 2, 5)' in text_case and
+      'beginSectionCard(L"位置与尺寸"' in text_case and
+      'addSectionInlineParamRow(L"旋转"' in text_case,
+      'PSD text inspector must use SectionCard split, auto-sizing text box (2-5 lines), and unified geometry')
 
 check('testPreviewOcclusionGeometry();' in core_selftest and
       'ResolveActiveViewportScene()' in ui,
@@ -580,9 +581,10 @@ check('ZoomPsdCanvasByWheel(hwnd, wParam, lParam);' in preview_wheel and
       'ScrollPropertyWheel(wParam, lParam)' in preview_wheel,
       'PSD canvas wheel must change presentation zoom only and never edit layer geometry')
 check('LayerOperation::TextGeometryScale' in ui[ui.index('PsdTextGeometryScaleEnabled'):ui.index('LayerCapability TextVisualEditCapability')] and
-      'Native text geometry scaling has not been verified.' in core and
-      'textGeometryScale 未开放' in ui and 'EM_SETREADONLY, TRUE' in ui,
-      'PSD text vector geometry scale and W/H fields must remain disabled with a truthful reason')
+      'use_affine_matrix' in ui and 'setTextTransform' in core and
+      'patchDouble(tyshWorking, 2, nxx)' in core and 'HasTextGeometryTransform' in ui and
+      'canScaleText' in ui and 'EM_SETREADONLY, canScaleText ? FALSE : TRUE' in ui,
+      'PSD text vector geometry scale, rotation and native TySh affine matrix writeback contract is missing')
 check('PsdClippingMoveMode::Independent' in ui and 'PsdClippingMoveMode::Linked' in ui and
       'IDC_CLIPPING_MOVE_INDEPENDENT' in ui and 'IDC_CLIPPING_MOVE_LINKED' in ui and
       'IDC_CLIPPING_MOVE_CANCEL' in ui and 'AttachedChildrenCanTransform' in ui and
@@ -716,6 +718,15 @@ export_end = ui.index('void StoreCurrentImageEdits() {', export_start)
 export_body = ui[export_start:export_end]
 check('bool any = g_doc->hasVisibilityEdit();' in export_body,
       'ExportImageModulePreview ignores visibility-only layer edits')
+check('IDC_IMAGE_EXPORT_BITMAP_BUTTON' in ui and
+      'qiewer::lucide::Icon::Download' in ui and
+      'void ExportSelectedImageLayerBitmap()' in ui and
+      'addReplaceButtonsRow(!ii.smartObject, L"框内替换", true);' in ui and
+      'canRewriteSmartObjectBounds' in core and 'setSmartObjectBoundsTransform' in core and
+      'addReplaceButtonsRow(canFreeSmart, canFreeSmart ? L"框内替换" : L"替换源（框内）", true);' in ui and
+      'fontTone != PsdSemanticTone::Success' in ui and
+      'bool textBoxTransaction = false;' in ui,
+      'PixelContainer/SmartObject compact export icon, dual-mode replace buttons, font pill suppression, or text XYWH scrub contract is incomplete')
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

@@ -94,6 +94,7 @@ void ClearDocumentUi() {
     if (g_fontSizePlusButton) EnableWindow(g_fontSizePlusButton, FALSE);
     EnableWindow(g_imageNameEdit, FALSE);
     EnableWindow(g_imageChooseButton, FALSE);
+    if (g_imageExportBitmapButton) EnableWindow(g_imageExportBitmapButton, FALSE);
     EnableWindow(g_imageFitCombo, FALSE);
     EnableWindow(g_imageScaleTrack, FALSE);
     if (g_imageScaleEdit) EnableWindow(g_imageScaleEdit, FALSE);
@@ -467,29 +468,33 @@ void LoadLayerIntoUi(int idx) {
     }
     if (li.originalBounds) {
         const auto& b = *li.originalBounds;
+        const double origW = static_cast<double>(b[3] - b[1]);
+        const double origH = static_cast<double>(b[2] - b[0]);
         SetDoubleControl(g_containerXEdit, static_cast<double>(b[1] + li.translationX));
         SetDoubleControl(g_containerYEdit, static_cast<double>(b[0] + li.translationY));
-        SetDoubleControl(g_containerWEdit, static_cast<double>(b[3] - b[1]));
-        SetDoubleControl(g_containerHEdit, static_cast<double>(b[2] - b[0]));
-        SetDoubleControl(g_containerRotationEdit, 0.0);
-    }
-    // X/Y translate the text layer natively via TySh tx/ty when allowed;
-    // W/H are editable for unrotated paragraph text boxes (TySh + Txt2 writeback).
-    const bool canMoveText = idx >= 0 && g_doc->textContainerTransformCapability(static_cast<size_t>(idx)).supported;
-    const bool canEditBox = CanEditParagraphTextBox(li) && TextVisualEditCapability(*g_doc, static_cast<size_t>(idx)).supported;
-    if (canEditBox) {
-        if (auto spec = g_doc->textRenderSpec(static_cast<size_t>(idx))) {
-            const double sx = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
-            const double sy = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
-            SetDoubleControl(g_containerWEdit, (spec->text_box_right - spec->text_box_left) * sx);
-            SetDoubleControl(g_containerHEdit, (spec->text_box_bottom - spec->text_box_top) * sy);
+        SetDoubleControl(g_containerWEdit, origW * li.scaleX);
+        SetDoubleControl(g_containerHEdit, origH * li.scaleY);
+        SetDoubleControl(g_containerRotationEdit, li.rotationDegrees);
+        if (g_containerRotationTrack) {
+            SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE,
+                std::clamp(static_cast<int>(std::lround(li.rotationDegrees)), -180, 180));
         }
     }
+    // X/Y translate natively via TySh tx/ty; W/H/Rotation drive unified text
+    // geometry scale + 2x2 affine rotation when TextGeometryScale is supported.
+    const bool canMoveText = idx >= 0 && g_doc->textContainerTransformCapability(static_cast<size_t>(idx)).supported;
+    const bool canScaleText = idx >= 0 && PsdTextGeometryScaleEnabled(*g_doc, static_cast<size_t>(idx));
+    const bool canEditBox = CanEditParagraphTextBox(li) && TextVisualEditCapability(*g_doc, static_cast<size_t>(idx)).supported;
     if (g_containerXEdit) SendMessageW(g_containerXEdit, EM_SETREADONLY, canMoveText ? FALSE : TRUE, 0);
     if (g_containerYEdit) SendMessageW(g_containerYEdit, EM_SETREADONLY, canMoveText ? FALSE : TRUE, 0);
-    if (g_containerWEdit) SendMessageW(g_containerWEdit, EM_SETREADONLY, canEditBox ? FALSE : TRUE, 0);
-    if (g_containerHEdit) SendMessageW(g_containerHEdit, EM_SETREADONLY, canEditBox ? FALSE : TRUE, 0);
-    if (g_containerRotationEdit) SendMessageW(g_containerRotationEdit, EM_SETREADONLY, TRUE, 0);
+    if (g_containerWEdit) SendMessageW(g_containerWEdit, EM_SETREADONLY, (canScaleText || canEditBox) ? FALSE : TRUE, 0);
+    if (g_containerHEdit) SendMessageW(g_containerHEdit, EM_SETREADONLY, (canScaleText || canEditBox) ? FALSE : TRUE, 0);
+    if (g_containerRotationEdit) SendMessageW(g_containerRotationEdit, EM_SETREADONLY, canScaleText ? FALSE : TRUE, 0);
+    if (g_containerRotationTrack) EnableWindow(g_containerRotationTrack, canScaleText ? TRUE : FALSE);
+    if (g_containerLockButton) {
+        EnableWindow(g_containerLockButton, canScaleText ? TRUE : FALSE);
+        InvalidateRect(g_containerLockButton, nullptr, FALSE);
+    }
     if (g_textAlignCombo) {
         int align = li.editedJustification == 1 ? 2 : (li.editedJustification == 2 ? 1 : 0);
         SendMessageW(g_textAlignCombo, CB_SETCURSEL, align, 0);
@@ -529,7 +534,7 @@ void LoadLayerIntoUi(int idx) {
             featureSummary += L" · 可移动文字（拖动像素预览；松开后精确合成）";
     }
     if (!PsdTextGeometryScaleEnabled(*g_doc, static_cast<size_t>(idx))) {
-        featureSummary += L" · 缩放/W/H：textGeometryScale 未开放，当前只读（缺少经验证的原生矢量几何写回）";
+        featureSummary += L" · 缩放/旋转：当前文字图层受限只读";
     }
     {
         UnifiedLayerRef capabilityRef;
@@ -557,6 +562,19 @@ void LoadLayerIntoUi(int idx) {
     if (g_textColorButton) {
         EnableWindow(g_textColorButton, visualEdit);
         InvalidateRect(g_textColorButton, nullptr, FALSE);
+    }
+    const bool canAutoFitSingle = li.paragraphText && li.hasTextBox && visualEdit;
+    if (g_textAutoFitCheck) {
+        EnableWindow(g_textAutoFitCheck, canAutoFitSingle ? TRUE : FALSE);
+        SendMessageW(g_textAutoFitCheck, BM_SETCHECK,
+            (canAutoFitSingle && li.autoFitEnabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    if (g_textAutoFitMinEdit) {
+        const double minPt = li.autoFitMinFontSize >= 6.0
+            ? li.autoFitMinFontSize
+            : std::max(6.0, std::floor(li.originalFontSize * 0.85));
+        SetWindowTextW(g_textAutoFitMinEdit, qiewer::psdbatch::FormatBatchFontSize(minPt).c_str());
+        EnableWindow(g_textAutoFitMinEdit, (canAutoFitSingle && li.autoFitEnabled) ? TRUE : FALSE);
     }
     if (g_textAlignCombo) EnableWindow(g_textAlignCombo, visualEdit);
     for (HWND alignBtn : {g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton}) {
@@ -1135,7 +1153,7 @@ void UpdatePsdWorkspaceReadinessUiState() {
                  g_fontSizeEdit, g_fontSizeTrack, g_fontSizeMinusButton, g_fontSizePlusButton,
                  g_textColorButton, g_textAlignCombo,
                  g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton,
-                 g_imageNameEdit, g_imagePathEdit, g_imageChooseButton,
+                 g_imageNameEdit, g_imagePathEdit, g_imageChooseButton, g_imageExportBitmapButton,
                  g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit, g_imageRotationTrack, g_containerRotationTrack, g_imageResetButton,
                  g_imageExportButton,
                  g_containerAdjustButton, g_containerRemoveButton,
@@ -3127,10 +3145,14 @@ void ApplySingleEditToWorkingDoc(
                 li.fontSizeChanged = std::fabs(li.editedFontSize - li.originalFontSize) > 1e-4;
             }
         }
-        if (edit.autoFitEnabled) {
+        if (edit.autoFitEnabled && li.paragraphText && li.hasTextBox &&
+            TextVisualEditCapability(working, edit.sourceIndex).supported) {
+            const double minPt = edit.autoFitMinFontSize >= 6.0
+                ? edit.autoFitMinFontSize
+                : std::max(6.0, std::floor(li.editedFontSize * 0.85));
             double fitted = 0.0;
             std::wstring fitErr;
-            if (TryAutoFitTextInDoc(working, edit.sourceIndex, edit.autoFitMinFontSize, fitted, fitErr)) {
+            if (TryAutoFitTextInDoc(working, edit.sourceIndex, minPt, fitted, fitErr)) {
                 edit.autoFitResultSize = fitted;
                 edit.autoFitFailed = false;
                 li.editedFontSize = fitted;
@@ -3215,14 +3237,38 @@ void ApplySingleEditToWorkingDoc(
             ii.replacementPath = edit.newContent;
             ii.sourceWidth = edit.decodedImage->width;
             ii.sourceHeight = edit.decodedImage->height;
-            // Default to Contain (preserve aspect ratio, center anchor on original layer frame).
-            if (edit.fitModeOverridden) {
-                ii.fitMode = edit.fitMode;
+            // Default for batch replacement: framed crop + Cover (preserve template layout, no blank margins).
+            const bool canFree = !ii.smartObject || working.canRewriteSmartObjectBounds(edit.sourceIndex);
+            const bool wantFree = edit.freeBoundsOverridden && edit.freeBounds && canFree;
+            const ImageFitMode targetFit = edit.fitModeOverridden
+                ? edit.fitMode
+                : (wantFree ? ImageFitMode::Contain : ImageFitMode::Cover);
+            if (wantFree) {
+                ApplyFreeBoundsFitPlacement(ii, targetFit, false);
             } else {
-                ii.fitMode = ImageFitMode::Contain;
+                ii.currentContainer = ii.originalContainer;
+                ii.containerMode = ContainerMode::Original;
+                ii.removedBaseValid = false;
+                ii.removedScale = 1.0;
+                SyncImageBoundsFromContainer(ii);
+                ii.fitMode = targetFit;
             }
-        } else if (edit.fitModeOverridden) {
-            ii.fitMode = edit.fitMode;
+        } else if (edit.freeBoundsOverridden || edit.fitModeOverridden) {
+            const bool canFree = !ii.smartObject || working.canRewriteSmartObjectBounds(edit.sourceIndex);
+            const bool wantFree = edit.freeBoundsOverridden
+                ? (edit.freeBounds && canFree)
+                : (ii.containerMode == ContainerMode::Removed);
+            const ImageFitMode targetFit = edit.fitModeOverridden ? edit.fitMode : ii.fitMode;
+            if (wantFree) {
+                ApplyFreeBoundsFitPlacement(ii, targetFit, true);
+            } else {
+                ii.currentContainer = ii.originalContainer;
+                ii.containerMode = ContainerMode::Original;
+                ii.removedBaseValid = false;
+                ii.removedScale = 1.0;
+                SyncImageBoundsFromContainer(ii);
+                ii.fitMode = (targetFit == ImageFitMode::Center) ? ImageFitMode::Contain : targetFit;
+            }
         }
         if (edit.transformOverridden) {
             ii.userScale = std::clamp(edit.userScale, 0.25, 4.0);
@@ -3516,7 +3562,8 @@ std::optional<std::pair<UnifiedLayerKind,size_t>> SelectedBatchRef() {
     return std::make_pair(kind,index);
 }
 
-void StageBatchTextDraft(size_t key, const std::wstring& value) {
+void StageBatchTextDraft(size_t key, const std::wstring& input) {
+    const std::wstring value = EditControlToPsdText(input);
     UnifiedLayerKind kind{};
     size_t index = 0;
     if (!DecodeBatchKey(key, kind, index) || kind != UnifiedLayerKind::Text || !g_doc || index >= g_doc->layerCount()) return;
@@ -3526,7 +3573,7 @@ void StageBatchTextDraft(size_t key, const std::wstring& value) {
     if ((it == g_batchPending.end() && value == li.editedText) ||
         (it != g_batchPending.end() && it->second.contentOverridden && it->second.newContent == value)) return;
     EnsureBatchBaseline();
-    if (value == li.editedText && (it == g_batchPending.end() || (!it->second.fontSizeOverridden && !it->second.autoFitEnabled))) {
+    if (value == li.editedText && (it == g_batchPending.end() || (!it->second.fontSizeOverridden && !it->second.autoFitOverridden))) {
         if (it != g_batchPending.end()) {
             g_batchPending.erase(it);
             g_batchSession.diagnostics.erase(key);
@@ -3538,6 +3585,10 @@ void StageBatchTextDraft(size_t key, const std::wstring& value) {
         edit.newContent = value;
         edit.contentOverridden = true;
         edit.explicitClear = value.empty();
+        if (!edit.autoFitOverridden) {
+            edit.autoFitEnabled = (li.paragraphText && li.hasTextBox);
+            edit.autoFitMinFontSize = std::max(6.0, std::floor(li.editedFontSize * 0.85));
+        }
         edit.enabled = true;
         edit.importError.clear();
     }
@@ -4309,6 +4360,11 @@ void StartBatchPackageImport(HWND hwnd, const std::filesystem::path& droppedOrPi
             e.fromPackage = true;
             e.excelRow = tr.excelRow;
             e.enabled = true;
+            if (g_doc && lk.sourceIndex < g_doc->layerCount()) {
+                const auto& li = g_doc->info(lk.sourceIndex);
+                e.autoFitEnabled = (li.paragraphText && li.hasTextBox);
+                e.autoFitMinFontSize = std::max(6.0, std::floor(li.editedFontSize * 0.85));
+            }
             if (tr.hasError) {
                 e.importError = tr.error;
                 out->changeItems.push_back({true, false, displayName,

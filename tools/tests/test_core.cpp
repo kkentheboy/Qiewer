@@ -2359,10 +2359,21 @@ void TestFastJpegDecoder() {
         encodePath.wstring(), encodeImage, encodeOptions, {}, &collisionError,
         &collisionIdentity));
     CHECK(!collisionIdentity.valid);
+    CHECK(collisionError.find(L"已存在") != std::wstring::npos);
     std::ifstream collisionOutputStream(encodePath, std::ios::binary);
     const std::vector<char> outputAfterCollision(
         (std::istreambuf_iterator<char>(collisionOutputStream)), std::istreambuf_iterator<char>());
     CHECK(outputAfterCollision == outputBeforeCollision);
+
+    const std::filesystem::path missingDirEncodePath =
+        path.parent_path() / L"does_not_exist_dir" / L"out.jpg";
+    fasticc::FileIdentityRecord missingDirIdentity;
+    std::wstring missingDirError;
+    CHECK(!fasticc::EncodeJpegFast(
+        missingDirEncodePath.wstring(), encodeImage, encodeOptions, {}, &missingDirError,
+        &missingDirIdentity));
+    CHECK(!missingDirIdentity.valid);
+    CHECK(missingDirError.find(L"目录不存在") != std::wstring::npos);
 
     fasticc::FileIdentityRecord cancelledEncodeIdentity;
     std::wstring cancelledEncodeError;

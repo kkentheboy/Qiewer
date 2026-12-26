@@ -1,5 +1,6 @@
 #include "temporary_group_runtime.h"
 #include "file_identity.h"
+#include "test_hooks.h"
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
@@ -54,6 +55,7 @@ private:
     bool hadPrevious_ = false;
 };
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
 std::wstring FinalImagePathFromTemporary(const std::wstring& temporaryPath) {
     const std::size_t marker = temporaryPath.find(L".write.");
     return marker == std::wstring::npos ? std::wstring{} : temporaryPath.substr(0u, marker);
@@ -73,6 +75,7 @@ void WriteFixtureBytes(const std::filesystem::path& path, const std::string& byt
     file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     Check(file.good(), "fixture file should be written");
 }
+#endif
 }
 
 int main() {
@@ -306,6 +309,7 @@ int main() {
         "progress cancellation must stop copy");
     Check(!fs::exists(cancelledTarget), "CopyFileEx must remove its own cancelled partial copy");
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     // Cache-pair fault fixtures stay under the repository's test_artifacts root.
     // They are intentionally not run against the production LocalAppData cache.
     const fs::path cacheRoot = fs::current_path() / L"test_artifacts" /
@@ -439,6 +443,18 @@ int main() {
     retryRejectedWriter(writerB, twoWriterTemporaryB, "writer-b");
 
     fs::remove_all(cacheRoot, cacheError);
+#else
+    // Production builds must ignore controlled roots. Do not call the cache
+    // APIs here, since those would use the real LocalAppData cache.
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable controlledRoot(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", storeRoot.wstring());
+        wchar_t root[32]{};
+        Check(::qiewer::test_hooks::ReadEnvironmentVariable(
+            L"QIEWER_CONTROLLED_GUI_TEST_ROOT", root, 32u) == 0u && root[0] == 0,
+            "production builds must not honor a controlled cache root");
+    }
+#endif
     fs::remove_all(storeRoot, error);
 
     std::cout << "PASS: temporary group runtime behavior\n";
