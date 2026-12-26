@@ -12,9 +12,11 @@
 #include <d2d1_1.h>
 #include <wrl/client.h>
 
+#include "../../../src/edit_control_centering.h"
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/file_identity.h"
 #include "../../../src/performance_metrics.h"
+#include "../../../src/ui/hsl_color_picker_popup.h"
 #include "../../../src/ui/popup_toggle_guard.h"
 
 #include <algorithm>
@@ -78,6 +80,9 @@ constexpr int kIdExportGroupChildren = 1134;
 constexpr int kIdFitArtwork = 1135;
 constexpr int kIdPropertyScroll = 1136;
 constexpr int kIdMoreCommands = 1137;
+constexpr int kIdElementFilter = 1138;
+constexpr UINT_PTR kOwnerDrawComboSubclassId = 4;
+constexpr UINT_PTR kTreeHoverSubclassId = 5;
 constexpr UINT_PTR kTimerEntryAnimation = 2105;
 constexpr UINT_PTR kTimerExitAnimation = 2106;
 constexpr UINT_PTR kOwnerDrawButtonHoverSubclassId = 2;
@@ -184,6 +189,16 @@ enum class ToolMode {
     SingleColor,
     ColorCluster,
     Transform,
+};
+
+enum class ElementFilterKind : std::uint8_t {
+    All = 0,
+    Group,
+    Path,
+    Text,
+    Image,
+    Shading,
+    WithFill,
 };
 
 struct ColorHistoryChange {
@@ -364,18 +379,25 @@ struct WorkspaceState {
     HWND selectionCount = nullptr;
     HWND propertyScrollBar = nullptr;
     HWND moreCommandsButton = nullptr;
+    HWND filterButton = nullptr;
     HWND hoveredOwnerDrawButton = nullptr;
+    HWND hoveredOwnerDrawCombo = nullptr;
+    HTREEITEM hoveredTreeItem = nullptr;
+    ElementFilterKind elementFilter = ElementFilterKind::All;
     fasticc::PopupButtonToggleGuard popupToggleGuard{};
     editorshell::InspectorSplit inspectorSplit{};
+    RECT inspectorHeaderRect{};
     int historyHeight = editorshell::kHistoryHeight;
     int historyScroll = 0;
-    bool historyCollapsed = false;
+    bool historyCollapsed = true;
     bool historyDividerDragging = false;
     ULONGLONG entryAnimationStartedAt = 0u;
     bool animateEntry = true;
     int propertyScroll = 0;
     int propertyScrollMaximum = 0;
     RECT propertyViewportRect{};
+    RECT propertyCardRect{};
+    bool hasPropertyCard = false;
     HWND exposureLabel = nullptr;
     HWND contrastLabel = nullptr;
     HWND saturationLabel = nullptr;
@@ -870,11 +892,34 @@ std::vector<std::uint64_t> VisibleDirectChildren(const WorkspaceState& s, std::u
     return result;
 }
 
+bool ElementSupportsDirectFillColorEdit(const AiElementSnapshot& element) noexcept {
+    return element.fillColor.valid && !element.hasChildren;
+}
+
+const AiElementSnapshot* FirstEditableFillElement(const WorkspaceState& s) {
+    for (const auto id : s.selection) {
+        if (const auto* element = FindElement(s, id); element && ElementSupportsDirectFillColorEdit(*element))
+            return element;
+    }
+    return nullptr;
+}
+
+bool ElementMatchesFilter(const AiElementSnapshot& element, ElementFilterKind filter) noexcept {
+    switch (filter) {
+        case ElementFilterKind::All: return true;
+        case ElementFilterKind::Group: return element.type == AiElementType::Group;
+        case ElementFilterKind::Path: return element.type == AiElementType::Path;
+        case ElementFilterKind::Text: return element.type == AiElementType::Text;
+        case ElementFilterKind::Image: return element.type == AiElementType::Image;
+        case ElementFilterKind::Shading: return element.type == AiElementType::Shading;
+        case ElementFilterKind::WithFill: return ElementSupportsDirectFillColorEdit(element);
+    }
+    return true;
+}
+
 void SyncColorControls(WorkspaceState& s) {
     AiColorRgba8 color{};
-    if (!s.selection.empty()) {
-        if (const auto* e = FindElement(s, s.selection.front()); e && e->fillColor.valid) color = e->fillColor;
-    }
+    if (const auto* element = FirstEditableFillElement(s)) color = element->fillColor;
     s.targetColor = color;
     if (s.colorValueEdit) {
         s.syncingColorText = true;
@@ -920,12 +965,7 @@ void ApplyToolMode(WorkspaceState& s, ToolMode mode) {
 void UpdateButtons(WorkspaceState& s) {
     const bool hasSelection = !s.selection.empty() && s.opened && !s.busy;
     const bool canIsolateSelection = hasSelection && s.supportsIsolation;
-    bool hasEditableColor = false;
-    if (hasSelection && s.supportsFillColorEditing) {
-        for (const auto id : s.selection) {
-            if (const auto* e = FindElement(s, id); e && e->fillColor.valid) { hasEditableColor = true; break; }
-        }
-    }
+    const bool hasEditableColor = hasSelection && s.supportsFillColorEditing && FirstEditableFillElement(s);
     EnableWindow(s.exportButton, canIsolateSelection);
     const bool canExportGroupChildren = canIsolateSelection && s.selection.size() == 1 &&
         FindElement(s, s.selection.front()) &&
@@ -938,6 +978,7 @@ void UpdateButtons(WorkspaceState& s) {
     EnableWindow(s.prevButton, s.opened && s.pageIndex > 0 && !s.busy);
     EnableWindow(s.nextButton, s.opened && s.pageIndex + 1 < s.snapshot.pages.size() && !s.busy);
     const bool hasElements = CurrentPage(s) && !CurrentPage(s)->elements.empty();
+    if (s.filterButton) EnableWindow(s.filterButton, s.opened && hasElements && !s.busy);
     EnableWindow(s.selectToolButton, s.opened && hasElements && !s.busy);
     for (HWND h : {s.colorToolButton, s.clusterToolButton})
         EnableWindow(h, s.opened && hasElements && s.supportsFillColorEditing && !s.busy);
@@ -950,12 +991,12 @@ void UpdateButtons(WorkspaceState& s) {
 }
 
 void SetTreeCheck(HWND tree, HTREEITEM item, bool checked) {
-    TVITEMW tvi{};
-    tvi.mask = TVIF_HANDLE | TVIF_STATE;
-    tvi.hItem = item;
-    tvi.stateMask = TVIS_STATEIMAGEMASK;
-    tvi.state = INDEXTOSTATEIMAGEMASK(checked ? 2 : 1);
-    TreeView_SetItem(tree, &tvi);
+    (void)checked;
+    if (!tree || !item) return;
+    RECT row{};
+    if (TreeView_GetItemRect(tree, item, &row, FALSE)) {
+        InvalidateRect(tree, &row, FALSE);
+    }
 }
 
 
@@ -1204,7 +1245,10 @@ HTREEITEM EnsureTreePath(WorkspaceState& s, std::uint64_t id) {
     return item;
 }
 
+void FlushPendingColorEdit(WorkspaceState& s);
+
 void SelectIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
+    FlushPendingColorEdit(s);
     s.adjustmentDragStart.reset(); s.adjustmentDragId = 0;
     ids.erase(std::remove_if(ids.begin(), ids.end(), [&s](std::uint64_t id){ return FindElement(s, id) == nullptr; }), ids.end());
     std::unordered_set<std::uint64_t> seen;
@@ -1248,23 +1292,50 @@ void BuildTree(WorkspaceState& s) {
     }
 
     const std::wstring query=LowerText(WindowText(s.searchEdit));
-    s.treeFilterActive=!query.empty();
+    s.treeFilterActive=!query.empty() || s.elementFilter != ElementFilterKind::All;
     bool truncated=false;
-    if (query.empty()) {
+    std::size_t matchedCount=0;
+    if (!s.treeFilterActive) {
         if (s.pageIndex < s.childrenByPage.size()) {
             const auto& childrenPage=s.childrenByPage[s.pageIndex];
             const auto rootIt=childrenPage.find(0);
             if (rootIt!=childrenPage.end()) {
                 std::size_t inserted=0;
+                std::vector<std::pair<std::uint64_t, HTREEITEM>> pendingExpand;
                 for (const auto id : rootIt->second) {
                     if (inserted>=kTreeMaterializeLimit) { truncated=true; break; }
                     const auto* element=FindElement(s,id);
                     if (!element) continue;
-                    InsertTreeElement(s,*element,TVI_ROOT,true);
+                    HTREEITEM item=InsertTreeElement(s,*element,TVI_ROOT,true);
                     ++inserted;
+                    if (item && element->hasChildren) pendingExpand.emplace_back(id, item);
                 }
                 if (rootIt->second.size()>inserted)
                     InsertTreeOverflowHint(s,TVI_ROOT,rootIt->second.size()-inserted);
+                // Expand all layers/groups by default (BFS within kTreeMaterializeLimit)
+                // so top-level siblings populate before deeply nested branches.
+                std::size_t cursor=0;
+                while (cursor < pendingExpand.size() && inserted < kTreeMaterializeLimit) {
+                    const auto [groupId, groupItem] = pendingExpand[cursor++];
+                    if (!s.treeLoadedChildren.insert(groupId).second) continue;
+                    const auto groupIt=childrenPage.find(groupId);
+                    if (groupIt==childrenPage.end()) continue;
+                    std::size_t insertedHere=0;
+                    for (const auto childId : groupIt->second) {
+                        if (inserted>=kTreeMaterializeLimit) { truncated=true; break; }
+                        const auto* child=FindElement(s,childId);
+                        if (!child) continue;
+                        HTREEITEM childItem=InsertTreeElement(s,*child,groupItem,true);
+                        ++inserted;
+                        ++insertedHere;
+                        if (childItem && child->hasChildren) pendingExpand.emplace_back(childId, childItem);
+                    }
+                    if (groupIt->second.size()>insertedHere)
+                        InsertTreeOverflowHint(s,groupItem,groupIt->second.size()-insertedHere);
+                    if (insertedHere > 0)
+                        TreeView_Expand(s.tree,groupItem,TVE_EXPAND);
+                }
+                if (cursor < pendingExpand.size()) truncated=true;
             }
         }
     } else {
@@ -1272,9 +1343,12 @@ void BuildTree(WorkspaceState& s) {
         included.reserve(std::min<std::size_t>(page->elements.size()*2+1,200000));
         std::size_t matches=0;
         for (const auto& element : page->elements) {
-            std::wstring searchable=element.name + L" " + AiElementTypeLabel(element.type);
-            if (element.fillColor.valid) searchable += L" " + FormatColor(element.fillColor,0);
-            if (LowerText(std::move(searchable)).find(query)==std::wstring::npos) continue;
+            if (!ElementMatchesFilter(element, s.elementFilter)) continue;
+            if (!query.empty()) {
+                std::wstring searchable=element.name + L" " + AiElementTypeLabel(element.type);
+                if (element.fillColor.valid) searchable += L" " + FormatColor(element.fillColor,0);
+                if (LowerText(std::move(searchable)).find(query)==std::wstring::npos) continue;
+            }
             if (matches++>=kTreeSearchMatchLimit) { truncated=true; break; }
             included.insert(element.id);
             auto parent=element.parentId;
@@ -1285,6 +1359,7 @@ void BuildTree(WorkspaceState& s) {
                 parent=node->parentId;
             }
         }
+        matchedCount = matches;
         for (const auto& element : page->elements) {
             if (!included.count(element.id)) continue;
             HTREEITEM parentItem=TVI_ROOT;
@@ -1309,9 +1384,12 @@ void BuildTree(WorkspaceState& s) {
     SetWindowTextW(s.pageLabel,pageText.c_str());
     if (s.elementsTitle) {
         const std::wstring title = s.indexingElements ? L"正在索引元素…" :
-            L"当前页已观察 " + std::to_wstring(page->elements.size()) + L" 项" + (truncated ? L" · 按需加载" : L"");
+            (s.treeFilterActive
+                ? (L"匹配 " + std::to_wstring(matchedCount) + L" / " + std::to_wstring(page->elements.size()) + L" 项" + (truncated ? L" · 已截断" : L""))
+                : (L"图层 / 元素 · " + std::to_wstring(page->elements.size()) + L" 项" + (truncated ? L" · 按需加载" : L"")));
         SetWindowTextW(s.elementsTitle,title.c_str());
     }
+    if (s.filterButton) InvalidateRect(s.filterButton, nullptr, FALSE);
     SyncColorControls(s);
     UpdateButtons(s);
     SendMessageW(s.tree,WM_SETREDRAW,TRUE,0);
@@ -1342,22 +1420,23 @@ void ClearClusterSession(WorkspaceState& s) {
 
 void BeginClusterSession(WorkspaceState& s) {
     ClearClusterSession(s);
-    if (s.toolMode != ToolMode::ColorCluster || s.selection.empty()) return;
-    const auto* anchor = FindElement(s, s.selection.front());
+    if (s.toolMode != ToolMode::ColorCluster) return;
+    const auto* anchor = FirstEditableFillElement(s);
     const auto* page = CurrentPage(s);
     if (!anchor || !anchor->fillColor.valid || !page) return;
     s.clusterAnchorId = anchor->id;
     s.clusterBaseColor = anchor->fillColor;
     s.clusterSourceColors.reserve(page->elements.size());
     for (const auto& element : page->elements) {
-        if (element.fillColor.valid && !element.hasChildren)
+        if (ElementSupportsDirectFillColorEdit(element))
             s.clusterSourceColors.emplace(element.id, element.fillColor);
     }
 }
 
 void EnsureClusterSession(WorkspaceState& s) {
     if (s.toolMode != ToolMode::ColorCluster) return;
-    const std::uint64_t anchorId = s.selection.empty() ? 0 : s.selection.front();
+    const auto* anchor = FirstEditableFillElement(s);
+    const std::uint64_t anchorId = anchor ? anchor->id : 0;
     if (!anchorId || anchorId != s.clusterAnchorId || !s.clusterBaseColor.valid || s.clusterSourceColors.empty())
         BeginClusterSession(s);
 }
@@ -1444,7 +1523,7 @@ void ApplyTargetColor(WorkspaceState& s, const AiColorRgba8& target, bool pushHi
     }
     for (const auto id : s.selection) {
         const auto* e = FindElement(s, id);
-        if (!e || !e->fillColor.valid || e->hasChildren || SameColor(e->fillColor, target)) continue;
+        if (!e || !ElementSupportsDirectFillColorEdit(*e) || SameColor(e->fillColor, target)) continue;
         changes.push_back(ColorHistoryChange{id, e->fillColor, target});
     }
     ApplyFillChanges(s, std::move(changes), pushHistory, L"颜色已更新");
@@ -1503,17 +1582,75 @@ void SwitchToolMode(WorkspaceState& s, ToolMode mode) {
 
 void ChooseTargetColor(WorkspaceState& s) {
     FlushPendingColorEdit(s);
-    if (!s.targetColor.valid) return;
-    static COLORREF custom[16]{};
-    CHOOSECOLORW cc{};
-    cc.lStructSize = sizeof(cc);
-    cc.hwndOwner = s.hwnd;
-    cc.rgbResult = RGB(s.targetColor.r, s.targetColor.g, s.targetColor.b);
-    cc.lpCustColors = custom;
-    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-    if (!ChooseColorW(&cc)) return;
-    AiColorRgba8 color = s.targetColor;
-    color.r = GetRValue(cc.rgbResult); color.g = GetGValue(cc.rgbResult); color.b = GetBValue(cc.rgbResult); color.valid = true;
+    if (!s.targetColor.valid || !s.colorSwatchButton) return;
+    if (s.popupToggleGuard.ConsumePendingSuppress(s.colorSwatchButton)) return;
+    const AiColorRgba8 initial = s.targetColor;
+    const std::uint32_t initialRgb =
+        (static_cast<std::uint32_t>(initial.r) << 16u) |
+        (static_cast<std::uint32_t>(initial.g) << 8u) |
+        static_cast<std::uint32_t>(initial.b);
+    std::vector<std::pair<std::uint64_t, AiColorRgba8>> baseline;
+    if (CurrentPage(s)) {
+        if (s.toolMode == ToolMode::ColorCluster) {
+            EnsureClusterSession(s);
+            baseline.reserve(s.clusterSourceColors.size());
+            for (const auto& [id, _] : s.clusterSourceColors) {
+                if (const auto* e = FindElement(s, id); e && e->fillColor.valid)
+                    baseline.emplace_back(id, e->fillColor);
+            }
+        } else {
+            for (const auto id : s.selection) {
+                if (const auto* e = FindElement(s, id); e && ElementSupportsDirectFillColorEdit(*e))
+                    baseline.emplace_back(id, e->fillColor);
+            }
+        }
+    }
+    if (baseline.empty()) return;
+
+    RECT btnRect{};
+    GetWindowRect(s.colorSwatchButton, &btnRect);
+    const POINT anchor{btnRect.left, btnRect.bottom};
+    std::uint32_t chosenRgb = initialRgb;
+    bool previewed = false;
+    const bool applied = fasticc::ShowHslColorPicker(
+        s.hwnd, s.instance, anchor, initialRgb, &chosenRgb,
+        [&](std::uint32_t previewRgb) {
+            AiColorRgba8 next = initial;
+            next.r = static_cast<std::uint8_t>((previewRgb >> 16u) & 0xFFu);
+            next.g = static_cast<std::uint8_t>((previewRgb >> 8u) & 0xFFu);
+            next.b = static_cast<std::uint8_t>(previewRgb & 0xFFu);
+            next.valid = true;
+            previewed = true;
+            ApplyTargetColor(s, next, false);
+        },
+        s.colorSwatchButton);
+    s.popupToggleGuard.OnModalPopupDismissed(s.colorSwatchButton, applied);
+
+    if (previewed) {
+        std::vector<std::pair<std::uint64_t, AiColorRgba8>> restoreBatch;
+        restoreBatch.reserve(baseline.size());
+        for (const auto& [id, oldColor] : baseline) {
+            if (auto* e = FindElement(s, id)) e->fillColor = oldColor;
+            restoreBatch.emplace_back(id, oldColor);
+        }
+        if (s.worker && !restoreBatch.empty()) s.worker->SetFillColors(s.pageIndex, std::move(restoreBatch));
+    }
+
+    if (!applied) {
+        s.targetColor = initial;
+        if (previewed) {
+            RequestPreview(s);
+            InvalidateRect(s.tree, nullptr, FALSE);
+        }
+        SyncColorControls(s);
+        return;
+    }
+
+    AiColorRgba8 color = initial;
+    color.r = static_cast<std::uint8_t>((chosenRgb >> 16u) & 0xFFu);
+    color.g = static_cast<std::uint8_t>((chosenRgb >> 8u) & 0xFFu);
+    color.b = static_cast<std::uint8_t>(chosenRgb & 0xFFu);
+    color.valid = true;
     s.targetColor = color;
     s.syncingColorText = true;
     s.colorInputFormat = CurrentColorFormat(s);
@@ -1522,6 +1659,43 @@ void ChooseTargetColor(WorkspaceState& s) {
     s.syncingColorText = false;
     s.colorApplyPending = false;
     ApplyTargetColor(s, color, true);
+}
+
+void ShowElementFilterMenu(WorkspaceState& s) {
+    if (!s.filterButton || !s.opened || s.busy) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto addItem = [&](UINT cmdId, const wchar_t* label, ElementFilterKind kind) {
+        const UINT flags = MF_STRING | (s.elementFilter == kind ? MF_CHECKED : 0u);
+        AppendMenuW(menu, flags, cmdId, label);
+    };
+    addItem(1, L"全部元素", ElementFilterKind::All);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    addItem(2, L"分组", ElementFilterKind::Group);
+    addItem(3, L"路径", ElementFilterKind::Path);
+    addItem(4, L"文字", ElementFilterKind::Text);
+    addItem(5, L"图像", ElementFilterKind::Image);
+    addItem(6, L"渐变", ElementFilterKind::Shading);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    addItem(7, L"仅可改色元素", ElementFilterKind::WithFill);
+    RECT r{};
+    GetWindowRect(s.filterButton, &r);
+    const UINT cmd = fasticc::TrackTogglePopupMenuEx(
+        menu, 0u, r.left, r.bottom, s.hwnd, s.filterButton, s.popupToggleGuard);
+    DestroyMenu(menu);
+    if (cmd >= 1 && cmd <= 7) {
+        static constexpr ElementFilterKind kMap[] = {
+            ElementFilterKind::All, ElementFilterKind::Group, ElementFilterKind::Path,
+            ElementFilterKind::Text, ElementFilterKind::Image, ElementFilterKind::Shading,
+            ElementFilterKind::WithFill,
+        };
+        const ElementFilterKind next = kMap[cmd - 1];
+        if (next != s.elementFilter) {
+            s.elementFilter = next;
+            BuildTree(s);
+            InvalidateRect(s.filterButton, nullptr, FALSE);
+        }
+    }
 }
 
 void ResetSelectedColors(WorkspaceState& s) {
@@ -2907,6 +3081,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 #ifdef WM_DPICHANGED_AFTERPARENT
         case WM_DPICHANGED_AFTERPARENT:
             RecreateUiFont(*s);
+            UpdateOwnerDrawComboItemHeights(*s);
             Layout(*s);
             InvalidateCanvasOnly(*s);
             return 0;
@@ -2926,8 +3101,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const bool secondary = control == s->status || control == s->selectionCount;
             SetTextColor(dc, IsWindowEnabled(control) ?
                 (secondary ? editorshell::kTextSecondary : editorshell::kTextPrimary) : editorshell::kTextDisabled);
-            if (control == s->searchEdit || control == s->colorValueEdit) {
+            const bool onCard = control == s->searchEdit || control == s->colorValueEdit ||
+                (s->hasPropertyCard && (control == s->adjustmentTitle || control == s->opacityLabel ||
+                    control == s->clusterLabel || control == s->status));
+            if (onCard) {
                 SetBkColor(dc, editorshell::kSurfaceCard);
+                SetBkMode(dc, TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
             }
             SetBkColor(dc, editorshell::kPanelColor);
@@ -2935,9 +3114,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             static HBRUSH panelBrush = CreateSolidBrush(editorshell::kPanelColor);
             return reinterpret_cast<LRESULT>(panelBrush);
         }
-        case WM_DRAWITEM:
-            if (DrawOwnerButton(*s, reinterpret_cast<DRAWITEMSTRUCT*>(lParam))) return TRUE;
+        case WM_MEASUREITEM: {
+            auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (measure && measure->CtlType == ODT_COMBOBOX &&
+                (measure->CtlID == kIdColorFormat || measure->CtlID == kIdScale)) {
+                measure->itemHeight = static_cast<UINT>(std::max(20, UiPx(hwnd, 26)));
+                return TRUE;
+            }
             break;
+        }
+        case WM_DRAWITEM: {
+            auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (DrawOwnerComboItem(*s, draw)) return TRUE;
+            if (DrawOwnerButton(*s, draw)) return TRUE;
+            break;
+        }
         case WM_PAINT: { PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps); Paint(*s, dc); EndPaint(hwnd, &ps); return 0; }
         case WM_MOUSEWHEEL: {
             POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -3068,18 +3259,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 auto* draw = reinterpret_cast<NMTVCUSTOMDRAW*>(lParam);
                 if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                    const auto item = reinterpret_cast<HTREEITEM>(draw->nmcd.dwItemSpec);
-                    const auto it = s->idByItem.find(item);
-                    if (it != s->idByItem.end() &&
-                        std::find(s->selection.begin(), s->selection.end(), it->second) != s->selection.end()) {
-                        const bool highContrast = TreeHighContrastEnabled();
-                        draw->clrTextBk = highContrast ? GetSysColor(COLOR_HIGHLIGHT) : editorshell::kToolSelectedFill;
-                        draw->clrText = highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : editorshell::kToolSelectedText;
-                    }
-                    else if (TreeHighContrastEnabled()) {
-                        draw->clrTextBk = GetSysColor(COLOR_WINDOW);
-                        draw->clrText = GetSysColor(COLOR_WINDOWTEXT);
-                    }
+                    const bool highContrast = TreeHighContrastEnabled();
+                    draw->clrTextBk = highContrast ? GetSysColor(COLOR_WINDOW) : editorshell::kPanelColor;
+                    draw->clrText = highContrast ? GetSysColor(COLOR_WINDOW) : editorshell::kPanelColor;
                     return CDRF_NOTIFYPOSTPAINT;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
@@ -3107,13 +3289,22 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 }
             }
             if (hdr->code == TVN_SELCHANGINGW) {
+                const auto* change = reinterpret_cast<const NMTREEVIEWW*>(lParam);
+                // Row actions use the pointer position only for mouse selection.
+                // Keyboard and programmatic selection may occur with the pointer
+                // still resting over an action in a different row.
+                if (change->action != TVC_BYMOUSE) return FALSE;
                 DWORD pos = GetMessagePos();
                 POINT pt{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
                 ScreenToClient(s->tree, &pt);
                 TVHITTESTINFO hit{}; hit.pt = pt; TreeView_HitTest(s->tree, &hit);
                 if (hit.hItem) {
                     const RECT exportRect = TreeExportRect(*s, hit.hItem);
-                    if (PtInRect(&exportRect, pt) || (hit.flags & TVHT_ONITEMSTATEICON)) return TRUE;
+                    const RECT visRect = TreeVisibilityRect(*s, hit.hItem);
+                    RECT chevRect = TreeChevronRect(*s, hit.hItem);
+                    if (chevRect.right > chevRect.left) InflateRect(&chevRect, UiPx(hwnd, 2), UiPx(hwnd, 4));
+                    if (PtInRect(&exportRect, pt) || PtInRect(&visRect, pt) ||
+                        PtInRect(&chevRect, pt)) return TRUE;
                 }
             }
             if (hdr->code == TVN_SELCHANGEDW) {
@@ -3162,7 +3353,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                         }
                         return 0;
                     }
-                    if (hit.flags & TVHT_ONITEMSTATEICON) {
+                    RECT chevRect = TreeChevronRect(*s, hit.hItem);
+                    if (chevRect.right > chevRect.left) InflateRect(&chevRect, UiPx(hwnd, 2), UiPx(hwnd, 4));
+                    if (PtInRect(&chevRect, pt)) {
+                        const auto found = s->idByItem.find(hit.hItem);
+                        if (found != s->idByItem.end()) {
+                            if (const auto* element = FindElement(*s, found->second); element && element->hasChildren) {
+                                TreeView_Expand(s->tree, hit.hItem, TVE_TOGGLE);
+                            }
+                        }
+                        return 0;
+                    }
+                    const RECT visRect = TreeVisibilityRect(*s, hit.hItem);
+                    if (PtInRect(&visRect, pt)) {
                         ToggleTreeVisibility(*s, hit.hItem);
                         return 0;
                     }
@@ -3180,7 +3383,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     // user releases the range thumb. Narrowing the range therefore
                     // restores elements that are no longer members instead of
                     // leaving stale recolors behind.
-                    if (code==TB_ENDTRACK || code==TB_THUMBPOSITION)
+                    if (code!=TB_THUMBTRACK)
                         ApplyTargetColor(*s,s->targetColor,true);
                 }
                 return 0;
@@ -3284,6 +3487,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     SwitchToolMode(*s, ToolMode::Transform); return 0;
                 case kIdColorSwatch:
                     ChooseTargetColor(*s); return 0;
+                case kIdElementFilter:
+                    ShowElementFilterMenu(*s); return 0;
                 case kIdReset:
                     ResetSelectedColors(*s); return 0;
                 case kIdSearch:
@@ -3628,6 +3833,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_NCDESTROY: {
             if (g_workspaceHwnd == hwnd) g_workspaceHwnd = nullptr;
             s->hoveredOwnerDrawButton = nullptr;
+            s->hoveredOwnerDrawCombo = nullptr;
+            s->hoveredTreeItem = nullptr;
             if (s->uiFont) { DeleteObject(s->uiFont); s->uiFont = nullptr; }
             if (s->sectionFont) { DeleteObject(s->sectionFont); s->sectionFont = nullptr; }
             const bool deleteState = s->windowOwnsState;

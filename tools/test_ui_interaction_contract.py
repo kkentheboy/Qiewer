@@ -509,11 +509,10 @@ require('GetWindowThreadProcessId(activatedWindow, &activatedProcessId)' in acti
         'activatedProcessId != GetCurrentProcessId()' in activate_handler and
         'toolbarExternalDeactivated_' in activate_handler,
         'same-process Qiewer popups can still be mistaken for an external screenshot overlay')
-mouse_leave_start = main.rfind('case WM_MOUSELEAVE:')
-mouse_leave_end = main.find('case WM_LBUTTONUP:', mouse_leave_start)
-mouse_leave = main[mouse_leave_start:mouse_leave_end] if mouse_leave_start >= 0 and mouse_leave_end > mouse_leave_start else ''
-require('UpdateToolbarAutoHideFromCursor();' in mouse_leave and
-        'SetToolbarAutoHideTarget(true);' not in mouse_leave,
+mouse_leave_handlers = re.findall(r'case WM_MOUSELEAVE:\s*\{(?:(?!case WM_).)*', main, re.S)
+mouse_leave = [handler for handler in mouse_leave_handlers if 'ClearCrossWorkspaceHoverState();' in handler]
+require(len(mouse_leave) == 1 and 'UpdateToolbarAutoHideFromCursor();' in mouse_leave[0] and
+        'SetToolbarAutoHideTarget(true);' not in mouse_leave[0],
         'main-window mouse leave bypasses the interactive-workspace auto-hide gate')
 toolbar_state = block(main, 'void UpdateToolbarState()', 'void UpdateSequencePositionControls(')
 require('!ToolbarCursorAutoHideEligible()' in toolbar_state and
@@ -1085,11 +1084,27 @@ require('SetCapture(hwnd); // route the matching mouse-up' in button_subclass an
         'message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd' in button_subclass and
         'ReleaseCapture();' in button_subclass,
         'native mouse-down consumption does not own or consume its matching release')
-require('if (modeGuidancePopupOpen_) {' in block(main,
-        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl') and
-        'CancelToolbarAutoHideIdleTimer();' in block(main,
-        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl'),
-        'mode help popup cannot hold the normal auto-hide chrome visible')
+toolbar_cursor_update = block(main, '    void UpdateToolbarAutoHideFromCursor()',
+                              '    struct ToolbarAnimationControl')
+popup_hold = re.search(
+    r'if \(modeGuidancePopupOpen_ \|\| OnboardingTipRequiresExpandedToolbar\(\)\)\s*\{([^{}]*)\}',
+    toolbar_cursor_update)
+focus_or_capture = block(main, '    bool ToolbarInteractionOwnsFocusOrCapture() const',
+                         '    bool ToolbarRevealZoneContainsPoint(')
+idle_handler = block(main, '    void HandleToolbarAutoHideIdleTimer()',
+                     '    void ArmToolbarRevealAfterEditorExit()')
+workspace_hold = re.search(
+    r'if \(!ToolbarCursorAutoHideEligible\(\)\)\s*\{\s*CancelToolbarAutoHideIdleTimer\(\);\s*'
+    r'[^{}]*SetToolbarAutoHideTarget\(false\);\s*return;',
+    toolbar_cursor_update)
+require(popup_hold and
+        re.search(r'CancelToolbarAutoHideIdleTimer\(\);\s*SetToolbarAutoHideTarget\(false\);\s*return;', popup_hold.group(1)) and
+        'if (modeGuidancePopupOpen_ || onboardingTipActive_) return true;' in focus_or_capture and
+        'if (ToolbarInteractionOwnsFocusOrCapture()) return;' in idle_handler,
+        'mode help popup must hold the normal auto-hide chrome visible and prevent idle hiding')
+require(workspace_hold and toolbar_cursor_update.find('if (!ToolbarCursorAutoHideEligible())') <
+        toolbar_cursor_update.find('GetCursorPos(&point)'),
+        'cursor auto-hide must preserve the toolbar in interactive workspaces before processing pointer position')
 
 helper_result = subprocess.run(
     [sys.executable, str(ROOT / 'tools/test_navigation_ribbon_cleanup.py'), '--self-test'],

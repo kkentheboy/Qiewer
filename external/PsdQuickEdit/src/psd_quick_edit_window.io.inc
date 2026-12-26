@@ -195,6 +195,165 @@ void StoreCurrentImageEdits() {
     }
 }
 
+std::wstring SanitizePsdExportFileStem(std::wstring value) {
+    for (auto& c : value) {
+        if (c < 32 || c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+            c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*') {
+            c = L'_';
+        }
+    }
+    while (!value.empty() && (value.back() == L'.' || value.back() == L' ')) {
+        value.pop_back();
+    }
+    if (value.empty()) value = L"layer";
+    if (value.size() > 80) value.resize(80);
+    return value;
+}
+
+void ExportSelectedImageLayerBitmap() {
+    if (!g_doc || g_closing || !PsdCanMutate()) return;
+    if (g_selectedImageLayer < 0 ||
+        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) {
+        PsdSaveMessageBox(g_hwnd, L"请先选择一个像素图层或智能对象。", L"导出图片", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    FinishPsdImageInteraction();
+    StoreCurrentImageEdits();
+    const int selectedIdx = g_selectedImageLayer;
+    if (selectedIdx < 0 || static_cast<size_t>(selectedIdx) >= g_doc->imageLayerCount()) return;
+    const auto session = g_sessionGeneration;
+    const auto document = g_documentGeneration;
+    const auto revision = g_currentRevision;
+    const auto stillCurrent = [&] {
+        return g_doc && !g_closing && PsdCanMutate() &&
+            session == g_sessionGeneration &&
+            document == g_documentGeneration &&
+            revision == g_currentRevision &&
+            selectedIdx == g_selectedImageLayer;
+    };
+
+    const size_t idx = static_cast<size_t>(selectedIdx);
+    const auto& ii = g_doc->imageInfo(idx);
+    if (ii.curvesAdjustment) {
+        PsdSaveMessageBox(g_hwnd, L"当前调整层不支持直接导出为图片。", L"导出图片", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (ii.emptyLayer && !ii.sourceImage) {
+        PsdSaveMessageBox(g_hwnd, L"当前空图层没有可导出的像素内容。", L"导出图片", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    psdtext::ImageRaster raster;
+    const bool editedPixels = ii.sourceImage || ImageContainerChanged(ii) || ImageContentTransformChanged(ii);
+    try {
+        if (!editedPixels) {
+            auto original = g_doc->originalImageRaster(idx);
+            if (!original) {
+                PsdSaveMessageBox(g_hwnd,
+                    L"无法读取该图层的位图像素（可能为不支持的色彩模式或空像素通道）。",
+                    L"导出图片", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            raster = std::move(*original);
+        } else if (ii.pendingRaster.has_value()) {
+            raster = *ii.pendingRaster;
+        } else {
+            const int64_t width64 = static_cast<int64_t>(ii.right) - ii.left;
+            const int64_t height64 = static_cast<int64_t>(ii.bottom) - ii.top;
+            if (width64 <= 0 || height64 <= 0) {
+                PsdSaveMessageBox(g_hwnd, L"当前图层尺寸无效，无法导出图片。", L"导出图片", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            ImageTransform transform;
+            transform.fit_mode = ii.sourceImage ? ii.fitMode : ImageFitMode::Stretch;
+            transform.scale = ii.userScale;
+            transform.offset_x = ii.offsetX;
+            transform.offset_y = ii.offsetY;
+            transform.rotation_degrees = ii.imageRotation + ii.currentContainer.rotation;
+            std::shared_ptr<DecodedReplacementImage> effectiveSource = ii.sourceImage;
+            if (!effectiveSource) {
+                auto original = g_doc->originalImageRaster(idx);
+                if (!original) {
+                    PsdSaveMessageBox(g_hwnd,
+                        L"无法读取该图层的原始像素，无法导出图片。",
+                        L"导出图片", MB_OK | MB_ICONWARNING);
+                    return;
+                }
+                auto decoded = std::make_shared<DecodedReplacementImage>();
+                decoded->width = original->width;
+                decoded->height = original->height;
+                decoded->rgba = std::move(original->rgba);
+                effectiveSource = std::move(decoded);
+            }
+            raster = TransformReplacementImage(
+                *effectiveSource,
+                static_cast<uint32_t>(width64),
+                static_cast<uint32_t>(height64),
+                transform);
+        }
+    } catch (const std::exception& e) {
+        PsdSaveMessageBox(g_hwnd, (L"读取图层图片失败：\n" + Utf8ToWide(e.what())).c_str(),
+            L"导出图片", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    const uint64_t pixels64 = static_cast<uint64_t>(raster.width) * raster.height;
+    if (raster.width == 0 || raster.height == 0 ||
+        pixels64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 4u) ||
+        raster.rgba.size() != static_cast<size_t>(pixels64) * 4u) {
+        PsdSaveMessageBox(g_hwnd, L"图层位图数据无效，无法导出。", L"导出图片", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!stillCurrent()) return;
+
+    const std::filesystem::path src(g_openPath);
+    const std::wstring layerStem = SanitizePsdExportFileStem(
+        ii.editedName.empty() ? (L"layer_" + std::to_wstring(idx + 1)) : ii.editedName);
+    const std::wstring defaultName =
+        (src.stem().empty() ? L"psd" : src.stem().wstring()) + L"_" + layerStem + L".png";
+    const std::wstring initial = (src.parent_path() / defaultName).wstring();
+    wchar_t fileBuf[32768]{};
+    wcsncpy_s(fileBuf, initial.c_str(), _TRUNCATE);
+    const wchar_t* filter =
+        L"PNG 图像 (*.png)\0*.png\0"
+        L"JPEG 图像 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0"
+        L"TIFF 图像 (*.tif;*.tiff)\0*.tif;*.tiff\0\0";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    ofn.lpstrDefExt = L"png";
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    const std::filesystem::path exportPath =
+        qiewer::psdedit::detail::NormalizePreviewExportPath(fileBuf, ofn.nFilterIndex);
+    fasticc::FileIdentityRecord targetIdentity{};
+    if (!stillCurrent() || !ConfirmPsdOutputTarget(exportPath, targetIdentity) || !stillCurrent()) return;
+
+    try {
+        const size_t pixels = static_cast<size_t>(pixels64);
+        std::vector<uint8_t> rgb(pixels * 3u);
+        std::vector<uint8_t> alpha(pixels);
+        for (size_t px = 0; px < pixels; ++px) {
+            rgb[px * 3u + 0u] = raster.rgba[px * 4u + 0u];
+            rgb[px * 3u + 1u] = raster.rgba[px * 4u + 1u];
+            rgb[px * 3u + 2u] = raster.rgba[px * 4u + 2u];
+            alpha[px] = raster.rgba[px * 4u + 3u];
+        }
+        qiewer::psdedit::detail::PsdOutputStage stage(exportPath);
+        SaveRgbaImageWic(stage.Path(), rgb, alpha, raster.width, raster.height);
+        const auto commit = stage.Publish(exportPath, targetIdentity.valid ? &targetIdentity : nullptr);
+        if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
+        SetPsdOperationStatus(L"图片导出完成：" + exportPath.wstring());
+    } catch (const std::exception& e) {
+        PsdSaveMessageBox(g_hwnd, (L"导出图片失败：\n" + Utf8ToWide(e.what())).c_str(),
+            L"导出图片", MB_OK | MB_ICONERROR);
+    }
+}
+
 std::wstring BuildImageStatus(const ImageLayerUiInfo& ii) {
     const int64_t w = static_cast<int64_t>(ii.right) - ii.left;
     const int64_t h = static_cast<int64_t>(ii.bottom) - ii.top;
@@ -317,7 +476,22 @@ void LoadImageLayerIntoUi(int idx) {
     }
     EnableWindow(g_imageNameEdit, canEdit);
     EnableWindow(g_imagePathEdit, canEdit);
-    EnableWindow(g_imageChooseButton, (canEdit && replCap) ? TRUE : FALSE);
+    const bool canFreeBounds = !ii.smartObject || g_doc->canRewriteSmartObjectBounds(static_cast<size_t>(idx));
+    EnableWindow(g_imageChooseButton, (canEdit && replCap && canFreeBounds) ? TRUE : FALSE);
+    if (g_imageChooseFrameButton)
+        EnableWindow(g_imageChooseFrameButton, (canEdit && replCap) ? TRUE : FALSE);
+    if (g_imageBoundaryFreeButton)
+        EnableWindow(g_imageBoundaryFreeButton, (canEdit && interactionSourceReady && contCap && canFreeBounds) ? TRUE : FALSE);
+    if (g_imageBoundaryFrameButton)
+        EnableWindow(g_imageBoundaryFrameButton, (canEdit && interactionSourceReady && (contCap || ii.containerMode == ContainerMode::Removed)) ? TRUE : FALSE);
+    for (HWND fitBtn : {g_imageFitOpt0Button, g_imageFitOpt1Button, g_imageFitOpt2Button}) {
+        if (fitBtn) EnableWindow(fitBtn, (canEdit && replCap && ii.sourceImage != nullptr) ? TRUE : FALSE);
+    }
+    if (g_imageExportBitmapButton) {
+        const bool canExportBitmap = canEdit && !ii.curvesAdjustment &&
+            (!ii.emptyLayer || ii.sourceImage);
+        EnableWindow(g_imageExportBitmapButton, canExportBitmap ? TRUE : FALSE);
+    }
     EnableWindow(g_imageFitCombo, (canEdit && replCap) ? TRUE : FALSE);
     EnableWindow(g_imageScaleTrack,
         (canEdit && interactionSourceReady &&
@@ -332,8 +506,8 @@ void LoadImageLayerIntoUi(int idx) {
     if (g_imageRotationEdit) EnableWindow(g_imageRotationEdit, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
     if (g_imageRotationTrack) EnableWindow(g_imageRotationTrack, (canEdit && interactionSourceReady && contentCap) ? TRUE : FALSE);
     if (g_containerAdjustButton) {
-        SetWindowTextW(g_containerAdjustButton, g_imageContentAdjustMode ? L"完成调整" : L"调整容器内图片");
-        EnableWindow(g_containerAdjustButton, (g_imageContentAdjustMode || (canEdit && interactionSourceReady && (contentCap || (contCap && ii.containerMode == ContainerMode::Removed)))) ? TRUE : FALSE);
+        SetWindowTextW(g_containerAdjustButton, g_imageContentAdjustMode ? L"完成构图" : L"拖动框内构图");
+        EnableWindow(g_containerAdjustButton, (g_imageContentAdjustMode || (canEdit && interactionSourceReady && contentCap && ii.containerMode != ContainerMode::Removed)) ? TRUE : FALSE);
     }
     if (g_containerRemoveButton)
         EnableWindow(g_containerRemoveButton, (canEdit && interactionSourceReady && contCap && ii.containerMode != ContainerMode::Removed) ? TRUE : FALSE);
@@ -431,7 +605,7 @@ void LoadGroupLayerIntoUi(const UnifiedLayerRef& group) {
     const bool canMove = GroupMoveCapability(group, &moveReason);
     const bool canScale = GroupScaleCapability(group, &scaleReason);
     const auto projected = DescribePsdLayerCapabilities(*g_doc, group);
-    std::wstring status = passThrough ? L"穿透组（Pass-Through）" : L"隔离组（Isolated）";
+    std::wstring status = passThrough ? L"穿透组" : L"隔离组";
     status += L" · 能力：预览" + std::wstring(projected.canPreview ? L"✓" : L"—") +
         L" / 提交" + (projected.canCommitEdit ? L"✓" : L"—") +
         L" / 保存" + (projected.canSavePSD ? L"✓" : L"—") +
@@ -495,11 +669,12 @@ bool ApplyContainerControlsAsOperation() {
         static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
         const size_t idx = static_cast<size_t>(g_selectedLayer);
         const auto& li = g_doc->info(idx);
-        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+        double x = 0.0, y = 0.0, w = 0.0, h = 0.0, rotation = li.rotationDegrees;
         const bool hasXY = ParseDoubleControl(g_containerXEdit, x) && ParseDoubleControl(g_containerYEdit, y);
-        const bool hasWH = CanEditParagraphTextBox(li) &&
-            ParseDoubleControl(g_containerWEdit, w) && ParseDoubleControl(g_containerHEdit, h) &&
+        const bool canScale = PsdTextGeometryScaleEnabled(*g_doc, idx) && li.originalBounds.has_value();
+        const bool hasWH = ParseDoubleControl(g_containerWEdit, w) && ParseDoubleControl(g_containerHEdit, h) &&
             w >= 1.0 && h >= 1.0;
+        const bool hasRot = canScale && ParseDoubleControl(g_containerRotationEdit, rotation);
         bool moved = false;
         double nextTx = li.translationX, nextTy = li.translationY;
         if (hasXY && li.originalBounds && g_doc->textContainerTransformCapability(idx)) {
@@ -507,39 +682,56 @@ bool ApplyContainerControlsAsOperation() {
             nextTy = y - static_cast<double>((*li.originalBounds)[0]);
             moved = std::fabs(nextTx - li.translationX) >= 0.5 || std::fabs(nextTy - li.translationY) >= 0.5;
         }
-        bool resized = false;
-        std::array<double, 4> nextBox{};
-        if (hasWH && TextVisualEditCapability(*g_doc, idx)) {
-            if (auto spec = g_doc->textRenderSpec(idx)) {
-                const double sx = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
-                const double sy = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
-                const double curW = (spec->text_box_right - spec->text_box_left) * sx;
-                const double curH = (spec->text_box_bottom - spec->text_box_top) * sy;
-                if (std::fabs(w - curW) >= 0.5 || std::fabs(h - curH) >= 0.5) {
-                    nextBox = {spec->text_box_left, spec->text_box_top,
-                               spec->text_box_left + w / sx, spec->text_box_top + h / sy};
-                    resized = true;
+        if (canScale && (hasWH || hasRot)) {
+            const auto& ob = *li.originalBounds;
+            const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+            const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+            double nextSx = li.scaleX, nextSy = li.scaleY;
+            if (hasWH) {
+                const double curW = origW * li.scaleX;
+                const double curH = origH * li.scaleY;
+                const bool wChanged = std::fabs(w - curW) >= 0.5;
+                const bool hChanged = std::fabs(h - curH) >= 0.5;
+                if (wChanged || hChanged) {
+                    nextSx = std::clamp(w / origW, 0.05, 20.0);
+                    nextSy = std::clamp(h / origH, 0.05, 20.0);
+                    if (li.aspectLocked) {
+                        if (wChanged && !hChanged) nextSy = nextSx;
+                        else if (hChanged && !wChanged) nextSx = nextSy;
+                        else nextSy = nextSx;
+                    }
                 }
             }
+            const double nextRot = hasRot ? std::clamp(rotation, -180.0, 180.0) : li.rotationDegrees;
+            const bool geomChanged = std::fabs(nextSx - li.scaleX) > 1e-4 ||
+                                     std::fabs(nextSy - li.scaleY) > 1e-4 ||
+                                     std::fabs(nextRot - li.rotationDegrees) > 1e-4;
+            if (geomChanged || moved) {
+                auto baseline = SnapshotPsdDocument(g_selectedLayer);
+                if (!baseline) return false;
+                auto& cur = g_doc->info(idx);
+                if (moved) SetTextMoveDraft(cur, nextTx, nextTy);
+                cur.scaleX = nextSx;
+                cur.scaleY = nextSy;
+                cur.rotationDegrees = nextRot;
+                RecomputeTextLayerDirty(cur);
+                g_loadingUi = true;
+                SetDoubleControl(g_containerWEdit, origW * cur.scaleX);
+                SetDoubleControl(g_containerHEdit, origH * cur.scaleY);
+                SetDoubleControl(g_containerRotationEdit, cur.rotationDegrees);
+                if (g_containerRotationTrack) {
+                    SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE,
+                        std::clamp(static_cast<int>(std::lround(cur.rotationDegrees)), -180, 180));
+                }
+                g_loadingUi = false;
+                CommitOperationFromBaseline(std::move(baseline),
+                    (std::fabs(nextRot - li.rotationDegrees) > 1e-4) ? L"旋转文字" : L"缩放文字");
+                RefreshTextOverflowWarningUi();
+                RebuildImagePreviewCache();
+                return true;
+            }
         }
-        if (!moved && !resized) return false;
-        if (resized) {
-            auto baseline = SnapshotPsdDocument(g_selectedLayer);
-            if (!baseline) return false;
-            auto& cur = g_doc->info(idx);
-            if (moved) SetTextMoveDraft(cur, nextTx, nextTy);
-            cur.editedTextBox = nextBox;
-            cur.textBoxChanged = true;
-            cur.textBoxLeft = nextBox[0];
-            cur.textBoxTop = nextBox[1];
-            cur.textBoxRight = nextBox[2];
-            cur.textBoxBottom = nextBox[3];
-            RecomputeTextLayerDirty(cur);
-            CommitOperationFromBaseline(std::move(baseline), L"调整文本框");
-            RefreshTextOverflowWarningUi();
-            ScheduleExactPreviewAsync();
-            return true;
-        }
+        if (!moved) return false;
         if (!BeginPsdTextMoveTransaction()) return false;
         SetTextMoveDraft(g_doc->info(idx), nextTx, nextTy);
         UpdateViewportDragPreview();
@@ -590,66 +782,106 @@ bool ApplyContainerControlsAsOperation() {
     return true;
 }
 
-void RemoveCurrentContainer() {
+void SwitchCurrentImageBoundaryMode(bool freeBounds) {
     if (!g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
-    if (g_clippingMoveMode == PsdClippingMoveMode::Linked &&
-        g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).clipping == 0) {
+    const size_t idx = static_cast<size_t>(g_selectedImageLayer);
+    auto& check = g_doc->imageInfo(idx);
+    if (freeBounds && check.smartObject) {
+        std::string why;
+        if (!g_doc->canRewriteSmartObjectBounds(idx, &why)) {
+            SetPsdOperationStatus(why.empty()
+                ? L"该智能对象暂仅支持框内裁切（共享源或含变形）。"
+                : (L"该智能对象暂仅支持框内裁切：" + Utf8ToWide(why)));
+            return;
+        }
+    }
+    const bool currentlyFree = check.containerMode == ContainerMode::Removed;
+    if (freeBounds == currentlyFree) return;
+    if (g_clippingMoveMode == PsdClippingMoveMode::Linked && check.clipping == 0) {
         std::wstring reason;
-        if (!AttachedChildrenCanTransform(*g_doc,
-                g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).stackIndex, &reason)) {
+        if (!AttachedChildrenCanTransform(*g_doc, check.stackIndex, &reason)) {
             SetPsdOperationStatus(reason);
             return;
         }
     }
     auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
     if (!baseline) return;
-    auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    auto& ii = g_doc->imageInfo(idx);
     const LayerContainerState prevContainer = ii.currentContainer;
-    if (ii.containerMode != ContainerMode::Removed) {
-        BakeImageIntoRemovedContainer(ii);
+    if (freeBounds) {
+        if (g_imageContentAdjustMode) g_imageContentAdjustMode = false;
+        if (ii.sourceImage) {
+            const ImageFitMode nextFit = (ii.fitMode == ImageFitMode::Stretch) ? ImageFitMode::Contain : ii.fitMode;
+            ApplyFreeBoundsFitPlacement(ii, nextFit, true);
+        } else {
+            BakeImageIntoRemovedContainer(ii);
+        }
         if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
             RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
+        ii.dirty = true;
+        CommitOperationFromBaseline(std::move(baseline), L"切换为整图显示");
+    } else {
+        const ImageFitMode savedFit = (ii.fitMode == ImageFitMode::Center) ? ImageFitMode::Contain : ii.fitMode;
+        const bool hadReplacement = ii.sourceImage != nullptr;
+        ii.currentContainer = ii.originalContainer;
+        ii.containerMode = ContainerMode::Original;
+        if (ii.emptyLayer && ii.sourceImage) PrepareEmptyLayerImport(ii, *ii.sourceImage);
+        ii.removedBaseValid = false;
+        ii.removedScale = 1.0;
+        ii.fitMode = hadReplacement ? savedFit : ImageFitMode::Contain;
+        ii.userScale = 1.0;
+        ii.offsetX = ii.offsetY = 0.0;
+        ii.imageRotation = 0.0;
+        SyncImageBoundsFromContainer(ii);
+        if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
+            RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
+        ii.dirty = ii.nameChanged || ii.sourceImage != nullptr || ImageContentTransformChanged(ii);
+        CommitOperationFromBaseline(std::move(baseline), L"切换为框内裁切");
     }
-    ii.dirty = true;
-    CommitOperationFromBaseline(std::move(baseline), L"移除容器");
     LoadContainerControls();
     UpdateImageTransformUi();
     RebuildImagePreviewCache();
+    if (g_hwnd) Layout(g_hwnd);
+}
+
+void ApplyCurrentImageFitMode(ImageFitMode mode) {
+    if (!g_doc || g_selectedImageLayer < 0 ||
+        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
+    const bool fast = BeginFastImageInteraction();
+    if (!g_imageInteractionBaseline) return;
+    auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+    if (ii.containerMode == ContainerMode::Removed && ii.sourceImage) {
+        ApplyFreeBoundsFitPlacement(ii, mode, true);
+    } else {
+        ii.fitMode = mode;
+        ii.userScale = 1.0;
+        ii.offsetX = ii.offsetY = 0.0;
+        ii.imageRotation = 0.0;
+    }
+    ii.pendingRaster.reset();
+    ii.dirty = ii.nameChanged || ii.sourceImage != nullptr || ImageContainerChanged(ii);
+    if (ii.smartObjectEmbedded && !ii.smartObjectId.empty()) {
+        PropagateSharedSmartObjectEditState(
+            static_cast<size_t>(g_selectedImageLayer), false);
+    }
+    SendMessageW(g_imageFitCombo, CB_SETCURSEL, static_cast<WPARAM>(ii.fitMode), 0);
+    UpdateImageTransformUi();
+    LoadContainerControls();
+    SetPsdDynamicLabelText(g_imageStatus, BuildImageStatus(ii));
+    (void)fast;
+    UpdateViewportDragPreview();
+    EndFastImageInteraction(true);
+    UpdateDirtyStatus();
+    if (g_hwnd) Layout(g_hwnd);
+}
+
+void RemoveCurrentContainer() {
+    SwitchCurrentImageBoundaryMode(true);
 }
 
 void RestoreCurrentContainer() {
-    if (!g_doc || g_selectedImageLayer < 0 ||
-        static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
-    if (g_clippingMoveMode == PsdClippingMoveMode::Linked &&
-        g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).clipping == 0) {
-        std::wstring reason;
-        if (!AttachedChildrenCanTransform(*g_doc,
-                g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).stackIndex, &reason)) {
-            SetPsdOperationStatus(reason);
-            return;
-        }
-    }
-    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
-    if (!baseline) return;
-    auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    const LayerContainerState prevContainer = ii.currentContainer;
-    ii.currentContainer = ii.originalContainer;
-    ii.containerMode = ContainerMode::Original;
-    if (ii.emptyLayer && ii.sourceImage) PrepareEmptyLayerImport(ii, *ii.sourceImage);
-    ii.removedBaseValid = false;
-    ii.removedScale = 1.0;
-    ii.fitMode = ImageFitMode::Contain;
-    ii.userScale = 1.0;
-    ii.offsetX = ii.offsetY = 0.0;
-    ii.imageRotation = 0.0;
-    SyncImageBoundsFromContainer(ii);
-    if (ii.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked)
-            RelinkAttachedChildrenAfterContainerChange(*g_doc, ii.stackIndex, prevContainer, ii.currentContainer);
-    ii.dirty = ii.nameChanged || ii.sourceImage != nullptr || ImageContentTransformChanged(ii);
-    CommitOperationFromBaseline(std::move(baseline), L"恢复原容器");
-    LoadContainerControls();
-    RebuildImagePreviewCache();
+    SwitchCurrentImageBoundaryMode(false);
 }
 
 enum class PsdNumericField : uint8_t {
@@ -669,6 +901,8 @@ struct PsdNumericScrubState {
     PsdNumericField field = PsdNumericField::None;
     bool active = false;
     bool imageTransaction = false;
+    bool textBoxTransaction = false;
+    std::shared_ptr<ITextDocument> textBoxBaseline;
 };
 PsdNumericScrubState g_numericScrubState{};
 
@@ -693,6 +927,18 @@ bool PsdNumericFieldCanInteract(PsdNumericField field) noexcept {
         if (!sel || !sel->group) return false;
         return (field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH)
             ? GroupScaleCapability(*sel) : GroupMoveCapability(*sel);
+    }
+    if (g_editorMode == 0 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation)) {
+        if (g_selectedLayer < 0 || static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return false;
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        if (g_textEditPending && g_pendingTextLayerIndex != idx) return false;
+        const auto& li = g_doc->info(idx);
+        if (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY) {
+            return li.originalBounds.has_value() && g_doc->textContainerTransformCapability(idx).supported;
+        }
+        return li.originalBounds.has_value() && PsdTextGeometryScaleEnabled(*g_doc, idx);
     }
     if (!IsPsdImageNumericField(field) || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return false;
@@ -751,6 +997,26 @@ double PsdNumericFieldValue(PsdNumericField field) {
                 if (field == PsdNumericField::ContainerW) return gb->width;
                 if (field == PsdNumericField::ContainerH) return gb->height;
             }
+        }
+        return 0.0;
+    }
+    if (g_editorMode == 0 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation)) {
+        if (g_selectedLayer < 0 || static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return 0.0;
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        const auto& li = g_doc->info(idx);
+        if (field == PsdNumericField::ContainerRotation) return li.rotationDegrees;
+        if (field == PsdNumericField::ContainerX) {
+            return li.originalBounds ? static_cast<double>((*li.originalBounds)[1] + li.translationX) : 0.0;
+        }
+        if (field == PsdNumericField::ContainerY) {
+            return li.originalBounds ? static_cast<double>((*li.originalBounds)[0] + li.translationY) : 0.0;
+        }
+        if (li.originalBounds) {
+            return field == PsdNumericField::ContainerW
+                ? static_cast<double>((*li.originalBounds)[3] - (*li.originalBounds)[1]) * li.scaleX
+                : static_cast<double>((*li.originalBounds)[2] - (*li.originalBounds)[0]) * li.scaleY;
         }
         return 0.0;
     }
@@ -822,6 +1088,96 @@ void ApplyPsdNumericFieldValue(PsdNumericField field, double value) {
         UpdateGroupTransformUi();
         UpdateDirtyStatus();
         if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+        return;
+    }
+    if (g_editorMode == 0 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation)) {
+        if (g_selectedLayer < 0 || static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return;
+        const size_t idx = static_cast<size_t>(g_selectedLayer);
+        auto& cur = g_doc->info(idx);
+        if (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY) {
+            if (!cur.originalBounds || !g_imageInteractionBaseline) return;
+            const auto& before = g_imageInteractionBaseline->info(idx);
+            const double nextTx = field == PsdNumericField::ContainerX
+                ? (value - static_cast<double>((*cur.originalBounds)[1]))
+                : static_cast<double>(cur.translationX);
+            const double nextTy = field == PsdNumericField::ContainerY
+                ? (value - static_cast<double>((*cur.originalBounds)[0]))
+                : static_cast<double>(cur.translationY);
+            SetTextMoveDraft(cur, nextTx, nextTy);
+            if (cur.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked) {
+                TranslateAttachedChildrenFromBaseline(
+                    *g_doc, *g_imageInteractionBaseline, cur.stackIndex,
+                    static_cast<double>(cur.translationX - before.translationX),
+                    static_cast<double>(cur.translationY - before.translationY));
+            }
+            UpdateViewportDragPreview();
+            g_loadingUi = true;
+            SetDoubleControl(g_containerXEdit, static_cast<double>((*cur.originalBounds)[1] + cur.translationX));
+            SetDoubleControl(g_containerYEdit, static_cast<double>((*cur.originalBounds)[0] + cur.translationY));
+            g_loadingUi = false;
+            UpdateDirtyStatus();
+            if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+            return;
+        }
+        if (!g_numericScrubState.textBoxBaseline) return;
+        if (PsdTextGeometryScaleEnabled(*g_doc, idx) && cur.originalBounds) {
+            const auto& ob = *cur.originalBounds;
+            const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+            const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+            if (field == PsdNumericField::ContainerRotation) {
+                cur.rotationDegrees = std::clamp(value, -180.0, 180.0);
+                if (g_containerRotationTrack) {
+                    SendMessageW(g_containerRotationTrack, TBM_SETPOS, TRUE,
+                        std::clamp(static_cast<int>(std::lround(cur.rotationDegrees)), -180, 180));
+                }
+            } else if (field == PsdNumericField::ContainerW) {
+                const double nextSx = std::clamp(std::max(1.0, value) / origW, 0.05, 20.0);
+                cur.scaleX = nextSx;
+                if (cur.aspectLocked) cur.scaleY = nextSx;
+            } else if (field == PsdNumericField::ContainerH) {
+                const double nextSy = std::clamp(std::max(1.0, value) / origH, 0.05, 20.0);
+                cur.scaleY = nextSy;
+                if (cur.aspectLocked) cur.scaleX = nextSy;
+            }
+            RecomputeTextLayerDirty(cur);
+            g_loadingUi = true;
+            SetDoubleControl(g_containerWEdit, origW * cur.scaleX);
+            SetDoubleControl(g_containerHEdit, origH * cur.scaleY);
+            SetDoubleControl(g_containerRotationEdit, cur.rotationDegrees);
+            g_loadingUi = false;
+            UpdateViewportDragPreview();
+            UpdateDirtyStatus();
+            if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+            return;
+        }
+        if (!CanEditParagraphTextBox(cur)) return;
+        if (auto spec = g_doc->textRenderSpec(idx)) {
+            const double sx = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+            const double sy = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+            const double curW = (spec->text_box_right - spec->text_box_left) * sx;
+            const double curH = (spec->text_box_bottom - spec->text_box_top) * sy;
+            const double nextW = field == PsdNumericField::ContainerW ? std::max(1.0, value) : curW;
+            const double nextH = field == PsdNumericField::ContainerH ? std::max(1.0, value) : curH;
+            const std::array<double, 4> nextBox{
+                spec->text_box_left, spec->text_box_top,
+                spec->text_box_left + nextW / sx, spec->text_box_top + nextH / sy};
+            cur.editedTextBox = nextBox;
+            cur.textBoxChanged = true;
+            cur.textBoxLeft = nextBox[0];
+            cur.textBoxTop = nextBox[1];
+            cur.textBoxRight = nextBox[2];
+            cur.textBoxBottom = nextBox[3];
+            RecomputeTextLayerDirty(cur);
+            g_loadingUi = true;
+            SetDoubleControl(g_containerWEdit, nextW);
+            SetDoubleControl(g_containerHEdit, nextH);
+            g_loadingUi = false;
+            RefreshTextOverflowWarningUi();
+            UpdateDirtyStatus();
+            if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+        }
         return;
     }
     if (g_selectedImageLayer < 0 ||
@@ -900,6 +1256,22 @@ void BeginPsdNumericFieldScrub(PsdNumericField field) {
         g_numericScrubState = PsdNumericScrubState{field, true, false};
         return;
     }
+    if (g_editorMode == 0 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY ||
+        field == PsdNumericField::ContainerW || field == PsdNumericField::ContainerH ||
+        field == PsdNumericField::ContainerRotation)) {
+        if (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY) {
+            if (!BeginPsdTextMoveTransaction()) return;
+            g_numericScrubState = PsdNumericScrubState{field, true, true, false, nullptr};
+            return;
+        }
+        auto baseline = SnapshotPsdDocument(g_selectedLayer);
+        if (!baseline) return;
+        g_imageInteractionBaseline = baseline;
+        g_imageInteractionLayer = TextInteractionIdentity(g_selectedLayer);
+        PrepareViewportDragPreviewBaseFrom(true, ResolveActiveViewportScene());
+        g_numericScrubState = PsdNumericScrubState{field, true, false, true, std::move(baseline)};
+        return;
+    }
     if (g_editorMode == 2) {
         const auto sel = CurrentUnifiedSelectionRef();
         if (!sel || !sel->group) return;
@@ -938,6 +1310,23 @@ void FinishPsdNumericFieldScrub(bool commit, bool changed) {
                         BuildImageStatus(g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer))));
             }
         }
+    } else if (finished.textBoxTransaction) {
+        g_imageInteractionBaseline.reset();
+        g_imageInteractionLayer = -1;
+        g_viewportDragPreview = {};
+        if (commit && changed && finished.textBoxBaseline) {
+            CommitOperationFromBaseline(std::move(finished.textBoxBaseline),
+                finished.field == PsdNumericField::ContainerRotation ? L"旋转文字" : L"缩放文字");
+            RefreshTextOverflowWarningUi();
+            ScheduleExactPreviewAsync();
+        } else if (finished.textBoxBaseline) {
+            g_doc = std::move(finished.textBoxBaseline);
+            if (g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                LoadLayerIntoUi(g_selectedLayer);
+            }
+            if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+            UpdateDirtyStatus();
+        }
     } else if (finished.field == PsdNumericField::FontSize) {
         if (commit && changed) ConfirmPendingTextEdit();
         else CancelPendingTextEdit();
@@ -955,6 +1344,20 @@ void ResetPsdNumericFieldFromScrub(PsdNumericField field) {
         UpdateFontStatusForLayer(li);
         RefreshUnifiedLayerRow(UnifiedLayerKind::Text, static_cast<size_t>(g_selectedLayer));
         ConfirmPendingTextEdit();
+        return;
+    }
+    if (g_editorMode == 0 && (field == PsdNumericField::ContainerX || field == PsdNumericField::ContainerY)) {
+        if (!g_doc || g_selectedLayer < 0 || static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return;
+        const auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
+        if (!li.originalBounds) return;
+        const double value = field == PsdNumericField::ContainerX
+            ? static_cast<double>((*li.originalBounds)[1])
+            : static_cast<double>((*li.originalBounds)[0]);
+        if (std::fabs(PsdNumericFieldValue(field) - value) <= 1e-6) return;
+        BeginPsdNumericFieldScrub(field);
+        if (!g_numericScrubState.active || g_numericScrubState.field != field) return;
+        ApplyPsdNumericFieldValue(field, value);
+        FinishPsdNumericFieldScrub(true, true);
         return;
     }
     if (g_editorMode == 2 || !g_doc || g_selectedImageLayer < 0 ||
@@ -1014,7 +1417,7 @@ void AttachPsdNumericScrubControls() {
 }
 
 
-void PrepareReplacementForCurrentImage(const std::wstring& path) {
+void PrepareReplacementForCurrentImage(const std::wstring& path, bool directReplace = false) {
     if (!PsdCanMutate() || !g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
     StoreCurrentImageEdits();
@@ -1029,6 +1432,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
             auto original = g_doc->originalImageRaster(static_cast<size_t>(g_selectedImageLayer));
             if (original) ii.originalRaster = std::make_shared<psdtext::ImageRaster>(std::move(*original));
         }
+        const bool wasEmpty = ii.emptyLayer;
         if (!ii.sourceImage) PrepareEmptyLayerImport(ii, *decoded);
         ii.sourceImage = decoded;
         ii.pendingRaster.reset();
@@ -1036,13 +1440,33 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         ii.replacementPath = path;
         ii.sourceWidth = decoded->width;
         ii.sourceHeight = decoded->height;
-        // Default to aspect-ratio-preserving Contain with center anchor alignment.
-        ii.fitMode = ImageFitMode::Contain;
-        SendMessageW(g_imageFitCombo, CB_SETCURSEL, static_cast<WPARAM>(ii.fitMode), 0);
         ii.userScale = 1.0;
         ii.offsetX = 0.0;
         ii.offsetY = 0.0;
         ii.imageRotation = 0.0;
+        // Dual-mode defaults:
+        // - Direct replace (整图显示, raster only): Contain (long edge fit), clip = nullopt.
+        // - Framed replace (框内裁切): Cover (short edge fill) inside original container.
+        // - Initial empty-layer import: keep Contain at native imported size.
+        const bool canFreeBounds = !ii.smartObject ||
+            g_doc->canRewriteSmartObjectBounds(static_cast<size_t>(g_selectedImageLayer));
+        const bool useFreeBounds = directReplace && canFreeBounds && !wasEmpty;
+        if (useFreeBounds) {
+            g_imageContentAdjustMode = false;
+            ApplyFreeBoundsFitPlacement(ii, ImageFitMode::Contain, false);
+        } else {
+            if (!wasEmpty) {
+                ii.currentContainer = ii.originalContainer;
+                ii.containerMode = ContainerMode::Original;
+                ii.removedBaseValid = false;
+                ii.removedScale = 1.0;
+                SyncImageBoundsFromContainer(ii);
+                ii.fitMode = ImageFitMode::Cover;
+            } else {
+                ii.fitMode = ImageFitMode::Contain;
+            }
+        }
+        SendMessageW(g_imageFitCombo, CB_SETCURSEL, static_cast<WPARAM>(ii.fitMode), 0);
         ii.dirty = true;
 
         // Replace Contents is source-scoped. Multiple placed Smart Object
@@ -1067,19 +1491,22 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
         EnableWindow(g_imageScaleTrack, TRUE);
         EnableWindow(g_imageResetButton, TRUE);
         UpdateImageTransformUi();
+        LoadContainerControls();
         const std::wstring status = BuildImageStatus(ii);
         SetPsdDynamicLabelText(g_imageStatus, status);
-        CommitOperationFromBaseline(std::move(operationBaseline), ii.emptyLayer ? L"导入图片" : L"替换图片");
+        CommitOperationFromBaseline(std::move(operationBaseline),
+            wasEmpty ? L"导入图片" : (useFreeBounds ? L"直接替换图片" : L"框内替换图片"));
         RebuildImagePreviewCache();
         RefreshUnifiedLayerRowsPreserveSelection();
         UpdateDirtyStatus();
+        if (g_hwnd) Layout(g_hwnd);
     } catch (const std::exception& e) {
         std::wstring m = L"替换图片读取失败：\n" + Utf8ToWide(e.what());
         MessageBoxW(g_hwnd, m.c_str(), L"图像替换", MB_OK | MB_ICONERROR);
     }
 }
 
-void ChooseReplacementImage() {
+void ChooseReplacementImage(bool directReplace = false) {
     if (!g_doc || g_selectedImageLayer < 0) return;
     wchar_t fileBuf[32768]{};
     const wchar_t* filter =
@@ -1092,7 +1519,7 @@ void ChooseReplacementImage() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) PrepareReplacementForCurrentImage(fileBuf);
+    if (GetOpenFileNameW(&ofn)) PrepareReplacementForCurrentImage(fileBuf, directReplace);
 }
 
 void SetEditorMode(int mode) {

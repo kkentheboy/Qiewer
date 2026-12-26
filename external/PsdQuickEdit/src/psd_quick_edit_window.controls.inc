@@ -234,7 +234,8 @@ LRESULT CALLBACK OwnerDrawComboSubclassProc(
 void UpdateOwnerDrawComboItemHeights(HWND owner) noexcept {
     if (!owner) return;
     const int itemH = std::max(20, PsdUiPx(owner, 24));
-    for (HWND combo : {g_layerViewFilter, g_fontCombo, g_imageFitCombo, g_textAlignCombo, g_batchFilterCombo}) {
+    for (HWND combo : {g_layerViewFilter, g_fontCombo, g_imageFitCombo, g_textAlignCombo,
+            g_batchFilterCombo, g_batchReviewFilterCombo, g_batchImgFitCombo}) {
         if (!combo || !IsWindow(combo)) continue;
         SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), itemH);
         SendMessageW(combo, CB_SETITEMHEIGHT, 0, itemH);
@@ -483,7 +484,12 @@ int DesiredBatchRowHeightPx(HWND hwnd, int row) noexcept {
     if (!key || !BatchListKeyExpanded(*key)) return headerH;
     UnifiedLayerKind kind{}; size_t idx = 0;
     if (!DecodeBatchKey(*key, kind, idx)) return headerH;
-    return headerH + PsdUiPx(hwnd, kind == UnifiedLayerKind::Text ? 204 : 42);
+    if (kind == UnifiedLayerKind::Text && g_doc && idx < g_doc->layerCount()) {
+        const auto& li = g_doc->info(idx);
+        const bool canAutoFit = li.paragraphText && li.hasTextBox && TextVisualEditCapability(*g_doc, idx).supported;
+        return headerH + PsdUiPx(hwnd, canAutoFit ? 204 : 176);
+    }
+    return headerH + PsdUiPx(hwnd, 108);
 }
 
 void SyncBatchListItemHeights(HWND hwnd) {
@@ -576,10 +582,21 @@ void EndBatchInlineEdit(bool commit) {
     g_batchSession.imeComposing = false;
 }
 
+void HideBatchTextEditor() {
+    if (!g_batchNewContentEdit ||
+        !(GetWindowLongPtrW(g_batchNewContentEdit, GWL_STYLE) & WS_VISIBLE)) return;
+    if (GetFocus() == g_batchNewContentEdit && g_hwnd) SetFocus(g_hwnd);
+    ShowWindow(g_batchNewContentEdit, SW_HIDE);
+}
+
 void HideBatchDrawerControls() {
-    for (HWND hnd : {g_batchNewContentEdit, g_batchFontSizeLabel, g_batchFontSizeEdit, g_batchFontSizeUnitLabel,
+    HideBatchTextEditor();
+    for (HWND hnd : {g_batchFontSizeLabel, g_batchFontSizeEdit, g_batchFontSizeUnitLabel,
                      g_batchAutoFitCheck, g_batchMinFontSizeLabel, g_batchMinFontSizeEdit, g_batchMinFontSizeUnitLabel,
-                     g_batchAutoFitHintLabel, g_batchAutoClampCheck, g_batchChooseImageButton, g_batchImgFitCombo, g_batchImgScaleTrack,
+                     g_batchAutoFitHintLabel, g_batchAutoClampCheck, g_batchChooseImageButton,
+                     g_batchImgBoundaryFreeButton, g_batchImgBoundaryFrameButton,
+                     g_batchImgFitOpt0Button, g_batchImgFitOpt1Button, g_batchImgFitOpt2Button,
+                     g_batchImgFitCombo, g_batchImgScaleTrack,
                      g_batchImgScaleEdit, g_batchImgOffsetXEdit, g_batchImgOffsetYEdit, g_batchImgRotationEdit,
                      g_batchImgResetFrameButton, g_batchLocateButton, g_batchFitCanvasButton, g_batchPropResetRowButton}) {
         if (hnd && IsWindowVisible(hnd)) ShowWindow(hnd, SW_HIDE);
@@ -596,6 +613,7 @@ void PositionBatchExpandedControls() {
     if (multiSel || !g_batchSession.expandedKey) {
         // Multi-select common actions are laid out by Layout() in a compact strip above the footer.
         if (!multiSel) HideBatchDrawerControls();
+        else HideBatchTextEditor();
         return;
     }
     const size_t key = *g_batchSession.expandedKey;
@@ -622,7 +640,11 @@ void PositionBatchExpandedControls() {
     const auto px = [](int logical) { return PsdUiPx(g_hwnd, logical); };
     const auto place = [](HWND hnd, int x, int y, int w, int h, bool show) {
         if (!hnd) return;
-        if (!show) { if (IsWindowVisible(hnd)) ShowWindow(hnd, SW_HIDE); return; }
+        if (!show) {
+            if (hnd == g_batchNewContentEdit) HideBatchTextEditor();
+            else if (IsWindowVisible(hnd)) ShowWindow(hnd, SW_HIDE);
+            return;
+        }
         SetWindowPos(hnd, HWND_TOP, x, y, std::max(1, w), std::max(1, h),
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
         InvalidateRect(hnd, nullptr, TRUE);
@@ -636,13 +658,16 @@ void PositionBatchExpandedControls() {
 
     if (kind == UnifiedLayerKind::Text && idx < g_doc->layerCount()) {
         // Hide image-only controls
-        for (HWND hnd : {g_batchChooseImageButton, g_batchImgFitCombo, g_batchImgScaleTrack, g_batchImgScaleEdit,
+        for (HWND hnd : {g_batchChooseImageButton, g_batchImgBoundaryFreeButton, g_batchImgBoundaryFrameButton,
+                         g_batchImgFitOpt0Button, g_batchImgFitOpt1Button, g_batchImgFitOpt2Button,
+                         g_batchImgFitCombo, g_batchImgScaleTrack, g_batchImgScaleEdit,
                          g_batchImgOffsetXEdit, g_batchImgOffsetYEdit, g_batchImgRotationEdit, g_batchImgResetFrameButton}) {
             place(hnd, 0, 0, 1, 1, false);
         }
         const auto& li = g_doc->info(idx);
         const bool canAutoFit = li.paragraphText && li.hasTextBox && TextVisualEditCapability(*g_doc, idx).supported;
-        const bool autoFitOn = (g_batchPending.count(key) && g_batchPending[key].autoFitEnabled);
+        const auto pitFit = g_batchPending.find(key);
+        const bool autoFitOn = canAutoFit && (pitFit == g_batchPending.end() ? true : pitFit->second.autoFitEnabled);
 
         const int editH = px(64);
         if (g_batchNewContentEdit) {
@@ -659,31 +684,31 @@ void PositionBatchExpandedControls() {
         place(g_batchFontSizeUnitLabel, cx + lblW + px(4) + ptW + px(4), cy + px(2), unitW, px(22), true);
         cy += px(24) + px(6);
 
-        // Row 3: [ ] 缩字以放入   最小 [ 59 ] pt   (or hint for point text)
-        const int chkW = px(94);
-        place(g_batchAutoFitCheck, cx, cy + px(1), chkW, px(22), true);
+        // Row 3: [x] 超框自动缩小   最小 [ 59 ] pt (hidden when unchecked or point text)
+        place(g_batchAutoFitHintLabel, 0, 0, 1, 1, false);
         if (canAutoFit) {
-            place(g_batchAutoFitHintLabel, 0, 0, 1, 1, false);
-            const int minLblX = cx + chkW + px(4);
-            const int minLblW = px(30);
-            const int minEditW = px(48);
-            const int minEditX = minLblX + minLblW + px(2);
-            place(g_batchMinFontSizeLabel, minLblX, cy + px(2), minLblW, px(22), true);
-            place(g_batchMinFontSizeEdit, minEditX, cy, minEditW, px(24), true);
-            place(g_batchMinFontSizeUnitLabel, minEditX + minEditW + px(4), cy + px(2), unitW, px(22), true);
-            if (g_batchMinFontSizeLabel) EnableWindow(g_batchMinFontSizeLabel, autoFitOn ? TRUE : FALSE);
-            if (g_batchMinFontSizeUnitLabel) EnableWindow(g_batchMinFontSizeUnitLabel, autoFitOn ? TRUE : FALSE);
+            const int chkW = px(108);
+            place(g_batchAutoFitCheck, cx, cy + px(1), chkW, px(22), true);
+            if (autoFitOn) {
+                const int minLblX = cx + chkW + px(4);
+                const int minLblW = px(30);
+                const int minEditW = px(46);
+                const int minEditX = minLblX + minLblW + px(2);
+                place(g_batchMinFontSizeLabel, minLblX, cy + px(2), minLblW, px(22), true);
+                place(g_batchMinFontSizeEdit, minEditX, cy, minEditW, px(24), true);
+                place(g_batchMinFontSizeUnitLabel, minEditX + minEditW + px(4), cy + px(2), unitW, px(22), true);
+            } else {
+                place(g_batchMinFontSizeLabel, 0, 0, 1, 1, false);
+                place(g_batchMinFontSizeEdit, 0, 0, 1, 1, false);
+                place(g_batchMinFontSizeUnitLabel, 0, 0, 1, 1, false);
+            }
+            cy += px(24) + px(6);
         } else {
+            place(g_batchAutoFitCheck, 0, 0, 1, 1, false);
             place(g_batchMinFontSizeLabel, 0, 0, 1, 1, false);
             place(g_batchMinFontSizeEdit, 0, 0, 1, 1, false);
             place(g_batchMinFontSizeUnitLabel, 0, 0, 1, 1, false);
-            if (g_batchAutoFitHintLabel) {
-                SetWindowTextW(g_batchAutoFitHintLabel,
-                    (!li.paragraphText || !li.hasTextBox) ? L"仅段落框支持" : L"当前层不支持缩字");
-            }
-            place(g_batchAutoFitHintLabel, cx + chkW + px(4), cy + px(2), std::max(40, cw - chkW - px(4)), px(22), true);
         }
-        cy += px(24) + px(6);
 
         // Row 4: [x] 自动避免超出画布 (per-layer, default ON)
         place(g_batchAutoClampCheck, cx, cy, cw, px(22), true);
@@ -707,6 +732,33 @@ void PositionBatchExpandedControls() {
         const int halfW = std::max(48, (cw - gap) / 2);
         place(g_batchChooseImageButton, cx, cy, halfW, px(28), true);
         place(g_batchPropResetRowButton, cx + halfW + gap, cy, cw - halfW - gap, px(28), true);
+        cy += px(28) + px(6);
+        const auto pitImg = g_batchPending.find(key);
+        const auto& ii = g_doc->imageInfo(idx);
+        const bool canFree = !ii.smartObject || g_doc->canRewriteSmartObjectBounds(idx);
+        const bool isFree = (pitImg != g_batchPending.end() && pitImg->second.freeBoundsOverridden)
+            ? (pitImg->second.freeBounds && canFree)
+            : (ii.containerMode == ContainerMode::Removed && canFree);
+        // Row 2: Boundary mode [整图显示 | 框内裁切]
+        const int seg2W = std::max(48, (cw - gap) / 2);
+        place(g_batchImgBoundaryFreeButton, cx, cy, seg2W, px(26), true);
+        place(g_batchImgBoundaryFrameButton, cx + seg2W + gap, cy, cw - seg2W - gap, px(26), true);
+        if (g_batchImgBoundaryFreeButton) EnableWindow(g_batchImgBoundaryFreeButton, canFree ? TRUE : FALSE);
+        cy += px(26) + px(6);
+        // Row 3: Fit mode segments synchronized with single-layer inspector
+        if (isFree) {
+            if (g_batchImgFitOpt0Button) SetWindowTextW(g_batchImgFitOpt0Button, L"贴合原大小");
+            if (g_batchImgFitOpt1Button) SetWindowTextW(g_batchImgFitOpt1Button, L"铺满");
+            if (g_batchImgFitOpt2Button) SetWindowTextW(g_batchImgFitOpt2Button, L"1:1");
+        } else {
+            if (g_batchImgFitOpt0Button) SetWindowTextW(g_batchImgFitOpt0Button, L"铺满框内");
+            if (g_batchImgFitOpt1Button) SetWindowTextW(g_batchImgFitOpt1Button, L"完整放入");
+            if (g_batchImgFitOpt2Button) SetWindowTextW(g_batchImgFitOpt2Button, L"拉伸");
+        }
+        const int seg3W = std::max(36, (cw - gap * 2) / 3);
+        place(g_batchImgFitOpt0Button, cx, cy, seg3W, px(26), true);
+        place(g_batchImgFitOpt1Button, cx + seg3W + gap, cy, seg3W, px(26), true);
+        place(g_batchImgFitOpt2Button, cx + (seg3W + gap) * 2, cy, cw - (seg3W + gap) * 2, px(26), true);
     }
     g_batchSession.positioningEditor = false;
 }
@@ -936,27 +988,10 @@ bool TryPasteClipboardIntoBatchRow(size_t key) {
     }
     CloseClipboard();
     if (!gotText) return false;
-    // Normalize CRLF / LF to PSD text form.
-    std::wstring normalized;
-    normalized.reserve(pasted.size());
-    for (size_t i = 0; i < pasted.size(); ++i) {
-        if (pasted[i] == L'\r') {
-            normalized.push_back(L'\n');
-            if (i + 1 < pasted.size() && pasted[i + 1] == L'\n') ++i;
-        } else {
-            normalized.push_back(pasted[i]);
-        }
-    }
-    StageBatchTextDraft(key, normalized);
+    StageBatchTextDraft(key, pasted);
     if (g_batchNewContentEdit && g_batchSession.expandedKey == key) {
         g_loadingUi = true;
-        std::wstring editVal;
-        editVal.reserve(normalized.size() + 4);
-        for (wchar_t ch : normalized) {
-            if (ch == L'\n') editVal += L"\r\n";
-            else editVal.push_back(ch);
-        }
-        SetWindowTextW(g_batchNewContentEdit, editVal.c_str());
+        SetWindowTextW(g_batchNewContentEdit, PsdTextToEditControl(pasted).c_str());
         g_loadingUi = false;
     }
     g_batchSession.statusHint = L"已粘贴替换文字";
@@ -978,12 +1013,7 @@ bool BeginBatchInlineEdit(int row) {
         const auto it = g_batchPending.find(*key);
         const std::wstring text = it != g_batchPending.end() && it->second.contentOverridden
             ? it->second.newContent : g_doc->info(index).editedText;
-        std::wstring editVal;
-        editVal.reserve(text.size() + 4);
-        for (wchar_t ch : text) {
-            if (ch == L'\n') editVal += L"\r\n";
-            else editVal.push_back(ch);
-        }
+        const std::wstring editVal = PsdTextToEditControl(text);
         const bool loading = g_loadingUi;
         g_loadingUi = true;
         SetWindowTextW(g_batchNewContentEdit, editVal.c_str());
@@ -1474,7 +1504,7 @@ void UpdateBatchPropertyControls() {
                 const std::wstring textVal = (pit != g_batchPending.end() && pit->second.contentOverridden)
                     ? pit->second.newContent : li.editedText;
                 if (g_batchNewContentEdit && !g_batchSession.inlineEditKey) {
-                    SetWindowTextW(g_batchNewContentEdit, textVal.c_str());
+                    SetWindowTextW(g_batchNewContentEdit, PsdTextToEditControl(textVal).c_str());
                 }
                 const double curPt = (pit != g_batchPending.end() && pit->second.fontSizeOverridden)
                     ? pit->second.fontSize : li.editedFontSize;
@@ -1483,7 +1513,7 @@ void UpdateBatchPropertyControls() {
                 }
                 const bool textEditable = TextVisualEditCapability(*g_doc, idx).supported;
                 const bool canAutoFit = li.paragraphText && li.hasTextBox && textEditable;
-                const bool autoFitOn = (pit != g_batchPending.end() && pit->second.autoFitEnabled);
+                const bool autoFitOn = canAutoFit && (pit == g_batchPending.end() ? true : pit->second.autoFitEnabled);
                 if (g_batchAutoFitCheck) {
                     EnableWindow(g_batchAutoFitCheck, canAutoFit ? TRUE : FALSE);
                     SendMessageW(g_batchAutoFitCheck, BM_SETCHECK,
@@ -1524,6 +1554,11 @@ void UpdateBatchPropertyControls() {
                 const double offX = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetX : ii.offsetX;
                 const double offY = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.offsetY : ii.offsetY;
                 const double rot = (pit != g_batchPending.end() && pit->second.transformOverridden) ? pit->second.imageRotation : ii.imageRotation;
+                if (g_batchImgBoundaryFreeButton) InvalidateRect(g_batchImgBoundaryFreeButton, nullptr, FALSE);
+                if (g_batchImgBoundaryFrameButton) InvalidateRect(g_batchImgBoundaryFrameButton, nullptr, FALSE);
+                if (g_batchImgFitOpt0Button) InvalidateRect(g_batchImgFitOpt0Button, nullptr, FALSE);
+                if (g_batchImgFitOpt1Button) InvalidateRect(g_batchImgFitOpt1Button, nullptr, FALSE);
+                if (g_batchImgFitOpt2Button) InvalidateRect(g_batchImgFitOpt2Button, nullptr, FALSE);
                 if (g_batchImgScaleTrack) SendMessageW(g_batchImgScaleTrack, TBM_SETPOS, TRUE, static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(scalePct)), 25, 400)));
                 if (g_batchImgScaleEdit && GetFocus() != g_batchImgScaleEdit) SetWindowTextW(g_batchImgScaleEdit, (std::to_wstring(static_cast<int>(std::lround(scalePct))) + L"%").c_str());
                 if (g_batchImgOffsetXEdit && GetFocus() != g_batchImgOffsetXEdit) SetDoubleControl(g_batchImgOffsetXEdit, offX);
@@ -2408,8 +2443,16 @@ bool IsInspectorCardControl(HWND control) noexcept {
         control == g_fontCombo || control == g_fontSizeMinusButton || control == g_fontSizeEdit || control == g_fontSizeTrack ||
         control == g_fontSizePlusButton || control == g_textColorButton ||
         control == g_textAlignLeftButton || control == g_textAlignCenterButton ||
-        control == g_textAlignRightButton || control == g_textCancelButton ||
+        control == g_textAlignRightButton ||
+        control == g_textAutoFitCheck || control == g_textAutoFitMinLabel ||
+        control == g_textAutoFitMinEdit || control == g_textAutoFitMinUnitLabel ||
+        control == g_textCancelButton ||
         control == g_textConfirmButton || control == g_imageChooseButton ||
+        control == g_imageExportBitmapButton ||
+        control == g_imageChooseFrameButton ||
+        control == g_imageBoundaryFreeButton || control == g_imageBoundaryFrameButton ||
+        control == g_imageFitOpt0Button || control == g_imageFitOpt1Button ||
+        control == g_imageFitOpt2Button ||
         control == g_imageFitLabel || control == g_imageFitCombo || control == g_imageScaleTrack || control == g_imageScaleEdit ||
         control == g_imageResetButton || control == g_imageOffsetXEdit || control == g_imageOffsetYEdit ||
         control == g_imageRotationEdit || control == g_imageRotationTrack || control == g_imageOffsetXLabel ||
@@ -2747,7 +2790,6 @@ void Layout(HWND hwnd) {
         makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
         makeRect(split.history.left,split.history.top,split.history.right,split.history.bottom)};
     const int rightBottom = split.upper.bottom;
-    const int rightH = std::max(1,rightBottom-rightTop);
     g_canvasRect = makeRect(canvasLeft, 0, canvasRight, bottomY);
 
     // The PSD preview remains the same full Qiewer surface. The docked shell is
@@ -2787,53 +2829,61 @@ void Layout(HWND hwnd) {
     // its controls, but the shell remains flush with the right edge through the
     // footer so the image viewport never grows underneath it.
     g_rightPanelRect = makeRect(rightX, rightTop, rightX + rightW, bottomY);
+    const int headerH = qiewer::editorshell::kInspectorHeaderHeight;
+    g_inspectorHeaderRect = makeRect(rightX, rightTop, rightX + rightW, rightTop + headerH);
+    const int headerBtnSize = qiewer::editorshell::kInspectorHeaderBtnSize;
+    const int headerBtnGap = qiewer::editorshell::kInspectorHeaderBtnGap;
+    const int headerBtnY = rightTop + (headerH - headerBtnSize) / 2;
+    const int redoX = rightX + rightW - qiewer::editorshell::kInspectorHeaderPadRight - headerBtnSize;
+    const int undoX = redoX - headerBtnGap - headerBtnSize;
+    move(g_undoButton, undoX, headerBtnY, headerBtnSize, headerBtnSize, TRUE);
+    move(g_redoButton, redoX, headerBtnY, headerBtnSize, headerBtnSize, TRUE);
+    setVisible(g_undoButton, true);
+    setVisible(g_redoButton, true);
+
+    const int contentTop = rightTop + headerH;
+    const int contentH = std::max(1, rightBottom - contentTop);
     const int rp = 12;
     const int filterBtnW = 36;
     const int filterGap = 6;
-    const int headerHistBtn = 28;
-    const int headerHistGap = 4;
-    const int headerHistReserve = headerHistBtn * 2 + headerHistGap + filterGap;
     if (!batch) {
-        move(g_layerFilterButton, rightX + rp, rightTop + 10, filterBtnW, 30, TRUE);
-        move(g_layerSearchEdit, rightX + rp + filterBtnW + filterGap, rightTop + 10, std::max(80, rightW - rp * 2 - filterBtnW - filterGap - headerHistReserve), 30, TRUE);
-        const int redoX = rightX + rightW - rp - headerHistBtn;
-        const int undoX = redoX - headerHistBtn - headerHistGap;
-        move(g_undoButton, undoX, rightTop + 11, headerHistBtn, headerHistBtn, TRUE);
-        move(g_redoButton, redoX, rightTop + 11, headerHistBtn, headerHistBtn, TRUE);
-        setVisible(g_undoButton, true);
-        setVisible(g_redoButton, true);
+        move(g_layerFilterButton, rightX + rp, contentTop + 10, filterBtnW, 30, TRUE);
+        move(g_layerSearchEdit, rightX + rp + filterBtnW + filterGap, contentTop + 10, std::max(80, rightW - rp * 2 - filterBtnW - filterGap), 30, TRUE);
     }
     ApplyLayerSearchEditMargins(g_layerSearchEdit);
-    int layersH = std::min(std::max(180, rightH * 58 / 100), std::max(180, rightH - 210));
+    // Keep ~3 compact layer rows (~126px) more vertical room for the Options
+    // section cards below the layer list so expanded controls fit cleanly.
+    const int optionsMinH = 380;
+    int layersH = std::min(std::max(140, contentH * 44 / 100), std::max(140, contentH - optionsMinH));
     if (!batch && g_doc && ResolveInspectorState() == PsdInspectorState::NoSelection) {
         // Four summary rows should fit without needing a nested scroll area.
         const int overviewReserve = g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos
             ? 238 : 192;
-        layersH = std::min(layersH, std::max(100, rightH - overviewReserve));
+        layersH = std::min(layersH, std::max(100, contentH - overviewReserve));
     }
-    const int layerListTop = rightTop + 46;
+    const int layerListTop = contentTop + 46;
     const int layerListH = std::max(36, layersH - 54);
     setVisible(g_layerFilterButton, !batch);
     setVisible(g_layerViewFilter, false);
     setVisible(g_layerTargetMenu, false);
-    g_rightLayersRect = batch ? RECT{} : makeRect(rightX, rightTop, rightX + rightW, rightTop + layersH);
-    const int metaTop = rightTop + layersH;
+    g_rightLayersRect = batch ? RECT{} : makeRect(rightX, contentTop, rightX + rightW, contentTop + layersH);
+    const int metaTop = contentTop + layersH;
     const int metaH = 0;
     const int statusH = 24;
     const int statusTop = std::max(metaTop + metaH, rightBottom - statusH);
-    const int cardOuterPadX = 10;
+    const int cardOuterPadX = rp;
     const int cardOuterGapY = 6;
     const int cardLeft = rightX + cardOuterPadX;
     const int cardRight = std::max(cardLeft + 80, rightX + rightW - cardOuterPadX);
     const int cardTop = metaTop + metaH + cardOuterGapY;
     const int cardBottom = std::max(cardTop + 40, statusTop - cardOuterGapY);
-    const int cardPadX = 11;
-    const int cardPadY = 8;
+    const int cardPadX = 0;
+    const int cardPadY = 2;
     const int propertiesTop = cardTop + cardPadY;
     const int propertiesBottom = std::max(propertiesTop + 1, cardBottom - cardPadY);
     g_inspectorMetaRect = RECT{};
     g_propertyCardRect = batch ? RECT{} : makeRect(cardLeft, cardTop, cardRight, cardBottom);
-    g_propertyCardInnerRect = batch ? RECT{} : makeRect(cardLeft + 1, cardTop + 1, cardRight - 1, cardBottom - 1);
+    g_propertyCardInnerRect = batch ? RECT{} : makeRect(cardLeft, cardTop, cardRight, cardBottom);
     g_inspectorStatusRect = batch ? RECT{} : makeRect(rightX, statusTop, rightX + rightW, rightBottom);
     g_rightPropertiesRect = batch ? RECT{} : makeRect(rightX, metaTop, rightX + rightW, rightBottom);
     move(g_layerList, rightX + rp, layerListTop, rightW - rp * 2, layerListH, TRUE);
@@ -2851,8 +2901,13 @@ void Layout(HWND hwnd) {
     // Hide every option control first, then expose the active tool's compact set.
     for (HWND hnd : {g_textNameLabel, g_layerNameEdit, g_textFontLabel, g_fontCombo, g_fontSizeLabel,
                      g_fontSizeMinusButton, g_fontSizeEdit, g_fontSizeTrack, g_fontSizePlusButton, g_textColorButton,
-                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel, g_imagePathEdit,
-                     g_imageChooseButton, g_imageFitLabel, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit,
+                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton,
+                     g_textAutoFitCheck, g_textAutoFitMinLabel, g_textAutoFitMinEdit, g_textAutoFitMinUnitLabel,
+                     g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel, g_imagePathEdit,
+                     g_imageChooseButton, g_imageChooseFrameButton, g_imageExportBitmapButton,
+                     g_imageBoundaryFreeButton, g_imageBoundaryFrameButton,
+                     g_imageFitOpt0Button, g_imageFitOpt1Button, g_imageFitOpt2Button,
+                     g_imageFitLabel, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit,
                      g_imageTransformStatus, g_imageResetButton, g_imageOffsetXEdit, g_imageOffsetYEdit,
                      g_imageRotationEdit, g_imageRotationTrack, g_imageOffsetXLabel, g_imageOffsetYLabel, g_imageRotationLabel,
                      g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit, g_containerRotationTrack,
@@ -2871,7 +2926,9 @@ void Layout(HWND hwnd) {
         SetWindowPos(g_propertyScrollBar, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
     }
-    const int propW = std::max(80, (cardRight - cardLeft) - cardPadX * 2 - 10);
+    const int propW = std::max(80, (cardRight - cardLeft) - cardPadX * 2);
+    const int sectionPadX = 10;
+    const int sectionInnerW = std::max(60, propW - sectionPadX * 2);
     const auto measureLabelH = [&](HWND control, int minH, int maxH) -> int {
         if (!control) return minH;
         const std::wstring text = GetWindowTextString(control);
@@ -2955,6 +3012,7 @@ void Layout(HWND hwnd) {
     setVisible(g_layerAliasLabel, false);
     setVisible(g_layerAliasEdit, false);
     g_inspectorCardItems.clear();
+    g_inspectorUsesSectionCards = false;
     g_propertyCardFontSearchLinkRect = RECT{};
 
     const PsdInspectorState inspectorState = batch ? PsdInspectorState::NoSelection : ResolveInspectorState();
@@ -2968,7 +3026,8 @@ void Layout(HWND hwnd) {
                               PsdSemanticTone tone = PsdSemanticTone::Neutral,
                               bool hasInlineAction = false, std::wstring inlineActionText = {},
                               int xOffset = 0, int customWidth = -1) {
-        const int itemW = customWidth > 0 ? customWidth : propW;
+        const int defaultW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        const int itemW = customWidth > 0 ? customWidth : defaultW;
         PsdInspectorCardItem item{};
         item.kind = kind;
         item.rect = RECT{xOffset, 0, xOffset + itemW, height};
@@ -3004,18 +3063,84 @@ void Layout(HWND hwnd) {
         addDecor(PsdInspectorItemKind::CardHeader, 24, title, badge, true, icon, tone);
     };
     const auto addSummaryStrip = [&](const std::wstring& text, PsdSemanticTone tone = PsdSemanticTone::Neutral) {
-        const int h = measureTextRowH(text, 26, 76, propW - 16);
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        const int h = measureTextRowH(text, 26, 76, targetW - 16);
         addDecor(PsdInspectorItemKind::SummaryStrip, h, text, {}, false, qiewer::lucide::Icon::Square, tone);
     };
-    const auto addSemanticPill = [&](const std::wstring& text, PsdSemanticTone tone,
+    const auto localizePsdReason = [](const std::wstring& raw) -> std::wstring {
+        if (raw.empty()) return raw;
+        const struct Rule { const wchar_t* eng; const wchar_t* chs; } kRules[] = {
+            {L"A dependent layer cannot move.", L"组内有受保护子图层，无法整体移动。"},
+            {L"Vector shape layer (vmsk/vogk) geometry reshaping is not modeled", L"矢量形状图层暂不支持直接几何改写，请仅修改文字或普通图片图层。"},
+            {L"Multiple Smart Object instances share the same embedded source", L"多个智能对象实例共享同一源图"},
+            {L"Smart Object uses rotation, skew, perspective, or flip", L"含旋转、倾斜、透视或翻转变换"},
+            {L"Smart Object has an active warp transform", L"含弯曲变形效果"},
+            {L"Smart Object transform quad is unavailable", L"缺少置入变换数据"},
+            {L"Not an embedded Smart Object", L"非内嵌智能对象"},
+            {L"Replace the Smart Object source before transforming its content", L"请先替换智能对象源图，再调整内部构图。"},
+            {L"Layer is fully locked", L"图层已完全锁定。"},
+            {L"Group position is locked", L"图层组位置已锁定。"},
+            {L"Layer position is locked", L"图层位置已锁定。"},
+            {L"Layer content is locked", L"图层内容已锁定。"},
+            {L"Layer transparency is locked", L"图层透明度已锁定。"},
+            {L"Hidden layers cannot be visually edited", L"隐藏图层暂不支持编辑画面。"},
+            {L"Non-RGB color mode", L"当前文档为非 RGB 色彩模式，仅支持改名。"},
+            {L"16-bit RGB", L"16 位 RGB 仅支持预览和导出扁平图，保存 PSD 需 8 位 RGB。"},
+            {L"Negative layer count", L"含合并透明通道，仅支持预览与导出 PNG/JPG。"},
+            {L"unmodeled complex effects", L"含复杂图层效果（阴影/发光/斜面等），仅支持预览与导出。"},
+            {L"unverified blend mode", L"使用未验证的混合模式或高级混合选项，请在 PS 中保存。"},
+            {L"This layer requires native structure editing", L"该图层结构较复杂，请在 Photoshop 中编辑。"},
+            {L"This text layout requires Photoshop", L"该文字排版（竖排/路径/变形等）请在 Photoshop 中编辑。"},
+            {L"Import content before transforming this layer", L"请先导入图片后再调整位置或大小。"},
+            {L"Import requires an unmasked normal layer outside groups", L"仅支持向组外无蒙版的普通空图层导入图片。"},
+            {L"Import requires a visible, unlocked layer", L"仅支持向可见且未锁定的空图层导入图片。"},
+            {L"Layer grouping or clipping relationships are malformed", L"图层分组或剪贴关系异常，暂不支持修改。"},
+            {L"Text cannot be moved safely", L"该文字图层暂不支持安全移动。"},
+            {L"Unsupported TySh version", L"不支持的文字元数据版本。"},
+            {L"Text transform record is missing", L"缺少文字变换信息。"},
+            {L"The layer has no dependent layers to move", L"该图层没有可联动的子图层。"},
+            {L"Structural group marker cannot be edited", L"结构标记不可编辑。"},
+            {L"Unsupported layer operation", L"当前图层不支持该操作。"},
+            {L"A shared Smart Object instance cannot accept the source update", L"共享智能对象的某个实例无法接收此次替换。"},
+        };
+        std::wstring prefix;
+        std::wstring body = raw;
+        const std::wstring prefixes[] = {L"移动受限：", L"缩放受限：", L"仅限框内裁切："};
+        for (const auto& pf : prefixes) {
+            if (body.rfind(pf, 0) == 0) { prefix = pf; body = body.substr(pf.size()); break; }
+        }
+        std::wstring matched;
+        for (const auto& r : kRules) {
+            if (body.find(r.eng) != std::wstring::npos) {
+                if (!matched.empty()) matched += L" ";
+                matched += r.chs;
+                if (std::wstring_view(r.eng) == L"A dependent layer cannot move.") continue;
+                break;
+            }
+        }
+        if (!matched.empty()) return prefix + matched;
+        // Strip accidental trailing punctuation-only English hints if still pure ASCII.
+        bool hasAsciiLetters = false, hasCjk = false;
+        for (wchar_t ch : body) {
+            if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')) hasAsciiLetters = true;
+            if (ch >= 0x4E00 && ch <= 0x9FFF) hasCjk = true;
+        }
+        if (hasAsciiLetters && !hasCjk) return prefix + L"该图层暂不支持此操作，请在 Photoshop 中编辑。";
+        return raw;
+    };
+    const auto addSemanticPill = [&](const std::wstring& rawText, PsdSemanticTone tone,
                                      bool withSearchAction = false) {
+        const std::wstring text = localizePsdReason(rawText);
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
         const int extraW = withSearchAction ? 66 : 0;
-        const int h = measureTextRowH(text, 26, 84, std::max(60, propW - 20 - extraW));
+        const int h = measureTextRowH(text, 26, 84, std::max(60, targetW - 20 - extraW));
         addDecor(PsdInspectorItemKind::SemanticPill, h, text, {}, false, qiewer::lucide::Icon::Square,
                  tone, withSearchAction, withSearchAction ? L"搜索字体" : L"");
     };
-    const auto addHint = [&](const std::wstring& text) {
-        const int h = measureTextRowH(text, 18, 48, propW);
+    const auto addHint = [&](const std::wstring& rawText) {
+        const std::wstring text = localizePsdReason(rawText);
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        const int h = measureTextRowH(text, 18, 48, targetW);
         addDecor(PsdInspectorItemKind::HintText, h, text);
     };
     const auto addFieldCaption = [&](const std::wstring& leftText, const std::wstring& rightText = {}) {
@@ -3056,9 +3181,10 @@ void Layout(HWND hwnd) {
     const auto addClippingSegmentRow = [&]() {
         if (!CurrentSelectionHasClippingChildren()) return;
         addFieldCaption(L"剪贴移动方式");
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
         const int cancelW = 46;
         const int gap = 6;
-        const int trayW = std::max(96, propW - cancelW - gap);
+        const int trayW = std::max(96, targetW - cancelW - gap);
         const int segW = std::max(40, (trayW - 6) / 2);
         PropertyRowGroup grp{28, {}};
         PsdInspectorCardItem tray{};
@@ -3082,11 +3208,234 @@ void Layout(HWND hwnd) {
         layoutGroups.push_back(std::move(grp));
     };
 
-    const auto addGeometryXY = [&](int labelW = 18) {
-        pairLabeledRow(g_containerXLabel, g_containerXEdit, g_containerYLabel, g_containerYEdit, labelW, 26);
+    // SectionCard tracking: each card collects its child row groups, and is
+    // rendered as an independent white rounded card with clean spacing between
+    // content and geometry panels.
+    const auto beginSectionCard = [&](const std::wstring& title, const std::wstring& rightText,
+                                      qiewer::lucide::Icon icon, PsdSemanticTone tone = PsdSemanticTone::Neutral) -> size_t {
+        g_inspectorUsesSectionCards = true;
+        PsdInspectorCardItem card{};
+        card.kind = PsdInspectorItemKind::SectionCard;
+        card.rect = RECT{0, 0, propW, 30};
+        card.text = title;
+        card.rightText = rightText;
+        card.icon = icon;
+        card.tone = tone;
+        card.hasIcon = true;
+        const size_t cardIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(card));
+        // Reserve top padding for card header title inside the card frame.
+        layoutGroups.push_back(PropertyRowGroup{28, {}});
+        layoutGroups.back().cells.push_back(PropertyCell{nullptr, static_cast<int>(cardIdx), propW, 0, 28});
+        return layoutGroups.size();
     };
-    const auto addGeometryWH = [&](int labelW = 18) {
-        pairLabeledRow(g_containerWLabel, g_containerWEdit, g_containerHLabel, g_containerHEdit, labelW, 26);
+    const auto endSectionCard = [&](size_t startGroupIdx, size_t cardItemIdx) {
+        int cardH = 28;
+        for (size_t gi = startGroupIdx; gi < layoutGroups.size(); ++gi) {
+            cardH += rowGap + layoutGroups[gi].height;
+            // Indent cells inside the section card horizontally.
+            for (auto& cell : layoutGroups[gi].cells) {
+                if (!cell.control) {
+                    const size_t idx = static_cast<size_t>(cell.xOffset);
+                    if (idx < g_inspectorCardItems.size()) {
+                        auto& it = g_inspectorCardItems[idx];
+                        const int curW = static_cast<int>(it.rect.right - it.rect.left);
+                        const int newW = std::min(curW, sectionInnerW);
+                        it.rect.left += sectionPadX;
+                        it.rect.right = it.rect.left + newW;
+                    }
+                } else {
+                    const int maxRight = sectionPadX + sectionInnerW;
+                    cell.xOffset += sectionPadX;
+                    if (cell.xOffset + cell.width > maxRight) {
+                        cell.width = std::max(22, maxRight - cell.xOffset);
+                    }
+                }
+            }
+        }
+        cardH += 10; // bottom inner padding
+        if (cardItemIdx < g_inspectorCardItems.size() && startGroupIdx > 0) {
+            layoutGroups[startGroupIdx - 1].cells[0].height = cardH;
+            g_inspectorCardItems[cardItemIdx].rect.bottom = cardH;
+        }
+        // Extra bottom breathing room before next section card.
+        layoutGroups.push_back(PropertyRowGroup{10, {}});
+    };
+    const auto addGeometryXY = [&](int labelW = 16) {
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        PropertyRowGroup grp{26, {}};
+        const int colGap = 8;
+        const int innerGap = 4;
+        const int colW = std::max(56, (targetW - colGap) / 2);
+        const int lw = std::min(labelW, std::max(14, colW / 3));
+        const int fw = std::max(28, colW - lw - innerGap);
+        if (g_containerXLabel) { propertyRows.emplace_back(g_containerXLabel, 26); grp.cells.push_back({g_containerXLabel, 0, lw, 4, 20}); }
+        if (g_containerXEdit) { propertyRows.emplace_back(g_containerXEdit, 26); grp.cells.push_back({g_containerXEdit, lw + innerGap, fw, 0, 26}); }
+        const int x2 = colW + colGap;
+        if (g_containerYLabel) { propertyRows.emplace_back(g_containerYLabel, 26); grp.cells.push_back({g_containerYLabel, x2, lw, 4, 20}); }
+        if (g_containerYEdit) { propertyRows.emplace_back(g_containerYEdit, 26); grp.cells.push_back({g_containerYEdit, x2 + lw + innerGap, std::max(28, targetW - x2 - lw - innerGap), 0, 26}); }
+        layoutGroups.push_back(std::move(grp));
+    };
+    const auto addGeometryWH = [&](int labelW = 16, bool withLockIcon = true) {
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        if (!withLockIcon || !g_containerLockButton) {
+            PropertyRowGroup grp{26, {}};
+            const int colGap = 8;
+            const int innerGap = 4;
+            const int colW = std::max(56, (targetW - colGap) / 2);
+            const int lw = std::min(labelW, std::max(14, colW / 3));
+            const int fw = std::max(28, colW - lw - innerGap);
+            if (g_containerWLabel) { propertyRows.emplace_back(g_containerWLabel, 26); grp.cells.push_back({g_containerWLabel, 0, lw, 4, 20}); }
+            if (g_containerWEdit) { propertyRows.emplace_back(g_containerWEdit, 26); grp.cells.push_back({g_containerWEdit, lw + innerGap, fw, 0, 26}); }
+            const int x2 = colW + colGap;
+            if (g_containerHLabel) { propertyRows.emplace_back(g_containerHLabel, 26); grp.cells.push_back({g_containerHLabel, x2, lw, 4, 20}); }
+            if (g_containerHEdit) { propertyRows.emplace_back(g_containerHEdit, 26); grp.cells.push_back({g_containerHEdit, x2 + lw + innerGap, std::max(28, targetW - x2 - lw - innerGap), 0, 26}); }
+            layoutGroups.push_back(std::move(grp));
+            return;
+        }
+        PropertyRowGroup grp{26, {}};
+        const int lockW = 24;
+        const int gap = 4;
+        const int colW = std::max(50, (targetW - lockW - gap * 2) / 2);
+        const int lw = std::min(labelW, std::max(14, colW / 3));
+        const int fw = std::max(24, colW - lw - gap);
+        if (g_containerWLabel) { propertyRows.emplace_back(g_containerWLabel, 26); grp.cells.push_back({g_containerWLabel, 0, lw, 4, 20}); }
+        if (g_containerWEdit) { propertyRows.emplace_back(g_containerWEdit, 26); grp.cells.push_back({g_containerWEdit, lw + gap, fw, 0, 26}); }
+        const int lockX = colW + gap;
+        propertyRows.emplace_back(g_containerLockButton, 24);
+        grp.cells.push_back({g_containerLockButton, lockX, lockW, 1, 24});
+        const int x2 = lockX + lockW + gap;
+        if (g_containerHLabel) { propertyRows.emplace_back(g_containerHLabel, 26); grp.cells.push_back({g_containerHLabel, x2, lw, 4, 20}); }
+        if (g_containerHEdit) { propertyRows.emplace_back(g_containerHEdit, 26); grp.cells.push_back({g_containerHEdit, x2 + lw + gap, std::max(24, targetW - x2 - lw - gap), 0, 26}); }
+        layoutGroups.push_back(std::move(grp));
+    };
+    const auto addSectionInlineParamRow = [&](const wchar_t* label, HWND trackbar, HWND valueEdit,
+                                              int labelW = 34, int valueW = 50, int height = 26) {
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        PropertyRowGroup grp{height, {}};
+        const int gap = 6;
+        const int lw = std::min(labelW, std::max(26, targetW / 3));
+        const int vw = std::min(valueW, std::max(38, targetW / 3));
+        const int trackX = lw + gap;
+        const int trackW = std::max(30, targetW - trackX - gap - vw);
+        PsdInspectorCardItem lbl{};
+        lbl.kind = PsdInspectorItemKind::ParamLabel;
+        lbl.rect = RECT{0, 0, lw, height};
+        lbl.text = label;
+        const size_t lblIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(lbl));
+        grp.cells.push_back(PropertyCell{nullptr, static_cast<int>(lblIdx), lw, 0, height});
+        const int ctrlH = 24;
+        const int ctrlY = (height - ctrlH) / 2;
+        if (trackbar) {
+            propertyRows.emplace_back(trackbar, ctrlH);
+            grp.cells.push_back(PropertyCell{trackbar, trackX, trackW, ctrlY, ctrlH});
+        }
+        if (valueEdit) {
+            propertyRows.emplace_back(valueEdit, ctrlH);
+            grp.cells.push_back(PropertyCell{valueEdit, trackX + trackW + gap,
+                                             std::max(36, targetW - trackX - trackW - gap), ctrlY, ctrlH});
+        }
+        layoutGroups.push_back(std::move(grp));
+    };
+    const auto addSectionRow = [&](HWND control, int height = 26) {
+        if (!control) return;
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        propertyRows.emplace_back(control, height);
+        layoutGroups.push_back(PropertyRowGroup{height, {PropertyCell{control, 0, targetW, 0, height}}});
+    };
+    const auto addReplaceButtonsRow = [&](bool showDirect, const wchar_t* frameLabel, bool showExportIcon) {
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        const int gap = 6;
+        const int exportW = (showExportIcon && g_imageExportBitmapButton) ? 30 : 0;
+        const int availW = std::max(80, targetW - (exportW > 0 ? exportW + gap : 0));
+        PropertyRowGroup grp{30, {}};
+        if (showDirect && g_imageChooseButton && g_imageChooseFrameButton) {
+            if (GetWindowTextString(g_imageChooseButton) != L"直接替换")
+                SetWindowTextW(g_imageChooseButton, L"直接替换");
+            if (GetWindowTextString(g_imageChooseFrameButton) != frameLabel)
+                SetWindowTextW(g_imageChooseFrameButton, frameLabel);
+            const int halfW = std::max(44, (availW - gap) / 2);
+            propertyRows.emplace_back(g_imageChooseButton, 30);
+            grp.cells.push_back({g_imageChooseButton, 0, halfW, 0, 30});
+            propertyRows.emplace_back(g_imageChooseFrameButton, 30);
+            grp.cells.push_back({g_imageChooseFrameButton, halfW + gap, std::max(44, availW - halfW - gap), 0, 30});
+        } else if (g_imageChooseFrameButton) {
+            if (GetWindowTextString(g_imageChooseFrameButton) != frameLabel)
+                SetWindowTextW(g_imageChooseFrameButton, frameLabel);
+            propertyRows.emplace_back(g_imageChooseFrameButton, 30);
+            grp.cells.push_back({g_imageChooseFrameButton, 0, availW, 0, 30});
+        }
+        if (exportW > 0 && g_imageExportBitmapButton) {
+            propertyRows.emplace_back(g_imageExportBitmapButton, 30);
+            grp.cells.push_back({g_imageExportBitmapButton, availW + gap, exportW, 0, 30});
+        }
+        layoutGroups.push_back(std::move(grp));
+    };
+    const auto addLabeledSegment2 = [&](const wchar_t* label, HWND b0, const wchar_t* t0, HWND b1, const wchar_t* t1) {
+        if (!b0 || !b1) return;
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        if (GetWindowTextString(b0) != t0) SetWindowTextW(b0, t0);
+        if (GetWindowTextString(b1) != t1) SetWindowTextW(b1, t1);
+        const int lw = 32;
+        const int gap = 6;
+        const int trayX = lw + gap;
+        const int trayW = std::max(84, targetW - trayX);
+        const int segW = std::max(36, (trayW - 6) / 2);
+        PropertyRowGroup grp{28, {}};
+        PsdInspectorCardItem lbl{};
+        lbl.kind = PsdInspectorItemKind::ParamLabel;
+        lbl.rect = RECT{0, 0, lw, 28};
+        lbl.text = label;
+        const size_t lblIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(lbl));
+        grp.cells.push_back({nullptr, static_cast<int>(lblIdx), lw, 0, 28});
+        PsdInspectorCardItem tray{};
+        tray.kind = PsdInspectorItemKind::SegmentTray;
+        tray.rect = RECT{trayX, 0, trayX + trayW, 28};
+        const size_t trayIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(tray));
+        grp.cells.push_back({nullptr, static_cast<int>(trayIdx), trayW, 0, 28});
+        propertyRows.emplace_back(b0, 24);
+        grp.cells.push_back({b0, trayX + 2, segW, 2, 24});
+        propertyRows.emplace_back(b1, 24);
+        grp.cells.push_back({b1, trayX + 2 + segW + 2, std::max(36, trayW - 4 - segW - 2), 2, 24});
+        layoutGroups.push_back(std::move(grp));
+    };
+    const auto addLabeledSegment3 = [&](const wchar_t* label, HWND b0, const wchar_t* t0,
+                                        HWND b1, const wchar_t* t1, HWND b2, const wchar_t* t2) {
+        if (!b0 || !b1 || !b2) return;
+        const int targetW = g_inspectorUsesSectionCards ? sectionInnerW : propW;
+        if (GetWindowTextString(b0) != t0) SetWindowTextW(b0, t0);
+        if (GetWindowTextString(b1) != t1) SetWindowTextW(b1, t1);
+        if (GetWindowTextString(b2) != t2) SetWindowTextW(b2, t2);
+        const int lw = 32;
+        const int gap = 6;
+        const int trayX = lw + gap;
+        const int trayW = std::max(96, targetW - trayX);
+        const int segGap = 2;
+        const int segW = std::max(28, (trayW - 4 - segGap * 2) / 3);
+        PropertyRowGroup grp{28, {}};
+        PsdInspectorCardItem lbl{};
+        lbl.kind = PsdInspectorItemKind::ParamLabel;
+        lbl.rect = RECT{0, 0, lw, 28};
+        lbl.text = label;
+        const size_t lblIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(lbl));
+        grp.cells.push_back({nullptr, static_cast<int>(lblIdx), lw, 0, 28});
+        PsdInspectorCardItem tray{};
+        tray.kind = PsdInspectorItemKind::SegmentTray;
+        tray.rect = RECT{trayX, 0, trayX + trayW, 28};
+        const size_t trayIdx = g_inspectorCardItems.size();
+        g_inspectorCardItems.push_back(std::move(tray));
+        grp.cells.push_back({nullptr, static_cast<int>(trayIdx), trayW, 0, 28});
+        propertyRows.emplace_back(b0, 24);
+        grp.cells.push_back({b0, trayX + 2, segW, 2, 24});
+        propertyRows.emplace_back(b1, 24);
+        grp.cells.push_back({b1, trayX + 2 + segW + segGap, segW, 2, 24});
+        propertyRows.emplace_back(b2, 24);
+        grp.cells.push_back({b2, trayX + 2 + (segW + segGap) * 2, std::max(28, trayW - 4 - (segW + segGap) * 2), 2, 24});
+        layoutGroups.push_back(std::move(grp));
     };
     const bool showEmbeddedHint =
         !batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos;
@@ -3094,9 +3443,10 @@ void Layout(HWND hwnd) {
     if (!batch) {
         switch (inspectorState) {
             case PsdInspectorState::NoSelection: {
-                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
-                addCardHeader(g_doc ? L"文档概览" : L"未打开文档",
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(g_doc ? L"文档概览" : L"未打开文档",
                               g_doc ? L"只读摘要" : L"", qiewer::lucide::Icon::Image);
+                if (showEmbeddedHint) addSectionRow(g_imagePreviewHint, 40);
                 if (g_doc) {
                     const PsdHeader hdr{g_docHeaderVersion, g_docHeaderDepth, g_docHeaderColorMode};
                     const size_t editableCount = static_cast<size_t>(std::count_if(
@@ -3111,30 +3461,86 @@ void Layout(HWND hwnd) {
                 } else {
                     addHint(L"把 PSD / PSB 文件拖入窗口即可开始编辑。");
                 }
+                endSectionCard(c1Start, c1Card);
                 break;
             }
             case PsdInspectorState::TextLayer: {
                 const bool overflow = g_doc && g_selectedLayer >= 0 &&
                     static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
                     CachedTextOverflowBounds(static_cast<size_t>(g_selectedLayer)).has_value();
-                addCardHeader(L"文字内容与样式", overflow ? L"超出原框" : L"当前图层",
+                const bool dirtyText = g_doc && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
+                    g_doc->info(static_cast<size_t>(g_selectedLayer)).dirty;
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(L"文字内容", overflow ? L"超出原框" : L"",
                               qiewer::lucide::Icon::Type,
                               overflow ? PsdSemanticTone::Error : PsdSemanticTone::Neutral);
-                addFieldCaption(L"图层名");
-                row(g_layerNameEdit, 26);
-                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
+                if (showEmbeddedHint) addSectionRow(g_imagePreviewHint, 40);
                 addClippingSegmentRow();
-                addFieldCaption(L"文字内容", overflow ? L"超出原框" : L"");
-                row(g_textEdit, 54);
-                addFieldCaption(L"字体（仅当前层）");
-                row(g_fontCombo, 26);
-                inlineParamRow(L"字号", g_fontSizeTrack, g_fontSizeEdit, 40, 56, 28);
+                {
+                    int textEditH = 50;
+                    bool showVScroll = false;
+                    if (g_textEdit && IsWindow(g_textEdit)) {
+                        const std::wstring rawText = GetWindowTextString(g_textEdit);
+                        HDC hdc = GetDC(hwnd);
+                        int lineHLogical = 18;
+                        int wrappedLines = 1;
+                        if (hdc) {
+                            HFONT f = g_uiFont ? g_uiFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+                            HGDIOBJ oldF = SelectObject(hdc, f);
+                            TEXTMETRICW tm{};
+                            if (GetTextMetricsW(hdc, &tm) && tm.tmHeight > 0) {
+                                lineHLogical = std::max(14, MulDiv(tm.tmHeight, 96, static_cast<int>(dpi)));
+                            }
+                            if (!rawText.empty()) {
+                                const std::wstring measureStr = (rawText.back() == L'\n') ? (rawText + L" ") : rawText;
+                                const int innerTextW = std::max(40, px(sectionInnerW - 18));
+                                RECT calc{0, 0, innerTextW, 0};
+                                DrawTextW(hdc, measureStr.c_str(), -1, &calc,
+                                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+                                const int totalHLogical = MulDiv(std::max(1L, calc.bottom - calc.top), 96, static_cast<int>(dpi));
+                                wrappedLines = std::max(1, (totalHLogical + lineHLogical - 2) / lineHLogical);
+                            }
+                            if (oldF) SelectObject(hdc, oldF);
+                            ReleaseDC(hwnd, hdc);
+                        }
+                        showVScroll = wrappedLines > 5;
+                        const int displayLines = std::clamp(wrappedLines, 2, 5);
+                        textEditH = displayLines * lineHLogical + 16;
+                        ShowScrollBar(g_textEdit, SB_VERT, showVScroll ? TRUE : FALSE);
+                    }
+                    addSectionRow(g_textEdit, textEditH);
+                }
+                addSectionRow(g_fontCombo, 26);
+                addSectionInlineParamRow(L"字号", g_fontSizeTrack, g_fontSizeEdit, 34, 50, 26);
+                if (g_doc && g_selectedLayer >= 0 &&
+                    static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                    const auto& tli = g_doc->info(static_cast<size_t>(g_selectedLayer));
+                    if (tli.paragraphText && tli.hasTextBox && g_textAutoFitCheck) {
+                        PropertyRowGroup afGrp{26, {}};
+                        const int chkW = 104;
+                        propertyRows.emplace_back(g_textAutoFitCheck, 24);
+                        afGrp.cells.push_back({g_textAutoFitCheck, 0, chkW, 1, 24});
+                        if (tli.autoFitEnabled) {
+                            const int lblW = 28;
+                            const int editW = 46;
+                            const int unitW = 18;
+                            const int lx = chkW + 4;
+                            const int ex = lx + lblW + 2;
+                            const int ux = ex + editW + 4;
+                            if (g_textAutoFitMinLabel) { propertyRows.emplace_back(g_textAutoFitMinLabel, 22); afGrp.cells.push_back({g_textAutoFitMinLabel, lx, lblW, 4, 20}); }
+                            if (g_textAutoFitMinEdit) { propertyRows.emplace_back(g_textAutoFitMinEdit, 24); afGrp.cells.push_back({g_textAutoFitMinEdit, ex, editW, 1, 24}); }
+                            if (g_textAutoFitMinUnitLabel) { propertyRows.emplace_back(g_textAutoFitMinUnitLabel, 22); afGrp.cells.push_back({g_textAutoFitMinUnitLabel, ux, unitW, 4, 20}); }
+                        }
+                        layoutGroups.push_back(std::move(afGrp));
+                    }
+                }
                 {
                     PropertyRowGroup grp{28, {}};
                     const int gap = 8;
-                    const int colorW = std::max(84, (propW - gap) * 44 / 100);
+                    const int colorW = std::max(72, (sectionInnerW - gap) * 44 / 100);
                     const int alignX = colorW + gap;
-                    const int alignW = std::max(90, propW - alignX);
+                    const int alignW = std::max(84, sectionInnerW - alignX);
                     if (g_textColorButton) {
                         propertyRows.emplace_back(g_textColorButton, 28);
                         grp.cells.push_back({g_textColorButton, 0, colorW, 0, 28});
@@ -3146,7 +3552,7 @@ void Layout(HWND hwnd) {
                     g_inspectorCardItems.push_back(std::move(tray));
                     grp.cells.push_back(PropertyCell{nullptr, static_cast<int>(trayIdx), alignW, 0, 28});
                     const int segGap = 2;
-                    const int segW = std::max(24, (alignW - 4 - segGap * 2) / 3);
+                    const int segW = std::max(22, (alignW - 4 - segGap * 2) / 3);
                     if (g_textAlignLeftButton) {
                         propertyRows.emplace_back(g_textAlignLeftButton, 24);
                         grp.cells.push_back({g_textAlignLeftButton, alignX + 2, segW, 2, 24});
@@ -3158,7 +3564,7 @@ void Layout(HWND hwnd) {
                     if (g_textAlignRightButton) {
                         propertyRows.emplace_back(g_textAlignRightButton, 24);
                         grp.cells.push_back({g_textAlignRightButton, alignX + 2 + (segW + segGap) * 2,
-                                             std::max(24, alignW - 4 - (segW + segGap) * 2), 2, 24});
+                                             std::max(22, alignW - 4 - (segW + segGap) * 2), 2, 24});
                     }
                     layoutGroups.push_back(std::move(grp));
                 }
@@ -3169,39 +3575,54 @@ void Layout(HWND hwnd) {
                          fontMsg.find(L"缺 ") != std::wstring::npos ||
                          fontMsg.find(L"无法创建") != std::wstring::npos);
                     const PsdSemanticTone fontTone = ClassifyFontStatusTone(fontMsg, needsSearch);
-                    if (!fontMsg.empty() && fontMsg != L"字体：—")
+                    if (!fontMsg.empty() && fontMsg != L"字体：—" && fontTone != PsdSemanticTone::Success)
                         addSemanticPill(fontMsg, fontTone, needsSearch);
                 }
-                addFieldCaption(L"位置与文本框尺寸", L"px");
-                addGeometryXY(18);
-                addGeometryWH(18);
-                if (g_imageResetButton) row(g_imageResetButton, 26);
+                endSectionCard(c1Start, c1Card);
+
+                const size_t c2Card = g_inspectorCardItems.size();
+                const size_t c2Start = beginSectionCard(L"位置与尺寸", L"px", qiewer::lucide::Icon::Maximize);
+                addGeometryXY(16);
+                addGeometryWH(16, true);
+                addSectionInlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 34, 50, 26);
+                endSectionCard(c2Start, c2Card);
+
+                if (dirtyText && g_imageResetButton) row(g_imageResetButton, 24);
                 // Keep transaction actions last so scrolling to bottom always reveals Confirm/Cancel.
                 pairControlsRow(g_textCancelButton, g_textConfirmButton, 30, 42);
                 break;
             }
             case PsdInspectorState::PixelContainer: {
                 const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                const std::wstring title = ii.editedName.empty() ? L"像素图层" : ii.editedName;
-                addCardHeader(title, ii.clipping != 0 ? L"剪贴层" : L"容器态",
+                const bool replaced = ii.sourceImage != nullptr || ii.containerMode == ContainerMode::Removed;
+                const bool freeMode = ii.containerMode == ContainerMode::Removed;
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(L"图片内容", ii.clipping != 0 ? L"剪贴层" : L"",
                               qiewer::lucide::Icon::Image);
-                if (showEmbeddedHint) row(g_imagePreviewHint, 40);
-                addSummaryStrip(FormatImageClipBlendSummary(ii));
+                if (showEmbeddedHint) addSectionRow(g_imagePreviewHint, 40);
                 addClippingSegmentRow();
-                if (g_imageChooseButton) {
-                    if (GetWindowTextString(g_imageChooseButton) != L"替换图片")
-                        SetWindowTextW(g_imageChooseButton, L"替换图片");
-                    row(g_imageChooseButton, 30);
+                addReplaceButtonsRow(!ii.smartObject, L"框内替换", true);
+                if (replaced) {
+                    addLabeledSegment2(L"边界",
+                        g_imageBoundaryFreeButton, L"整图显示",
+                        g_imageBoundaryFrameButton, L"框内裁切");
+                    if (freeMode) {
+                        addLabeledSegment3(L"适配",
+                            g_imageFitOpt0Button, L"贴合原大小",
+                            g_imageFitOpt1Button, L"铺满",
+                            g_imageFitOpt2Button, L"1:1");
+                    } else {
+                        addLabeledSegment3(L"适配",
+                            g_imageFitOpt0Button, L"铺满框内",
+                            g_imageFitOpt1Button, L"完整放入",
+                            g_imageFitOpt2Button, L"拉伸");
+                        addSectionInlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 34, 50, 26);
+                        if (g_containerAdjustButton) addSectionRow(g_containerAdjustButton, 26);
+                    }
+                    if (ii.hasVectorMask && freeMode) {
+                        addSemanticPill(L"矢量蒙版范围保持不变，超出部分仍会被裁切", PsdSemanticTone::Warning);
+                    }
                 }
-                addFieldCaption(L"位置与容器尺寸", L"px");
-                addGeometryXY(18);
-                addGeometryWH(18);
-                inlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 40, 56, 28);
-                if (g_containerLockButton) row(g_containerLockButton, 26);
-                if (ii.containerMode == ContainerMode::Removed) {
-                    row(g_containerRestoreButton, 28);
-                }
-                pairControlsRow(g_containerAdjustButton, g_imageResetButton, 28, 64);
                 {
                     UnifiedLayerRef capRef{UnifiedLayerKind::Image, static_cast<size_t>(g_selectedImageLayer), ii.stackIndex, 0, false};
                     const auto cap = DescribePsdLayerCapabilities(*g_doc, capRef);
@@ -3209,56 +3630,104 @@ void Layout(HWND hwnd) {
                         addSemanticPill(cap.reason, PsdSemanticTone::Warning);
                     }
                 }
+                endSectionCard(c1Start, c1Card);
+
+                const size_t c2Card = g_inspectorCardItems.size();
+                const size_t c2Start = beginSectionCard(L"位置与尺寸", L"px", qiewer::lucide::Icon::Maximize);
+                addGeometryXY(16);
+                addGeometryWH(16, true);
+                addSectionInlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 34, 50, 26);
+                endSectionCard(c2Start, c2Card);
+
+                if (ii.dirty && g_imageResetButton) row(g_imageResetButton, 24);
                 break;
             }
             case PsdInspectorState::ImageContentAdjust: {
                 addDecor(PsdInspectorItemKind::SubBanner, 28,
-                         L"容器内图片调整 · Esc / Enter 退出", {}, true,
+                         L"框内构图调整 · Esc / Enter 退出", {}, true,
                          qiewer::lucide::Icon::SlidersHorizontal, PsdSemanticTone::Warning);
-                addCardHeader(L"内容适配与缩放", L"子态", qiewer::lucide::Icon::Image);
-                labeledRow(g_imageFitLabel, 34, g_imageFitCombo, 26);
-                inlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 40, 56, 28);
-                pairLabeledRow(g_imageOffsetXLabel, g_imageOffsetXEdit, g_imageOffsetYLabel, g_imageOffsetYEdit, 48, 26);
-                inlineParamRow(L"旋转", g_imageRotationTrack, g_imageRotationEdit, 40, 56, 28);
-                if (g_imageResetButton) row(g_imageResetButton, 26);
-                addHint(L"此时拖动或方向键仅移动内部图片；滚轮仍只缩放画布。");
-                if (g_imageChooseButton && GetWindowTextString(g_imageChooseButton) != L"替换图片")
-                    SetWindowTextW(g_imageChooseButton, L"替换图片");
-                pairControlsRow(g_imageChooseButton, g_containerAdjustButton, 30, 48);
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(L"框内构图", L"微调中", qiewer::lucide::Icon::Image);
+                addLabeledSegment3(L"适配",
+                    g_imageFitOpt0Button, L"铺满框内",
+                    g_imageFitOpt1Button, L"完整放入",
+                    g_imageFitOpt2Button, L"拉伸");
+                addSectionInlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 34, 50, 26);
+                {
+                    PropertyRowGroup grp{26, {}};
+                    const int colGap = 8, innerGap = 4;
+                    const int colW = std::max(56, (sectionInnerW - colGap) / 2);
+                    const int lw = std::min(36, std::max(24, colW / 2));
+                    const int fw = std::max(24, colW - lw - innerGap);
+                    if (g_imageOffsetXLabel) { propertyRows.emplace_back(g_imageOffsetXLabel, 26); grp.cells.push_back({g_imageOffsetXLabel, 0, lw, 4, 20}); }
+                    if (g_imageOffsetXEdit) { propertyRows.emplace_back(g_imageOffsetXEdit, 26); grp.cells.push_back({g_imageOffsetXEdit, lw + innerGap, fw, 0, 26}); }
+                    const int x2 = colW + colGap;
+                    if (g_imageOffsetYLabel) { propertyRows.emplace_back(g_imageOffsetYLabel, 26); grp.cells.push_back({g_imageOffsetYLabel, x2, lw, 4, 20}); }
+                    if (g_imageOffsetYEdit) { propertyRows.emplace_back(g_imageOffsetYEdit, 26); grp.cells.push_back({g_imageOffsetYEdit, x2 + lw + innerGap, std::max(24, sectionInnerW - x2 - lw - innerGap), 0, 26}); }
+                    layoutGroups.push_back(std::move(grp));
+                }
+                addSectionInlineParamRow(L"旋转", g_imageRotationTrack, g_imageRotationEdit, 34, 50, 26);
+                addHint(L"拖动或方向键移动框内画面；滚轮仍只缩放画布。");
+                if (g_containerAdjustButton) addSectionRow(g_containerAdjustButton, 28);
+                endSectionCard(c1Start, c1Card);
+                if (g_imageResetButton) row(g_imageResetButton, 24);
                 break;
             }
             case PsdInspectorState::SmartObject: {
-                const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                const std::wstring title = ii.editedName.empty() ? L"智能对象" : ii.editedName;
-                addCardHeader(title, ii.smartObjectExternal ? L"外链" : L"内嵌",
+                const size_t smIdx = static_cast<size_t>(g_selectedImageLayer);
+                const auto& ii = g_doc->imageInfo(smIdx);
+                std::string freeBlockReason;
+                const bool canFreeSmart = g_doc->canRewriteSmartObjectBounds(smIdx, &freeBlockReason);
+                const bool replaced = ii.sourceImage != nullptr || ii.containerMode == ContainerMode::Removed;
+                const bool freeMode = ii.containerMode == ContainerMode::Removed;
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(L"智能对象", ii.smartObjectExternal ? L"外链" : L"内嵌",
                               qiewer::lucide::Icon::Box);
-                std::wstring info = ii.smartObjectExternal ? L"关联：外部链接" : L"关联：内嵌源";
+                std::wstring info = ii.smartObjectExternal ? L"外部链接" : L"内嵌源";
                 if (ii.smartObjectSourceWidth > 0 && ii.smartObjectSourceHeight > 0) {
-                    info += L" · 原尺寸 " + std::to_wstring(ii.smartObjectSourceWidth) +
+                    info += L" · " + std::to_wstring(ii.smartObjectSourceWidth) +
                         L"×" + std::to_wstring(ii.smartObjectSourceHeight);
                 }
                 if (ii.hasPixelMask) info += L" · " + FormatMaskSummary(ii);
-                if (!ii.smartObjectId.empty()) info += L" · 共享源替换将同步更新引用实例";
                 addSummaryStrip(info);
-                if (g_imageChooseButton) {
-                    if (GetWindowTextString(g_imageChooseButton) != L"替换源…")
-                        SetWindowTextW(g_imageChooseButton, L"替换源…");
-                    row(g_imageChooseButton, 30);
+                addReplaceButtonsRow(canFreeSmart, canFreeSmart ? L"框内替换" : L"替换源（框内）", true);
+                if (replaced) {
+                    addLabeledSegment2(L"边界",
+                        g_imageBoundaryFreeButton, L"整图显示",
+                        g_imageBoundaryFrameButton, L"框内裁切");
+                    if (freeMode) {
+                        addLabeledSegment3(L"适配",
+                            g_imageFitOpt0Button, L"贴合原大小",
+                            g_imageFitOpt1Button, L"铺满",
+                            g_imageFitOpt2Button, L"1:1");
+                    } else {
+                        addLabeledSegment3(L"适配",
+                            g_imageFitOpt0Button, L"铺满框内",
+                            g_imageFitOpt1Button, L"完整放入",
+                            g_imageFitOpt2Button, L"拉伸");
+                        addSectionInlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 34, 50, 26);
+                        if (g_doc->imageContentTransformCapability(smIdx) && g_containerAdjustButton) {
+                            addSectionRow(g_containerAdjustButton, 26);
+                        }
+                    }
                 }
-                addFieldCaption(L"实例位置与尺寸", L"px");
-                addGeometryXY(18);
-                addGeometryWH(18);
-                inlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 40, 56, 28);
-                if (g_containerLockButton) row(g_containerLockButton, 26);
-                if (g_doc->imageContentTransformCapability(static_cast<size_t>(g_selectedImageLayer))) {
-                    pairControlsRow(g_containerAdjustButton, g_imageResetButton, 28, 64);
-                } else {
-                    row(g_imageResetButton, 28);
+                if (!canFreeSmart && !ii.smartObjectExternal && !freeBlockReason.empty()) {
+                    addHint(L"仅限框内裁切：" + Utf8ToWide(freeBlockReason));
                 }
-                const auto replCap = g_doc->imageSourceReplacementCapability(static_cast<size_t>(g_selectedImageLayer));
+                const auto replCap = g_doc->imageSourceReplacementCapability(smIdx);
                 if (!replCap && !replCap.reason.empty()) {
                     addSemanticPill(replCap.reason, PsdSemanticTone::Warning);
                 }
+                endSectionCard(c1Start, c1Card);
+
+                const size_t c2Card = g_inspectorCardItems.size();
+                const size_t c2Start = beginSectionCard(L"位置与尺寸", L"px", qiewer::lucide::Icon::Maximize);
+                addGeometryXY(16);
+                addGeometryWH(16, true);
+                addSectionInlineParamRow(L"旋转", g_containerRotationTrack, g_containerRotationEdit, 34, 50, 26);
+                endSectionCard(c2Start, c2Card);
+
+                if (ii.dirty && g_imageResetButton) row(g_imageResetButton, 24);
                 break;
             }
             case PsdInspectorState::GroupLayer: {
@@ -3266,21 +3735,27 @@ void Layout(HWND hwnd) {
                 if (sel && sel->group) {
                     const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
                     const bool passThrough = raw.blend_mode == "pass";
-                    const std::wstring title = UnifiedLayerPrimaryName(*sel);
-                    addCardHeader(title, passThrough ? L"穿透" : L"隔离",
-                                  qiewer::lucide::Icon::FolderOpen);
                     const size_t childCount = CountGroupChildren(sel->stackIndex);
-                    addSummaryStrip((passThrough ? L"穿透组（Pass-Through）" : L"隔离组（Isolated）") +
+                    const size_t c1Card = g_inspectorCardItems.size();
+                    const size_t c1Start = beginSectionCard(UnifiedLayerPrimaryName(*sel), passThrough ? L"穿透" : L"隔离",
+                                  qiewer::lucide::Icon::FolderOpen);
+                    addSummaryStrip((passThrough ? L"穿透组" : L"隔离组") +
                         std::wstring(L" · ") + std::to_wstring(childCount) + L" 个子项");
-                    addFieldCaption(L"组位置与范围", L"px");
-                    addGeometryXY(18);
-                    addGeometryWH(18);
-                    inlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 40, 56, 28);
+                    endSectionCard(c1Start, c1Card);
+
+                    const size_t c2Card = g_inspectorCardItems.size();
+                    const size_t c2Start = beginSectionCard(L"位置与尺寸", L"px", qiewer::lucide::Icon::Maximize);
+                    addGeometryXY(16);
+                    addGeometryWH(16, false);
+                    if (g_imageScaleEdit && GetWindowTextLengthW(g_imageScaleEdit) == 0)
+                        SetWindowTextW(g_imageScaleEdit, L"100");
+                    addSectionInlineParamRow(L"缩放", g_imageScaleTrack, g_imageScaleEdit, 34, 50, 26);
                     std::wstring moveReason, scaleReason;
                     const bool canMove = GroupMoveCapability(*sel, &moveReason);
                     const bool canScale = GroupScaleCapability(*sel, &scaleReason);
                     if (!canMove && !moveReason.empty()) addSemanticPill(L"移动受限：" + moveReason, PsdSemanticTone::Warning);
                     else if (!canScale && !scaleReason.empty()) addSemanticPill(L"缩放受限：" + scaleReason, PsdSemanticTone::Warning);
+                    endSectionCard(c2Start, c2Card);
                 }
                 break;
             }
@@ -3288,33 +3763,38 @@ void Layout(HWND hwnd) {
                 if (g_selectedImageLayer >= 0 &&
                     static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
                     const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                    addCardHeader(ii.editedName.empty() ? L"曲线 / 调整层" : ii.editedName,
+                    const size_t c1Card = g_inspectorCardItems.size();
+                    const size_t c1Start = beginSectionCard(ii.editedName.empty() ? L"曲线 / 调整层" : ii.editedName,
                                   L"调整层", qiewer::lucide::Icon::SlidersHorizontal);
                     addSummaryStrip(FormatImageClipBlendSummary(ii) + L"\n" + FormatMaskSummary(ii));
                     const auto contCap = g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer));
                     if (contCap) {
                         addFieldCaption(L"调整层蒙版位置", L"px");
-                        addGeometryXY(18);
+                        addGeometryXY(16);
                     }
-                    if (ii.dirty || contCap) row(g_imageResetButton, 28);
                     if (!contCap && !contCap.reason.empty()) {
                         addSemanticPill(contCap.reason, PsdSemanticTone::Warning);
                     }
+                    endSectionCard(c1Start, c1Card);
+                    if (ii.dirty && g_imageResetButton) row(g_imageResetButton, 24);
                 } else if (const auto sel = CurrentUnifiedSelectionRef()) {
                     const auto raw = g_doc->rawLayerInfo(sel->sourceIndex);
-                    addCardHeader(UnifiedLayerPrimaryName(*sel), L"调整层",
+                    const size_t c1Card = g_inspectorCardItems.size();
+                    const size_t c1Start = beginSectionCard(UnifiedLayerPrimaryName(*sel), L"调整层",
                                   qiewer::lucide::Icon::SlidersHorizontal);
                     std::wstring info = L"混合模式：" + FriendlyBlendModeName(raw.blend_mode) +
                         L" · 不透明度 " + std::to_wstring(static_cast<int>(std::lround(raw.opacity * 100.0 / 255.0))) + L"%";
                     addSummaryStrip(info);
                     addSemanticPill(L"该调整/填充层当前原样保留，请在 Photoshop 中修改。", PsdSemanticTone::Warning);
+                    endSectionCard(c1Start, c1Card);
                 }
                 break;
             }
             case PsdInspectorState::ProtectedLayer: {
                 const auto sel = CurrentUnifiedSelectionRef();
                 const std::wstring title = sel ? UnifiedLayerPrimaryName(*sel) : L"受保护图层";
-                addCardHeader(title, L"只读", qiewer::lucide::Icon::LockKeyhole, PsdSemanticTone::Error);
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(title, L"只读", qiewer::lucide::Icon::LockKeyhole, PsdSemanticTone::Error);
                 std::wstring lockText;
                 std::wstring detailReason;
                 if (sel && sel->kind == UnifiedLayerKind::Text && sel->sourceIndex < g_doc->layerCount()) {
@@ -3330,26 +3810,26 @@ void Layout(HWND hwnd) {
                     lockText = FormatProtectionFlagsSummary(raw.protection_flags);
                     detailReason = DescribePsdLayerCapabilities(*g_doc, *sel).reason;
                 }
-                if (lockText.empty()) lockText = L"能力暂不支持";
-                addSemanticPill(lockText + (detailReason.empty() ? L"" : (L" · " + detailReason)),
+                const std::wstring localizedDetail = localizePsdReason(detailReason);
+                if (lockText.empty()) lockText = L"当前暂不支持编辑";
+                addSemanticPill(lockText + (localizedDetail.empty() ? L"" : (L" · " + localizedDetail)),
                                 PsdSemanticTone::Error);
                 addHint(L"已保留原始像素与元数据；如需修改请先在 Photoshop 中解除锁定或编辑。");
+                endSectionCard(c1Start, c1Card);
                 break;
             }
             case PsdInspectorState::EmptyLayer: {
                 const auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                addCardHeader(ii.editedName.empty() ? L"空图层" : ii.editedName,
+                const size_t c1Card = g_inspectorCardItems.size();
+                const size_t c1Start = beginSectionCard(ii.editedName.empty() ? L"空图层" : ii.editedName,
                               L"可导入", qiewer::lucide::Icon::Square);
                 addSummaryStrip(L"无像素边界，导入图片后可转换为可编辑像素图层。");
-                if (g_imageChooseButton) {
-                    if (GetWindowTextString(g_imageChooseButton) != L"导入图片…")
-                        SetWindowTextW(g_imageChooseButton, L"导入图片…");
-                    row(g_imageChooseButton, 30);
-                }
+                addReplaceButtonsRow(false, L"导入图片…", false);
                 const auto replCap = g_doc->imageSourceReplacementCapability(static_cast<size_t>(g_selectedImageLayer));
                 if (!replCap && !replCap.reason.empty()) {
                     addSemanticPill(replCap.reason, PsdSemanticTone::Warning);
                 }
+                endSectionCard(c1Start, c1Card);
                 break;
             }
         }
@@ -3379,6 +3859,9 @@ void Layout(HWND hwnd) {
                     const int itemW = static_cast<int>(item.rect.right - item.rect.left);
                     const int itemY = propertyY + cell.yOffset;
                     item.rect = makeRect(itemX, itemY, itemX + itemW, itemY + cell.height);
+                    if (item.kind == PsdInspectorItemKind::SectionCard) {
+                        continue;
+                    }
                     if (item.kind == PsdInspectorItemKind::SegmentTray && !fits) {
                         item.rect = RECT{};
                         continue;
@@ -3399,7 +3882,7 @@ void Layout(HWND hwnd) {
         }
         propertyY += grp.height + rowGap;
     }
-    move(g_propertyScrollBar, cardRight - 15, propertiesTop, 13, propertyViewportHeight, TRUE);
+    move(g_propertyScrollBar, rightX + rightW - 10, propertiesTop, 9, propertyViewportHeight, TRUE);
     setVisible(g_propertyScrollBar, showPropScroll != 0);
     SCROLLINFO propertyScrollInfo{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
     propertyScrollInfo.nMin = 0; propertyScrollInfo.nMax = std::max(0, propertyContentHeight - 1);
@@ -3419,11 +3902,13 @@ void Layout(HWND hwnd) {
                          g_batchTypeTextButton, g_batchTypeImageButton, g_batchTypeAllButton,
                          g_batchReviewFilterCombo, g_batchShowIssuesButton, g_batchNextIssueButton,
                          g_batchPropToggleButton, g_batchPropResetRowButton, g_batchLocateButton, g_batchFitCanvasButton,
-                         g_batchNewContentEdit, g_batchFontSizeLabel, g_batchFontSizeEdit,
+                         g_batchFontSizeLabel, g_batchFontSizeEdit,
                          g_batchFontSizeUnitLabel, g_batchAutoFitCheck, g_batchMinFontSizeLabel,
                          g_batchMinFontSizeEdit, g_batchMinFontSizeUnitLabel, g_batchAutoFitHintLabel,
                          g_batchImgFitCombo, g_batchImgScaleTrack, g_batchImgScaleEdit,
                          g_batchImgOffsetXEdit, g_batchImgOffsetYEdit, g_batchImgRotationEdit,
+                         g_batchImgBoundaryFreeButton, g_batchImgBoundaryFrameButton,
+                         g_batchImgFitOpt0Button, g_batchImgFitOpt1Button, g_batchImgFitOpt2Button,
                          g_batchImgResetFrameButton, g_batchPropScrollBar}) {
             if (hnd) setVisible(hnd, false);
         }
@@ -3439,25 +3924,17 @@ void Layout(HWND hwnd) {
         const int contentX = rightX + padX;
         const int contentW = std::max(120, rightW - padX * 2);
         auto& L = g_batchSession.layout;
-        L.panel = makeRect(rightX, rightTop, rightX + rightW, rightBottom);
+        L.panel = makeRect(rightX, contentTop, rightX + rightW, rightBottom);
 
-        int y = rightTop + padY;
-        // Row 1: Title "批量" + "待应用 N" (chrome-painted) + [撤回][重做][批量修改 ▾]
+        int y = contentTop + padY;
+        // Row 1 below unified header: "待应用 N" badge + [批量修改 ▾] action menu
         L.header = makeRect(contentX, y, contentX + contentW, y + 28);
-        const int batchBtnW = 88;
-        const int histBtnW = 28;
-        const int histGap = 4;
+        const int batchBtnW = 96;
         const int batchBtnX = contentX + contentW - batchBtnW;
         if (g_batchPackageButton) {
             move(g_batchPackageButton, batchBtnX, y, batchBtnW, 28, TRUE);
             setVisible(g_batchPackageButton, true);
         }
-        const int batchRedoX = batchBtnX - histGap - histBtnW;
-        const int batchUndoX = batchRedoX - histGap - histBtnW;
-        move(g_undoButton, batchUndoX, y, histBtnW, 28, TRUE);
-        move(g_redoButton, batchRedoX, y, histBtnW, 28, TRUE);
-        setVisible(g_undoButton, true);
-        setVisible(g_redoButton, true);
         y += 28;
 
         y += groupGap;
@@ -3655,6 +4132,8 @@ void Layout(HWND hwnd) {
         if (!visible && GetFocus() == control) SetFocus(hwnd);
         ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
     }
+    // The drawer owns the text editor's visibility. Keeping it visible across
+    // layout preserves focus and selection while the same row remains expanded.
     PositionBatchInlineEditor();
 
     // Keep obsolete form controls absent from the unified surface.
@@ -3666,7 +4145,11 @@ void Layout(HWND hwnd) {
     }
     for (HWND hnd : {g_toolSelectMoveButton, g_toolBatchButton, g_layerFilterButton, g_layerSearchEdit, g_layerViewFilter, g_layerTargetMenu, g_layerAliasEdit, g_layerList, g_textContentLabel, g_textEdit, g_textCancelButton,
                      g_textConfirmButton, g_layerNameEdit, g_fontCombo, g_fontSizeEdit, g_textColorButton,
-                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton, g_imageChooseButton, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit, g_fontSizeTrack, g_imageRotationTrack, g_containerRotationTrack, g_imageResetButton,
+                     g_textAlignCombo, g_textAlignLeftButton, g_textAlignCenterButton, g_textAlignRightButton,
+g_textAutoFitCheck, g_textAutoFitMinLabel, g_textAutoFitMinEdit, g_textAutoFitMinUnitLabel,
+g_imageChooseButton, g_imageChooseFrameButton, g_imageExportBitmapButton,
+g_imageBoundaryFreeButton, g_imageBoundaryFrameButton,
+g_imageFitOpt0Button, g_imageFitOpt1Button, g_imageFitOpt2Button, g_imageFitCombo, g_imageScaleTrack, g_imageScaleEdit, g_fontSizeTrack, g_imageRotationTrack, g_containerRotationTrack, g_imageResetButton,
                      g_imageOffsetXEdit, g_imageOffsetYEdit, g_imageRotationEdit, g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit,
                      g_containerLockButton, g_containerRestoreButton, g_batchSearchEdit, g_batchFilterCombo,
                      g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
@@ -4625,13 +5108,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const UINT dpi = PsdWorkspaceDpi(hwnd);
             const float scale = static_cast<float>(dpi) / 96.0f;
             if (drawGlyph) {
+                const bool isHeaderAction = (id == IDC_UNDO || id == IDC_REDO);
                 const bool exitAction = wcsncmp(text, L"退出", 2) == 0;
                 const auto visual = qiewer::editorshell::ResolveButtonVisual(
                     !disabled, pressed, active, hovered, exitAction);
                 const int buttonRadius = std::max(4, PsdUiPx(hwnd, 12));
                 qiewer::editorshell::DrawButtonFrame(
-                    dis->hDC, dis->rcItem, buttonRadius, visual);
-                const int glyphSize = PsdUiPx(hwnd, qiewer::editorshell::kToolGlyphExtent);
+                    dis->hDC, dis->rcItem, buttonRadius, visual,
+                    isHeaderAction ? qiewer::editorshell::kSurfaceCard : qiewer::editorshell::kPanelColor);
+                const int glyphSize = PsdUiPx(hwnd, isHeaderAction ? 16 : qiewer::editorshell::kToolGlyphExtent);
                 RECT tr = dis->rcItem;
                 RECT glyphRect{(tr.left + tr.right - glyphSize) / 2, (tr.top + tr.bottom - glyphSize) / 2,
                     (tr.left + tr.right + glyphSize) / 2, (tr.top + tr.bottom + glyphSize) / 2};
@@ -4639,14 +5124,143 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
 
+            const bool isBatchBoundarySeg = (id == IDC_BATCH_IMG_BOUNDARY_FREE || id == IDC_BATCH_IMG_BOUNDARY_FRAME);
+            const bool isBatchFitSeg = (id == IDC_BATCH_IMG_FIT_OPT_0 || id == IDC_BATCH_IMG_FIT_OPT_1 || id == IDC_BATCH_IMG_FIT_OPT_2);
+            const bool isImageBoundarySeg = (id == IDC_IMAGE_BOUNDARY_FREE || id == IDC_IMAGE_BOUNDARY_FRAME || isBatchBoundarySeg);
+            const bool isImageFitSeg = (id == IDC_IMAGE_FIT_OPT_0 || id == IDC_IMAGE_FIT_OPT_1 || id == IDC_IMAGE_FIT_OPT_2 || isBatchFitSeg);
+            bool segActive = active;
+            if ((isBatchBoundarySeg || isBatchFitSeg) && g_doc && g_batchSession.activeKey) {
+                UnifiedLayerKind bk{}; size_t bi = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, bk, bi) && bk == UnifiedLayerKind::Image && bi < g_doc->imageLayerCount()) {
+                    const auto pitB = g_batchPending.find(*g_batchSession.activeKey);
+                    const auto& bImg = g_doc->imageInfo(bi);
+                    const bool isFree = (pitB != g_batchPending.end() && pitB->second.freeBoundsOverridden)
+                        ? pitB->second.freeBounds : (bImg.containerMode == ContainerMode::Removed);
+                    const ImageFitMode curFit = (pitB != g_batchPending.end() && pitB->second.fitModeOverridden)
+                        ? pitB->second.fitMode : (isFree ? ImageFitMode::Contain : ImageFitMode::Cover);
+                    if (id == IDC_BATCH_IMG_BOUNDARY_FREE) segActive = isFree;
+                    else if (id == IDC_BATCH_IMG_BOUNDARY_FRAME) segActive = !isFree;
+                    else if (isFree) {
+                        segActive = (id == IDC_BATCH_IMG_FIT_OPT_0 && curFit == ImageFitMode::Contain) ||
+                                    (id == IDC_BATCH_IMG_FIT_OPT_1 && curFit == ImageFitMode::Cover) ||
+                                    (id == IDC_BATCH_IMG_FIT_OPT_2 && curFit == ImageFitMode::Center);
+                    } else {
+                        segActive = (id == IDC_BATCH_IMG_FIT_OPT_0 && curFit == ImageFitMode::Cover) ||
+                                    (id == IDC_BATCH_IMG_FIT_OPT_1 && curFit == ImageFitMode::Contain) ||
+                                    (id == IDC_BATCH_IMG_FIT_OPT_2 && curFit == ImageFitMode::Stretch);
+                    }
+                }
+            } else if (g_doc && g_selectedImageLayer >= 0 && static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                const auto& curImg = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                const bool isFree = curImg.containerMode == ContainerMode::Removed;
+                if (id == IDC_IMAGE_BOUNDARY_FREE) segActive = isFree;
+                else if (id == IDC_IMAGE_BOUNDARY_FRAME) segActive = !isFree;
+                else if (isImageFitSeg) {
+                    if (isFree) {
+                        segActive = (id == IDC_IMAGE_FIT_OPT_0 && curImg.fitMode == ImageFitMode::Contain) ||
+                                    (id == IDC_IMAGE_FIT_OPT_1 && curImg.fitMode == ImageFitMode::Cover) ||
+                                    (id == IDC_IMAGE_FIT_OPT_2 && curImg.fitMode == ImageFitMode::Center);
+                    } else {
+                        segActive = (id == IDC_IMAGE_FIT_OPT_0 && curImg.fitMode == ImageFitMode::Cover) ||
+                                    (id == IDC_IMAGE_FIT_OPT_1 && curImg.fitMode == ImageFitMode::Contain) ||
+                                    (id == IDC_IMAGE_FIT_OPT_2 && curImg.fitMode == ImageFitMode::Stretch);
+                    }
+                }
+            }
             const bool isSegment = (id == IDC_CLIPPING_MOVE_INDEPENDENT || id == IDC_CLIPPING_MOVE_LINKED || IsTextAlignSegmentId(id) ||
+                isImageBoundarySeg || isImageFitSeg ||
                 id == IDC_BATCH_COMPARE_BEFORE || id == IDC_BATCH_COMPARE_AFTER ||
                 id == IDC_BATCH_TYPE_TEXT || id == IDC_BATCH_TYPE_IMAGE || id == IDC_BATCH_TYPE_ALL);
             const bool isPrimaryCta = (id == IDC_TEXT_CONFIRM || id == IDC_BATCH_CONFIRM ||
+                id == IDC_IMAGE_CHOOSE_BUTTON ||
                 (id == IDC_CONTAINER_ADJUST && g_imageContentAdjustMode));
-            const bool isSoftEmphasis = (id == IDC_IMAGE_CHOOSE_BUTTON);
+            const bool isSoftEmphasis = (id == IDC_IMAGE_CHOOSE_FRAME_BUTTON);
             const bool isColorPicker = (id == IDC_TEXT_COLOR);
             const bool isFilterBtn = (id == IDC_LAYER_FILTER_BUTTON);
+            const bool isLockToggleBtn = (id == IDC_CONTAINER_LOCK);
+            const bool isExportIconBtn = (id == IDC_IMAGE_EXPORT_BITMAP_BUTTON);
+            const bool isSubtleResetBtn = (id == IDC_IMAGE_RESET_BUTTON);
+            if (isLockToggleBtn) {
+                bool locked = true;
+                if (g_editorMode == 1 && g_doc && g_selectedImageLayer >= 0 &&
+                    static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                    locked = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer)).containerAspectLocked;
+                } else if (g_editorMode == 0 && g_doc && g_selectedLayer >= 0 &&
+                           static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                    locked = g_doc->info(static_cast<size_t>(g_selectedLayer)).aspectLocked;
+                }
+                const COLORREF lFill = disabled ? qiewer::editorshell::kGroupBg
+                    : pressed ? qiewer::editorshell::kBrandPressedFill
+                    : hovered ? qiewer::editorshell::kBrandHoverFill
+                    : (locked ? qiewer::editorshell::kBrandLightFill : qiewer::editorshell::kSurfaceCard);
+                const COLORREF lBorder = disabled ? qiewer::editorshell::kDividerColor
+                    : (locked ? qiewer::editorshell::kBrandLightBorder : qiewer::editorshell::kControlBorder);
+                const COLORREF lInk = disabled ? qiewer::editorshell::kTextDisabled
+                    : (locked ? qiewer::editorshell::kBrandLightText : qiewer::editorshell::kNeutralIcon);
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dis->hDC, dis->rcItem, 5.0f * scale, qiewer::editorshell::kSurfaceCard,
+                    true, lFill, true, lBorder, std::max(1.0f, scale));
+                const int iconSz = std::max(11, PsdUiPx(hwnd, 13));
+                const int cx = (dis->rcItem.left + dis->rcItem.right) / 2;
+                const int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+                qiewer::lucide::Draw(dis->hDC,
+                    RECT{cx - iconSz / 2, cy - iconSz / 2, cx - iconSz / 2 + iconSz, cy - iconSz / 2 + iconSz},
+                    locked ? qiewer::lucide::Icon::LockKeyhole : qiewer::lucide::Icon::LockKeyholeOpen,
+                    lInk, qiewer::lucide::kDefaultStrokeWidth);
+                return TRUE;
+            }
+            if (isExportIconBtn) {
+                const COLORREF eFill = disabled ? qiewer::editorshell::kGroupBg
+                    : pressed ? qiewer::editorshell::kBrandPressedFill
+                    : hovered ? qiewer::editorshell::kBrandHoverFill
+                    : qiewer::editorshell::kSurfaceCard;
+                const COLORREF eBorder = disabled ? qiewer::editorshell::kDividerColor
+                    : (hovered || pressed) ? qiewer::editorshell::kBrandLightBorder
+                    : qiewer::editorshell::kControlBorder;
+                const COLORREF eInk = disabled ? qiewer::editorshell::kTextDisabled
+                    : (hovered || pressed) ? qiewer::editorshell::kBrandLightText
+                    : qiewer::editorshell::kNeutralIcon;
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dis->hDC, dis->rcItem, 6.0f * scale, qiewer::editorshell::kSurfaceCard,
+                    true, eFill, true, eBorder, std::max(1.0f, scale));
+                const int iconSz = std::max(12, PsdUiPx(hwnd, 15));
+                const int cx = (dis->rcItem.left + dis->rcItem.right) / 2;
+                const int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+                qiewer::lucide::Draw(dis->hDC,
+                    RECT{cx - iconSz / 2, cy - iconSz / 2, cx - iconSz / 2 + iconSz, cy - iconSz / 2 + iconSz},
+                    qiewer::lucide::Icon::Download, eInk, qiewer::lucide::kDefaultStrokeWidth);
+                return TRUE;
+            }
+            if (isSubtleResetBtn) {
+                const COLORREF bg = g_inspectorUsesSectionCards
+                    ? qiewer::editorshell::kPanelColor : qiewer::editorshell::kSurfaceCard;
+                const COLORREF rFill = pressed ? qiewer::editorshell::kGroupBg
+                    : hovered ? qiewer::editorshell::kGroupBg : bg;
+                const COLORREF rInk = disabled ? qiewer::editorshell::kTextDisabled
+                    : (hovered || pressed) ? qiewer::editorshell::kTextPrimary
+                    : qiewer::editorshell::kTextSecondary;
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dis->hDC, dis->rcItem, 5.0f * scale, bg,
+                    true, rFill, false, bg, 1.0f);
+                const int iconSz = std::max(11, PsdUiPx(hwnd, 12));
+                const int gap = PsdUiPx(hwnd, 5);
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, rInk);
+                HFONT oldFont = g_uiSmallFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiSmallFont)) : nullptr;
+                RECT mrc{};
+                DrawTextW(dis->hDC, text, -1, &mrc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                const int tw = mrc.right - mrc.left;
+                const int totalW = iconSz + gap + tw;
+                const int sx = (dis->rcItem.left + dis->rcItem.right - totalW) / 2;
+                const int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+                qiewer::lucide::Draw(dis->hDC,
+                    RECT{sx, cy - iconSz / 2, sx + iconSz, cy - iconSz / 2 + iconSz},
+                    qiewer::lucide::Icon::RotateCcw, rInk, qiewer::lucide::kDefaultStrokeWidth);
+                RECT tr{sx + iconSz + gap, dis->rcItem.top, sx + totalW + 2, dis->rcItem.bottom};
+                DrawTextW(dis->hDC, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if (oldFont) SelectObject(dis->hDC, oldFont);
+                return TRUE;
+            }
             if (isFilterBtn) {
                 const bool filterActive = g_layerView != LayerViewFilter::All;
                 const COLORREF fFill = disabled ? qiewer::editorshell::kGroupBg
@@ -4689,14 +5303,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             bool boldText = false;
             float radiusPx = 5.0f * scale;
             if (isSegment) {
-                const auto seg = fasticc::ResolveSegmentVisual(!disabled, active, hovered, pressed);
+                const bool effectiveSegActive = (isImageBoundarySeg || isImageFitSeg) ? segActive : active;
+                const auto seg = fasticc::ResolveSegmentVisual(!disabled, effectiveSegActive, hovered, pressed);
                 fillColor = seg.drawSurface ? qiewer::editorshell::ToColorRef(seg.background)
                     : qiewer::editorshell::kGroupBg;
                 borderColor = seg.drawBorder ? qiewer::editorshell::ToColorRef(seg.border)
                     : qiewer::editorshell::kDividerColor;
                 textColor = qiewer::editorshell::ToColorRef(seg.text);
                 drawBorder = seg.drawBorder;
-                boldText = active;
+                boldText = effectiveSegActive;
                 radiusPx = 5.0f * scale;
             } else if (isPrimaryCta) {
                 fillColor = disabled
@@ -4976,6 +5591,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_CHOOSE_BUTTON)), nullptr, nullptr);
             TrackOwnerDrawButton(g_imageChooseButton);
+            g_imageChooseFrameButton = CreateWindowExW(0, L"BUTTON", L"框内替换",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_CHOOSE_FRAME_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageChooseFrameButton);
+            g_imageBoundaryFreeButton = CreateWindowExW(0, L"BUTTON", L"整图显示",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_BOUNDARY_FREE)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageBoundaryFreeButton);
+            g_imageBoundaryFrameButton = CreateWindowExW(0, L"BUTTON", L"框内裁切",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_BOUNDARY_FRAME)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageBoundaryFrameButton);
+            g_imageFitOpt0Button = CreateWindowExW(0, L"BUTTON", L"贴合原大小",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_FIT_OPT_0)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageFitOpt0Button);
+            g_imageFitOpt1Button = CreateWindowExW(0, L"BUTTON", L"铺满",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_FIT_OPT_1)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageFitOpt1Button);
+            g_imageFitOpt2Button = CreateWindowExW(0, L"BUTTON", L"1:1",
+                WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_FIT_OPT_2)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageFitOpt2Button);
+            g_imageExportBitmapButton = CreateWindowExW(0, L"BUTTON", L"导出原图",
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_EXPORT_BITMAP_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageExportBitmapButton);
             g_imageFitLabel = CreateWindowExW(0, L"STATIC", L"适配",
                 WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             g_imageFitCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
@@ -5036,7 +5679,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageTransformStatus = CreateWindowExW(0, L"STATIC", L"缩放/位置：—",
                 WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_TRANSFORM_STATUS)), nullptr, nullptr);
-            g_imageResetButton = CreateWindowExW(0, L"BUTTON", L"复位",
+            g_imageResetButton = CreateWindowExW(0, L"BUTTON", L"还原此图层",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_RESET_BUTTON)), nullptr, nullptr);
             TrackOwnerDrawButton(g_imageResetButton);
@@ -5126,6 +5769,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             createCompactEdit(g_imageRotationEdit, IDC_IMAGE_ROTATION, L"旋转");
             AttachPsdNumericScrubControls();
 
+            g_textAutoFitCheck = CreateWindowExW(0, L"BUTTON", L"超框自动缩小",
+                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_AUTOFIT_CHECK)), nullptr, nullptr);
+            createFieldLabel(g_textAutoFitMinLabel, L"最小");
+            createCompactEdit(g_textAutoFitMinEdit, IDC_TEXT_AUTOFIT_MIN_EDIT, L"最小", false);
+            createFieldLabel(g_textAutoFitMinUnitLabel, L"pt");
+
             g_textAlignCombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
                 WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_ALIGN)), nullptr, nullptr);
@@ -5212,9 +5862,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             createFieldLabel(g_batchFontSizeLabel, L"字号");
             createCompactEdit(g_batchFontSizeEdit, IDC_BATCH_FONT_SIZE, L"字号", false);
             createFieldLabel(g_batchFontSizeUnitLabel, L"pt");
-            g_batchAutoFitCheck = CreateWindowExW(0, L"BUTTON", L"缩字以放入",
+            g_batchAutoFitCheck = CreateWindowExW(0, L"BUTTON", L"超框自动缩小",
                 WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BATCH_AUTOFIT)), nullptr, nullptr);
+            createToolButton(g_batchImgBoundaryFreeButton, IDC_BATCH_IMG_BOUNDARY_FREE, L"整图显示");
+            createToolButton(g_batchImgBoundaryFrameButton, IDC_BATCH_IMG_BOUNDARY_FRAME, L"框内裁切");
+            createToolButton(g_batchImgFitOpt0Button, IDC_BATCH_IMG_FIT_OPT_0, L"铺满框内");
+            createToolButton(g_batchImgFitOpt1Button, IDC_BATCH_IMG_FIT_OPT_1, L"完整放入");
+            createToolButton(g_batchImgFitOpt2Button, IDC_BATCH_IMG_FIT_OPT_2, L"拉伸");
             createFieldLabel(g_batchMinFontSizeLabel, L"最小");
             createCompactEdit(g_batchMinFontSizeEdit, IDC_BATCH_MIN_FONT_SIZE, L"最小", false);
             createFieldLabel(g_batchMinFontSizeUnitLabel, L"pt");
@@ -5252,7 +5907,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                            g_fontSizeLabel, g_fontSizeMinusButton, g_fontSizeEdit, g_fontSizePlusButton, g_fontStatus,
                            g_layerFeatureStatus, g_fontAdobeButton, g_fontGoogleButton, g_fontWebButton,
                            g_imageNameLabel, g_imageNameEdit, g_imageReplaceLabel,
-                           g_imagePathEdit, g_imageChooseButton, g_imageFitLabel, g_imageFitCombo,
+                           g_imagePathEdit, g_imageChooseButton, g_imageExportBitmapButton, g_imageFitLabel, g_imageFitCombo,
                            g_imageStatus, g_imagePreviewHint, g_imageScaleTrack, g_imageScaleEdit, g_fontSizeTrack, g_imageRotationTrack, g_containerRotationTrack, g_imageTransformStatus,
                            g_imageResetButton, g_imageExportButton, g_dirtyStatus, g_saveOriginalButton, g_saveButton,
                            g_toolSelectMoveButton, g_toolBatchButton, g_textCancelButton, g_textConfirmButton, g_undoButton, g_redoButton,
@@ -6080,7 +6735,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
-            if (trackHwnd == g_containerRotationTrack && !g_loadingUi && g_doc && g_selectedImageLayer >= 0) {
+            if (trackHwnd == g_containerRotationTrack && !g_loadingUi && g_doc &&
+                ((g_editorMode == 1 && g_selectedImageLayer >= 0) ||
+                 (g_editorMode == 0 && g_selectedLayer >= 0))) {
                 const int deg = static_cast<int>(SendMessageW(g_containerRotationTrack, TBM_GETPOS, 0, 0));
                 const int scrollCode = LOWORD(wParam);
                 if (g_containerRotationEdit) {
@@ -6265,11 +6922,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (id == IDC_CONTAINER_ADJUST) { SetImageContentAdjustMode(!g_imageContentAdjustMode); return 0; }
                 if (id == IDC_CONTAINER_REMOVE) { RemoveCurrentContainer(); Layout(hwnd); return 0; }
                 if (id == IDC_CONTAINER_RESTORE) { RestoreCurrentContainer(); Layout(hwnd); return 0; }
-                if (id == IDC_CONTAINER_LOCK && g_doc && g_selectedImageLayer >= 0) {
-                    auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-                    ii.containerAspectLocked = !ii.containerAspectLocked;
-                    SetWindowTextW(g_containerLockButton, ii.containerAspectLocked ? L"锁定比例" : L"自由比例");
-                    InvalidateRect(g_containerLockButton, nullptr, TRUE);
+                if (id == IDC_CONTAINER_LOCK && g_doc) {
+                    if (g_editorMode == 0 && g_selectedLayer >= 0 &&
+                        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                        auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
+                        li.aspectLocked = !li.aspectLocked;
+                        InvalidateRect(g_containerLockButton, nullptr, TRUE);
+                    } else if (g_selectedImageLayer >= 0 &&
+                               static_cast<size_t>(g_selectedImageLayer) < g_doc->imageLayerCount()) {
+                        auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                        ii.containerAspectLocked = !ii.containerAspectLocked;
+                        InvalidateRect(g_containerLockButton, nullptr, TRUE);
+                    }
                     return 0;
                 }
                 if (id == IDC_TEXT_COLOR && g_doc && g_selectedLayer >= 0) {
@@ -6401,11 +7065,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     edit.kind = UnifiedLayerKind::Text;
                     edit.sourceIndex = idx;
                     edit.enabled = true;
+                    edit.autoFitOverridden = true;
                     edit.autoFitEnabled = on;
                     edit.autoFitMinFontSize = minPt >= 6.0 ? minPt : std::max(6.0, std::floor(li.editedFontSize * 0.85));
                 }
                 BuildAndQueueBatchTrial(true);
                 UpdateBatchPropertyControls();
+                PositionBatchExpandedControls();
                 return 0;
             }
             if (id == IDC_BATCH_MIN_FONT_SIZE && code == EN_KILLFOCUS && !g_loadingUi && g_doc) {
@@ -6423,6 +7089,62 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     if (any) BuildAndQueueBatchTrial(true);
                 }
+                return 0;
+            }
+            if ((id == IDC_BATCH_IMG_BOUNDARY_FREE || id == IDC_BATCH_IMG_BOUNDARY_FRAME) &&
+                code == BN_CLICKED && g_doc && g_batchSession.activeKey) {
+                const bool wantFree = (id == IDC_BATCH_IMG_BOUNDARY_FREE);
+                EnsureBatchBaseline();
+                UnifiedLayerKind bk{}; size_t bi = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, bk, bi) && bk == UnifiedLayerKind::Image && bi < g_doc->imageLayerCount()) {
+                    const auto& img = g_doc->imageInfo(bi);
+                    if (wantFree && img.smartObject && !g_doc->canRewriteSmartObjectBounds(bi)) {
+                        g_batchSession.statusHint = L"该智能对象暂仅支持框内裁切";
+                        UpdateBatchFooterAndHeaderUi();
+                        return 0;
+                    }
+                    auto& edit = g_batchPending[*g_batchSession.activeKey];
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = bi;
+                    edit.enabled = true;
+                    edit.freeBoundsOverridden = true;
+                    edit.freeBounds = wantFree;
+                    if (!edit.fitModeOverridden) {
+                        edit.fitMode = wantFree ? ImageFitMode::Contain : ImageFitMode::Cover;
+                        edit.fitModeOverridden = true;
+                    } else if (wantFree && edit.fitMode == ImageFitMode::Stretch) {
+                        edit.fitMode = ImageFitMode::Contain;
+                    } else if (!wantFree && edit.fitMode == ImageFitMode::Center) {
+                        edit.fitMode = ImageFitMode::Contain;
+                    }
+                }
+                BuildAndQueueBatchTrial(true);
+                UpdateBatchPropertyControls();
+                PositionBatchExpandedControls();
+                return 0;
+            }
+            if ((id == IDC_BATCH_IMG_FIT_OPT_0 || id == IDC_BATCH_IMG_FIT_OPT_1 || id == IDC_BATCH_IMG_FIT_OPT_2) &&
+                code == BN_CLICKED && g_doc && g_batchSession.activeKey) {
+                EnsureBatchBaseline();
+                UnifiedLayerKind bk{}; size_t bi = 0;
+                if (DecodeBatchKey(*g_batchSession.activeKey, bk, bi) && bk == UnifiedLayerKind::Image && bi < g_doc->imageLayerCount()) {
+                    auto& edit = g_batchPending[*g_batchSession.activeKey];
+                    const bool isFree = edit.freeBoundsOverridden
+                        ? edit.freeBounds : (g_doc->imageInfo(bi).containerMode == ContainerMode::Removed);
+                    edit.kind = UnifiedLayerKind::Image;
+                    edit.sourceIndex = bi;
+                    edit.enabled = true;
+                    edit.fitModeOverridden = true;
+                    if (isFree) {
+                        edit.fitMode = (id == IDC_BATCH_IMG_FIT_OPT_0) ? ImageFitMode::Contain
+                            : (id == IDC_BATCH_IMG_FIT_OPT_1 ? ImageFitMode::Cover : ImageFitMode::Center);
+                    } else {
+                        edit.fitMode = (id == IDC_BATCH_IMG_FIT_OPT_0) ? ImageFitMode::Cover
+                            : (id == IDC_BATCH_IMG_FIT_OPT_1 ? ImageFitMode::Contain : ImageFitMode::Stretch);
+                    }
+                }
+                BuildAndQueueBatchTrial(true);
+                UpdateBatchPropertyControls();
                 return 0;
             }
             if (id == IDC_BATCH_IMG_FIT && code == CBN_SELCHANGE && !g_loadingUi && g_doc) {
@@ -6503,8 +7225,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     AppendMenuW(menu, MF_STRING, 3, L"打开文件夹");
                 }
                 RECT r{}; GetWindowRect(g_batchPackageButton, &r);
-                const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-                    r.right, r.bottom, hwnd, nullptr));
+                const UINT cmd = fasticc::TrackTogglePopupMenuEx(
+                    menu, TPM_RIGHTALIGN | TPM_TOPALIGN,
+                    r.right, r.bottom, hwnd, g_batchPackageButton, g_popupToggleGuard);
                 DestroyMenu(menu);
                 if (cmd == 1) CreateBatchPackageAuto(hwnd);
                 else if (cmd == 2) SyncBatchPackageAuto(hwnd);
@@ -6786,6 +7509,69 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (id == IDC_TEXT_AUTOFIT_CHECK && code == BN_CLICKED && !g_loadingUi &&
+                g_doc && g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                const bool on = (SendMessageW(g_textAutoFitCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                const size_t idx = static_cast<size_t>(g_selectedLayer);
+                auto& li = g_doc->info(idx);
+                li.autoFitEnabled = on;
+                if (li.autoFitMinFontSize < 6.0) {
+                    li.autoFitMinFontSize = std::max(6.0, std::floor(li.originalFontSize * 0.85));
+                }
+                if (g_textAutoFitMinEdit) {
+                    EnableWindow(g_textAutoFitMinEdit, on ? TRUE : FALSE);
+                    SetWindowTextW(g_textAutoFitMinEdit, qiewer::psdbatch::FormatBatchFontSize(li.autoFitMinFontSize).c_str());
+                }
+                if (on && li.paragraphText && li.hasTextBox && TextVisualEditCapability(*g_doc, idx).supported) {
+                    double fitted = 0.0;
+                    std::wstring fitErr;
+                    if (TryAutoFitTextInDoc(*g_doc, idx, li.autoFitMinFontSize, fitted, fitErr) &&
+                        std::fabs(fitted - li.editedFontSize) > 0.05) {
+                        if (BeginPendingTextEdit()) {
+                            auto& cur = g_doc->info(idx);
+                            cur.editedFontSize = fitted;
+                            RecomputeTextLayerDirty(cur);
+                            g_loadingUi = true;
+                            if (g_fontSizeEdit) SetWindowTextW(g_fontSizeEdit, FormatFontSize(fitted).c_str());
+                            if (g_fontSizeTrack) SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(fitted)), 1, 200));
+                            g_loadingUi = false;
+                            ScheduleExactPreviewAsync();
+                            UpdateDirtyStatus();
+                        }
+                    }
+                }
+                Layout(hwnd);
+                return 0;
+            }
+            if (id == IDC_TEXT_AUTOFIT_MIN_EDIT && code == EN_KILLFOCUS && !g_loadingUi &&
+                g_doc && g_selectedLayer >= 0 && static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+                const size_t idx = static_cast<size_t>(g_selectedLayer);
+                auto& li = g_doc->info(idx);
+                const double minPt = _wtof(GetWindowTextString(g_textAutoFitMinEdit).c_str());
+                if (minPt >= 6.0 && minPt <= 200.0) {
+                    li.autoFitMinFontSize = minPt;
+                    if (li.autoFitEnabled && li.paragraphText && li.hasTextBox &&
+                        TextVisualEditCapability(*g_doc, idx).supported) {
+                        double fitted = 0.0;
+                        std::wstring fitErr;
+                        if (TryAutoFitTextInDoc(*g_doc, idx, minPt, fitted, fitErr) &&
+                            std::fabs(fitted - li.editedFontSize) > 0.05) {
+                            if (BeginPendingTextEdit()) {
+                                auto& cur = g_doc->info(idx);
+                                cur.editedFontSize = fitted;
+                                RecomputeTextLayerDirty(cur);
+                                g_loadingUi = true;
+                                if (g_fontSizeEdit) SetWindowTextW(g_fontSizeEdit, FormatFontSize(fitted).c_str());
+                                if (g_fontSizeTrack) SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(fitted)), 1, 200));
+                                g_loadingUi = false;
+                                ScheduleExactPreviewAsync();
+                                UpdateDirtyStatus();
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
             if (id == IDC_TEXT_EDIT && code == EN_CHANGE && !g_loadingUi) {
                 if (g_doc && g_selectedLayer >= 0) {
                     fasticc::ScopedPerformanceStage timing(
@@ -6796,6 +7582,57 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
                     li.editedText = EditControlToPsdText(GetWindowTextString(g_textEdit));
                     RecomputeTextLayerDirty(li);
+                    {
+                        // Auto-resize g_textEdit between 2 and 5 visible lines as text wraps/grows.
+                        static int s_lastTextLines = -1;
+                        static bool s_lastTextScroll = false;
+                        RECT curRc{};
+                        const int editW = (g_textEdit && GetClientRect(g_textEdit, &curRc) && curRc.right > 20)
+                            ? std::max<int>(40, static_cast<int>(curRc.right) - 12) : 200;
+                        int wrappedLines = 1;
+                        if (HDC hdc = GetDC(g_textEdit)) {
+                            HFONT f = g_uiFont ? g_uiFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+                            HGDIOBJ oldF = SelectObject(hdc, f);
+                            TEXTMETRICW tm{};
+                            int lineH = 18;
+                            if (GetTextMetricsW(hdc, &tm) && tm.tmHeight > 0) lineH = tm.tmHeight;
+                            const std::wstring raw = GetWindowTextString(g_textEdit);
+                            if (!raw.empty()) {
+                                const std::wstring m = (raw.back() == L'\n') ? (raw + L" ") : raw;
+                                RECT calc{0, 0, editW, 0};
+                                DrawTextW(hdc, m.c_str(), -1, &calc,
+                                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+                                wrappedLines = std::max(1, (static_cast<int>(calc.bottom - calc.top) + lineH - 2) / lineH);
+                            }
+                            if (oldF) SelectObject(hdc, oldF);
+                            ReleaseDC(g_textEdit, hdc);
+                        }
+                        const int clampedLines = std::clamp(wrappedLines, 2, 5);
+                        const bool needScroll = wrappedLines > 5;
+                        if (clampedLines != s_lastTextLines || needScroll != s_lastTextScroll) {
+                            s_lastTextLines = clampedLines;
+                            s_lastTextScroll = needScroll;
+                            Layout(hwnd);
+                            if (g_textEdit) SendMessageW(g_textEdit, EM_SCROLLCARET, 0, 0);
+                        }
+                    }
+                    if (li.autoFitEnabled && li.paragraphText && li.hasTextBox &&
+                        TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer)).supported) {
+                        const double minPt = li.autoFitMinFontSize >= 6.0
+                            ? li.autoFitMinFontSize
+                            : std::max(6.0, std::floor(li.originalFontSize * 0.85));
+                        double fitted = 0.0;
+                        std::wstring fitErr;
+                        if (TryAutoFitTextInDoc(*g_doc, static_cast<size_t>(g_selectedLayer), minPt, fitted, fitErr) &&
+                            std::fabs(fitted - li.editedFontSize) > 0.05) {
+                            li.editedFontSize = fitted;
+                            RecomputeTextLayerDirty(li);
+                            g_loadingUi = true;
+                            if (g_fontSizeEdit) SetWindowTextW(g_fontSizeEdit, FormatFontSize(fitted).c_str());
+                            if (g_fontSizeTrack) SendMessageW(g_fontSizeTrack, TBM_SETPOS, TRUE, std::clamp(static_cast<int>(std::lround(fitted)), 1, 200));
+                            g_loadingUi = false;
+                        }
+                    }
                     ScheduleExactPreviewAsync();
                     RefreshUnifiedLayerRow(
                         UnifiedLayerKind::Text, static_cast<size_t>(g_selectedLayer));
@@ -6975,7 +7812,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (id == IDC_IMAGE_CHOOSE_BUTTON && code == BN_CLICKED) {
-                ChooseReplacementImage();
+                ChooseReplacementImage(true);
+                return 0;
+            }
+            if (id == IDC_IMAGE_CHOOSE_FRAME_BUTTON && code == BN_CLICKED) {
+                ChooseReplacementImage(false);
+                return 0;
+            }
+            if (id == IDC_IMAGE_BOUNDARY_FREE && code == BN_CLICKED) {
+                SwitchCurrentImageBoundaryMode(true);
+                return 0;
+            }
+            if (id == IDC_IMAGE_BOUNDARY_FRAME && code == BN_CLICKED) {
+                SwitchCurrentImageBoundaryMode(false);
+                return 0;
+            }
+            if ((id == IDC_IMAGE_FIT_OPT_0 || id == IDC_IMAGE_FIT_OPT_1 || id == IDC_IMAGE_FIT_OPT_2) &&
+                code == BN_CLICKED && g_doc && g_selectedImageLayer >= 0) {
+                const auto& curImg = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
+                const bool isFree = curImg.containerMode == ContainerMode::Removed;
+                ImageFitMode mode = ImageFitMode::Contain;
+                if (isFree) {
+                    if (id == IDC_IMAGE_FIT_OPT_0) mode = ImageFitMode::Contain;
+                    else if (id == IDC_IMAGE_FIT_OPT_1) mode = ImageFitMode::Cover;
+                    else mode = ImageFitMode::Center;
+                } else {
+                    if (id == IDC_IMAGE_FIT_OPT_0) mode = ImageFitMode::Cover;
+                    else if (id == IDC_IMAGE_FIT_OPT_1) mode = ImageFitMode::Contain;
+                    else mode = ImageFitMode::Stretch;
+                }
+                ApplyCurrentImageFitMode(mode);
+                return 0;
+            }
+            if (id == IDC_IMAGE_EXPORT_BITMAP_BUTTON && code == BN_CLICKED) {
+                if (g_workspaceTool == PsdWorkspaceTool::Batch && BatchHasDraft()) {
+                    SetPsdOperationStatus(L"请先应用或取消批量修改");
+                    return 0;
+                }
+                ExportSelectedImageLayerBitmap();
                 return 0;
             }
 

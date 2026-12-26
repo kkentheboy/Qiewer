@@ -2325,9 +2325,13 @@
         config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
         config.pszWindowTitle = L"Qiewer";
         config.pszMainInstruction = L"正在预览与 RAW 同名的 JPG";
-        config.pszContent = L"Qiewer 会优先预览同一文件夹里的同名 JPG。\n"
+        const std::wstring switchKey = fasticc::OnboardingKeyLabel(settings_, fasticc::ShortcutAction::SwitchRawJpeg);
+        const std::wstring rawNoticeContent =
+            L"Qiewer 会优先预览同一文件夹里的同名 JPG。\n"
             L"关闭自动选用后，打开哪个文件就显示哪个文件。"
-            L"你仍可点击文件信息里的格式标签切换 RAW 和 JPG。";
+            L"你仍可点击文件信息里的格式标签原地切换 RAW 和 JPG。" +
+            (switchKey.empty() ? std::wstring{} : L"也可按 " + switchKey + L" 键切换。");
+        config.pszContent = rawNoticeContent.c_str();
         config.cButtons = static_cast<UINT>(std::size(buttons));
         config.pButtons = buttons;
         config.nDefaultButton = IDOK;
@@ -2360,6 +2364,19 @@
                     : fasticc::SettingsSection::General),
             focusRawJpegOpen);
         settingsDialogOpen_ = false;
+        if (result.onboardingReset) {
+            settings_.onboardingWelcomeVersion = 0u;
+            settings_.onboardingModeTipsMask = 0u;
+            onboardingSessionDismissedMask_ = 0u;
+            onboardingTipActive_ = false;
+            onboardingTipShownAtMs_ = 0u;
+            onboardingTipCardRect_ = onboardingTipAckRect_ = D2D1::RectF();
+            onboardingTipAckHovered_ = false;
+            onboardingTipSuppressDuringF1_ = false;
+            startupOnboardingScheduled_ = false;
+            SyncAdvancedPreviewToolbarOcclusion();
+            InvalidateImageViewport();
+        }
         if (!rawJpegPreviewNoticePath_.empty() && !firstDrawPending_)
             PostMessageW(hwnd_, kMessageRawJpegPreviewNotice, 0, 0);
         SetToolbarAutoHideStateImmediate(restoreToolbarHidden, false);
@@ -7440,6 +7457,14 @@
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) {
             appendOcclusion(modeGuidancePopupRect_, Ui(8));
         }
+        if (onboardingTipActive_ &&
+            (advancedPreviewHost_.Browse2DActive() ||
+             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D)) {
+            const float topInset = static_cast<float>(CustomTitleBarHeightPx());
+            appendOcclusion(D2D1::RectF(
+                0.0f, topInset,
+                static_cast<float>(client.right), static_cast<float>(client.bottom)), 0);
+        }
 
         const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
             !IsCompareVisualMode() && !SequenceActive() && !IsChromaMode() &&
@@ -11246,11 +11271,24 @@
             CancelPointerInteraction();
             EndPointerInteraction();
         }
+        auto joinFallbackMessage = [&](const wchar_t* emptyMsg, const wchar_t* suffix) {
+            if (error.empty()) return std::wstring(emptyMsg);
+            std::wstring cleaned = error;
+            while (!cleaned.empty() &&
+                   (cleaned.back() == L' ' || cleaned.back() == L'\t' ||
+                    cleaned.back() == L'\r' || cleaned.back() == L'\n' ||
+                    cleaned.back() == L'。' || cleaned.back() == L'；' ||
+                    cleaned.back() == L'，' || cleaned.back() == L'.' ||
+                    cleaned.back() == L';')) {
+                cleaned.pop_back();
+            }
+            return cleaned.empty() ? std::wstring(emptyMsg) : cleaned + suffix;
+        };
         if (requestedMode == qiewer::preview::AdvancedPreviewMode::Hdr360 &&
             HasExtension(path, {L".exr", L".hdr", L".pic"})) {
             advancedPreviewHost_.LeaveAdvanced();
             SyncAdvancedPreviewToolbarOcclusion();
-            ShowToast(error.empty() ? L"高级预览失败，已回退二维预览" : error + L"；已回退二维预览",
+            ShowToast(joinFallbackMessage(L"高级预览失败，已回退二维预览", L"；已回退二维预览"),
                 fasticc::UiToastKind::WarningOrError);
             DispatchDeferredAdvancedPreviewBrowse();
         } else if (requestedMode == qiewer::preview::AdvancedPreviewMode::Model3D &&
@@ -11259,7 +11297,7 @@
                    SamePath(path, CurrentSourcePath())) {
             modelCpuFallbackAttempted_ = true;
             modelStaticPreviewActive_ = true;
-            ShowToast(error.empty() ? L"实时 3D 不可用，已回退静态预览" : error + L"；已回退静态预览",
+            ShowToast(joinFallbackMessage(L"实时 3D 不可用，已回退静态预览", L"；已回退静态预览"),
                 fasticc::UiToastKind::WarningOrError);
             const UINT staticModelEdge = std::min<UINT>(1600u,
                 std::max<UINT>(900u, ForegroundPreviewEdge()));

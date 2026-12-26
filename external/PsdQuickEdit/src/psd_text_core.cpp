@@ -4198,8 +4198,31 @@ OperationCapability Document::operationCapability(std::size_t index, LayerOperat
         }
         return result;
     }
-    if (operation == LayerOperation::TextGeometryScale)
-        return denyEdit("Native text geometry scaling has not been verified.");
+    if (operation == LayerOperation::TextGeometryScale) {
+        if (!info.text_index) return denyEdit("The selected layer is not editable text.");
+        if (!info.relationships_valid) return denyEdit("Layer grouping or clipping relationships are malformed.");
+        if (color_mode_ != 3) return denyEdit("Non-RGB color mode does not support text geometry writeback.");
+        if (depth_ != 8 && depth_ != 16) return denyEdit("Only 8-bit and 16-bit RGB PSD/PSB files support text geometry scaling.");
+        if (info.protection_flags & 0x80000000u) return denyEdit("Layer is fully locked.");
+        const auto& text = text_layers_[*info.text_index].info;
+        if (!text.visible) return denyEdit("Hidden layers cannot be visually edited.");
+        if (text.protection_flags & 4u) return denyEdit("Layer position is locked.");
+        if (text.protection_flags & 2u) return denyEdit("Layer content is locked.");
+        if (text.protection_flags & 1u) return denyEdit("Layer transparency is locked.");
+        if (text.path_text || text.vertical_text || text.warped_text || text.advanced_text_style)
+            return denyEdit("This text layout requires Photoshop.");
+        const auto& target = layers_.at(text_layers_[*info.text_index].layer_record_index);
+        if (!target.text_block_index || target.blocks.at(*target.text_block_index).data.size() < 50)
+            return denyEdit("Text transform record is missing.");
+        const auto& tysh = target.blocks.at(*target.text_block_index).data;
+        if (be16(tysh, 0) != 1) return denyEdit("Unsupported TySh version.");
+        for (size_t p = 2; p < 50; p += 8) if (!std::isfinite(beDouble(tysh, p))) return denyEdit("TySh transform is invalid.");
+        result.canPreview = result.canCommitEdit = result.canExportFlattened = true;
+        result.canSavePSD = !(negative_layer_count_ || depth_ == 16 || !supportsCompositeRefresh() ||
+            hasComplexLayerEffects(index) || !previewLayerHasDefaultBlending(index));
+        if (!result.canSavePSD) result.saveReason = "Native PSD writeback requires 8-bit RGB without complex effects or negative layer count.";
+        return result;
+    }
     if (!info.relationships_valid) return denyEdit("Layer grouping or clipping relationships are malformed.");
     if (color_mode_ != 3)
         return denyEdit("Non-RGB color mode (CMYK/Lab/Indexed/Grayscale) does not support visual writeback; only unlocked layer rename is permitted.");
@@ -5220,6 +5243,149 @@ void Document::replaceEmbeddedSmartObject(
     edit.info.smart_object_source_height = sourceHeight;
 }
 
+bool Document::canRewriteSmartObjectBounds(std::size_t index, std::string* reason) const {
+    const auto reject = [&](const char* msg) {
+        if (reason) *reason = msg;
+        return false;
+    };
+    if (index >= image_layers_.size()) return reject("Invalid image layer index.");
+    const auto& info = image_layers_[index].info;
+    if (!info.smart_object || !info.smart_object_embedded || info.smart_object_id.empty()) {
+        return reject("Not an embedded Smart Object.");
+    }
+    size_t sharedCount = 0;
+    for (const auto& other : image_layers_) {
+        if (other.info.smart_object_embedded && other.info.smart_object_id == info.smart_object_id) {
+            ++sharedCount;
+        }
+    }
+    if (sharedCount > 1) {
+        return reject("Multiple Smart Object instances share the same embedded source.");
+    }
+    if (!info.has_smart_object_transform) {
+        return reject("Smart Object transform quad is unavailable.");
+    }
+    const auto& tr = info.smart_object_transform;
+    for (double v : tr) {
+        if (!std::isfinite(v)) return reject("Smart Object transform contains non-finite values.");
+    }
+    // Require axis-aligned non-flipped rectangle: (x0,y0),(x1,y0),(x1,y2),(x0,y2)
+    constexpr double kTol = 0.5;
+    const bool axisAligned =
+        std::fabs(tr[1] - tr[3]) <= kTol &&
+        std::fabs(tr[5] - tr[7]) <= kTol &&
+        std::fabs(tr[0] - tr[6]) <= kTol &&
+        std::fabs(tr[2] - tr[4]) <= kTol &&
+        tr[2] > tr[0] + 0.5 &&
+        tr[5] > tr[1] + 0.5;
+    if (!axisAligned) {
+        return reject("Smart Object uses rotation, skew, perspective, or flip.");
+    }
+    const auto& layer = layers_.at(image_layers_[index].layer_record_index);
+    for (const auto& block : layer.blocks) {
+        if (block.key == "SoLd" || block.key == "SoLE") {
+            if (auto wp = findAscii(block.data, "warpStyle"); wp.has_value()) {
+                // Only allow explicit warpNone.
+                const std::size_t q = *wp;
+                const std::size_t limit = std::min(block.data.size(), q + 64u);
+                const std::string_view sliceView(
+                    reinterpret_cast<const char*>(block.data.data() + q), limit - q);
+                if (sliceView.find("warpNone") == std::string_view::npos) {
+                    return reject("Smart Object has an active warp transform.");
+                }
+            }
+        }
+    }
+    if (reason) reason->clear();
+    return true;
+}
+
+void Document::setSmartObjectBoundsTransform(
+    std::size_t index, int32_t top, int32_t left, int32_t bottom, int32_t right) {
+    std::string why;
+    if (!canRewriteSmartObjectBounds(index, &why)) {
+        fail(why.empty() ? "Cannot rewrite Smart Object bounds transform." : why);
+    }
+    if (right <= left || bottom <= top) {
+        fail("Smart Object target bounds must have positive width and height.");
+    }
+    const std::array<double, 8> quad{
+        static_cast<double>(left),  static_cast<double>(top),
+        static_cast<double>(right), static_cast<double>(top),
+        static_cast<double>(right), static_cast<double>(bottom),
+        static_cast<double>(left),  static_cast<double>(bottom),
+    };
+    auto& edit = image_layers_.at(index);
+    auto& layer = layers_.at(edit.layer_record_index);
+    bool patchedAny = false;
+    for (auto& block : layer.blocks) {
+        if (block.key == "SoLd" || block.key == "SoLE") {
+            if (auto m = findAscii(block.data, "TrnfVlLs")) {
+                std::size_t q = *m + 8u;
+                if (q + 4u <= block.data.size() && be32(block.data, q) == 8u) {
+                    q += 4u;
+                    bool ok = true;
+                    std::array<std::size_t, 8> offsets{};
+                    for (std::size_t ti = 0; ti < 8u; ++ti) {
+                        if (q + 12u > block.data.size() || !asciiAt(block.data, q, "doub")) {
+                            ok = false;
+                            break;
+                        }
+                        q += 4u;
+                        offsets[ti] = q;
+                        q += 8u;
+                    }
+                    if (ok) {
+                        for (std::size_t ti = 0; ti < 8u; ++ti) {
+                            patchDouble(block.data, offsets[ti], quad[ti]);
+                        }
+                        patchedAny = true;
+                    }
+                }
+            }
+            if (auto nt = findAscii(block.data, "nonAffineTransformVlLs")) {
+                std::size_t q = *nt + 22u;
+                if (q + 4u <= block.data.size() && be32(block.data, q) == 8u) {
+                    q += 4u;
+                    bool ok = true;
+                    std::array<std::size_t, 8> offsets{};
+                    for (std::size_t ti = 0; ti < 8u; ++ti) {
+                        if (q + 12u > block.data.size() || !asciiAt(block.data, q, "doub")) {
+                            ok = false;
+                            break;
+                        }
+                        q += 4u;
+                        offsets[ti] = q;
+                        q += 8u;
+                    }
+                    if (ok) {
+                        for (std::size_t ti = 0; ti < 8u; ++ti) {
+                            patchDouble(block.data, offsets[ti], quad[ti]);
+                        }
+                    }
+                }
+            }
+        }
+        if (block.key == "PlLd" || block.key == "PlLr" || block.key == "plLd") {
+            if (block.data.size() >= 9u && asciiAt(block.data, 0, "plcL") && be32(block.data, 4) == 3u) {
+                const std::size_t uuidBytes = block.data[8];
+                const std::size_t transformPos = 9u + uuidBytes + 16u;
+                if (transformPos + 64u <= block.data.size()) {
+                    for (std::size_t ti = 0; ti < 8u; ++ti) {
+                        patchDouble(block.data, transformPos + ti * 8u, quad[ti]);
+                    }
+                    patchedAny = true;
+                }
+            }
+        }
+    }
+    if (!patchedAny) {
+        fail("Smart Object SoLd/PlLd transform list could not be updated.");
+    }
+    edit.info.smart_object_transform = quad;
+    edit.info.has_smart_object_transform = true;
+}
+
 void Document::setText(std::size_t index, const std::string& utf8) {
     std::u16string check;
     if (!decodeUtf8(utf8, check)) fail("Text is not valid UTF-8.");
@@ -5531,6 +5697,40 @@ void Document::setTextBoxBounds(std::size_t index, double left, double top, doub
     edit.new_text_box = std::array<double, 4>{left, top, right, bottom};
 }
 
+void Document::setTextTransform(std::size_t index, double scaleX, double scaleY,
+                                double rotationDegrees, double anchorShiftX, double anchorShiftY) {
+    if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || !std::isfinite(rotationDegrees) ||
+        !std::isfinite(anchorShiftX) || !std::isfinite(anchorShiftY)) {
+        fail("Text transform parameters must be finite.");
+    }
+    auto& edit = text_layers_.at(index);
+    const double clampedSx = std::clamp(scaleX, 0.05, 20.0);
+    const double clampedSy = std::clamp(scaleY, 0.05, 20.0);
+    const bool identity = std::fabs(clampedSx - 1.0) <= 1e-6 &&
+                          std::fabs(clampedSy - 1.0) <= 1e-6 &&
+                          std::fabs(rotationDegrees) <= 1e-6;
+    edit.has_geometry_transform = !identity;
+    edit.user_scale_x = clampedSx;
+    edit.user_scale_y = clampedSy;
+    edit.user_rotation_degrees = rotationDegrees;
+    edit.anchor_shift_x = anchorShiftX;
+    edit.anchor_shift_y = anchorShiftY;
+}
+
+std::optional<std::array<double, 6>> Document::textTransformMatrix(std::size_t index) const {
+    if (index >= text_layers_.size()) return std::nullopt;
+    const auto& layer = layers_.at(text_layers_[index].layer_record_index);
+    if (!layer.text_block_index || layer.blocks.at(*layer.text_block_index).data.size() < 50)
+        return std::nullopt;
+    const auto& tysh = layer.blocks.at(*layer.text_block_index).data;
+    if (be16(tysh, 0) != 1) return std::nullopt;
+    return std::array<double, 6>{
+        beDouble(tysh, 2), beDouble(tysh, 10),
+        beDouble(tysh, 18), beDouble(tysh, 26),
+        beDouble(tysh, 34), beDouble(tysh, 42)
+    };
+}
+
 void Document::setLayerName(std::size_t index, const std::string& utf8) {
     std::u16string check;
     if (!decodeUtf8(utf8, check)) fail("Layer name is not valid UTF-8.");
@@ -5763,21 +5963,28 @@ void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
         fail("PSD image layer channel table is inconsistent.");
     }
 
-    if (edit.info.empty_layer) {
-        if (!edit.bounds_replaced || !edit.info.import_supported)
-            fail("Empty layer import requires valid new bounds.");
+    auto rebuildChannelTableWithAlpha = [&]() {
         const std::size_t lengthBytes = version_ == 2 ? 8u : 4u;
         const std::size_t tail = 18u + layer.channel_ids.size() * (2u + lengthBytes);
-        if (tail > layer.fixed_prefix.size()) fail("Empty layer channel record is truncated.");
+        if (tail > layer.fixed_prefix.size()) fail("Layer channel record is truncated.");
         std::vector<int16_t> ids{0, 1, 2, -1};
         std::vector<uint64_t> lengths(4, 0);
         std::vector<std::vector<uint8_t>> data(4);
         for (std::size_t ci = 0; ci < layer.channel_ids.size(); ++ci) {
             const int16_t id = layer.channel_ids[ci];
-            if (id == -1 || (id >= 0 && id <= 2)) continue;
+            if (id >= 0 && id <= 2) {
+                lengths[static_cast<std::size_t>(id)] = layer.channel_lengths[ci];
+                data[static_cast<std::size_t>(id)] = std::move(layer.channel_data[ci]);
+                continue;
+            }
+            if (id == -1) {
+                lengths[3] = layer.channel_lengths[ci];
+                data[3] = std::move(layer.channel_data[ci]);
+                continue;
+            }
             ids.push_back(id);
             lengths.push_back(layer.channel_lengths[ci]);
-            data.push_back(layer.channel_data[ci]);
+            data.push_back(std::move(layer.channel_data[ci]));
         }
         if (ids.size() > UINT16_MAX) fail("Too many layer channels.");
         std::vector<uint8_t> prefix(layer.fixed_prefix.begin(), layer.fixed_prefix.begin() + 16);
@@ -5795,6 +6002,12 @@ void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
         layer.channel_ids = std::move(ids);
         layer.channel_lengths = std::move(lengths);
         layer.channel_data = std::move(data);
+    };
+
+    if (edit.info.empty_layer) {
+        if (!edit.bounds_replaced || !edit.info.import_supported)
+            fail("Empty layer import requires valid new bounds.");
+        rebuildChannelTableWithAlpha();
     }
 
     bool hasR = false, hasG = false, hasB = false, hasAlpha = false;
@@ -5811,7 +6024,12 @@ void Document::setImageRaster(std::size_t index, const ImageRaster& raster) {
         if (raster.rgba[px * 4u + 3u] != 255) { replacementHasTransparency = true; break; }
     }
     if (replacementHasTransparency && !hasAlpha) {
-        fail("Replacement image contains transparency but the target layer has no alpha channel.");
+        if (edit.info.protection_flags & 1u) {
+            fail("Replacement image contains transparency but the target layer has transparency locked (e.g. Background layer).");
+        }
+        rebuildChannelTableWithAlpha();
+        hasAlpha = true;
+        edit.info.has_alpha = true;
     }
 
     std::vector<uint8_t> plane(static_cast<std::size_t>(pixels));
@@ -5929,6 +6147,12 @@ TextRenderSpec Document::renderSpec(std::size_t index) const {
         spec.text_box_top = (*edit.new_text_box)[1];
         spec.text_box_right = (*edit.new_text_box)[2];
         spec.text_box_bottom = (*edit.new_text_box)[3];
+    }
+    if (edit.has_geometry_transform) {
+        spec.has_geometry_transform = true;
+        spec.user_scale_x = edit.user_scale_x;
+        spec.user_scale_y = edit.user_scale_y;
+        spec.user_rotation_degrees = edit.user_rotation_degrees;
     }
     return spec;
 }
@@ -7091,7 +7315,8 @@ std::vector<uint8_t> Document::buildFile() {
             // The local TySh bounds and original encoded channel bytes remain unchanged.
         }
         if (!edit.new_text_utf8 && !edit.new_font_postscript && !edit.new_font_size && !edit.new_fill_rgb &&
-            !edit.new_justification && !edit.new_text_box && !edit.new_name_utf8 && !edit.rasterized) continue;
+            !edit.new_justification && !edit.new_text_box && !edit.has_geometry_transform &&
+            !edit.new_name_utf8 && !edit.rasterized) continue;
 
         auto& layer = layers_.at(edit.layer_record_index);
 
@@ -7101,11 +7326,36 @@ std::vector<uint8_t> Document::buildFile() {
         }
 
         if (!edit.new_text_utf8 && !edit.new_font_postscript && !edit.new_font_size && !edit.new_fill_rgb &&
-            !edit.new_justification && !edit.new_text_box && !edit.rasterized) continue;
+            !edit.new_justification && !edit.new_text_box && !edit.has_geometry_transform && !edit.rasterized) continue;
         if (!layer.text_block_index) continue;
         auto& tysh = layer.blocks.at(*layer.text_block_index).data;
         std::vector<uint8_t> tyshWorking = tysh;
         const std::string oldText = edit.info.text_utf8;
+
+        if (edit.has_geometry_transform && tyshWorking.size() >= 50) {
+            const double origXX = beDouble(tyshWorking, 2);
+            const double origXY = beDouble(tyshWorking, 10);
+            const double origYX = beDouble(tyshWorking, 18);
+            const double origYY = beDouble(tyshWorking, 26);
+            const double sx = edit.user_scale_x;
+            const double sy = edit.user_scale_y;
+            const double rad = edit.user_rotation_degrees * 3.14159265358979323846 / 180.0;
+            const double c = std::cos(rad);
+            const double s = std::sin(rad);
+            // Row-vector composition: L_new = L_orig * diag(sx, sy) * R(theta)
+            const double sxx = origXX * sx, sxy = origXY * sx;
+            const double syx = origYX * sy, syy = origYY * sy;
+            const double nxx = sxx * c - sxy * s;
+            const double nxy = sxx * s + sxy * c;
+            const double nyx = syx * c - syy * s;
+            const double nyy = syx * s + syy * c;
+            patchDouble(tyshWorking, 2, nxx);
+            patchDouble(tyshWorking, 10, nxy);
+            patchDouble(tyshWorking, 18, nyx);
+            patchDouble(tyshWorking, 26, nyy);
+            patchDouble(tyshWorking, 34, beDouble(tyshWorking, 34) + edit.anchor_shift_x);
+            patchDouble(tyshWorking, 42, beDouble(tyshWorking, 42) + edit.anchor_shift_y);
+        }
 
         if (edit.new_text_utf8) {
             if (!mutateTyShText(tyshWorking, *edit.new_text_utf8)) {

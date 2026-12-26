@@ -840,7 +840,7 @@
 
     HWND ShowEditorInspectorHandoffCover(const RECT& area) {
         if (!hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) ||
-            windowMinimized_ || ControlledGuiValidationMode()) {
+            windowMinimized_ || usingFlipModelPipeline_ || ControlledGuiValidationMode()) {
             return nullptr;
         }
         const int width = area.right - area.left;

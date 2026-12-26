@@ -3879,8 +3879,9 @@
             : chrome.searchClearButton.left - UiF(2.0f);
         const int right = static_cast<int>(std::lround(editRightF));
         const int width = std::max(Ui(32), right - left);
-        const int fieldTop = static_cast<int>(std::lround(chrome.searchField.top));
-        const int fieldBottom = static_cast<int>(std::lround(chrome.searchField.bottom));
+        const int borderInset = std::max(1, static_cast<int>(std::lround(UiF(1.0f))));
+        const int fieldTop = static_cast<int>(std::lround(chrome.searchField.top)) + borderInset;
+        const int fieldBottom = static_cast<int>(std::lround(chrome.searchField.bottom)) - borderInset;
         const int fieldHeight = std::max(1, fieldBottom - fieldTop);
         EnableWindow(thumbnailSearchEdit_, TRUE);
         SetWindowPos(thumbnailSearchEdit_, HWND_TOP, left, fieldTop, width, fieldHeight,
@@ -7431,7 +7432,7 @@
             !compareSession_.PanePath()[index].empty() && SamePath(selectedPath, compareSession_.PanePath()[index]);
         ID2D1Bitmap* transitionBitmap = committedSelected
             ? compareSession_.PaneBitmap()[index]
-            : (!selectedPath.empty() ? ThumbnailBitmapForPath(selectedPath) : compareSession_.PaneBitmap()[index]);
+            : (!selectedPath.empty() ? CleanThumbnailTransitionProxyForPath(selectedPath) : compareSession_.PaneBitmap()[index]);
         if (!transitionBitmap) {
             ID2D1SolidColorBrush* waiting = GetCachedSolidColorBrush(D2D1::ColorF(0.93f, 0.93f, 0.93f, 1.0f));
             if (waiting) renderTarget_->FillRectangle(side, waiting);
@@ -12269,7 +12270,7 @@
                     SafeRelease(secondaryBrush);
                     SafeRelease(primaryBrush);
                 } else {
-                    ID2D1Bitmap* thumb = ThumbnailBitmapForPath(files_[currentIndex_]);
+                    ID2D1Bitmap* thumb = CleanThumbnailTransitionProxyForPath(files_[currentIndex_]);
                     if (thumb) {
                         const D2D1_SIZE_U size = thumb->GetPixelSize();
                         const RECT canvas = ImageFitViewportRect();
@@ -12354,6 +12355,7 @@
                 RecordFeedbackPaintRect(centeredStatusPaintRect_, statusRect);
                 RecordFeedbackPaintRect(toastPaintRect_, toastRect, settings_.uiAnimations && toastActive_);
                 DrawModeGuidanceOverlay();
+                DrawOnboardingTipOverlay();
                 DrawSequenceTimeline();
             }
             renderTarget_->PopAxisAlignedClip();
@@ -12598,6 +12600,28 @@
 
         if (!lightweightLiveResizePaint) RefreshUiFeedbackTicker();
         EndPaint(hwnd_, &paint);
+        if (onboardingTipToolbarRevealPending_) {
+            onboardingTipToolbarRevealPending_ = false;
+            inPaint_ = false;
+            toolbarContentTransitionPhase_ = ToolbarContentTransitionPhase::None;
+            toolbarContentCollapseGeometryLocked_ = false;
+            SetToolbarAutoHideStateImmediate(false, false);
+            if (onboardingTipActive_) onboardingTipOverlaySyncPending_ = true;
+        }
+        if (onboardingTipEditSyncPending_) {
+            onboardingTipEditSyncPending_ = false;
+            inPaint_ = false;
+            if (onboardingTipActive_ && onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace) {
+                SyncOnboardingEditToolForStep();
+                InvalidateImageViewport();
+            }
+        }
+        if (onboardingTipOverlaySyncPending_ || !onboardingTipActive_) {
+            onboardingTipOverlaySyncPending_ = false;
+            inPaint_ = false;
+            if (onboardingTipActive_) SyncOnboardingTipOverlayWindow();
+            else HideOnboardingTipOverlay();
+        }
     }
 
     void DrawSharedPanelChrome(
@@ -13622,7 +13646,17 @@
                 advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
             const float current = ModeGuidancePopupProgress();
             modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
-            if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
+            if (modeGuidancePopupOpen_) {
+                modeGuidanceScrollOffset_ = 0.0f;
+                if (onboardingTipActive_) {
+                    onboardingTipActive_ = false;
+                    onboardingTipCardRect_ = onboardingTipAckRect_ = D2D1::RectF();
+                    onboardingTipAckHovered_ = false;
+                    onboardingTipSuppressDuringF1_ = true;
+                }
+            } else {
+                onboardingTipSuppressDuringF1_ = false;
+            }
             modeGuidancePopupAnimationFrom_ = current;
             modeGuidancePopupAnimationStartedAt_ =
                 (settings_.uiAnimations && !instantOverModel3D) ? UiMotionNowMs() : 0u;
@@ -13765,6 +13799,7 @@
             spec.sections.push_back(std::move(keys));
             ModeGuidanceSection mouse{L"鼠标"};
             mouse.notes.push_back(L"拖动创建或调整选区，选框外拖动旋转；按住 Shift 吸附 15°");
+            mouse.notes.push_back(L"裁剪框外按住 Ctrl + 滚轮快速切换常用比例");
             spec.sections.push_back(std::move(mouse));
         } else if (IsRedactMode()) {
             spec.title = L"打码";
@@ -13802,7 +13837,7 @@
             keys.items.push_back(ModeGuidanceEntry{L"退出拼合", L"Esc"});
             spec.sections.push_back(std::move(keys));
             ModeGuidanceSection mouse{L"鼠标与拖放"};
-            mouse.notes.push_back(L"拖动内部切线可微调比例；格子内拖动平移构图；拖到另一格上交换位置；右键更多调整");
+            mouse.notes.push_back(L"「智能」模式可自动适配横竖混排；拖动内部切线微调比例；拖到另一格上交换位置；右键更多调整");
             spec.sections.push_back(std::move(mouse));
         } else if (IsChromaMode()) {
             spec.title = L"抠像";
@@ -13828,6 +13863,7 @@
             if (keys.items.empty()) {
                 keys.notes.push_back(L"未绑定差异预览快捷键");
             }
+            keys.notes.push_back(L"先看体积变化与输出尺寸，确认按钮会说明替换原图或另存副本");
             spec.sections.push_back(std::move(keys));
         } else if (IsCompareVisualMode()) {
             spec.title = L"对比";
@@ -13847,7 +13883,7 @@
             addAction(view, fasticc::ShortcutAction::ToggleThumbnailBrowser, ctx, L"缩略图墙");
             addAction(view, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
             addAction(view, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
-            view.notes.push_back(L"鼠标拖拽调整当前窗格，使用工具栏导航和切换原图组");
+            view.notes.push_back(L"拖一栏到另一栏可交换位置；空栏双击缩略图加图；从文件夹拖图到画面边缘直接分屏");
             spec.sections.push_back(std::move(view));
         } else if (CurrentBrowseContentIsModel() || startupDirectModelEntryPending_ ||
                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
@@ -13919,7 +13955,7 @@
                 addAction(keys, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
                 addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
                 keys.items.push_back(ModeGuidanceEntry{L"退出", L"Esc"});
-                keys.notes.push_back(L"工具栏支持文本处理、内容识别、导出图像与发送 PS");
+                keys.notes.push_back(L"工具栏支持文本处理、内容识别、导出图像与发送 PS；含 RGB 图的 PDF 点右下角标签可转 CMYK");
                 spec.sections.push_back(std::move(keys));
             }
         } else if (FullEditorVisible()) {
@@ -13998,8 +14034,10 @@
                 ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
             mouse.notes.push_back(std::wstring(L"左键拖拽漫游 / ") + wheel);
             if (settings_.rightMouseGestures) {
-                mouse.notes.push_back(L"右键手势：水平拖进入对比；快速画圈快速打码；竖直拖调对比度");
+                mouse.notes.push_back(L"右键手势：右划进入对比；上划加入选片篮；画圈文字识别或快速打码");
             }
+            mouse.notes.push_back(L"点击右下角 RGB / CMYK 标签一键互转色彩（CMYK 图在「保存副本」可转 sRGB）");
+            mouse.notes.push_back(L"打开 PSD / AI 后点工具栏「编辑」进入免装快编（PSD 也支持右键）");
             spec.sections.push_back(std::move(mouse));
         }
 
@@ -14031,6 +14069,1530 @@
         wchar_t text[32]{};
         swprintf_s(text, L"%02u/%02u %02u:%02u", value.wMonth, value.wDay, value.wHour, value.wMinute);
         return text;
+    }
+
+    bool ShouldAutoShowOnboarding() const noexcept {
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
+        if (ControlledGuiValidationMode()) {
+            wchar_t flag[8]{};
+            const DWORD n = GetEnvironmentVariableW(L"QIEWER_TEST_ENABLE_ONBOARDING", flag, static_cast<DWORD>(std::size(flag)));
+            return n > 0u && flag[0] == L'1';
+        }
+        return true;
+    }
+
+    void ScheduleStartupOnboardingWelcome() {
+        if (startupOnboardingScheduled_ || !hwnd_ || !ShouldAutoShowOnboarding()) return;
+        startupOnboardingScheduled_ = true;
+        if (settings_.onboardingWelcomeVersion >= fasticc::kCurrentOnboardingWelcomeVersion) return;
+        PostMessageW(hwnd_, kMessageOnboardingWelcome, 0, 0);
+    }
+
+    void MaybeShowOnboardingWelcome() {
+        if (onboardingWelcomeOpen_ || settingsDialogOpen_ || !hwnd_ || !ShouldAutoShowOnboarding()) return;
+        if (settings_.onboardingWelcomeVersion >= fasticc::kCurrentOnboardingWelcomeVersion) return;
+        onboardingWelcomeOpen_ = true;
+        const bool hadTip = onboardingTipActive_;
+        onboardingTipActive_ = false;
+        onboardingTipCardRect_ = onboardingTipAckRect_ = D2D1::RectF();
+        onboardingTipAckHovered_ = false;
+        if (hadTip) SyncAdvancedPreviewToolbarOcclusion();
+        (void)fasticc::ShowOnboardingWelcomeDialog(hwnd_, instance_);
+        if (!shuttingDown_.load(std::memory_order_acquire)) {
+            (void)fasticc::PersistOnboardingWelcomeVersion(
+                settings_, fasticc::kCurrentOnboardingWelcomeVersion);
+        }
+        onboardingWelcomeOpen_ = false;
+        if (!shuttingDown_.load(std::memory_order_acquire)) {
+            SyncOnboardingModeTip();
+            InvalidateImageViewport();
+        }
+    }
+
+    std::optional<fasticc::OnboardingTipBit> ResolveCurrentOnboardingTipBit() const noexcept {
+        if (IsCollageMode()) return fasticc::OnboardingTipBit::CollageMode;
+        if (IsSplitMode()) return fasticc::OnboardingTipBit::SplitMode;
+        if (FullEditorVisible() &&
+            !fasticc::IsOnboardingTipRead(settings_, fasticc::OnboardingTipBit::EditWorkspace) &&
+            (onboardingSessionDismissedMask_ & fasticc::OnboardingTipMask(fasticc::OnboardingTipBit::EditWorkspace)) == 0u) {
+            return fasticc::OnboardingTipBit::EditWorkspace;
+        }
+        if (QuickResizeInspectorVisible() ||
+            (editWorkspaceRuntime_.Active() &&
+             editActiveTool_ == fasticc::EditTool::CropTransform &&
+             editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop)) {
+            return fasticc::OnboardingTipBit::QuickResize;
+        }
+        if (IsCropMode()) return fasticc::OnboardingTipBit::QuickCrop;
+        if (workspaceMode_ == WorkspaceMode::CompressionCompare) return fasticc::OnboardingTipBit::QuickCompress;
+        if (IsCompareVisualMode()) return fasticc::OnboardingTipBit::CompareMode;
+        if (temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed &&
+            !temporaryGroupRuntime_.State().paths.empty()) {
+            return fasticc::OnboardingTipBit::SelectionBasket;
+        }
+        if (CurrentBrowseContentIsModel() ||
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+            return fasticc::OnboardingTipBit::Model3D;
+        }
+        if (pdfRuntime_.DocumentActive()) return fasticc::OnboardingTipBit::PdfDocument;
+        const std::wstring sourcePath = CurrentSourcePath();
+        if (!sourcePath.empty()) {
+            if (IsPsdExtension(sourcePath)) return fasticc::OnboardingTipBit::PsdFile;
+            if (IsAiExtension(sourcePath)) return fasticc::OnboardingTipBit::AiFile;
+            if (currentImage_ && currentImage_->sourceCmyk && !CanSwitchRawJpegGroupMember()) {
+                return fasticc::OnboardingTipBit::CmykImage;
+            }
+        }
+        if (workspaceMode_ == WorkspaceMode::Normal &&
+            !editWorkspaceRuntime_.Active() &&
+            !normalThumbnailBrowserState_.visible &&
+            !IsCompareVisualMode() &&
+            !IsCropMode() &&
+            !IsSplitMode() &&
+            !IsCollageMode() &&
+            !pdfRuntime_.DocumentActive() &&
+            !CurrentBrowseContentIsModel() &&
+            currentImage_ && bitmap_) {
+            return fasticc::OnboardingTipBit::NormalToolbar;
+        }
+        return std::nullopt;
+    }
+
+    static bool OnboardingTipAnchorsToToolbar(fasticc::OnboardingTipBit bit) noexcept {
+        switch (bit) {
+        case fasticc::OnboardingTipBit::PsdFile:
+        case fasticc::OnboardingTipBit::AiFile:
+        case fasticc::OnboardingTipBit::PdfDocument:
+        case fasticc::OnboardingTipBit::Model3D:
+        case fasticc::OnboardingTipBit::CompareMode:
+        case fasticc::OnboardingTipBit::QuickCompress:
+        case fasticc::OnboardingTipBit::SplitMode:
+        case fasticc::OnboardingTipBit::CollageMode:
+        case fasticc::OnboardingTipBit::NormalToolbar:
+        case fasticc::OnboardingTipBit::EditWorkspace:
+            return true;
+        case fasticc::OnboardingTipBit::CmykImage:
+        case fasticc::OnboardingTipBit::SelectionBasket:
+        case fasticc::OnboardingTipBit::QuickCrop:
+        case fasticc::OnboardingTipBit::QuickResize:
+        case fasticc::OnboardingTipBit::BatchConvert:
+        default:
+            return false;
+        }
+    }
+
+    bool OnboardingTipRequiresExpandedToolbar() const noexcept {
+        return onboardingTipActive_ &&
+            OnboardingTipAnchorsToToolbar(onboardingTipBit_) &&
+            !EditorInspectorSurfaceVisible();
+    }
+
+    void SaveOnboardingEditStateIfNeeded() noexcept {
+        if (onboardingSavedEditStateValid_ || !FullEditorVisible()) return;
+        onboardingSavedEditStateValid_ = true;
+        onboardingSavedEditTool_ = editActiveTool_;
+        onboardingSavedTransformSubMode_ = editorTransformSubMode_;
+        onboardingSavedInspectorVisible_ = editorInspectorVisible_;
+    }
+
+    void RestoreOnboardingSavedEditTool() {
+        if (!onboardingSavedEditStateValid_) return;
+        const bool wasValid = onboardingSavedEditStateValid_;
+        const auto savedTool = onboardingSavedEditTool_;
+        const auto savedSubMode = onboardingSavedTransformSubMode_;
+        const bool savedInspector = onboardingSavedInspectorVisible_;
+        onboardingSavedEditStateValid_ = false;
+        if (!wasValid || !FullEditorVisible()) return;
+        if (savedTool != fasticc::EditTool::None && editActiveTool_ != savedTool) {
+            SelectEditTool(savedTool);
+        }
+        if (savedTool == fasticc::EditTool::CropTransform &&
+            editActiveTool_ == fasticc::EditTool::CropTransform &&
+            editorTransformSubMode_ != savedSubMode) {
+            SetEditorCropTransformSubMode(savedSubMode);
+        }
+        if (editorInspectorVisible_ != savedInspector) {
+            editorInspectorVisible_ = savedInspector;
+            LayoutToolbarButtons();
+            InvalidateImageViewport();
+        }
+    }
+
+    void SyncOnboardingEditToolForStep() {
+        if (!onboardingTipActive_ ||
+            onboardingTipBit_ != fasticc::OnboardingTipBit::EditWorkspace ||
+            !FullEditorVisible()) {
+            return;
+        }
+        SaveOnboardingEditStateIfNeeded();
+        switch (onboardingTipStepIndex_) {
+        case 0u:  // 自动优化
+            if (CurrentAutoOptimizeEligible(nullptr) && editActiveTool_ != fasticc::EditTool::AutoOptimize) {
+                SelectEditTool(fasticc::EditTool::AutoOptimize);
+            }
+            break;
+        case 1u:  // 颜色调整
+            if (editActiveTool_ != fasticc::EditTool::ColorAdjustment) {
+                SelectEditTool(fasticc::EditTool::ColorAdjustment);
+            }
+            break;
+        case 2u:  // 裁剪
+            if (editActiveTool_ != fasticc::EditTool::CropTransform) {
+                SelectEditTool(fasticc::EditTool::CropTransform);
+            }
+            if (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop) {
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::Crop);
+            }
+            break;
+        case 3u:  // 变换（改尺寸）
+            if (editActiveTool_ != fasticc::EditTool::CropTransform) {
+                SelectEditTool(fasticc::EditTool::CropTransform);
+            }
+            if (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                editorTransformSubMode_ != fasticc::CropTransformSubMode::FixedSize) {
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+            }
+            break;
+        case 4u:  // 扩展画布
+            if (editActiveTool_ != fasticc::EditTool::CropTransform) {
+                SelectEditTool(fasticc::EditTool::CropTransform);
+            }
+            if (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                editorTransformSubMode_ != fasticc::CropTransformSubMode::ExpandMargins) {
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+            }
+            break;
+        case 5u:  // 抠像
+            if (editActiveTool_ != fasticc::EditTool::Mask) {
+                SelectEditTool(fasticc::EditTool::Mask);
+            }
+            break;
+        case 6u:  // 批注打码
+            if (editActiveTool_ != fasticc::EditTool::Annotation) {
+                SelectEditTool(fasticc::EditTool::Annotation);
+            }
+            break;
+        default:
+            break;
+        }
+        if (onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace &&
+            !editorInspectorVisible_ && editActiveTool_ != fasticc::EditTool::None) {
+            editorInspectorVisible_ = true;
+            LayoutToolbarButtons();
+        }
+    }
+
+    void ClearOnboardingTipInteractiveState() noexcept {
+        onboardingTipStepIndex_ = 0u;
+        onboardingTipStepCount_ = 0u;
+        onboardingTipEditSyncPending_ = false;
+        onboardingTipCardRect_ = onboardingTipAckRect_ = onboardingTipSecondaryRect_ = D2D1::RectF();
+        onboardingTipDotRects_.clear();
+        onboardingTipHoveredPart_ = 0;
+        onboardingTipAckHovered_ = false;
+    }
+
+    void RefreshOnboardingTipView() {
+        if (!ControlledGuiValidationMode() && !inPaint_) {
+            if (onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace) {
+                SyncOnboardingEditToolForStep();
+            }
+            SyncOnboardingTipOverlayWindow();
+        } else {
+            if (onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace) {
+                onboardingTipEditSyncPending_ = true;
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    void DismissOnboardingTipAsRead() {
+        if (!onboardingTipActive_) return;
+        const auto bit = onboardingTipBit_;
+        const std::uint32_t mask = fasticc::OnboardingTipMask(bit);
+        onboardingSessionDismissedMask_ |= mask;
+        onboardingTipActive_ = false;
+        onboardingTipToolbarRevealPending_ = false;
+        onboardingTipOverlaySyncPending_ = false;
+        onboardingTipShownAtMs_ = 0u;
+        ClearOnboardingTipInteractiveState();
+        HideOnboardingTipOverlay();
+        if (bit == fasticc::OnboardingTipBit::EditWorkspace && !inPaint_) {
+            RestoreOnboardingSavedEditTool();
+        }
+        (void)fasticc::PersistOnboardingModeTipRead(settings_, mask);
+        SyncAdvancedPreviewToolbarOcclusion();
+        ScheduleToolbarAutoHideAfterIdle(true);
+        RefreshUiFeedbackTicker();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        InvalidateImageViewport();
+    }
+
+    void StepOnboardingTip(int delta) {
+        if (!onboardingTipActive_ || onboardingTipStepCount_ <= 1u) return;
+        const long long next = std::clamp<long long>(
+            static_cast<long long>(onboardingTipStepIndex_) + delta,
+            0ll,
+            static_cast<long long>(onboardingTipStepCount_ - 1u));
+        const std::size_t nextIndex = static_cast<std::size_t>(next);
+        if (nextIndex == onboardingTipStepIndex_) return;
+        onboardingTipStepIndex_ = nextIndex;
+        onboardingTipHoveredPart_ = 0;
+        onboardingTipAckHovered_ = false;
+        RefreshOnboardingTipView();
+    }
+
+    void AdvanceOrDismissOnboardingTip() {
+        if (!onboardingTipActive_) return;
+        if (onboardingTipStepCount_ > 0u && onboardingTipStepIndex_ + 1u < onboardingTipStepCount_) {
+            StepOnboardingTip(1);
+            return;
+        }
+        DismissOnboardingTipAsRead();
+    }
+
+    int HitTestOnboardingTipPart(int x, int y) const noexcept {
+        if (!onboardingTipActive_) return 0;
+        const float fx = static_cast<float>(x);
+        const float fy = static_cast<float>(y);
+        if (OnboardingRectValid(onboardingTipAckRect_) &&
+            IsPointInsideRect(onboardingTipAckRect_, fx, fy)) {
+            return 1;
+        }
+        if (OnboardingRectValid(onboardingTipSecondaryRect_) &&
+            IsPointInsideRect(onboardingTipSecondaryRect_, fx, fy)) {
+            return 2;
+        }
+        for (std::size_t i = 0u; i < onboardingTipDotRects_.size(); ++i) {
+            if (IsPointInsideRect(onboardingTipDotRects_[i], fx, fy)) {
+                return 100 + static_cast<int>(i);
+            }
+        }
+        return 0;
+    }
+
+    static bool OnboardingTipNeedsSettleDelay(fasticc::OnboardingTipBit bit) noexcept {
+        switch (bit) {
+        case fasticc::OnboardingTipBit::EditWorkspace:
+        case fasticc::OnboardingTipBit::CompareMode:
+        case fasticc::OnboardingTipBit::SplitMode:
+        case fasticc::OnboardingTipBit::CollageMode:
+        case fasticc::OnboardingTipBit::PdfDocument:
+        case fasticc::OnboardingTipBit::Model3D:
+        case fasticc::OnboardingTipBit::QuickCrop:
+        case fasticc::OnboardingTipBit::QuickResize:
+        case fasticc::OnboardingTipBit::QuickCompress:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void SyncOnboardingModeTip() {
+        const bool wasActive = onboardingTipActive_;
+        if (!ShouldAutoShowOnboarding() || onboardingWelcomeOpen_ || settingsDialogOpen_ ||
+            modeGuidancePopupOpen_ || modeGuidancePopupAnimating_ ||
+            editWorkspaceEnterVisualActive_ || editWorkspaceExitVisualActive_ ||
+            compareEnterVisualActive_ ||
+            AiElementEditActive() || PsdQuickEditActive() || ocrOverlay_.UsesSplitWorkspace()) {
+            if (onboardingTipActive_) {
+                onboardingTipActive_ = false;
+                onboardingTipToolbarRevealPending_ = false;
+                onboardingTipOverlaySyncPending_ = false;
+                ClearOnboardingTipInteractiveState();
+                HideOnboardingTipOverlay();
+                SyncAdvancedPreviewToolbarOcclusion();
+                if (!inPaint_) ScheduleToolbarAutoHideAfterIdle(true);
+            }
+            return;
+        }
+        if (settings_.onboardingWelcomeVersion < fasticc::kCurrentOnboardingWelcomeVersion) {
+            // Layer 1 has not been dismissed yet; strictly suppress Layer 2 so cards never stack.
+            if (onboardingTipActive_) {
+                onboardingTipActive_ = false;
+                onboardingTipToolbarRevealPending_ = false;
+                onboardingTipOverlaySyncPending_ = false;
+                ClearOnboardingTipInteractiveState();
+                HideOnboardingTipOverlay();
+                SyncAdvancedPreviewToolbarOcclusion();
+                if (!inPaint_) ScheduleToolbarAutoHideAfterIdle(true);
+            }
+            return;
+        }
+        if (onboardingTipSuppressDuringF1_) return;
+
+        const auto current = ResolveCurrentOnboardingTipBit();
+        if (!current || !OnboardingTipNeedsSettleDelay(*current) ||
+            (onboardingDelayTargetBit_ && *onboardingDelayTargetBit_ != *current)) {
+            if (onboardingEditDelayActive_ && hwnd_) KillTimer(hwnd_, kOnboardingEditSettleTimerId);
+            onboardingEditDelayActive_ = false;
+            onboardingEditDelayReady_ = false;
+            onboardingDelayTargetBit_.reset();
+        }
+        if (onboardingTipActive_ && (!current || *current != onboardingTipBit_)) {
+            const bool leavingEditTour = onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace;
+            onboardingTipActive_ = false;
+            onboardingTipToolbarRevealPending_ = false;
+            ClearOnboardingTipInteractiveState();
+            onboardingTipShownAtMs_ = 0u;
+            if (leavingEditTour && !inPaint_) RestoreOnboardingSavedEditTool();
+            else if (leavingEditTour) onboardingSavedEditStateValid_ = false;
+            SyncAdvancedPreviewToolbarOcclusion();
+        }
+
+        if (current &&
+            !fasticc::IsOnboardingTipRead(settings_, *current) &&
+            (onboardingSessionDismissedMask_ & fasticc::OnboardingTipMask(*current)) == 0u) {
+            if (OnboardingTipNeedsSettleDelay(*current) &&
+                !ControlledGuiValidationMode() && !onboardingEditDelayReady_) {
+                if (!onboardingEditDelayActive_ && hwnd_) {
+                    onboardingEditDelayActive_ = true;
+                    onboardingDelayTargetBit_ = *current;
+                    SetTimer(hwnd_, kOnboardingEditSettleTimerId, 280u, nullptr);
+                }
+                return;
+            }
+            if (!onboardingTipActive_ || onboardingTipBit_ != *current) {
+                onboardingTipActive_ = true;
+                onboardingTipBit_ = *current;
+                const auto content = fasticc::BuildOnboardingTipContent(*current, settings_);
+                onboardingTipStepIndex_ = 0u;
+                onboardingTipStepCount_ = content.steps.size();
+                onboardingTipShownAtMs_ = GetTickCount64();
+                onboardingTipHoveredPart_ = 0;
+                onboardingTipAckHovered_ = false;
+                CancelToolbarAutoHideIdleTimer();
+                if (onboardingTipBit_ == fasticc::OnboardingTipBit::EditWorkspace) {
+                    SaveOnboardingEditStateIfNeeded();
+                    if (!inPaint_) {
+                        SyncOnboardingEditToolForStep();
+                    } else {
+                        onboardingTipEditSyncPending_ = true;
+                    }
+                }
+                if (OnboardingTipRequiresExpandedToolbar() &&
+                    (toolbarAutoHideProgress_ > 0.001f || toolbarAutoHideAnimating_ ||
+                     toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None ||
+                     toolbarContentCollapseGeometryLocked_)) {
+                    toolbarContentTransitionPhase_ = ToolbarContentTransitionPhase::None;
+                    toolbarContentCollapseGeometryLocked_ = false;
+                    if (!inPaint_) {
+                        SetToolbarAutoHideStateImmediate(false, false);
+                    } else {
+                        onboardingTipToolbarRevealPending_ = true;
+                        toolbarAutoHideAnimating_ = false;
+                        toolbarAutoHideStartProgress_ = 0.0f;
+                        toolbarAutoHideTarget_ = 0.0f;
+                        toolbarAutoHideProgress_ = 0.0f;
+                        ReleaseToolbarAnimationSnapshot();
+                    }
+                }
+                SyncAdvancedPreviewToolbarOcclusion();
+            }
+        } else if (wasActive && !onboardingTipActive_ && !inPaint_) {
+            ScheduleToolbarAutoHideAfterIdle(true);
+        }
+    }
+
+    bool HandleOnboardingTipClick(int x, int y) {
+        if (!onboardingTipActive_) return false;
+        const int part = HitTestOnboardingTipPart(x, y);
+        if (part == 1) {
+            AdvanceOrDismissOnboardingTip();
+        } else if (part == 2) {
+            if (onboardingTipStepCount_ > 0u && onboardingTipStepIndex_ > 0u) {
+                StepOnboardingTip(-1);
+            } else {
+                DismissOnboardingTipAsRead();
+            }
+        } else if (part >= 100) {
+            const std::size_t targetIdx = static_cast<std::size_t>(part - 100);
+            if (targetIdx < onboardingTipStepCount_ && targetIdx != onboardingTipStepIndex_) {
+                onboardingTipStepIndex_ = targetIdx;
+                onboardingTipHoveredPart_ = 0;
+                onboardingTipAckHovered_ = false;
+                RefreshOnboardingTipView();
+            }
+        }
+        // Strict modal gate: consume all clicks on backdrop or card body until dismissed/finished.
+        return true;
+    }
+
+    void UpdateOnboardingTipHover(int x, int y) {
+        if (!onboardingTipActive_) return;
+        const int next = HitTestOnboardingTipPart(x, y);
+        if (next != onboardingTipHoveredPart_) {
+            onboardingTipHoveredPart_ = next;
+            onboardingTipAckHovered_ = (next == 1);
+            RefreshOnboardingTipView();
+        }
+    }
+
+    enum class OnboardingAnchorSide : std::uint8_t {
+        Center,
+        AboveRightAligned,
+        AboveCentered,
+        BelowCentered,
+        LeftOfAnchor,
+        RightOfAnchor,
+    };
+
+    struct OnboardingTipAnchor {
+        D2D1_RECT_F rect = D2D1::RectF();
+        OnboardingAnchorSide side = OnboardingAnchorSide::Center;
+        bool valid = false;
+    };
+
+    static bool OnboardingRectValid(const D2D1_RECT_F& r) noexcept {
+        return (r.right - r.left) > 4.0f && (r.bottom - r.top) > 4.0f;
+    }
+
+    D2D1_RECT_F ClientRectOfControl(HWND ctrl) const noexcept {
+        if (!ctrl || !hwnd_ || !IsWindow(ctrl) || !IsWindowVisible(ctrl)) return D2D1::RectF();
+        RECT wr{};
+        if (!GetWindowRect(ctrl, &wr)) return D2D1::RectF();
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&wr), 2);
+        return D2D1::RectF(
+            static_cast<float>(wr.left), static_cast<float>(wr.top),
+            static_cast<float>(wr.right), static_cast<float>(wr.bottom));
+    }
+
+    static D2D1_RECT_F UnionOnboardingRects(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept {
+        if (!OnboardingRectValid(a)) return b;
+        if (!OnboardingRectValid(b)) return a;
+        return D2D1::RectF(
+            std::min(a.left, b.left),
+            std::min(a.top, b.top),
+            std::max(a.right, b.right),
+            std::max(a.bottom, b.bottom));
+    }
+
+    D2D1_RECT_F UnionControlsRect(std::initializer_list<HWND> controls) const noexcept {
+        D2D1_RECT_F combined = D2D1::RectF();
+        for (HWND ctrl : controls) {
+            combined = UnionOnboardingRects(combined, ClientRectOfControl(ctrl));
+        }
+        return combined;
+    }
+
+    OnboardingTipAnchor ResolveOnboardingTargetAnchor(fasticc::OnboardingTarget target) const noexcept {
+        auto fromRect = [](const D2D1_RECT_F& r, OnboardingAnchorSide side) -> OnboardingTipAnchor {
+            return OnboardingRectValid(r) ? OnboardingTipAnchor{r, side, true} : OnboardingTipAnchor{};
+        };
+        auto fromCtrl = [this, &fromRect](HWND ctrl, OnboardingAnchorSide side) -> OnboardingTipAnchor {
+            return fromRect(ClientRectOfControl(ctrl), side);
+        };
+        switch (target) {
+        case fasticc::OnboardingTarget::None:
+            return {};
+        case fasticc::OnboardingTarget::ToolbarPanel:
+            return fromRect(ToolbarPanelBaseRect(), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::FormatBadge:
+            if (OnboardingRectValid(currentImageFormatBadgeRect_)) {
+                return {currentImageFormatBadgeRect_, OnboardingAnchorSide::AboveRightAligned, true};
+            }
+            if (OnboardingRectValid(currentImageInfoHitRect_)) {
+                return {currentImageInfoHitRect_, OnboardingAnchorSide::AboveRightAligned, true};
+            }
+            return {};
+        case fasticc::OnboardingTarget::SelectionBasketArea:
+            return fromRect(TemporaryGroupVisualArea(), OnboardingAnchorSide::BelowCentered);
+        case fasticc::OnboardingTarget::EditorInspector:
+            if (EditorInspectorSurfaceVisible()) {
+                return fromRect(EditorRect(CurrentEditorShellLayout().inspector), OnboardingAnchorSide::LeftOfAnchor);
+            }
+            return fromRect(ToolbarPanelBaseRect(), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::NormalSequence:
+            return fromCtrl(sequenceButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::NormalAdvancedPreview:
+            return fromCtrl(advancedPreviewButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::ToolbarThumbnailList:
+            return fromCtrl(thumbnailListButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::NormalOperations:
+            return fromCtrl(operationsButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::NormalEdit:
+            return fromCtrl(autoOptimizeButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompareSingleFlip:
+            return fromCtrl(compareLayoutSingleFlipButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompareLayoutGroup:
+            return fromRect(UnionControlsRect({
+                compareLayoutTwoVerticalButton_,
+                compareLayoutTwoHorizontalButton_,
+                compareLayoutThreeColumnsButton_,
+                compareLayoutFourGridButton_,
+            }), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompareSync:
+            return fromCtrl(compareSyncButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompareFollow:
+            return fromCtrl(compareFollowButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompareCandidateStrip:
+            if (CompareCandidateStripVisible()) {
+                const CompareCandidateStripLayout stripLayout = BuildCompareCandidateStripLayout();
+                if (stripLayout.collapsed) {
+                    return fromRect(stripLayout.expandPill, OnboardingAnchorSide::AboveCentered);
+                }
+                D2D1_RECT_F cellsRect = D2D1::RectF();
+                for (const auto& cell : stripLayout.cells) {
+                    cellsRect = UnionOnboardingRects(cellsRect, cell);
+                }
+                return fromRect(OnboardingRectValid(cellsRect) ? cellsRect : stripLayout.panel,
+                    OnboardingAnchorSide::AboveCentered);
+            }
+            return fromCtrl(compareCandidateStripButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::EditorAutoOptimize:
+            return fromCtrl(editorToolAutoButton_, OnboardingAnchorSide::RightOfAnchor);
+        case fasticc::OnboardingTarget::EditorColor:
+            return fromCtrl(editorToolColorButton_, OnboardingAnchorSide::RightOfAnchor);
+        case fasticc::OnboardingTarget::EditorMask:
+            return fromCtrl(editorToolMaskButton_, OnboardingAnchorSide::RightOfAnchor);
+        case fasticc::OnboardingTarget::EditorAnnotation:
+            return fromCtrl(editorToolAnnotationButton_, OnboardingAnchorSide::RightOfAnchor);
+        case fasticc::OnboardingTarget::EditorCropTab: {
+            const D2D1_RECT_F tab = ClientRectOfControl(transformTabCropButton_);
+            if (OnboardingRectValid(tab)) return {tab, OnboardingAnchorSide::LeftOfAnchor, true};
+            return fromCtrl(editorToolCropButton_, OnboardingAnchorSide::RightOfAnchor);
+        }
+        case fasticc::OnboardingTarget::EditorCropOrResizeTab: {
+            const D2D1_RECT_F tab = ClientRectOfControl(transformTabFixedSizeButton_);
+            if (OnboardingRectValid(tab)) return {tab, OnboardingAnchorSide::LeftOfAnchor, true};
+            return fromCtrl(editorToolCropButton_, OnboardingAnchorSide::RightOfAnchor);
+        }
+        case fasticc::OnboardingTarget::EditorCropOrExpandTab: {
+            const D2D1_RECT_F tab = ClientRectOfControl(transformTabExpandButton_);
+            if (OnboardingRectValid(tab)) return {tab, OnboardingAnchorSide::LeftOfAnchor, true};
+            return fromCtrl(editorToolCropButton_, OnboardingAnchorSide::RightOfAnchor);
+        }
+        case fasticc::OnboardingTarget::EditorExpandMarginsOrApply: {
+            const D2D1_RECT_F expandGroup = UnionControlsRect({
+                transformTabExpandButton_,
+                transformExpandWidthEdit_,
+                transformExpandHeightEdit_,
+                transformExpandTopEdit_,
+                transformExpandBottomEdit_,
+                transformExpandLeftEdit_,
+                transformExpandRightEdit_,
+                transformExpandBgTransparentButton_,
+                transformExpandBgWhiteButton_,
+                transformExpandBgColorButton_,
+            });
+            if (OnboardingRectValid(expandGroup)) return {expandGroup, OnboardingAnchorSide::LeftOfAnchor, true};
+            const D2D1_RECT_F applyBtn = ClientRectOfControl(transformApplyButton_);
+            if (OnboardingRectValid(applyBtn)) return {applyBtn, OnboardingAnchorSide::LeftOfAnchor, true};
+            return fromCtrl(editorToolCropButton_, OnboardingAnchorSide::RightOfAnchor);
+        }
+        case fasticc::OnboardingTarget::SplitDirectionGroup:
+            return fromRect(UnionControlsRect({
+                splitLongButton_,
+                splitWideButton_,
+                splitGridButton_,
+            }), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::SplitRedetect: {
+            const D2D1_RECT_F r = ClientRectOfControl(splitRedetectButton_);
+            if (OnboardingRectValid(r)) return {r, OnboardingAnchorSide::AboveCentered, true};
+            return fromCtrl(splitUndoButton_, OnboardingAnchorSide::AboveCentered);
+        }
+        case fasticc::OnboardingTarget::SplitConfirm:
+            return fromCtrl(splitConfirmButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CollageLayoutGroup:
+            return fromRect(UnionControlsRect({
+                collageSmartButton_,
+                collageGridButton_,
+                collageLongButton_,
+                collageWideButton_,
+            }), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CollageVariant: {
+            const D2D1_RECT_F r = ClientRectOfControl(collageVariantButton_);
+            if (OnboardingRectValid(r)) return {r, OnboardingAnchorSide::AboveCentered, true};
+            return fromCtrl(collageSmartButton_, OnboardingAnchorSide::AboveCentered);
+        }
+        case fasticc::OnboardingTarget::CollageStyleGroup:
+            return fromRect(UnionControlsRect({
+                collageGapButton_,
+                collageBackgroundButton_,
+            }), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::PdfSpread:
+            return fromCtrl(pdfSpreadButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::PdfSearch:
+            return fromCtrl(pdfSearchButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::PdfOcr:
+            return fromCtrl(pdfOcrButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::PdfExport:
+            return fromCtrl(pdfExportButton_, OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTarget::CompressionSave:
+            return fromCtrl(compressionSaveButton_, OnboardingAnchorSide::AboveCentered);
+        }
+        return {};
+    }
+
+    OnboardingTipAnchor ResolveOnboardingTipAnchor(fasticc::OnboardingTipBit bit) const noexcept {
+        const auto content = fasticc::BuildOnboardingTipContent(bit, settings_);
+        if (!content.steps.empty()) {
+            const std::size_t idx = std::min(onboardingTipStepIndex_, content.steps.size() - 1u);
+            return ResolveOnboardingTargetAnchor(content.steps[idx].target);
+        }
+        auto fromRect = [](const D2D1_RECT_F& r, OnboardingAnchorSide side) -> OnboardingTipAnchor {
+            return OnboardingRectValid(r) ? OnboardingTipAnchor{r, side, true} : OnboardingTipAnchor{};
+        };
+        switch (bit) {
+        case fasticc::OnboardingTipBit::CmykImage:
+            return ResolveOnboardingTargetAnchor(fasticc::OnboardingTarget::FormatBadge);
+        case fasticc::OnboardingTipBit::PsdFile:
+        case fasticc::OnboardingTipBit::AiFile: {
+            const D2D1_RECT_F btn = ClientRectOfControl(autoOptimizeButton_);
+            if (OnboardingRectValid(btn)) return {btn, OnboardingAnchorSide::AboveCentered, true};
+            return fromRect(ToolbarPanelBaseRect(), OnboardingAnchorSide::AboveCentered);
+        }
+        case fasticc::OnboardingTipBit::SelectionBasket:
+            return ResolveOnboardingTargetAnchor(fasticc::OnboardingTarget::SelectionBasketArea);
+        case fasticc::OnboardingTipBit::QuickCrop:
+        case fasticc::OnboardingTipBit::QuickResize:
+            return ResolveOnboardingTargetAnchor(fasticc::OnboardingTarget::EditorInspector);
+        case fasticc::OnboardingTipBit::PdfDocument:
+        case fasticc::OnboardingTipBit::Model3D:
+        case fasticc::OnboardingTipBit::QuickCompress:
+        case fasticc::OnboardingTipBit::SplitMode:
+        case fasticc::OnboardingTipBit::CollageMode:
+        case fasticc::OnboardingTipBit::CompareMode:
+        case fasticc::OnboardingTipBit::NormalToolbar:
+        case fasticc::OnboardingTipBit::EditWorkspace:
+            return fromRect(ToolbarPanelBaseRect(), OnboardingAnchorSide::AboveCentered);
+        case fasticc::OnboardingTipBit::BatchConvert:
+            return {};
+        }
+        return {};
+    }
+
+    void HideOnboardingTipOverlay() noexcept {
+        if (onboardingTipOverlayHwnd_ && IsWindow(onboardingTipOverlayHwnd_) &&
+            IsWindowVisible(onboardingTipOverlayHwnd_)) {
+            ShowWindow(onboardingTipOverlayHwnd_, SW_HIDE);
+        }
+        onboardingTipOverlayCache_.valid = false;
+    }
+
+    void DestroyOnboardingTipOverlay() noexcept {
+        if (onboardingTipOverlayHwnd_) {
+            if (IsWindow(onboardingTipOverlayHwnd_)) DestroyWindow(onboardingTipOverlayHwnd_);
+            onboardingTipOverlayHwnd_ = nullptr;
+        }
+        onboardingTipOverlayCache_ = {};
+    }
+
+    bool EnsureOnboardingTipOverlayWindow() {
+        if (onboardingTipOverlayHwnd_ && IsWindow(onboardingTipOverlayHwnd_)) return true;
+        onboardingTipOverlayHwnd_ = nullptr;
+        if (!hwnd_ || !IsWindow(hwnd_)) return false;
+        if (!RegisterOnboardingTipOverlayClass(instance_)) return false;
+        static const wchar_t kClassName[] = L"QiewerOnboardingTipOverlay";
+        onboardingTipOverlayHwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            kClassName, nullptr, WS_POPUP,
+            0, 0, 1, 1, hwnd_, nullptr, instance_, this);
+        return onboardingTipOverlayHwnd_ != nullptr;
+    }
+
+    void SyncOnboardingTipOverlayPosition() noexcept {
+        if (!onboardingTipOverlayHwnd_ || !IsWindow(onboardingTipOverlayHwnd_) || !hwnd_) return;
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        POINT origin{client.left, CustomTitleBarHeightPx()};
+        if (!ClientToScreen(hwnd_, &origin)) return;
+        if (onboardingTipOverlayCache_.valid &&
+            onboardingTipOverlayCache_.screenX == origin.x &&
+            onboardingTipOverlayCache_.screenY == origin.y) {
+            return;
+        }
+        SetWindowPos(onboardingTipOverlayHwnd_, HWND_TOP, origin.x, origin.y, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE);
+        onboardingTipOverlayCache_.screenX = origin.x;
+        onboardingTipOverlayCache_.screenY = origin.y;
+    }
+
+    void RenderOnboardingTipIntoTarget(
+        ID2D1RenderTarget* target,
+        float clientW,
+        float clientH,
+        float topInset,
+        float dpiScale,
+        bool layeredSurface,
+        const OnboardingTipAnchor& anchor,
+        const D2D1_RECT_F& spot,
+        bool hasSpot) {
+        if (!target || !dwriteFactory_) return;
+        const auto S = [dpiScale](float dip) noexcept { return dip * dpiScale; };
+        const auto content = fasticc::BuildOnboardingTipContent(onboardingTipBit_, settings_);
+        const auto makeBrush = [&](const D2D1_COLOR_F& c) {
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> b;
+            target->CreateSolidColorBrush(c, &b);
+            return b;
+        };
+        const auto toColor = [](fasticc::UiRgb c, float a = 1.0f) {
+            return D2D1::ColorF(c.Rf(), c.Gf(), c.Bf(), a);
+        };
+
+        if (layeredSurface) {
+            target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+
+        const auto backdropBrush = makeBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.48f));
+        const bool isStepTour = !content.steps.empty();
+        const std::size_t stepCount = content.steps.size();
+        const std::size_t stepIdx = isStepTour ? std::min(onboardingTipStepIndex_, stepCount - 1u) : 0u;
+        const bool isFirstStep = stepIdx == 0u;
+        const bool isLastStep = isStepTour && (stepIdx + 1u == stepCount);
+        const bool stripExpanded = CompareCandidateStripVisible() && !compareCandidateStripCollapsed_;
+        const bool isCompareStripStep = isStepTour &&
+            onboardingTipBit_ == fasticc::OnboardingTipBit::CompareMode &&
+            content.steps[stepIdx].target == fasticc::OnboardingTarget::CompareCandidateStrip;
+        const bool showCompareStripMiniDiagram = isCompareStripStep && !stripExpanded;
+        const std::wstring stepTitle = isStepTour
+            ? ((isCompareStripStep && stripExpanded) ? std::wstring(L"对比临时区（拖拽互换）") : content.steps[stepIdx].title)
+            : content.title;
+        const std::wstring stepDescription = isStepTour
+            ? ((isCompareStripStep && stripExpanded)
+                ? std::wstring(L"临时区内互相拖拽缩略图可交换分栏位置；拖到画面分栏可替换，拖到边缘可扩展分屏。")
+                : content.steps[stepIdx].description)
+            : std::wstring{};
+        const float spotCorner = S(isStepTour ? 8.0f : 6.0f);
+
+        const bool drawBackdrop = (onboardingTipBit_ != fasticc::OnboardingTipBit::EditWorkspace);
+        if (drawBackdrop && backdropBrush) {
+            bool drewCutout = false;
+            if (layeredSurface && hasSpot && d2dFactory_) {
+                Microsoft::WRL::ComPtr<ID2D1RectangleGeometry> fullGeom;
+                Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> spotGeom;
+                Microsoft::WRL::ComPtr<ID2D1PathGeometry> combined;
+                Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(d2dFactory_->CreateRectangleGeometry(
+                        D2D1::RectF(0.0f, topInset, clientW, clientH), &fullGeom)) &&
+                    SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(
+                        D2D1::RoundedRect(spot, spotCorner, spotCorner), &spotGeom)) &&
+                    SUCCEEDED(d2dFactory_->CreatePathGeometry(&combined)) &&
+                    SUCCEEDED(combined->Open(&sink))) {
+                    if (SUCCEEDED(fullGeom->CombineWithGeometry(
+                            spotGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get())) &&
+                        SUCCEEDED(sink->Close())) {
+                        target->FillGeometry(combined.Get(), backdropBrush.Get());
+                        drewCutout = true;
+                    }
+                }
+            }
+            if (!drewCutout) {
+                if (hasSpot) {
+                    if (spot.top > topInset)
+                        target->FillRectangle(D2D1::RectF(0.0f, topInset, clientW, spot.top), backdropBrush.Get());
+                    if (spot.bottom < clientH)
+                        target->FillRectangle(D2D1::RectF(0.0f, spot.bottom, clientW, clientH), backdropBrush.Get());
+                    if (spot.left > 0.0f)
+                        target->FillRectangle(D2D1::RectF(0.0f, spot.top, spot.left, spot.bottom), backdropBrush.Get());
+                    if (spot.right < clientW)
+                        target->FillRectangle(D2D1::RectF(spot.right, spot.top, clientW, spot.bottom), backdropBrush.Get());
+                } else {
+                    target->FillRectangle(D2D1::RectF(0.0f, topInset, clientW, clientH), backdropBrush.Get());
+                }
+            }
+        }
+        if (hasSpot) {
+            if (isStepTour) {
+                if (const auto glowBrush = makeBrush(toColor(fasticc::UiPalette::kBrandAccent, 0.34f))) {
+                    target->DrawRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(spot.left - S(3.0f), spot.top - S(3.0f),
+                                spot.right + S(3.0f), spot.bottom + S(3.0f)),
+                            spotCorner + S(2.0f), spotCorner + S(2.0f)),
+                        glowBrush.Get(), S(4.0f));
+                }
+            }
+            if (const auto ringBrush = makeBrush(toColor(fasticc::UiPalette::kBrandAccent, 0.98f))) {
+                target->DrawRoundedRectangle(
+                    D2D1::RoundedRect(spot, spotCorner, spotCorner), ringBrush.Get(), S(2.2f));
+            }
+        }
+
+        const float cardW = std::min(S(isStepTour ? 330.0f : 360.0f), std::max(S(240.0f), clientW - S(40.0f)));
+        const float padH = S(18.0f);
+        const float padV = S(16.0f);
+        const float innerW = std::max(S(140.0f), cardW - padH * 2.0f);
+
+        auto makeFormat = [&](float dipSize, DWRITE_FONT_WEIGHT weight) -> IDWriteTextFormat* {
+            IDWriteTextFormat* fmt = nullptr;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                    fasticc::UiTypography::family, nullptr, weight,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    S(dipSize), L"zh-CN", &fmt)) && fmt) {
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            }
+            return fmt;
+        };
+        IDWriteTextFormat* titleFmt = makeFormat(15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        IDWriteTextFormat* bodyFmt = makeFormat(12.8f, DWRITE_FONT_WEIGHT_NORMAL);
+        IDWriteTextFormat* hintFmt = makeFormat(11.5f, DWRITE_FONT_WEIGHT_NORMAL);
+        IDWriteTextFormat* btnFmt = makeFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        IDWriteTextFormat* badgeFmt = makeFormat(11.5f, DWRITE_FONT_WEIGHT_BOLD);
+
+        const auto measureHeight = [&](const std::wstring& text, IDWriteTextFormat* fmt, float width) -> float {
+            if (!fmt || text.empty()) return 0.0f;
+            IDWriteTextLayout* layout = nullptr;
+            float h = S(18.0f);
+            if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()), fmt, width, S(400.0f), &layout)) && layout) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(layout->GetMetrics(&m))) h = std::ceil(m.height);
+                SafeRelease(layout);
+            }
+            return h;
+        };
+
+        const std::wstring& displayTitle = stepTitle;
+        const float titleTextLeftOffset = isStepTour ? S(28.0f) : S(16.0f);
+        const float counterReserve = isStepTour ? S(38.0f) : 0.0f;
+        const float titleH = std::max(S(22.0f),
+            measureHeight(displayTitle, titleFmt, innerW - titleTextLeftOffset - counterReserve));
+
+        std::vector<float> bulletHeights;
+        float bodyTotalH = 0.0f;
+        const float bulletGap = S(8.0f);
+        if (isStepTour) {
+            bodyTotalH = measureHeight(stepDescription, bodyFmt, innerW);
+        } else {
+            bulletHeights.reserve(content.bullets.size());
+            const float bulletTextW = std::max(S(100.0f), innerW - S(16.0f));
+            for (const auto& b : content.bullets) {
+                const float bh = measureHeight(b, bodyFmt, bulletTextW);
+                bulletHeights.push_back(bh);
+                bodyTotalH += bh;
+            }
+            if (content.bullets.size() > 1u) {
+                bodyTotalH += bulletGap * static_cast<float>(content.bullets.size() - 1u);
+            }
+        }
+
+        const float diagramH = showCompareStripMiniDiagram ? S(64.0f) : 0.0f;
+        const float diagramGap = showCompareStripMiniDiagram ? S(10.0f) : 0.0f;
+        const float footerH = S(32.0f);
+        const float cardH = padV + titleH + S(10.0f) + bodyTotalH + diagramGap + diagramH + S(14.0f) + S(1.0f) + S(12.0f) + footerH + padV;
+
+        const float margin = S(16.0f);
+        const float gap = S(isStepTour ? 26.0f : 14.0f);
+        const float safeLeft = margin;
+        const float safeTop = topInset + margin;
+        const float safeRight = std::max(safeLeft + cardW, clientW - margin);
+        const float safeBottom = std::max(safeTop + cardH, clientH - margin);
+        const float centerLeft = (clientW - cardW) * 0.5f;
+        const float centerTop = topInset + (clientH - topInset - cardH) * 0.5f;
+
+        float cardLeft = centerLeft;
+        float cardTop = centerTop;
+        if (hasSpot) {
+            switch (anchor.side) {
+            case OnboardingAnchorSide::AboveRightAligned:
+                cardLeft = spot.right - cardW;
+                cardTop = (spot.top - gap - cardH >= safeTop)
+                    ? (spot.top - gap - cardH)
+                    : ((spot.bottom + gap + cardH <= safeBottom) ? (spot.bottom + gap) : centerTop);
+                break;
+            case OnboardingAnchorSide::AboveCentered:
+                cardLeft = (spot.left + spot.right - cardW) * 0.5f;
+                cardTop = (spot.top - gap - cardH >= safeTop)
+                    ? (spot.top - gap - cardH)
+                    : ((spot.bottom + gap + cardH <= safeBottom) ? (spot.bottom + gap) : centerTop);
+                break;
+            case OnboardingAnchorSide::BelowCentered:
+                cardLeft = (spot.left + spot.right - cardW) * 0.5f;
+                cardTop = (spot.bottom + gap + cardH <= safeBottom)
+                    ? (spot.bottom + gap)
+                    : ((spot.top - gap - cardH >= safeTop) ? (spot.top - gap - cardH) : centerTop);
+                break;
+            case OnboardingAnchorSide::LeftOfAnchor:
+                if (spot.left - gap - cardW >= safeLeft) {
+                    cardLeft = spot.left - gap - cardW;
+                    cardTop = (spot.top + spot.bottom - cardH) * 0.5f;
+                } else {
+                    cardLeft = centerLeft;
+                    cardTop = (spot.top - gap - cardH >= safeTop)
+                        ? (spot.top - gap - cardH) : centerTop;
+                }
+                break;
+            case OnboardingAnchorSide::RightOfAnchor:
+                if (spot.right + gap + cardW <= safeRight) {
+                    cardLeft = spot.right + gap;
+                    cardTop = (spot.top + spot.bottom - cardH) * 0.5f;
+                } else {
+                    cardLeft = centerLeft;
+                    cardTop = (spot.top - gap - cardH >= safeTop)
+                        ? (spot.top - gap - cardH) : centerTop;
+                }
+                break;
+            case OnboardingAnchorSide::Center:
+            default:
+                break;
+            }
+        }
+        cardLeft = std::round(std::clamp(cardLeft, safeLeft, std::max(safeLeft, safeRight - cardW)));
+        cardTop = std::round(std::clamp(cardTop, safeTop, std::max(safeTop, safeBottom - cardH)));
+        if (isStepTour && hasSpot && CompareCandidateStripVisible() &&
+            anchor.side == OnboardingAnchorSide::AboveCentered) {
+            const CompareCandidateStripLayout stripLayout = BuildCompareCandidateStripLayout();
+            const D2D1_RECT_F stripArea = stripLayout.collapsed ? stripLayout.expandPill : stripLayout.panel;
+            if (OnboardingRectValid(stripArea) && spot.top >= stripArea.bottom - S(2.0f) &&
+                cardTop + cardH + S(10.0f) > stripArea.top) {
+                cardTop = std::round(std::max(safeTop, stripArea.top - S(16.0f) - cardH));
+            }
+        }
+        const D2D1_RECT_F card = D2D1::RectF(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH);
+        onboardingTipCardRect_ = card;
+
+        // Draw crisp directional arrow from card edge to spotlight target in step tours.
+        if (isStepTour && hasSpot) {
+            const float spotCx = (spot.left + spot.right) * 0.5f;
+            const float spotCy = (spot.top + spot.bottom) * 0.5f;
+            D2D1_POINT_2F pStart{};
+            D2D1_POINT_2F pEnd{};
+            bool drawArrow = false;
+            if (card.right + S(8.0f) <= spot.left) {
+                pStart = D2D1::Point2F(card.right + S(3.0f),
+                    std::clamp(spotCy, card.top + S(18.0f), card.bottom - S(18.0f)));
+                pEnd = D2D1::Point2F(spot.left - S(6.0f), spotCy);
+                drawArrow = true;
+            } else if (spot.right + S(8.0f) <= card.left) {
+                pStart = D2D1::Point2F(card.left - S(3.0f),
+                    std::clamp(spotCy, card.top + S(18.0f), card.bottom - S(18.0f)));
+                pEnd = D2D1::Point2F(spot.right + S(6.0f), spotCy);
+                drawArrow = true;
+            } else if (card.bottom + S(8.0f) <= spot.top) {
+                pStart = D2D1::Point2F(
+                    std::clamp(spotCx, card.left + S(22.0f), card.right - S(22.0f)),
+                    card.bottom + S(3.0f));
+                pEnd = D2D1::Point2F(spotCx, spot.top - S(6.0f));
+                drawArrow = true;
+            } else if (spot.bottom + S(8.0f) <= card.top) {
+                pStart = D2D1::Point2F(
+                    std::clamp(spotCx, card.left + S(22.0f), card.right - S(22.0f)),
+                    card.top - S(3.0f));
+                pEnd = D2D1::Point2F(spotCx, spot.bottom + S(6.0f));
+                drawArrow = true;
+            }
+            if (drawArrow) {
+                const float dx = pEnd.x - pStart.x;
+                const float dy = pEnd.y - pStart.y;
+                const float len = std::hypot(dx, dy);
+                if (len > S(8.0f)) {
+                    const float ux = dx / len;
+                    const float uy = dy / len;
+                    const float headLen = S(8.5f);
+                    const float headHalf = S(5.2f);
+                    const auto arrowBrush = makeBrush(toColor(fasticc::UiPalette::kBrandAccent, 0.98f));
+                    if (arrowBrush) {
+                        const D2D1_POINT_2F shaftEnd = D2D1::Point2F(
+                            pEnd.x - ux * (headLen * 0.6f), pEnd.y - uy * (headLen * 0.6f));
+                        target->DrawLine(pStart, shaftEnd, arrowBrush.Get(), S(2.6f));
+                        if (d2dFactory_) {
+                            Microsoft::WRL::ComPtr<ID2D1PathGeometry> headGeom;
+                            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+                            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&headGeom)) &&
+                                SUCCEEDED(headGeom->Open(&sink))) {
+                                const D2D1_POINT_2F baseL = D2D1::Point2F(
+                                    pEnd.x - ux * headLen - uy * headHalf,
+                                    pEnd.y - uy * headLen + ux * headHalf);
+                                const D2D1_POINT_2F baseR = D2D1::Point2F(
+                                    pEnd.x - ux * headLen + uy * headHalf,
+                                    pEnd.y - uy * headLen - ux * headHalf);
+                                sink->BeginFigure(pEnd, D2D1_FIGURE_BEGIN_FILLED);
+                                sink->AddLine(baseL);
+                                sink->AddLine(baseR);
+                                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                if (SUCCEEDED(sink->Close())) {
+                                    target->FillGeometry(headGeom.Get(), arrowBrush.Get());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const float cardRad = S(12.0f);
+        struct ShadowLayer { float expand; float offsetY; float alpha; };
+        const ShadowLayer shadows[] = {
+            {S(8.0f), S(7.0f), 0.04f},
+            {S(4.0f), S(4.0f), 0.06f},
+            {S(1.5f), S(2.0f), 0.08f},
+        };
+        for (const auto& sh : shadows) {
+            if (const auto sb = makeBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, sh.alpha))) {
+                const D2D1_RECT_F sr = D2D1::RectF(
+                    card.left - sh.expand, card.top - sh.expand * 0.5f + sh.offsetY,
+                    card.right + sh.expand, card.bottom + sh.expand * 0.5f + sh.offsetY);
+                target->FillRoundedRectangle(
+                    D2D1::RoundedRect(sr, cardRad + sh.expand * 0.5f, cardRad + sh.expand * 0.5f), sb.Get());
+            }
+        }
+
+        const auto bgBrush = makeBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.995f));
+        const auto borderBrush = makeBrush(toColor(fasticc::UiPalette::kBrandLightBorder));
+        const auto accentBrush = makeBrush(toColor(fasticc::UiPalette::kBrandAccent));
+        const auto textBrush = makeBrush(toColor(fasticc::UiPalette::kTextPrimary));
+        const auto subBrush = makeBrush(toColor(fasticc::UiPalette::kTextSecondary));
+        const auto dividerBrush = makeBrush(toColor(fasticc::UiPalette::kDivider));
+        const auto btnBrush = makeBrush(toColor(
+            onboardingTipHoveredPart_ == 1
+                ? fasticc::UiPalette::kPrimarySubmitHover
+                : fasticc::UiPalette::kPrimarySubmit));
+        const auto secondaryFillBrush = makeBrush(toColor(
+            onboardingTipHoveredPart_ == 2
+                ? fasticc::UiPalette::kSurfacePanel
+                : fasticc::UiPalette::kSurfaceCard));
+        const auto btnTextBrush = makeBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+        const auto dotInactiveBrush = makeBrush(toColor(fasticc::UiPalette::kDivider));
+
+        const D2D1_ROUNDED_RECT rr{card, cardRad, cardRad};
+        if (bgBrush) target->FillRoundedRectangle(rr, bgBrush.Get());
+        if (borderBrush) target->DrawRoundedRectangle(rr, borderBrush.Get(), S(1.2f));
+
+        float y = card.top + padV;
+        if (isStepTour) {
+            const float badgeR = S(9.5f);
+            const D2D1_POINT_2F bc = D2D1::Point2F(card.left + padH + badgeR, y + titleH * 0.5f);
+            if (accentBrush) target->FillEllipse(D2D1::Ellipse(bc, badgeR, badgeR), accentBrush.Get());
+            if (badgeFmt && btnTextBrush) {
+                const std::wstring numStr = std::to_wstring(stepIdx + 1u);
+                badgeFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                badgeFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(numStr.c_str(), static_cast<UINT32>(numStr.size()),
+                    badgeFmt, D2D1::RectF(bc.x - badgeR, bc.y - badgeR, bc.x + badgeR, bc.y + badgeR),
+                    btnTextBrush.Get());
+            }
+            if (hintFmt && subBrush) {
+                const std::wstring counterStr = std::to_wstring(stepIdx + 1u) + L"/" + std::to_wstring(stepCount);
+                hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                hintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(counterStr.c_str(), static_cast<UINT32>(counterStr.size()),
+                    hintFmt, D2D1::RectF(card.right - padH - S(38.0f), y, card.right - padH, y + titleH),
+                    subBrush.Get());
+                hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        } else if (accentBrush) {
+            target->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(card.left + padH + S(4.5f), y + titleH * 0.5f), S(4.5f), S(4.5f)),
+                accentBrush.Get());
+        }
+        if (titleFmt && textBrush) {
+            titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            target->DrawText(displayTitle.c_str(), static_cast<UINT32>(displayTitle.size()),
+                titleFmt, D2D1::RectF(card.left + padH + titleTextLeftOffset, y,
+                    card.right - padH - counterReserve, y + titleH), textBrush.Get());
+        }
+        y += titleH + S(10.0f);
+
+        if (isStepTour) {
+            if (bodyFmt && textBrush) {
+                target->DrawText(stepDescription.c_str(), static_cast<UINT32>(stepDescription.size()), bodyFmt,
+                    D2D1::RectF(card.left + padH, y, card.right - padH, y + bodyTotalH + S(2.0f)),
+                    textBrush.Get());
+            }
+            y += bodyTotalH;
+            if (showCompareStripMiniDiagram) {
+                y += diagramGap;
+                const D2D1_RECT_F box = D2D1::RectF(card.left + padH, y, card.right - padH, y + diagramH);
+                const auto panelBg = makeBrush(toColor(fasticc::UiPalette::kSurfacePanel, 0.96f));
+                const auto chipBg = makeBrush(toColor(fasticc::UiPalette::kSurfaceCard, 0.99f));
+                const auto chipHiBg = makeBrush(toColor(fasticc::UiPalette::kBrandLightFill, 0.98f));
+                const auto chipBorder = makeBrush(toColor(fasticc::UiPalette::kBrandLightBorder, 0.98f));
+                if (panelBg) target->FillRoundedRectangle(D2D1::RoundedRect(box, S(8.0f), S(8.0f)), panelBg.Get());
+                if (dividerBrush) target->DrawRoundedRectangle(D2D1::RoundedRect(box, S(8.0f), S(8.0f)), dividerBrush.Get(), S(1.0f));
+
+                // Left schematic: candidate strip [A] [B] [C] [D] with drag-swap arc
+                const float cellS = S(26.0f);
+                const float cellGap = S(4.5f);
+                const float stripX = box.left + S(14.0f);
+                const float stripY = box.top + S(20.0f);
+                const wchar_t* labels[4] = {L"A", L"B", L"C", L"D"};
+                for (int i = 0; i < 4; ++i) {
+                    const float cx0 = stripX + static_cast<float>(i) * (cellS + cellGap);
+                    const D2D1_RECT_F cr = D2D1::RectF(cx0, stripY, cx0 + cellS, stripY + cellS);
+                    const bool swapped = (i == 0 || i == 2);
+                    if (auto fill = swapped ? chipHiBg.Get() : chipBg.Get()) {
+                        target->FillRoundedRectangle(D2D1::RoundedRect(cr, S(4.5f), S(4.5f)), fill);
+                    }
+                    if (auto stroke = swapped ? accentBrush.Get() : dividerBrush.Get()) {
+                        target->DrawRoundedRectangle(D2D1::RoundedRect(cr, S(4.5f), S(4.5f)), stroke, S(swapped ? 1.5f : 1.0f));
+                    }
+                    if (badgeFmt && textBrush) {
+                        badgeFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        badgeFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        target->DrawText(labels[i], 1u, badgeFmt, cr, swapped ? accentBrush.Get() : textBrush.Get());
+                    }
+                }
+                // Swap indicator line between A and C above the strip
+                if (accentBrush) {
+                    const float ax = stripX + cellS * 0.5f;
+                    const float cx = stripX + 2.0f * (cellS + cellGap) + cellS * 0.5f;
+                    const float ay = stripY - S(7.5f);
+                    target->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(cx, ay), accentBrush.Get(), S(1.6f));
+                    target->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(ax, stripY - S(2.0f)), accentBrush.Get(), S(1.5f));
+                    target->DrawLine(D2D1::Point2F(cx, ay), D2D1::Point2F(cx, stripY - S(2.0f)), accentBrush.Get(), S(1.5f));
+                }
+                if (hintFmt && subBrush) {
+                    hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    hintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    target->DrawText(L"拖图互换", 4u, hintFmt,
+                        D2D1::RectF(stripX, stripY + cellS + S(2.0f), stripX + 4.0f * cellS + 3.0f * cellGap, box.bottom - S(1.0f)),
+                        subBrush.Get());
+                }
+
+                // Middle arrow ->
+                const float midLeft = stripX + 4.0f * cellS + 3.0f * cellGap + S(12.0f);
+                const float gridW = S(58.0f);
+                const float gridX = box.right - S(14.0f) - gridW;
+                const float midX = (midLeft + gridX) * 0.5f;
+                const float midY = stripY + cellS * 0.5f;
+                if (accentBrush) {
+                    target->DrawLine(D2D1::Point2F(midX - S(9.0f), midY), D2D1::Point2F(midX + S(7.0f), midY), accentBrush.Get(), S(1.8f));
+                    target->DrawLine(D2D1::Point2F(midX + S(2.5f), midY - S(4.5f)), D2D1::Point2F(midX + S(7.5f), midY), accentBrush.Get(), S(1.8f));
+                    target->DrawLine(D2D1::Point2F(midX + S(2.5f), midY + S(4.5f)), D2D1::Point2F(midX + S(7.5f), midY), accentBrush.Get(), S(1.8f));
+                }
+
+                // Right schematic: 2x2 four-grid preview
+                const float gw = S(27.0f);
+                const float gh = S(16.0f);
+                const float gGap = S(3.5f);
+                const float gridTop = box.top + S(11.0f);
+                for (int row = 0; row < 2; ++row) {
+                    for (int col = 0; col < 2; ++col) {
+                        const float gx0 = gridX + static_cast<float>(col) * (gw + gGap);
+                        const float gy0 = gridTop + static_cast<float>(row) * (gh + gGap);
+                        const D2D1_RECT_F gr = D2D1::RectF(gx0, gy0, gx0 + gw, gy0 + gh);
+                        if (chipHiBg) target->FillRoundedRectangle(D2D1::RoundedRect(gr, S(3.0f), S(3.0f)), chipHiBg.Get());
+                        if (chipBorder) target->DrawRoundedRectangle(D2D1::RoundedRect(gr, S(3.0f), S(3.0f)), chipBorder.Get(), S(1.1f));
+                    }
+                }
+                if (hintFmt && subBrush) {
+                    hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    hintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    target->DrawText(L"最多 2×2", 6u, hintFmt,
+                        D2D1::RectF(gridX - S(6.0f), stripY + cellS + S(2.0f), gridX + gridW + S(6.0f), box.bottom - S(1.0f)),
+                        subBrush.Get());
+                }
+                if (hintFmt) hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                y += diagramH;
+            }
+            y += S(14.0f);
+        } else {
+            for (std::size_t i = 0; i < content.bullets.size(); ++i) {
+                const float bh = bulletHeights[i];
+                if (accentBrush) {
+                    target->FillEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(card.left + padH + S(3.5f), y + S(9.5f)), S(2.4f), S(2.4f)),
+                        accentBrush.Get());
+                }
+                if (bodyFmt && textBrush) {
+                    target->DrawText(content.bullets[i].c_str(),
+                        static_cast<UINT32>(content.bullets[i].size()), bodyFmt,
+                        D2D1::RectF(card.left + padH + S(16.0f), y, card.right - padH, y + bh + S(2.0f)),
+                        textBrush.Get());
+                }
+                y += bh + bulletGap;
+            }
+            if (!content.bullets.empty()) y -= bulletGap;
+            y += S(14.0f);
+        }
+
+        if (dividerBrush) {
+            target->FillRectangle(
+                D2D1::RectF(card.left + padH, y, card.right - padH, y + S(1.0f)), dividerBrush.Get());
+        }
+        y += S(13.0f);
+
+        onboardingTipDotRects_.clear();
+        onboardingTipSecondaryRect_ = D2D1::RectF();
+
+        if (isStepTour) {
+            // Progress dots on the left
+            const float dotY = y + footerH * 0.5f;
+            float dotX = card.left + padH;
+            const float dotGap = S(4.5f);
+            const float dotH = S(6.0f);
+            onboardingTipDotRects_.reserve(stepCount);
+            for (std::size_t i = 0u; i < stepCount; ++i) {
+                const bool activeDot = (i == stepIdx);
+                const float dotW = activeDot ? S(16.0f) : S(6.0f);
+                const D2D1_RECT_F visDot = D2D1::RectF(dotX, dotY - dotH * 0.5f, dotX + dotW, dotY + dotH * 0.5f);
+                const D2D1_RECT_F hitDot = D2D1::RectF(dotX - S(2.0f), dotY - S(9.0f), dotX + dotW + S(2.0f), dotY + S(9.0f));
+                onboardingTipDotRects_.push_back(hitDot);
+                const auto fillDot = activeDot ? accentBrush.Get() : dotInactiveBrush.Get();
+                if (fillDot) {
+                    target->FillRoundedRectangle(D2D1::RoundedRect(visDot, dotH * 0.5f, dotH * 0.5f), fillDot);
+                }
+                dotX += dotW + dotGap;
+            }
+
+            // Primary button (下一步 → / 完成)
+            const std::wstring primaryLabel = isLastStep ? L"完成" : L"下一步 →";
+            const float ackW = S(isLastStep ? 72.0f : 82.0f);
+            const float ackH = S(30.0f);
+            onboardingTipAckRect_ = D2D1::RectF(
+                card.right - padH - ackW,
+                y + (footerH - ackH) * 0.5f,
+                card.right - padH,
+                y + (footerH + ackH) * 0.5f);
+
+            // Secondary button (关闭 / 上一步)
+            const std::wstring secondaryLabel = isFirstStep ? L"关闭" : L"上一步";
+            const float secW = S(isFirstStep ? 48.0f : 58.0f);
+            onboardingTipSecondaryRect_ = D2D1::RectF(
+                onboardingTipAckRect_.left - S(8.0f) - secW,
+                y + (footerH - ackH) * 0.5f,
+                onboardingTipAckRect_.left - S(8.0f),
+                y + (footerH + ackH) * 0.5f);
+
+            if (secondaryFillBrush && onboardingTipHoveredPart_ == 2) {
+                target->FillRoundedRectangle(
+                    D2D1::RoundedRect(onboardingTipSecondaryRect_, S(6.0f), S(6.0f)),
+                    secondaryFillBrush.Get());
+            }
+            if (!isFirstStep && borderBrush) {
+                target->DrawRoundedRectangle(
+                    D2D1::RoundedRect(onboardingTipSecondaryRect_, S(6.0f), S(6.0f)),
+                    borderBrush.Get(), S(1.0f));
+            }
+            if (hintFmt && subBrush) {
+                hintFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                hintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(secondaryLabel.c_str(), static_cast<UINT32>(secondaryLabel.size()),
+                    hintFmt, onboardingTipSecondaryRect_, isFirstStep ? subBrush.Get() : textBrush.Get());
+            }
+            if (btnBrush) {
+                target->FillRoundedRectangle(
+                    D2D1::RoundedRect(onboardingTipAckRect_, S(7.0f), S(7.0f)), btnBrush.Get());
+            }
+            if (btnFmt && btnTextBrush) {
+                btnFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                btnFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(primaryLabel.c_str(), static_cast<UINT32>(primaryLabel.size()),
+                    btnFmt, onboardingTipAckRect_, btnTextBrush.Get());
+            }
+        } else {
+            const float ackW = S(84.0f);
+            const float ackH = S(32.0f);
+            onboardingTipAckRect_ = D2D1::RectF(
+                card.right - padH - ackW,
+                y + (footerH - ackH) * 0.5f,
+                card.right - padH,
+                y + (footerH + ackH) * 0.5f);
+
+            if (hintFmt && subBrush) {
+                hintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(content.footerHint.c_str(),
+                    static_cast<UINT32>(content.footerHint.size()), hintFmt,
+                    D2D1::RectF(card.left + padH, y, onboardingTipAckRect_.left - S(10.0f), y + footerH),
+                    subBrush.Get());
+            }
+            if (btnBrush) {
+                target->FillRoundedRectangle(
+                    D2D1::RoundedRect(onboardingTipAckRect_, S(7.0f), S(7.0f)), btnBrush.Get());
+            }
+            if (btnFmt && btnTextBrush) {
+                btnFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                btnFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                target->DrawText(L"知道了", 3u, btnFmt, onboardingTipAckRect_, btnTextBrush.Get());
+            }
+        }
+
+        SafeRelease(titleFmt);
+        SafeRelease(bodyFmt);
+        SafeRelease(hintFmt);
+        SafeRelease(btnFmt);
+        SafeRelease(badgeFmt);
+    }
+
+    void SyncOnboardingTipOverlayWindow() {
+        if (!onboardingTipActive_ || !hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) ||
+            IsIconic(hwnd_) || windowMinimized_ || liveWindowResizeActive_ ||
+            toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None ||
+            onboardingTipToolbarRevealPending_ || onboardingTipEditSyncPending_ ||
+            editorLayoutRedrawBarrierActive_ ||
+            editWorkspaceEnterVisualActive_ || editWorkspaceExitVisualActive_ ||
+            compareEnterVisualActive_ ||
+            ControlledGuiValidationMode() || !d2dFactory_ || !dwriteFactory_) {
+            HideOnboardingTipOverlay();
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(hwnd_));
+        const float dpiScale = static_cast<float>(dpi) / 96.0f;
+        const auto S = [dpiScale](float dip) noexcept { return dip * dpiScale; };
+        const int topInsetPx = CustomTitleBarHeightPx();
+        const int overlayW = static_cast<int>(client.right - client.left);
+        const int overlayH = static_cast<int>(client.bottom - client.top) - topInsetPx;
+        if (overlayW < static_cast<int>(S(260.0f)) || overlayH < static_cast<int>(S(180.0f))) {
+            HideOnboardingTipOverlay();
+            return;
+        }
+        POINT origin{client.left, topInsetPx};
+        if (!ClientToScreen(hwnd_, &origin)) return;
+
+        const float clientW = static_cast<float>(client.right - client.left);
+        const float clientH = static_cast<float>(client.bottom - client.top);
+        const float topInset = static_cast<float>(topInsetPx);
+        const OnboardingTipAnchor anchor = ResolveOnboardingTipAnchor(onboardingTipBit_);
+        D2D1_RECT_F spot = D2D1::RectF();
+        const bool hasSpot = anchor.valid &&
+            anchor.rect.right > 0.0f && anchor.rect.left < clientW &&
+            anchor.rect.bottom > topInset && anchor.rect.top < clientH;
+        const auto contentCheck = fasticc::BuildOnboardingTipContent(onboardingTipBit_, settings_);
+        if (!contentCheck.steps.empty()) {
+            const std::size_t idx = std::min(onboardingTipStepIndex_, contentCheck.steps.size() - 1u);
+            if (contentCheck.steps[idx].target != fasticc::OnboardingTarget::None && !hasSpot) {
+                HideOnboardingTipOverlay();
+                return;
+            }
+        }
+        if (hasSpot) {
+            const float pad = S(4.0f);
+            spot = D2D1::RectF(
+                std::max(0.0f, anchor.rect.left - pad),
+                std::max(topInset, anchor.rect.top - pad),
+                std::min(clientW, anchor.rect.right + pad),
+                std::min(clientH, anchor.rect.bottom + pad));
+        }
+
+        const auto sameRect = [](const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept {
+            return std::fabs(a.left - b.left) < 0.5f && std::fabs(a.top - b.top) < 0.5f &&
+                std::fabs(a.right - b.right) < 0.5f && std::fabs(a.bottom - b.bottom) < 0.5f;
+        };
+        const bool stripOpenNow = CompareCandidateStripVisible() && !compareCandidateStripCollapsed_;
+        const auto& prev = onboardingTipOverlayCache_;
+        const bool sameContent = prev.valid &&
+            prev.bit == onboardingTipBit_ &&
+            prev.stepIndex == onboardingTipStepIndex_ &&
+            prev.width == overlayW && prev.height == overlayH &&
+            prev.dpi == dpi && prev.hasSpot == hasSpot &&
+            (!hasSpot || sameRect(prev.spot, spot)) &&
+            prev.hoveredPart == onboardingTipHoveredPart_ &&
+            prev.candidateStripOpen == stripOpenNow;
+        if (sameContent && onboardingTipOverlayHwnd_ && IsWindow(onboardingTipOverlayHwnd_) &&
+            IsWindowVisible(onboardingTipOverlayHwnd_)) {
+            if (prev.screenX != origin.x || prev.screenY != origin.y) {
+                SyncOnboardingTipOverlayPosition();
+            }
+            return;
+        }
+
+        if (!EnsureOnboardingTipOverlayWindow()) return;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = overlayW;
+        bmi.bmiHeader.biHeight = -overlayH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC screenDc = GetDC(hwnd_);
+        HDC memDc = screenDc ? CreateCompatibleDC(screenDc) : nullptr;
+        HBITMAP dib = (screenDc && memDc)
+            ? CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (screenDc) ReleaseDC(hwnd_, screenDc);
+        if (!memDc || !dib || !bits) {
+            if (dib) DeleteObject(dib);
+            if (memDc) DeleteDC(memDc);
+            return;
+        }
+        HGDIOBJ oldBmp = SelectObject(memDc, dib);
+
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
+        Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dcTarget;
+        HRESULT hr = d2dFactory_->CreateDCRenderTarget(&props, &dcTarget);
+        if (SUCCEEDED(hr) && dcTarget) {
+            RECT subRect{0, 0, overlayW, overlayH};
+            hr = dcTarget->BindDC(memDc, &subRect);
+            if (SUCCEEDED(hr)) {
+                dcTarget->BeginDraw();
+                dcTarget->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -topInset));
+                RenderOnboardingTipIntoTarget(
+                    dcTarget.Get(), clientW, clientH, topInset, dpiScale, true, anchor, spot, hasSpot);
+                dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+                hr = dcTarget->EndDraw();
+            }
+        }
+        GdiFlush();
+
+        if (SUCCEEDED(hr)) {
+            POINT srcPt{};
+            SIZE sz{overlayW, overlayH};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            if (UpdateLayeredWindow(onboardingTipOverlayHwnd_, nullptr, &origin, &sz, memDc,
+                    &srcPt, 0, &blend, ULW_ALPHA)) {
+                SetWindowPos(onboardingTipOverlayHwnd_, HWND_TOP, origin.x, origin.y,
+                    overlayW, overlayH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                onboardingTipOverlayCache_ = OnboardingOverlayRenderKey{
+                    true, onboardingTipBit_, onboardingTipStepIndex_, origin.x, origin.y,
+                    overlayW, overlayH, dpi, hasSpot, spot, onboardingTipHoveredPart_, stripOpenNow};
+            }
+        }
+
+        if (oldBmp && oldBmp != HGDI_ERROR) SelectObject(memDc, oldBmp);
+        DeleteObject(dib);
+        DeleteDC(memDc);
+    }
+
+    void DrawOnboardingTipOverlay() {
+        SyncOnboardingModeTip();
+        if (!onboardingTipActive_ || !renderTarget_ || !dwriteFactory_ || !timelineTextFormat_) {
+            if (!ControlledGuiValidationMode()) onboardingTipOverlaySyncPending_ = false;
+            return;
+        }
+        if (!ControlledGuiValidationMode()) {
+            // Render Layer 2 on an owned premultiplied WS_EX_LAYERED popup window
+            // after EndPaint so native child HWNDs (toolbar buttons, edit fields,
+            // sliders) are uniformly dimmed instead of punching through D2D.
+            onboardingTipOverlaySyncPending_ = true;
+            return;
+        }
+
+        const float dpiScale = std::max(1.0f, static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f);
+        const auto S = [dpiScale](float dip) noexcept { return dip * dpiScale; };
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const float clientW = static_cast<float>(client.right - client.left);
+        const float clientH = static_cast<float>(client.bottom - client.top);
+        const float topInset = static_cast<float>(CustomTitleBarHeightPx());
+        if (clientW < S(260.0f) || clientH - topInset < S(180.0f)) return;
+
+        const OnboardingTipAnchor anchor = ResolveOnboardingTipAnchor(onboardingTipBit_);
+        D2D1_RECT_F spot = D2D1::RectF();
+        const bool hasSpot = anchor.valid &&
+            anchor.rect.right > 0.0f && anchor.rect.left < clientW &&
+            anchor.rect.bottom > topInset && anchor.rect.top < clientH;
+        const auto contentCheck = fasticc::BuildOnboardingTipContent(onboardingTipBit_, settings_);
+        if (!contentCheck.steps.empty()) {
+            const std::size_t idx = std::min(onboardingTipStepIndex_, contentCheck.steps.size() - 1u);
+            if (contentCheck.steps[idx].target != fasticc::OnboardingTarget::None && !hasSpot) {
+                return;
+            }
+        }
+        if (hasSpot) {
+            const float pad = S(4.0f);
+            spot = D2D1::RectF(
+                std::max(0.0f, anchor.rect.left - pad),
+                std::max(topInset, anchor.rect.top - pad),
+                std::min(clientW, anchor.rect.right + pad),
+                std::min(clientH, anchor.rect.bottom + pad));
+        }
+
+        RenderOnboardingTipIntoTarget(
+            renderTarget_, clientW, clientH, topInset, dpiScale, false, anchor, spot, hasSpot);
+
+        if (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+            SyncAdvancedPreviewToolbarOcclusion();
+        }
     }
 
     void DrawModeGuidanceOverlay() {

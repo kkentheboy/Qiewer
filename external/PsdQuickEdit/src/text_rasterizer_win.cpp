@@ -119,11 +119,27 @@ Result Rasterize(const Request& req) {
         ? req.horizontal_scale : 1.0f;
     const float sy = (req.vertical_scale > 0.01f && std::isfinite(req.vertical_scale))
         ? req.vertical_scale : 1.0f;
-    const int margin = std::max(32, static_cast<int>(std::ceil(req.font_size * 2.0f)));
-    const int width = static_cast<int>(std::ceil(
-        std::max(metrics.widthIncludingTrailingWhitespace, req.font_size) * sx + margin * 2.0f + req.font_size * 2.0f));
-    const int height = static_cast<int>(std::ceil(
-        std::max(metrics.height, req.font_size) * sy + margin * 2.0f + req.font_size * 2.0f));
+    const float m11 = (req.use_affine_matrix && std::isfinite(req.m11)) ? req.m11 : sx;
+    const float m12 = (req.use_affine_matrix && std::isfinite(req.m12)) ? req.m12 : 0.0f;
+    const float m21 = (req.use_affine_matrix && std::isfinite(req.m21)) ? req.m21 : 0.0f;
+    const float m22 = (req.use_affine_matrix && std::isfinite(req.m22)) ? req.m22 : sy;
+    const float baseW = std::max(metrics.widthIncludingTrailingWhitespace, req.font_size);
+    const float baseH = std::max(metrics.height, req.font_size);
+    const float scaleMag = std::max({std::hypot(m11, m12), std::hypot(m21, m22), 1.0f});
+    const int margin = std::max(32, static_cast<int>(std::ceil(req.font_size * 2.0f * (req.use_affine_matrix ? std::min(scaleMag, 4.0f) : 1.0f))));
+    float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+    const float cornersX[4] = {0.0f, baseW, 0.0f, baseW};
+    const float cornersY[4] = {0.0f, 0.0f, baseH, baseH};
+    for (int ci = 0; ci < 4; ++ci) {
+        const float tx = cornersX[ci] * m11 + cornersY[ci] * m21;
+        const float ty = cornersX[ci] * m12 + cornersY[ci] * m22;
+        if (ci == 0) { minX = maxX = tx; minY = maxY = ty; }
+        else { minX = std::min(minX, tx); maxX = std::max(maxX, tx); minY = std::min(minY, ty); maxY = std::max(maxY, ty); }
+    }
+    const float originX = static_cast<float>(margin) - minX;
+    const float originY = static_cast<float>(margin) - minY;
+    const int width = static_cast<int>(std::ceil((maxX - minX) + margin * 2.0f + req.font_size * 2.0f));
+    const int height = static_cast<int>(std::ceil((maxY - minY) + margin * 2.0f + req.font_size * 2.0f));
     if (width <= 0 || height <= 0 || width > 65535 || height > 65535) {
         Fail("Rasterized PSD text would exceed the demo bitmap limit.");
     }
@@ -158,9 +174,9 @@ Result Rasterize(const Request& req) {
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     const D2D1_MATRIX_3X2_F transform{
-        sx, 0.0f,
-        0.0f, sy,
-        static_cast<float>(margin), static_cast<float>(margin)
+        m11, m12,
+        m21, m22,
+        originX, originY
     };
     rt->SetTransform(transform);
     rt->DrawTextLayout(D2D1::Point2F(0.0f, 0.0f), layout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -195,14 +211,16 @@ Result Rasterize(const Request& req) {
 
     Result result;
     result.line_count = std::max<UINT32>(1u, metrics.lineCount);
-    result.local_crop_left = x0 - margin;
-    result.local_crop_top = y0 - margin;
-    result.local_crop_right = x1 - margin;
-    result.local_crop_bottom = y1 - margin;
-    result.local_ink_left = inkX0 - margin;
-    result.local_ink_top = inkY0 - margin;
-    result.local_ink_right = inkX1 - margin;
-    result.local_ink_bottom = inkY1 - margin;
+    const int offX = static_cast<int>(std::lround(originX));
+    const int offY = static_cast<int>(std::lround(originY));
+    result.local_crop_left = x0 - offX;
+    result.local_crop_top = y0 - offY;
+    result.local_crop_right = x1 - offX;
+    result.local_crop_bottom = y1 - offY;
+    result.local_ink_left = inkX0 - offX;
+    result.local_ink_top = inkY0 - offY;
+    result.local_ink_right = inkX1 - offX;
+    result.local_ink_bottom = inkY1 - offY;
 
     const int outW = x1 - x0;
     const int outH = y1 - y0;

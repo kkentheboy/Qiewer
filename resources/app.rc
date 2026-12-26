@@ -3,6 +3,13 @@
 
 1 ICON "Qiewer.ico"
 101 CURSOR "sampler.cur"
+301 RCDATA "onboarding\\slide_1.webp"
+302 RCDATA "onboarding\\slide_2.webp"
+303 RCDATA "onboarding\\slide_3.webp"
+304 RCDATA "onboarding\\slide_4.webp"
+305 RCDATA "onboarding\\slide_5.webp"
+306 RCDATA "onboarding\\slide_6.webp"
+307 RCDATA "onboarding\\slide_7.webp"
 
 1 VERSIONINFO
  FILEVERSION 4,5,201,0

@@ -75,7 +75,10 @@ struct UiPalette {
 
     // Feedback
     static constexpr UiRgb kFeedbackSuccess{0x29, 0x6E, 0x4D};     // #296E4D
+    static constexpr UiRgb kFeedbackSuccessBg{232, 244, 238};
     static constexpr UiRgb kFeedbackError{0xB8, 0x36, 0x2C};       // #B8362C
+    static constexpr UiRgb kFeedbackErrorBg{253, 236, 234};
+    static constexpr UiRgb kFeedbackErrorBorder{236, 192, 188};
 };
 
 struct UiSegmentVisual {

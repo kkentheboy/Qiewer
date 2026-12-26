@@ -203,11 +203,14 @@ bool TestPdfPendingNativeCompletion(const std::wstring& path) {
         GetModuleHandleW(L"Windows.Data.Pdf.dll")) && GetTickCount64() < deadline) Sleep(10u);
     const bool retired = gPdfApartmentOwners.load(std::memory_order_acquire) == ownersBefore &&
         !GetModuleHandleW(L"Windows.Data.Pdf.dll");
+    const auto ownersAfter = gPdfApartmentOwners.load(std::memory_order_acquire);
+    const bool moduleLoaded = GetModuleHandleW(L"Windows.Data.Pdf.dll") != nullptr;
     SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr);
     std::wcout << L"PDF pending native completion: timeoutMs=" << elapsed
         << L" closeMs=" << closeElapsed << L" retained=" << retained
         << L" retainedAfterClose=" << retainedAfterClose << L" reopened=" << reopenOk
-        << L" retired=" << retired << L"\n";
+        << L" retired=" << retired << L" owners=" << ownersBefore << L"->" << ownersAfter
+        << L" moduleLoaded=" << moduleLoaded << L"\n";
     return !rendered && !admittedAfterTimeout && !rejected && elapsed >= 2000u &&
         elapsed < 3000u && closeElapsed < 300u && retained && retainedAfterClose && reopenOk && retired;
 }

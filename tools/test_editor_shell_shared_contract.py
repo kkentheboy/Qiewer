@@ -39,9 +39,11 @@ checks = {
     "psd d2d surface keeps device-pixel layout at high dpi":
         "g_previewD2dTarget->SetDpi(96.0f, 96.0f);" in PSD,
     "ai exposes standard view actions": all(token in AI for token in ('L"内容居中"', 'L"适应内容"', 'L"100%"', "s->fitViewButton,s->fitArtworkButton,s->zoom100Button")),
-    "both editors keep session actions at bottom of icon rail":
-        "s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton" in AI and
-        "g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton" in PSD,
+    "both editors keep session actions at bottom of icon rail and undo/redo in inspector header":
+        "s.moreCommandsButton,s.closeButton" in AI and
+        "s.undoButton, undoX, headerBtnY" in AI and
+        "g_saveOriginalButton,g_saveButton,g_imageExportButton,g_fitViewButton,g_closeButton" in PSD and
+        "g_undoButton, undoX, headerBtnY" in PSD,
     "secondary actions remain reachable through native submenus":
         'reinterpret_cast<UINT_PTR>(file)' in AI and 'reinterpret_cast<UINT_PTR>(view)' in AI and
         'reinterpret_cast<UINT_PTR>(file)' in PSD and 'g_saveOriginalButton,g_saveButton,g_imageExportButton' in PSD and

@@ -14,6 +14,13 @@ struct Request {
     float tracking = 0.0f; // Photoshop units: 1/1000 em
     float horizontal_scale = 1.0f;
     float vertical_scale = 1.0f;
+    // Optional full 2x2 affine matrix (Direct2D row-vector convention, matching
+    // Photoshop TySh xx/xy/yx/yy). When true, overrides horizontal/vertical_scale.
+    bool use_affine_matrix = false;
+    float m11 = 1.0f;
+    float m12 = 0.0f;
+    float m21 = 0.0f;
+    float m22 = 1.0f;
     DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
     DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
     DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;

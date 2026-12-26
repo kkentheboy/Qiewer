@@ -221,6 +221,8 @@ struct AppSettings {
     bool rawJpegGroupBrowse = true;
     bool openPreferredRawJpegMember = true;
     bool rawJpegPreviewNoticeShown = false;
+    std::uint32_t onboardingWelcomeVersion = 0u;
+    std::uint32_t onboardingModeTipsMask = 0u;
     bool overwriteOriginal = false;
     bool saveOpaqueAsJpeg = true;
     std::wstring lastSaveCopyDirectory;
@@ -577,6 +579,7 @@ struct SettingsDialogResult {
     bool accepted = false;
     bool clearMemoryCache = false;
     bool settingsChanged = false;
+    bool onboardingReset = false;
 };
 
 enum class OcrConfigFocus : std::uint8_t {
@@ -599,6 +602,9 @@ AppSettings LoadSettings();
 bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 bool ClaimRawJpegPreviewNotice(AppSettings& settings);
+bool PersistOnboardingWelcomeVersion(AppSettings& settings, std::uint32_t version);
+bool PersistOnboardingModeTipRead(AppSettings& settings, std::uint32_t bitMask);
+bool ResetOnboardingState(AppSettings& settings);
 // The most recent failed settings save may be queued again only when its
 // failure occurred before physical publication was submitted.
 bool SettingsSaveCanRetry() noexcept;

@@ -22,8 +22,10 @@ std::wstring FormatHexRgb(std::uint32_t rgb);
 // Modal, self-drawn HSL colour picker matching Qiewer's light Inspector theme.
 // Presentation-only helper: never owns DocumentSession or persistent state.
 // `onPreview` (optional) is invoked on interactive changes so the caller can
-// project a transient preview without mutating document state; cancelling
-// returns false without modifying `*outRgb`.
+// project a transient preview without mutating document state; explicit cancel
+// (Cancel button / Esc / toggling the trigger button) returns false without
+// modifying `*outRgb`, while clicking outside after changing the color commits
+// the previewed value and returns true.
 bool ShowHslColorPicker(
     HWND owner,
     HINSTANCE instance,

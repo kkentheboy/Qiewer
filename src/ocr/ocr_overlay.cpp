@@ -264,9 +264,9 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
     SetLayeredWindowAttributes(
         popup_, kPopupTransparentColor, kPopupOpacity, LWA_COLORKEY | LWA_ALPHA);
     edit_ = CreateWindowExW(
-        documentMode_ ? WS_EX_CLIENTEDGE : 0, L"EDIT", L"",
+        0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL |
-            ES_NOHIDESEL | ES_READONLY,
+            ES_NOHIDESEL | ES_READONLY | (documentMode_ ? WS_BORDER : 0),
         0, 0, 1, 1, popup_, nullptr, instance_, nullptr);
     secondEdit_ = CreateWindowExW(
         0, L"EDIT", L"",
@@ -278,9 +278,9 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
         0, 0, 1, 1, popup_, nullptr, instance_, nullptr);
     documentResultsList_ = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+        0, L"LISTBOX", L"",
         WS_CHILD | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
-            LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+            LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_BORDER,
         0, 0, 1, 1, popup_, nullptr, instance_, nullptr);
     if (!edit_ || !secondEdit_ || !searchEdit_ || !documentResultsList_) {
         HWND failed = popup_;

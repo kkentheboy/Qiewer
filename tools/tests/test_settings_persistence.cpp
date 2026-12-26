@@ -454,9 +454,17 @@ int main() {
     const fs::path controlledRoot = root / L"controlled_default";
     ScopedEnvironmentVariable controlledEnvironment(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", controlledRoot.wstring());
     SettingsPersistenceStore controlledDefaultStore;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     CHECK(controlledDefaultStore.options().settingsPath == (controlledRoot / L"settings.ini").wstring());
     CHECK(controlledDefaultStore.options().windowStatePath == (controlledRoot / L"window_state.bin").wstring());
     CHECK(!controlledDefaultStore.options().migrateLegacySettings);
+#else
+    // Production ignores the controlled root. Never Load or Save through this
+    // default store, whose paths point at the real user settings.
+    CHECK(controlledDefaultStore.options().settingsPath != (controlledRoot / L"settings.ini").wstring());
+    CHECK(controlledDefaultStore.options().windowStatePath != (controlledRoot / L"window_state.bin").wstring());
+    CHECK(controlledDefaultStore.options().migrateLegacySettings);
+#endif
     auto noticeOptions = options;
     noticeOptions.settingsPath = (root / L"raw_jpeg_notice.ini").wstring();
     SettingsPersistenceStore firstNoticeStore(noticeOptions);
@@ -470,6 +478,7 @@ int main() {
     CHECK(firstNoticeStore.Save(firstNoticeSettings));
     CHECK(!secondNoticeStore.Load().openPreferredRawJpegMember);
     CHECK(secondNoticeStore.Load().rawJpegPreviewNoticeShown);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     CHECK(controlledDefaultStore.options().mutexName.find(L"Controlled.") != std::wstring::npos);
     AppSettings controlledSettings;
     controlledSettings.lastSequenceFps = 55;
@@ -480,6 +489,10 @@ int main() {
         static_cast<DWORD>(std::size(controlledOpen)),
         (controlledRoot / L"settings.ini").wstring().c_str()) > 0u);
     CHECK(std::wstring(controlledOpen) == std::to_wstring(defaultShortcuts.shortcutOpen));
+#else
+    CHECK(controlledDefaultStore.options().mutexName.find(L"Controlled.") == std::wstring::npos);
+    CHECK(!fs::exists(controlledRoot));
+#endif
     SettingsPersistenceStore store(options);
     AppSettings persisted;
     persisted.lastSequenceFps = 72;
@@ -854,9 +867,15 @@ int main() {
     {
         ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
         ScopedEnvironmentVariable failure(L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", L"1");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         CHECK(!unknownStore.Save(unknownSettings));
         CHECK(!unknownStore.saveCanRetry());
         CHECK(unknownStore.inspectionPath() == unknownOptions.settingsPath);
+#else
+        CHECK(unknownStore.Save(unknownSettings));
+        CHECK(unknownStore.saveCanRetry());
+        CHECK(unknownStore.inspectionPath().empty());
+#endif
         CHECK(fs::is_regular_file(unknownOptions.settingsPath));
         CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 73);
     }
@@ -865,6 +884,94 @@ int main() {
     CHECK(unknownStore.Save(unknownSettings));
     CHECK(unknownStore.inspectionPath().empty());
     CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 74);
+
+    // Onboarding state: defaults, encode/decode round-trip, monotonic/OR merge, explicit reset.
+    {
+        CHECK(defaultShortcuts.onboardingWelcomeVersion == 0u);
+        CHECK(defaultShortcuts.onboardingModeTipsMask == 0u);
+        const auto parsedInvalidOnboarding = DecodeSettingsIni(ParseSettingsIni(
+            L"[General]\nOnboardingWelcomeVersion=bad\nOnboardingModeTipsMask=notanumber\n"));
+        CHECK(parsedInvalidOnboarding.onboardingWelcomeVersion == 0u);
+        CHECK(parsedInvalidOnboarding.onboardingModeTipsMask == 0u);
+
+        SettingsPersistenceOptions onbOptions = options;
+        onbOptions.settingsPath = (root / L"onboarding-settings.ini").wstring();
+        onbOptions.windowStatePath = (root / L"onboarding-window.bin").wstring();
+        onbOptions.mutexName += L".onboarding";
+        onbOptions.migrateLegacySettings = false;
+
+        SettingsPersistenceStore onbStoreA(onbOptions);
+        SettingsPersistenceStore onbStoreB(onbOptions);
+        AppSettings onbA = onbStoreA.Load();
+        AppSettings onbB = onbStoreB.Load();
+
+        CHECK(onbStoreA.PersistOnboardingWelcomeVersion(onbA, 1u));
+        CHECK(onbStoreA.PersistOnboardingModeTipRead(onbA, 1u << 0u));
+        CHECK(onbStoreB.PersistOnboardingModeTipRead(onbB, 1u << 5u));
+
+        const AppSettings reloaded = SettingsPersistenceStore(onbOptions).Load();
+        CHECK(reloaded.onboardingWelcomeVersion == 1u);
+        CHECK(reloaded.onboardingModeTipsMask == ((1u << 0u) | (1u << 5u)));
+
+        // Lower version write must never regress onboardingWelcomeVersion.
+        AppSettings stale = reloaded;
+        CHECK(onbStoreA.PersistOnboardingWelcomeVersion(stale, 0u));
+        CHECK(SettingsPersistenceStore(onbOptions).Load().onboardingWelcomeVersion == 1u);
+
+        // Explicit reset clears both fields on disk and in memory.
+        AppSettings toReset = reloaded;
+        CHECK(onbStoreA.ResetOnboardingState(toReset));
+        CHECK(toReset.onboardingWelcomeVersion == 0u);
+        CHECK(toReset.onboardingModeTipsMask == 0u);
+        const AppSettings afterReset = SettingsPersistenceStore(onbOptions).Load();
+        CHECK(afterReset.onboardingWelcomeVersion == 0u);
+        CHECK(afterReset.onboardingModeTipsMask == 0u);
+
+        // An unrelated save from a window loaded before the reset must not
+        // restore its old welcome version or any old tip bits.
+        AppSettings staleWindow = onbB;
+        staleWindow.uiAnimations = !staleWindow.uiAnimations;
+        CHECK(onbStoreB.Save(staleWindow));
+        const AppSettings afterStaleSave = SettingsPersistenceStore(onbOptions).Load();
+        CHECK(afterStaleSave.onboardingWelcomeVersion == 0u);
+        CHECK(afterStaleSave.onboardingModeTipsMask == 0u);
+        CHECK(staleWindow.onboardingWelcomeVersion == 0u && staleWindow.onboardingModeTipsMask == 0u);
+
+        // Even when given a pre-reset snapshot, an acknowledgement adds only
+        // its requested bit. A welcome acknowledgement cannot restore old tips.
+        AppSettings staleAcknowledgement = onbB;
+        CHECK(onbStoreB.PersistOnboardingModeTipRead(staleAcknowledgement, 1u << 2u));
+        CHECK(staleAcknowledgement.onboardingWelcomeVersion == 0u);
+        CHECK(staleAcknowledgement.onboardingModeTipsMask == (1u << 2u));
+        AppSettings staleWelcome = onbB;
+        CHECK(onbStoreB.PersistOnboardingWelcomeVersion(staleWelcome, 2u));
+        CHECK(staleWelcome.onboardingWelcomeVersion == 2u);
+        CHECK(staleWelcome.onboardingModeTipsMask == (1u << 2u));
+
+        // Ordinary additions from separate loaded snapshots also merge.
+        SettingsPersistenceStore onbStoreC(onbOptions);
+        SettingsPersistenceStore onbStoreD(onbOptions);
+        AppSettings onbC = onbStoreC.Load();
+        AppSettings onbD = onbStoreD.Load();
+        onbC.onboardingModeTipsMask |= 1u << 3u;
+        onbD.onboardingModeTipsMask |= 1u << 4u;
+        CHECK(onbStoreC.Save(onbC));
+        CHECK(onbStoreD.Save(onbD));
+        const AppSettings afterAdditions = SettingsPersistenceStore(onbOptions).Load();
+        CHECK(afterAdditions.onboardingWelcomeVersion == 2u);
+        CHECK(afterAdditions.onboardingModeTipsMask == ((1u << 2u) | (1u << 3u) | (1u << 4u)));
+        CHECK(onbStoreC.PersistOnboardingWelcomeVersion(onbC, 1u));
+        CHECK(onbC.onboardingWelcomeVersion == 2u);
+
+        // A failed explicit write or reset leaves the caller's state intact.
+        SettingsPersistenceStore blockedStore(badOptions);
+        AppSettings blockedSettings = afterAdditions;
+        CHECK(!blockedStore.PersistOnboardingModeTipRead(blockedSettings, 1u << 6u));
+        CHECK(!blockedStore.PersistOnboardingWelcomeVersion(blockedSettings, 3u));
+        CHECK(!blockedStore.ResetOnboardingState(blockedSettings));
+        CHECK(blockedSettings.onboardingWelcomeVersion == afterAdditions.onboardingWelcomeVersion);
+        CHECK(blockedSettings.onboardingModeTipsMask == afterAdditions.onboardingModeTipsMask);
+    }
 
     fs::remove_all(root, error);
     return 0;

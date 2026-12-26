@@ -106,6 +106,10 @@ inline constexpr int kMargin = 14;
 inline constexpr int kTopPanelHeight = 44;
 inline constexpr int kRailWidth = 56;
 inline constexpr int kInspectorWidth = 320;
+inline constexpr int kInspectorHeaderHeight = 40;
+inline constexpr int kInspectorHeaderBtnSize = 28;
+inline constexpr int kInspectorHeaderBtnGap = 4;
+inline constexpr int kInspectorHeaderPadRight = 10;
 inline constexpr int kRightPanelMinimumWidth = 286;
 inline constexpr int kRightPanelMaximumWidth = 360;
 inline constexpr int kBottomPanelHeight = 0;
@@ -117,6 +121,7 @@ inline constexpr float kToolGlyphScale = 0.8f;
 inline constexpr int kControlGap = 6;
 inline constexpr int kPanelRadius = 18;
 inline constexpr int kButtonRadius = 10;
+inline constexpr int kInputRadius = 5;
 inline constexpr int kBodyFontLogicalPx = fasticc::UiTypography::body;
 inline constexpr int kPanelInset = 12;
 
@@ -211,7 +216,17 @@ inline void DrawHistoryPane(HDC dc, const InspectorSplit& split, HFONT font,
     MoveToEx(dc, split.divider.left + px(12), split.divider.top + px(3), nullptr);
     LineTo(dc, split.divider.right - px(12), split.divider.top + px(3));
     RECT title = split.header; title.left += px(12); title.right -= px(12);
-    DrawTextW(dc, collapsed ? L"历史记录  ▸" : L"历史记录  ▾", -1, &title, DT_SINGLELINE|DT_VCENTER|DT_LEFT);
+    const wchar_t* caption = L"历史记录";
+    SIZE textSize{};
+    GetTextExtentPoint32W(dc, caption, static_cast<int>(wcslen(caption)), &textSize);
+    DrawTextW(dc, caption, -1, &title, DT_SINGLELINE|DT_VCENTER|DT_LEFT);
+    const int iconSize = std::max(10, px(14));
+    const int iconX = title.left + textSize.cx + px(6);
+    const int iconY = (title.top + title.bottom - iconSize) / 2;
+    const RECT iconRect{iconX, iconY, iconX + iconSize, iconY + iconSize};
+    qiewer::lucide::Draw(dc, iconRect,
+        collapsed ? qiewer::lucide::Icon::ChevronRight : qiewer::lucide::Icon::ChevronDown,
+        kNeutralIcon);
     if (!collapsed) {
         IntersectClipRect(dc, split.history.left, split.history.top, split.history.right, split.history.bottom);
         for (int i=0; i<count; ++i) {
@@ -846,9 +861,10 @@ inline void DrawButtonFrame(
     HDC dc,
     const RECT& rect,
     int radiusPx,
-    const ButtonVisual& visual) noexcept {
+    const ButtonVisual& visual,
+    COLORREF baseColor = kPanelColor) noexcept {
     if (!dc) return;
-    HBRUSH panel = CreateSolidBrush(kPanelColor);
+    HBRUSH panel = CreateSolidBrush(baseColor);
     FillRect(dc, &rect, panel);
     DeleteObject(panel);
     if (visual.drawSurface || visual.drawBorder) {
@@ -856,13 +872,64 @@ inline void DrawButtonFrame(
             dc,
             rect,
             std::max(2.0f, static_cast<float>(radiusPx) * 0.5f),
-            kPanelColor,
+            baseColor,
             visual.drawSurface,
             visual.background,
             visual.drawBorder,
             visual.border,
             1.0f);
     }
+}
+
+// Unified top header for every editor's right inspector panel: white card
+// surface, vertical amber accent pill + tool title on the left, reserved
+// Undo/Redo action slots on the right, and a 1px divider below.
+inline void DrawInspectorHeader(
+    HDC dc,
+    const RECT& headerRect,
+    HFONT font,
+    const wchar_t* title,
+    float scale,
+    int rightReserveLogical = 74) noexcept {
+    if (!dc || headerRect.right <= headerRect.left || headerRect.bottom <= headerRect.top) return;
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    const auto px = [scale](int v) { return static_cast<int>(std::lround(v * scale)); };
+    HBRUSH bg = CreateSolidBrush(kSurfaceCard);
+    if (bg) {
+        FillRect(dc, &headerRect, bg);
+        DeleteObject(bg);
+    }
+    HPEN divider = CreatePen(PS_SOLID, std::max(1, px(1)), kDividerColor);
+    if (divider) {
+        const HGDIOBJ oldPen = SelectObject(dc, divider);
+        const int lineY = headerRect.bottom - 1;
+        MoveToEx(dc, headerRect.left, lineY, nullptr);
+        LineTo(dc, headerRect.right, lineY);
+        SelectObject(dc, oldPen);
+        DeleteObject(divider);
+    }
+    const RECT pill{
+        headerRect.left + px(14),
+        headerRect.top + px(13),
+        headerRect.left + px(18),
+        headerRect.top + px(27)
+    };
+    PaintSmoothRoundRect(dc, pill, 2.0f * scale, kSurfaceCard, true, kBrandAccent, false, kBrandAccent, 1.0f);
+    if (title && *title) {
+        SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kTextPrimary);
+        RECT titleRc{
+            headerRect.left + px(25),
+            headerRect.top,
+            std::max(headerRect.left + px(25), headerRect.right - px(rightReserveLogical)),
+            headerRect.bottom
+        };
+        DrawTextW(dc, title, -1, &titleRc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    RestoreDC(dc, saved);
 }
 
 } // namespace qiewer::editorshell

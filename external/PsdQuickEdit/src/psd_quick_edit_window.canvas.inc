@@ -50,8 +50,27 @@ void UpdateViewportDragPreview() {
         const auto& cur = g_doc->info(i);
         const int64_t dx = static_cast<int64_t>(cur.translationX) - base.translationX;
         const int64_t dy = static_cast<int64_t>(cur.translationY) - base.translationY;
-        if (dx == 0 && dy == 0) continue;
-        updates.push_back({cur.stackIndex, dx, dy, std::nullopt, std::nullopt, std::nullopt, false});
+        const bool geomChanged =
+            std::fabs(cur.scaleX - base.scaleX) > 1e-6 ||
+            std::fabs(cur.scaleY - base.scaleY) > 1e-6 ||
+            std::fabs(cur.rotationDegrees - base.rotationDegrees) > 1e-6;
+        if (geomChanged && cur.originalBounds) {
+            const auto& ob = *cur.originalBounds;
+            const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+            const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+            const double cx = (static_cast<double>(ob[1] + ob[3]) * 0.5) + cur.translationX;
+            const double cy = (static_cast<double>(ob[0] + ob[2]) * 0.5) + cur.translationY;
+            const double hw = origW * cur.scaleX * 0.5;
+            const double hh = origH * cur.scaleY * 0.5;
+            qiewer::psdedit::ViewportPlacement placement{
+                {static_cast<float>(cx - hw), static_cast<float>(cy - hh),
+                 static_cast<float>(cx + hw), static_cast<float>(cy + hh)},
+                std::nullopt,
+                static_cast<float>(cur.rotationDegrees)};
+            updates.push_back({cur.stackIndex, 0, 0, placement, std::nullopt, std::nullopt, false});
+        } else if (dx != 0 || dy != 0) {
+            updates.push_back({cur.stackIndex, dx, dy, std::nullopt, std::nullopt, std::nullopt, false});
+        }
     }
     const size_t imgCount = std::min(g_doc->imageLayerCount(), g_imageInteractionBaseline->imageLayerCount());
     for (size_t i = 0; i < imgCount; ++i) {
@@ -624,9 +643,25 @@ void DrawPsdHistoryD2D(HWND hwnd) {
         D2D1::Point2F(divider.right - 12.0f * scale, divY),
         edge.Get(), std::max(1.0f, scale));
     auto header=rect(g_inspectorSplit.header);header.left+=12*scale;header.right-=12*scale;
-    const wchar_t* caption=g_historyCollapsed?L"历史记录  ▸":L"历史记录  ▾";
+    const wchar_t* caption=L"历史记录";
     text->SetColor(toD2DColor(fasticc::UiPalette::kNeutralText));
     g_previewD2dTarget->DrawTextW(caption,static_cast<UINT32>(wcslen(caption)),g_previewHistoryTextFormat.Get(),header,text.Get());
+    {
+        // Shared vector chevron matching Lucide ChevronRight/ChevronDown geometry.
+        const float cx = header.left + 68.0f * scale;
+        const float cy = (header.top + header.bottom) * 0.5f;
+        const float d = 3.5f * scale;
+        const float stroke = std::max(1.2f, 1.5f * scale);
+        edge->SetColor(toD2DColor(fasticc::UiPalette::kNeutralIcon));
+        if (g_historyCollapsed) {
+            g_previewD2dTarget->DrawLine(D2D1::Point2F(cx - d * 0.5f, cy - d), D2D1::Point2F(cx + d * 0.5f, cy), edge.Get(), stroke);
+            g_previewD2dTarget->DrawLine(D2D1::Point2F(cx + d * 0.5f, cy), D2D1::Point2F(cx - d * 0.5f, cy + d), edge.Get(), stroke);
+        } else {
+            g_previewD2dTarget->DrawLine(D2D1::Point2F(cx - d, cy - d * 0.5f), D2D1::Point2F(cx, cy + d * 0.5f), edge.Get(), stroke);
+            g_previewD2dTarget->DrawLine(D2D1::Point2F(cx, cy + d * 0.5f), D2D1::Point2F(cx + d, cy - d * 0.5f), edge.Get(), stroke);
+        }
+        edge->SetColor(toD2DColor(fasticc::UiPalette::kDivider));
+    }
     if (g_historyCollapsed) return;
     const auto body=rect(g_inspectorSplit.history);
     g_previewD2dTarget->PushAxisAlignedClip(body,D2D1_ANTIALIAS_MODE_ALIASED);
@@ -798,7 +833,15 @@ void DrawPsdInspectorChromeD2D(HWND hwnd) {
     if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(
             InspectorD2DColor(fasticc::UiPalette::kDivider), &brush)) || !brush) return;
 
-    // 1. Meta bar below layer list divider.
+    // 1. Crisp divider separating the scrollable Layer List above from the Options pane below.
+    if (PsdPanelRectVisible(g_rightLayersRect) && PsdPanelRectVisible(g_rightPropertiesRect)) {
+        const auto p = toF(g_rightPropertiesRect);
+        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+        g_previewD2dTarget->DrawLine(D2D1::Point2F(p.left, p.top + 0.5f),
+                                     D2D1::Point2F(p.right, p.top + 0.5f),
+                                     brush.Get(), std::max(1.0f, scale));
+    }
+    // 1b. Optional meta bar below layer list divider.
     if (PsdPanelRectVisible(g_inspectorMetaRect)) {
         const auto m = toF(g_inspectorMetaRect);
         brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
@@ -822,14 +865,16 @@ void DrawPsdInspectorChromeD2D(HWND hwnd) {
         }
     }
 
-    // 2. Scrollable dynamic white card.
+    // 2. Scrollable dynamic property card(s).
     if (PsdPanelRectVisible(g_propertyCardRect)) {
-        const auto card = toF(g_propertyCardRect);
-        const auto roundedCard = D2D1::RoundedRect(card, 8.0f * scale, 8.0f * scale);
-        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
-        g_previewD2dTarget->FillRoundedRectangle(roundedCard, brush.Get());
-        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
-        g_previewD2dTarget->DrawRoundedRectangle(roundedCard, brush.Get(), std::max(1.0f, scale));
+        if (!g_inspectorUsesSectionCards) {
+            const auto card = toF(g_propertyCardRect);
+            const auto roundedCard = D2D1::RoundedRect(card, 8.0f * scale, 8.0f * scale);
+            brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+            g_previewD2dTarget->FillRoundedRectangle(roundedCard, brush.Get());
+            brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+            g_previewD2dTarget->DrawRoundedRectangle(roundedCard, brush.Get(), std::max(1.0f, scale));
+        }
 
         const auto inner = toF(g_propertyCardInnerRect);
         g_previewD2dTarget->PushAxisAlignedClip(inner, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -837,6 +882,47 @@ void DrawPsdInspectorChromeD2D(HWND hwnd) {
             const auto r = toF(item.rect);
             if (r.bottom < inner.top - 2.0f || r.top > inner.bottom + 2.0f) continue;
             switch (item.kind) {
+                case PsdInspectorItemKind::SectionCard: {
+                    const auto rr = D2D1::RoundedRect(r, 8.0f * scale, 8.0f * scale);
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kSurfaceCard));
+                    g_previewD2dTarget->FillRoundedRectangle(rr, brush.Get());
+                    brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+                    g_previewD2dTarget->DrawRoundedRectangle(rr, brush.Get(), std::max(1.0f, scale));
+                    const float hdrPadX = 11.0f * scale;
+                    const float hdrTop = r.top + 6.0f * scale;
+                    const float hdrBottom = r.top + 26.0f * scale;
+                    float tx = r.left + hdrPadX;
+                    if (item.hasIcon) {
+                        const float iconSz = 13.0f * scale;
+                        const float cy = (hdrTop + hdrBottom) * 0.5f;
+                        brush->SetColor(item.tone == PsdSemanticTone::Error
+                            ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                            : InspectorD2DColor(fasticc::UiPalette::kNeutralIcon));
+                        DrawLucideIconD2D(g_previewD2dTarget.Get(), brush.Get(),
+                            D2D1::RectF(tx, cy - iconSz * 0.5f, tx + iconSz, cy + iconSz * 0.5f),
+                            item.icon, 2.0f);
+                        tx += iconSz + 5.0f * scale;
+                    }
+                    float rightReserve = 0.0f;
+                    if (!item.rightText.empty() && fmtSmallRight) {
+                        rightReserve = 64.0f * scale;
+                        brush->SetColor(item.tone == PsdSemanticTone::Error
+                            ? InspectorD2DColor(fasticc::UiPalette::kFeedbackError)
+                            : InspectorD2DColor(fasticc::UiPalette::kNeutralSecondary));
+                        g_previewD2dTarget->DrawTextW(item.rightText.c_str(),
+                            static_cast<UINT32>(item.rightText.size()), fmtSmallRight.Get(),
+                            D2D1::RectF(r.right - hdrPadX - rightReserve, hdrTop, r.right - hdrPadX, hdrBottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (fmtHeader && !item.text.empty()) {
+                        brush->SetColor(InspectorD2DColor(fasticc::UiPalette::kNeutralText));
+                        g_previewD2dTarget->DrawTextW(item.text.c_str(),
+                            static_cast<UINT32>(item.text.size()), fmtHeader.Get(),
+                            D2D1::RectF(tx, hdrTop, r.right - hdrPadX - rightReserve - 4.0f * scale, hdrBottom),
+                            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    break;
+                }
                 case PsdInspectorItemKind::CardHeader: {
                     float tx = r.left;
                     if (item.hasIcon) {
@@ -1074,7 +1160,18 @@ void DrawPsdInspectorChromeGdi(HWND hwnd, HDC dc) {
     HFONT smallFont = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
     HFONT boldFont = g_uiSmallBoldFont ? g_uiSmallBoldFont : (g_uiBoldFont ? g_uiBoldFont : g_uiFont);
 
-    // 1. Meta bar.
+    // 1. Crisp divider separating the scrollable Layer List above from the Options pane below.
+    if (PsdPanelRectVisible(g_rightLayersRect) && PsdPanelRectVisible(g_rightPropertiesRect)) {
+        HPEN divPen = CreatePen(PS_SOLID, std::max(1, px(1)), qiewer::editorshell::kDividerColor);
+        if (divPen) {
+            const HGDIOBJ oldPen = SelectObject(dc, divPen);
+            MoveToEx(dc, g_rightPropertiesRect.left, g_rightPropertiesRect.top, nullptr);
+            LineTo(dc, g_rightPropertiesRect.right, g_rightPropertiesRect.top);
+            SelectObject(dc, oldPen);
+            DeleteObject(divPen);
+        }
+    }
+    // 1b. Meta bar.
     if (PsdPanelRectVisible(g_inspectorMetaRect)) {
         HPEN divPen = CreatePen(PS_SOLID, 1, qiewer::editorshell::kDividerColor);
         if (divPen) {
@@ -1099,12 +1196,14 @@ void DrawPsdInspectorChromeGdi(HWND hwnd, HDC dc) {
         if (oldFont) SelectObject(dc, oldFont);
     }
 
-    // 2. White card + clipped decorations.
+    // 2. White card(s) + clipped decorations.
     if (PsdPanelRectVisible(g_propertyCardRect)) {
-        qiewer::editorshell::PaintSmoothRoundRect(
-            dc, g_propertyCardRect, 8.0f * scale, qiewer::editorshell::kPanelColor,
-            true, qiewer::editorshell::kSurfaceCard, true,
-            qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+        if (!g_inspectorUsesSectionCards) {
+            qiewer::editorshell::PaintSmoothRoundRect(
+                dc, g_propertyCardRect, 8.0f * scale, qiewer::editorshell::kPanelColor,
+                true, qiewer::editorshell::kSurfaceCard, true,
+                qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+        }
         const int savedClip = SaveDC(dc);
         IntersectClipRect(dc, g_propertyCardInnerRect.left, g_propertyCardInnerRect.top,
                           g_propertyCardInnerRect.right, g_propertyCardInnerRect.bottom);
@@ -1112,6 +1211,45 @@ void DrawPsdInspectorChromeGdi(HWND hwnd, HDC dc) {
             if (item.rect.bottom < g_propertyCardInnerRect.top - 2 ||
                 item.rect.top > g_propertyCardInnerRect.bottom + 2) continue;
             switch (item.kind) {
+                case PsdInspectorItemKind::SectionCard: {
+                    qiewer::editorshell::PaintSmoothRoundRect(
+                        dc, item.rect, 8.0f * scale, qiewer::editorshell::kPanelColor,
+                        true, qiewer::editorshell::kSurfaceCard, true,
+                        qiewer::editorshell::kDividerColor, std::max(1.0f, scale));
+                    const int padX = px(11);
+                    const int hdrTop = item.rect.top + px(6);
+                    const int hdrBottom = item.rect.top + px(26);
+                    int tx = item.rect.left + padX;
+                    if (item.hasIcon) {
+                        const int sz = std::max(10, px(13));
+                        const int cy = (hdrTop + hdrBottom) / 2;
+                        qiewer::lucide::Draw(dc, RECT{tx, cy - sz / 2, tx + sz, cy - sz / 2 + sz},
+                            item.icon, item.tone == PsdSemanticTone::Error
+                                ? qiewer::editorshell::kFeedbackError
+                                : qiewer::editorshell::kNeutralIcon);
+                        tx += sz + px(5);
+                    }
+                    int rightReserve = 0;
+                    if (!item.rightText.empty()) {
+                        rightReserve = px(64);
+                        const HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+                        SetTextColor(dc, item.tone == PsdSemanticTone::Error
+                            ? qiewer::editorshell::kFeedbackError : qiewer::editorshell::kTextSecondary);
+                        RECT rrc{item.rect.right - padX - rightReserve, hdrTop, item.rect.right - padX, hdrBottom};
+                        DrawTextW(dc, item.rightText.c_str(), -1, &rrc,
+                                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        if (oldF) SelectObject(dc, oldF);
+                    }
+                    if (!item.text.empty()) {
+                        const HGDIOBJ oldF = boldFont ? SelectObject(dc, boldFont) : nullptr;
+                        SetTextColor(dc, qiewer::editorshell::kTextPrimary);
+                        RECT lrc{tx, hdrTop, item.rect.right - padX - rightReserve - px(4), hdrBottom};
+                        DrawTextW(dc, item.text.c_str(), -1, &lrc,
+                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        if (oldF) SelectObject(dc, oldF);
+                    }
+                    break;
+                }
                 case PsdInspectorItemKind::CardHeader: {
                     int tx = static_cast<int>(item.rect.left);
                     if (item.hasIcon) {
@@ -1374,6 +1512,46 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
         }
     }
     DrawPsdInspectorChromeD2D(hwnd);
+    if (PsdPanelRectVisible(g_inspectorHeaderRect)) {
+        const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+        const auto toF = [](const RECT& r) {
+            return D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                               static_cast<float>(r.right), static_cast<float>(r.bottom));
+        };
+        const D2D1_RECT_F hdr = toF(g_inspectorHeaderRect);
+        ComPtr<ID2D1SolidColorBrush> hdrBrush;
+        if (SUCCEEDED(g_previewD2dTarget->CreateSolidColorBrush(
+                InspectorD2DColor(fasticc::UiPalette::kSurfaceCard), &hdrBrush)) && hdrBrush) {
+            g_previewD2dTarget->FillRectangle(hdr, hdrBrush.Get());
+            hdrBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kDivider));
+            g_previewD2dTarget->DrawLine(
+                D2D1::Point2F(hdr.left, hdr.bottom - 0.5f),
+                D2D1::Point2F(hdr.right, hdr.bottom - 0.5f),
+                hdrBrush.Get(), std::max(1.0f, scale));
+            hdrBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandAccent));
+            g_previewD2dTarget->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(hdr.left + 14.0f * scale, hdr.top + 13.0f * scale,
+                                hdr.left + 18.0f * scale, hdr.top + 27.0f * scale),
+                    2.0f * scale, 2.0f * scale),
+                hdrBrush.Get());
+            ComPtr<IDWriteFactory> hdrDw;
+            ComPtr<IDWriteTextFormat> hdrFmt;
+            if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                    reinterpret_cast<IUnknown**>(hdrDw.GetAddressOf()))) &&
+                SUCCEEDED(hdrDw->CreateTextFormat(fasticc::UiTypography::family, nullptr,
+                    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    static_cast<float>(fasticc::UiTypography::section) * scale, L"zh-cn", &hdrFmt)) && hdrFmt) {
+                hdrFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                hdrFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                hdrBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kTextPrimary));
+                const wchar_t* hdrTitle = g_workspaceTool == PsdWorkspaceTool::Batch ? L"批量修改" : L"选择 / 移动";
+                g_previewD2dTarget->DrawTextW(hdrTitle, static_cast<UINT32>(wcslen(hdrTitle)), hdrFmt.Get(),
+                    D2D1::RectF(hdr.left + 25.0f * scale, hdr.top, hdr.right - 74.0f * scale, hdr.bottom),
+                    hdrBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
     if (g_workspaceTool == PsdWorkspaceTool::Batch && PsdPanelRectVisible(g_batchSession.layout.panel)) {
         const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
         const auto toF = [](const RECT& r) {
@@ -1398,18 +1576,14 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
             if (fmtSmallRight) { fmtSmallRight->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); fmtSmallRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); fmtSmallRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
 
             const auto& L = g_batchSession.layout;
-            if (PsdPanelRectVisible(L.header) && fmtBold) {
-                const RECT titleRc{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(162 * scale)), L.header.bottom};
-                textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kTextPrimary));
-                g_previewD2dTarget->DrawTextW(L"批量", 2, fmtBold.Get(), toF(titleRc), textBrush.Get());
+            if (PsdPanelRectVisible(L.header) && fmtSmall) {
                 const size_t pendingCnt = BatchEnabledCount();
-                if (pendingCnt > 0 && fmtSmallRight) {
-                    const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
-                    const RECT badgeRc{L.header.left + static_cast<LONG>(std::lround(36 * scale)), L.header.top,
-                                       L.header.right - static_cast<LONG>(std::lround(160 * scale)), L.header.bottom};
-                    textBrush->SetColor(InspectorD2DColor(fasticc::UiPalette::kBrandLightText));
-                    g_previewD2dTarget->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmtSmallRight.Get(), toF(badgeRc), textBrush.Get());
-                }
+                const std::wstring badge = pendingCnt > 0 ? (L"待应用 " + std::to_wstring(pendingCnt) + L" 项") : L"队列操作";
+                const RECT badgeRc{L.header.left, L.header.top,
+                                   L.header.right - static_cast<LONG>(std::lround(104 * scale)), L.header.bottom};
+                textBrush->SetColor(InspectorD2DColor(
+                    pendingCnt > 0 ? fasticc::UiPalette::kBrandLightText : fasticc::UiPalette::kNeutralSecondary));
+                g_previewD2dTarget->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), fmtSmall.Get(), toF(badgeRc), textBrush.Get());
             }
             if (PsdPanelRectVisible(L.typeRow)) {
                 const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(toF(L.typeRow), 6.0f * scale, 6.0f * scale);
@@ -1529,27 +1703,24 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     GetClientRect(hwnd, &client);
     qiewer::editorshell::DrawDockedFrame(dc, client, g_canvasRect);
     DrawPsdInspectorChromeGdi(hwnd, dc);
+    if (PsdPanelRectVisible(g_inspectorHeaderRect)) {
+        const float hdrScale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
+        const wchar_t* hdrTitle = g_workspaceTool == PsdWorkspaceTool::Batch ? L"批量修改" : L"选择 / 移动";
+        qiewer::editorshell::DrawInspectorHeader(dc, g_inspectorHeaderRect, g_uiBoldFont ? g_uiBoldFont : g_uiFont, hdrTitle, hdrScale);
+    }
     if (g_workspaceTool == PsdWorkspaceTool::Batch && PsdPanelRectVisible(g_batchSession.layout.panel)) {
         const float scale = static_cast<float>(PsdWorkspaceDpi(hwnd)) / 96.0f;
         const auto& L = g_batchSession.layout;
         SetBkMode(dc, TRANSPARENT);
         HFONT smallFont = g_uiSmallFont ? g_uiSmallFont : g_uiFont;
-        HFONT boldFont = g_uiBoldFont ? g_uiBoldFont : g_uiFont;
         if (PsdPanelRectVisible(L.header)) {
-            HGDIOBJ oldF = boldFont ? SelectObject(dc, boldFont) : nullptr;
-            SetTextColor(dc, qiewer::editorshell::kTextPrimary);
-            RECT tr = L.header;
-            DrawTextW(dc, L"批量", 2, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (oldF) SelectObject(dc, oldF);
             const size_t pendingCnt = BatchEnabledCount();
-            if (pendingCnt > 0) {
-                oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
-                SetTextColor(dc, qiewer::editorshell::kBrandLightText);
-                RECT br{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(160 * scale)), L.header.bottom};
-                const std::wstring badge = L"待应用 " + std::to_wstring(pendingCnt);
-                DrawTextW(dc, badge.c_str(), -1, &br, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                if (oldF) SelectObject(dc, oldF);
-            }
+            const std::wstring badge = pendingCnt > 0 ? (L"待应用 " + std::to_wstring(pendingCnt) + L" 项") : L"队列操作";
+            HGDIOBJ oldF = smallFont ? SelectObject(dc, smallFont) : nullptr;
+            SetTextColor(dc, pendingCnt > 0 ? qiewer::editorshell::kBrandLightText : qiewer::editorshell::kTextSecondary);
+            RECT br{L.header.left, L.header.top, L.header.right - static_cast<LONG>(std::lround(104 * scale)), L.header.bottom};
+            DrawTextW(dc, badge.c_str(), -1, &br, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (oldF) SelectObject(dc, oldF);
         }
         if (PsdPanelRectVisible(L.typeRow)) {
             qiewer::editorshell::PaintSmoothRoundRect(dc, L.typeRow, 6.0f * scale,
@@ -1799,9 +1970,23 @@ PsdSelectionOverlay BuildPsdSelectionOverlay(HWND hwnd, const RECT& dr) {
                     if (geom.outTop > 0) out.overflowBadge += L"上+" + std::to_wstring(geom.outTop) + L"px";
                     while (!out.overflowBadge.empty() && out.overflowBadge.back() == L' ') out.overflowBadge.pop_back();
                 }
+                if (HasTextGeometryTransform(layer) && layer.originalBounds) {
+                    const auto& ob = *layer.originalBounds;
+                    const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+                    const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+                    const double cx = (static_cast<double>(ob[1] + ob[3]) * 0.5) + layer.translationX;
+                    const double cy = (static_cast<double>(ob[0] + ob[2]) * 0.5) + layer.translationY;
+                    const double hw = origW * layer.scaleX * 0.5;
+                    const double hh = origH * layer.scaleY * 0.5;
+                    out.outline = D2D1::RectF(
+                        static_cast<float>(dr.left + (cx - hw) * sx),
+                        static_cast<float>(dr.top + (cy - hh) * sy),
+                        static_cast<float>(dr.left + (cx + hw) * sx),
+                        static_cast<float>(dr.top + (cy + hh) * sy));
+                }
                 out.label = L"T  " + (layer.editedName.empty() ? L"(未命名文字层)" : layer.editedName);
-                out.showHandles = CanEditParagraphTextBox(layer) &&
-                    TextVisualEditCapability(*g_doc, idx).supported;
+                out.showHandles = (CanEditParagraphTextBox(layer) && TextVisualEditCapability(*g_doc, idx).supported) ||
+                    PsdTextGeometryScaleEnabled(*g_doc, idx);
                 return out;
             }
         }
@@ -2515,31 +2700,59 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
             auto& cur = g_doc->info(i);
             const double totalDx = static_cast<double>(g_previewDragLatest.x - g_previewDragLast.x) / sx;
             const double totalDy = static_cast<double>(g_previewDragLatest.y - g_previewDragLast.y) / sy;
-            if (g_previewResizeHandle != PsdResizeHandle::None && CanEditParagraphTextBox(cur)) {
-                const auto nextBoxDoc = ComputeResizedContainer(
-                    g_previewResizeBaseContainer, g_previewResizeHandle, totalDx, totalDy, false);
-                if (auto spec = g_imageInteractionBaseline->textRenderSpec(i)) {
-                    const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
-                    const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
-                    const double newLocalW = std::max(12.0, nextBoxDoc.width / ex);
-                    const double newLocalH = std::max(12.0, nextBoxDoc.height / ey);
-                    const double dLeft = nextBoxDoc.x - g_previewResizeBaseContainer.x;
-                    const double dTop = nextBoxDoc.y - g_previewResizeBaseContainer.y;
-                    SetTextMoveDraft(cur, before.translationX + dLeft, before.translationY + dTop);
-                    cur.editedTextBox = std::array<double, 4>{
-                        spec->text_box_left, spec->text_box_top,
-                        spec->text_box_left + newLocalW, spec->text_box_top + newLocalH};
-                    cur.textBoxChanged = true;
-                    cur.textBoxLeft = (*cur.editedTextBox)[0];
-                    cur.textBoxTop = (*cur.editedTextBox)[1];
-                    cur.textBoxRight = (*cur.editedTextBox)[2];
-                    cur.textBoxBottom = (*cur.editedTextBox)[3];
-                    RecomputeTextLayerDirty(cur);
-                    SetDoubleControl(g_containerWEdit, nextBoxDoc.width);
-                    SetDoubleControl(g_containerHEdit, nextBoxDoc.height);
-                    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+            if (g_previewResizeHandle != PsdResizeHandle::None) {
+                if (g_textEditPending && CanEditParagraphTextBox(cur)) {
+                    // Double-click text edit mode: drag adjusts paragraph wrap-box only.
+                    const auto nextBoxDoc = ComputeResizedContainer(
+                        g_previewResizeBaseContainer, g_previewResizeHandle, totalDx, totalDy, false);
+                    if (auto spec = g_imageInteractionBaseline->textRenderSpec(i)) {
+                        const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+                        const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                        const double newLocalW = std::max(12.0, nextBoxDoc.width / ex);
+                        const double newLocalH = std::max(12.0, nextBoxDoc.height / ey);
+                        const double dLeft = nextBoxDoc.x - g_previewResizeBaseContainer.x;
+                        const double dTop = nextBoxDoc.y - g_previewResizeBaseContainer.y;
+                        SetTextMoveDraft(cur, before.translationX + dLeft, before.translationY + dTop);
+                        cur.editedTextBox = std::array<double, 4>{
+                            spec->text_box_left, spec->text_box_top,
+                            spec->text_box_left + newLocalW, spec->text_box_top + newLocalH};
+                        cur.textBoxChanged = true;
+                        cur.textBoxLeft = (*cur.editedTextBox)[0];
+                        cur.textBoxTop = (*cur.editedTextBox)[1];
+                        cur.textBoxRight = (*cur.editedTextBox)[2];
+                        cur.textBoxBottom = (*cur.editedTextBox)[3];
+                        RecomputeTextLayerDirty(cur);
+                        SetDoubleControl(g_containerWEdit, nextBoxDoc.width);
+                        SetDoubleControl(g_containerHEdit, nextBoxDoc.height);
+                        if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    }
+                    return;
                 }
-                return;
+                if (PsdTextGeometryScaleEnabled(*g_doc, i) && cur.originalBounds) {
+                    // Outside text edit mode: drag scales the whole text layer uniformly (or free with Shift/unlocked).
+                    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    const bool lockAspect = cur.aspectLocked && !shift;
+                    const auto nextDoc = ComputeResizedContainer(
+                        g_previewResizeBaseContainer, g_previewResizeHandle, totalDx, totalDy, lockAspect);
+                    const auto& ob = *cur.originalBounds;
+                    const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+                    const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+                    cur.scaleX = std::clamp(nextDoc.width / origW, 0.05, 20.0);
+                    cur.scaleY = std::clamp(nextDoc.height / origH, 0.05, 20.0);
+                    const double baseCx = g_previewResizeBaseContainer.x + g_previewResizeBaseContainer.width * 0.5;
+                    const double baseCy = g_previewResizeBaseContainer.y + g_previewResizeBaseContainer.height * 0.5;
+                    const double nextCx = nextDoc.x + nextDoc.width * 0.5;
+                    const double nextCy = nextDoc.y + nextDoc.height * 0.5;
+                    SetTextMoveDraft(cur, before.translationX + (nextCx - baseCx), before.translationY + (nextCy - baseCy));
+                    RecomputeTextLayerDirty(cur);
+                    g_loadingUi = true;
+                    SetDoubleControl(g_containerWEdit, origW * cur.scaleX);
+                    SetDoubleControl(g_containerHEdit, origH * cur.scaleY);
+                    g_loadingUi = false;
+                    UpdateViewportDragPreview();
+                    if (g_imagePreview) InvalidateRect(g_imagePreview, &g_canvasRect, FALSE);
+                    return;
+                }
             }
             SetTextMoveDraft(cur, before.translationX + totalDx, before.translationY + totalDy);
             if (cur.clipping == 0 && g_clippingMoveMode == PsdClippingMoveMode::Linked) {
@@ -2690,6 +2903,7 @@ void CancelPsdImageInteraction() {
     if (g_finishingImageInteraction) return;
     const bool hadTransaction = static_cast<bool>(g_imageInteractionBaseline);
     const bool groupMove = g_imageInteractionLayer == GroupInteractionIdentity;
+    const bool textMove = g_imageInteractionLayer < -1 && !groupMove;
     const bool wasDragging = g_previewDragging;
     g_previewDragging = false;
     StopImageScaleFrameTimer();
@@ -2709,6 +2923,9 @@ void CancelPsdImageInteraction() {
             RefreshUnifiedLayerRowsPreserveSelection();
             if (const auto sel = CurrentUnifiedSelectionRef(); sel && sel->group)
                 LoadGroupLayerIntoUi(*sel);
+        } else if (textMove && g_selectedLayer >= 0 &&
+                   static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
+            LoadLayerIntoUi(g_selectedLayer);
         }
         if (!g_closing && g_psdReadiness != PsdWorkspaceReadiness::Closing)
             RebuildImagePreviewCache();
@@ -2908,25 +3125,55 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                             return 0;
                         }
                     } else if (overlay.isText && PsdCanMutate() && g_selectedLayer >= 0 &&
-                        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-                        CanEditParagraphTextBox(g_doc->info(static_cast<size_t>(g_selectedLayer))) &&
-                        TextVisualEditCapability(*g_doc, static_cast<size_t>(g_selectedLayer)).supported) {
+                        static_cast<size_t>(g_selectedLayer) < g_doc->layerCount()) {
                         const size_t tIdx = static_cast<size_t>(g_selectedLayer);
                         const auto& tli = g_doc->info(tIdx);
-                        if (auto spec = g_doc->textRenderSpec(tIdx)) {
-                            const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
-                            const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                        const bool editWrapBox = g_textEditPending && CanEditParagraphTextBox(tli) &&
+                            TextVisualEditCapability(*g_doc, tIdx).supported;
+                        const bool scaleText = !editWrapBox && tli.originalBounds.has_value() &&
+                            PsdTextGeometryScaleEnabled(*g_doc, tIdx);
+                        if (editWrapBox) {
+                            if (auto spec = g_doc->textRenderSpec(tIdx)) {
+                                const double ex = std::max(1e-6, std::hypot(spec->transform_xx, spec->transform_xy));
+                                const double ey = std::max(1e-6, std::hypot(spec->transform_yx, spec->transform_yy));
+                                auto baseline = SnapshotPsdDocument(g_selectedLayer);
+                                if (baseline) {
+                                    g_imageInteractionBaseline = std::move(baseline);
+                                    g_imageInteractionLayer = TextInteractionIdentity(g_selectedLayer);
+                                    g_previewResizeHandle = handle;
+                                    g_previewResizeBaseContainer = LayerContainerState{
+                                        spec->origin_x + spec->text_box_left * ex + tli.translationX,
+                                        spec->origin_y + spec->text_box_top * ey + tli.translationY,
+                                        (spec->text_box_right - spec->text_box_left) * ex,
+                                        (spec->text_box_bottom - spec->text_box_top) * ey,
+                                        0.0};
+                                    g_previewDragging = true;
+                                    g_previewDragLast = g_previewDragLatest = pt;
+                                    g_previewDragFramePending = false;
+                                    SetCapture(hwnd);
+                                    if (GetCapture() != hwnd) CancelPsdImageInteraction();
+                                    SetFocus(hwnd);
+                                    return 0;
+                                }
+                            }
+                        } else if (scaleText) {
                             auto baseline = SnapshotPsdDocument(g_selectedLayer);
                             if (baseline) {
                                 g_imageInteractionBaseline = std::move(baseline);
                                 g_imageInteractionLayer = TextInteractionIdentity(g_selectedLayer);
+                                const auto& ob = *tli.originalBounds;
+                                const double origW = std::max(1.0, static_cast<double>(ob[3] - ob[1]));
+                                const double origH = std::max(1.0, static_cast<double>(ob[2] - ob[0]));
+                                const double cx = (static_cast<double>(ob[1] + ob[3]) * 0.5) + tli.translationX;
+                                const double cy = (static_cast<double>(ob[0] + ob[2]) * 0.5) + tli.translationY;
+                                const double dw = origW * tli.scaleX;
+                                const double dh = origH * tli.scaleY;
                                 g_previewResizeHandle = handle;
                                 g_previewResizeBaseContainer = LayerContainerState{
-                                    spec->origin_x + spec->text_box_left * ex + tli.translationX,
-                                    spec->origin_y + spec->text_box_top * ey + tli.translationY,
-                                    (spec->text_box_right - spec->text_box_left) * ex,
-                                    (spec->text_box_bottom - spec->text_box_top) * ey,
-                                    0.0};
+                                    cx - dw * 0.5, cy - dh * 0.5, dw, dh, tli.rotationDegrees};
+                                auto activeViewportScene = ResolveActiveViewportScene();
+                                CancelExactPreviewWork();
+                                PrepareViewportDragPreviewBaseFrom(true, std::move(activeViewportScene));
                                 g_previewDragging = true;
                                 g_previewDragLast = g_previewDragLatest = pt;
                                 g_previewDragFramePending = false;

@@ -10,15 +10,18 @@
 #include <commctrl.h>
 #include <objbase.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <utility>
@@ -63,19 +66,26 @@ std::filesystem::path TempFile(const wchar_t* name, const char* bytes) {
     return path;
 }
 
-std::string BuildSyntheticAiPdf() {
+std::string BuildSyntheticAiPdf(bool includeGroup = false) {
     std::vector<std::string> objects;
     objects.push_back("<< /Type /Catalog /Pages 2 0 R >>");
     objects.push_back(
         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 160 80] >>");
     objects.push_back(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 80] /CropBox [0 0 160 80] "
-        "/Resources << /ProcSet [/PDF] >> "
-        "/Contents 4 0 R >>");
-    const std::string content = "0.95 0.55 0.08 rg\n20 10 120 60 re f\n";
+        + std::string(includeGroup ? "/Resources << /XObject << /Fm1 5 0 R >> >> " : "/Resources << /ProcSet [/PDF] >> ")
+        + "/Contents 4 0 R >>");
+    const std::string content = includeGroup
+        ? "q /Fm1 Do Q\n0.95 0.55 0.08 rg\n90 10 60 60 re f\n"
+        : "0.95 0.55 0.08 rg\n20 10 120 60 re f\n";
     objects.push_back(
         "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" +
         content + "endstream");
+    if (includeGroup) {
+        const std::string form = "0.1 0.4 0.8 rg\n10 10 60 60 re f\n";
+        objects.push_back("<< /Type /XObject /Subtype /Form /BBox [0 0 80 80] "
+            "/Resources << >> /Length " + std::to_string(form.size()) + " >>\nstream\n" + form + "endstream");
+    }
 
     std::string pdf = "%PDF-1.4\n";
     std::vector<std::size_t> offsets(objects.size() + 1u, 0u);
@@ -99,9 +109,9 @@ std::string BuildSyntheticAiPdf() {
     return "%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator\n" + pdf;
 }
 
-std::filesystem::path WriteSyntheticAiSample() {
-    const auto path = TestArtifactRoot() / L"synthetic-pdf-compatible.ai";
-    const std::string bytes = BuildSyntheticAiPdf();
+std::filesystem::path WriteSyntheticAiSample(bool includeGroup = false) {
+    const auto path = TestArtifactRoot() / (includeGroup ? L"synthetic-group-interaction.ai" : L"synthetic-pdf-compatible.ai");
+    const std::string bytes = BuildSyntheticAiPdf(includeGroup);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     return out.good() ? path : std::filesystem::path{};
@@ -571,6 +581,272 @@ bool ReplaceAiColorEditByKeyboard(HWND colorEdit, const std::wstring& text) {
     return AiControlText(colorEdit) == text;
 }
 
+// The picker is a native modal popup. Close only the popup owned by this
+// test thread after observing that the real swatch opened it.
+bool aiTestPickerObserved = false;
+void CALLBACK CloseAiTestPicker(HWND, UINT, UINT_PTR timer, DWORD) {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM) -> BOOL {
+        wchar_t name[128]{};
+        if (GetClassNameW(window, name, 128) &&
+            std::wcscmp(name, L"QiewerHslColorPickerPopup") == 0) {
+            aiTestPickerObserved = true;
+            PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+            return FALSE;
+        }
+        return TRUE;
+    }, 0);
+    if (aiTestPickerObserved) KillTimer(nullptr, timer);
+}
+
+bool CheckAiMixedSelectionAndTreeNavigation() {
+    const auto sample = WriteSyntheticAiSample(true);
+    if (sample.empty()) {
+        std::wcerr << L"AI mixed GUI: fixture write failed\n";
+        return false;
+    }
+    const wchar_t* stage = L"register host";
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&common);
+    constexpr wchar_t hostClass[] = L"QiewerAiMixedSelectionTestHost";
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = AiKeyboardHostWindowProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = hostClass;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        if (SUCCEEDED(com)) CoUninitialize();
+        return false;
+    }
+    AiKeyboardHostProbe probe;
+    stage = L"create host";
+    HWND host = CreateWindowExW(WS_EX_TOOLWINDOW, hostClass, L"AI selection regression",
+        WS_OVERLAPPEDWINDOW, 60, 60, 1100, 800, nullptr, nullptr, instance, &probe);
+    HWND workspace = nullptr;
+    bool ok = host != nullptr;
+    qiewer::aiedit::OpenOptions options;
+    options.parent = host;
+    options.instance = instance;
+    options.path = sample.wstring();
+    options.generation = 74u;
+    options.animateEntry = false;
+    if (ok) {
+        stage = L"open workspace";
+        workspace = qiewer::aiedit::Open(options);
+        ok = workspace != nullptr;
+    }
+    HWND tree = ok ? GetDlgItem(workspace, kAiTreeControlId) : nullptr;
+    HWND edit = ok ? GetDlgItem(workspace, kAiColorValueControlId) : nullptr;
+    HWND swatch = ok ? GetDlgItem(workspace, 1128) : nullptr;
+    HWND undo = ok ? GetDlgItem(workspace, kAiUndoControlId) : nullptr;
+    HTREEITEM group = nullptr, leaf = nullptr;
+    if (ok) {
+        stage = L"wait for group and leaf root items";
+        ok = PumpAiKeyboardUntil([&] {
+            group = TreeView_GetRoot(tree);
+            leaf = group ? TreeView_GetNextSibling(tree, group) : nullptr;
+            return group && leaf;
+        }, 12000u);
+    }
+    if (ok) {
+        ShowWindow(host, SW_SHOWNOACTIVATE);
+        ShowWindow(workspace, SW_SHOWNA);
+        stage = L"select leaf and initialize color controls";
+        SendMessageW(workspace, WM_KEYDOWN, 'C', 0);
+        TreeView_SelectItem(tree, leaf);
+        const std::wstring leafColor = AiControlText(edit);
+        ok = IsWindowEnabled(swatch) && !leafColor.empty();
+        auto ctrlSelect = [&](HTREEITEM item) {
+            BYTE original[256]{}, pressed[256]{};
+            if (!GetKeyboardState(original)) return false;
+            std::copy(std::begin(original), std::end(original), std::begin(pressed));
+            pressed[VK_CONTROL] |= 0x80;
+            pressed[VK_LCONTROL] |= 0x80;
+            if (!SetKeyboardState(pressed)) return false;
+            const BOOL selected = TreeView_SelectItem(tree, item);
+            SetKeyboardState(original);
+            return selected != FALSE;
+        };
+        // Both insertion orders must use the eligible leaf's color.
+        if (ok) {
+            stage = L"group then Ctrl-leaf selection";
+            ok = TreeView_SelectItem(tree, group) && ctrlSelect(leaf) &&
+                IsWindowEnabled(swatch) && AiControlText(edit) == leafColor;
+        }
+        if (ok) {
+            stage = L"open and cancel native picker";
+            aiTestPickerObserved = false;
+            const UINT_PTR timer = SetTimer(nullptr, 0, 50, CloseAiTestPicker);
+            if (!timer) ok = false;
+            else {
+                SendMessageW(workspace, WM_COMMAND, MAKEWPARAM(1128, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(swatch));
+                KillTimer(nullptr, timer);
+                ok = aiTestPickerObserved;
+            }
+        }
+        const std::wstring changed = leafColor == L"#112233" ? L"#445566" : L"#112233";
+        if (ok) {
+            stage = L"enter changed color";
+            ok = ReplaceAiColorEditByKeyboard(edit, changed);
+        }
+        if (ok) {
+            stage = L"wait for color batch history";
+            ok = PumpAiKeyboardUntil([&] { return IsWindowEnabled(undo) != FALSE; }, 3000u);
+        }
+        if (ok) {
+            stage = L"undo color batch";
+            SendMessageW(workspace, WM_COMMAND, MAKEWPARAM(kAiUndoControlId, BN_CLICKED),
+                reinterpret_cast<LPARAM>(undo));
+            ok = AiControlText(edit) == leafColor;
+        }
+        if (ok) {
+            stage = L"leaf then Ctrl-group selection";
+            ok = TreeView_SelectItem(tree, group) && TreeView_SelectItem(tree, leaf) &&
+                ctrlSelect(group) && IsWindowEnabled(swatch) && AiControlText(edit) == leafColor;
+        }
+        if (!ok) {
+            std::wcerr << L"AI mixed GUI color: leaf=[" << leafColor << L"] current=["
+                << AiControlText(edit) << L"] swatch=" << IsWindowEnabled(swatch)
+                << L" undo=" << IsWindowEnabled(undo) << L" picker=" << aiTestPickerObserved << L"\n";
+        }
+    }
+    if (ok) {
+        // Position only the test host so its row actions lie under the
+        // existing cursor. No cursor movement or global input is required.
+        stage = L"measure tree and cursor";
+        POINT cursor{};
+        ok = GetCursorPos(&cursor) != FALSE;
+        if (ok) {
+            TreeView_Expand(tree, group, TVE_COLLAPSE);
+            RECT row{};
+            auto positionHost = [&](int index, POINT& action) {
+                // Selecting the other root can scroll the group out of view.
+                // Measure its actual row after scrolling, just as the
+                // production row-action geometry does.
+                TreeView_EnsureVisible(tree, group);
+                RECT client{};
+                if (!TreeView_GetItemRect(tree, group, &row, FALSE) ||
+                    !GetClientRect(tree, &client)) {
+                    std::wcerr << L"AI position: row/client unavailable\n";
+                    return false;
+                }
+                const UINT dpi = GetDpiForWindow(tree);
+                const auto px = [dpi](int n) { return MulDiv(n, static_cast<int>(dpi), 96); };
+                const int size = std::max(20, px(22));
+                const int inset = std::max(5, px(7));
+                const int gap = std::max(2, px(2));
+                RECT target{};
+                if (index == 0) {
+                    const int chevronSize = std::max(14, px(16));
+                    const int left = static_cast<int>(row.left) + px(8);
+                    const int top = static_cast<int>(row.top) +
+                        std::max(1, static_cast<int>(row.bottom - row.top - chevronSize) / 2);
+                    target = RECT{left, top, left + chevronSize, top + chevronSize};
+                } else {
+                    const int top = static_cast<int>(row.top) +
+                        std::max(1, static_cast<int>(row.bottom - row.top - size) / 2);
+                    const int right = static_cast<int>(client.right) - inset -
+                        (index == 1 ? size + gap : 0);
+                    target = RECT{right - size, top, right, top + size};
+                }
+                action = POINT{(target.left + target.right) / 2, (target.top + target.bottom) / 2};
+                POINT screen = action;
+                RECT bounds{};
+                if (!ClientToScreen(tree, &screen) || !GetWindowRect(host, &bounds) ||
+                    !SetWindowPos(host, nullptr, bounds.left + cursor.x - screen.x,
+                        bounds.top + cursor.y - screen.y, 0, 0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+                    std::wcerr << L"AI position: host move failed " << GetLastError() << L"\n";
+                    return false;
+                }
+                constexpr UINT marker = WM_APP + 87;
+                MSG msg{};
+                if (!PostMessageW(tree, marker, 0, 0) ||
+                    GetMessageW(&msg, tree, marker, marker) <= 0) {
+                    std::wcerr << L"AI position: marker failed " << GetLastError() << L"\n";
+                    return false;
+                }
+                POINT actual = msg.pt;
+                ScreenToClient(tree, &actual);
+                TVHITTESTINFO hit{};
+                hit.pt = actual;
+                TreeView_HitTest(tree, &hit);
+                // DPI rounding and a moving cursor can shift the queued
+                // position. The real hit must still be inside this action.
+                const bool matched = hit.hItem == group && PtInRect(&target, actual);
+                if (!matched) {
+                    std::wcerr << L"AI position " << index
+                        << L" cursor=(" << cursor.x << L"," << cursor.y << L")"
+                        << L" marker=(" << msg.pt.x << L"," << msg.pt.y << L")"
+                        << L" target=(" << action.x << L"," << action.y << L")"
+                        << L" actual=(" << actual.x << L"," << actual.y << L")"
+                        << L" targetRect=(" << target.left << L"," << target.top << L"," << target.right << L"," << target.bottom << L")"
+                        << L" row=(" << row.left << L"," << row.top << L"," << row.right << L"," << row.bottom << L")"
+                        << L" hit=" << hit.hItem << L" group=" << group << L" flags=" << hit.flags << L"\n";
+                }
+                return matched;
+            };
+            for (int index = 0; ok && index != 3; ++index) {
+                stage = index == 0 ? L"chevron keyboard navigation" :
+                    (index == 1 ? L"visibility keyboard navigation" : L"export keyboard navigation");
+                POINT action{};
+                const bool selected = TreeView_SelectItem(tree, group) != FALSE;
+                ok = selected && positionHost(index, action);
+                if (!ok) {
+                    std::wcerr << L"AI position: group selection=" << selected
+                        << L" current=" << TreeView_GetSelection(tree) << L"\n";
+                    break;
+                }
+                SendMessageW(tree, WM_KEYDOWN, VK_DOWN, 0);
+                ok = TreeView_GetSelection(tree) == leaf;
+                if (ok) ok = TreeView_SelectItem(tree, group) && TreeView_GetSelection(tree) == group;
+            }
+            // Exercise the production selection gate with its real workspace
+            // and message position. Native mouse button dispatch is not
+            // asserted because queued mouse messages can change that position.
+            constexpr UINT sources[] = {TVC_BYMOUSE, TVC_BYKEYBOARD, TVC_UNKNOWN};
+            for (int index = 0; ok && index != 3; ++index) {
+                stage = index == 0 ? L"chevron selection gate" :
+                    (index == 1 ? L"visibility selection gate" : L"export selection gate");
+                POINT action{};
+                ok = TreeView_SelectItem(tree, leaf) && positionHost(index, action);
+                if (!ok) break;
+                const HTREEITEM selectedBefore = TreeView_GetSelection(tree);
+                for (const UINT source : sources) {
+                    NMTREEVIEWW change{};
+                    change.hdr.hwndFrom = tree;
+                    change.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(tree));
+                    change.hdr.code = TVN_SELCHANGINGW;
+                    change.action = source;
+                    change.itemOld.hItem = leaf;
+                    change.itemNew.hItem = group;
+                    const LRESULT result = SendMessageW(workspace, WM_NOTIFY, change.hdr.idFrom,
+                        reinterpret_cast<LPARAM>(&change));
+                    const HTREEITEM selectedAfter = TreeView_GetSelection(tree);
+                    const LRESULT expected = source == TVC_BYMOUSE ? TRUE : FALSE;
+                    if (result != expected || selectedBefore != leaf || selectedAfter != leaf) {
+                        std::wcerr << L"AI selection gate " << index << L" action=" << source
+                            << L" result=" << result << L" expected=" << expected
+                            << L" selection=" << selectedBefore << L"->" << selectedAfter << L"\n";
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            std::wcout << L"AI mouse button dispatch: NOT_RUN (queued mouse message position is unstable)\n";
+        }
+    }
+    if (workspace && qiewer::aiedit::IsWorkspace(workspace)) qiewer::aiedit::ForceClose(workspace);
+    PumpAiKeyboardMessages(100);
+    qiewer::aiedit::ShutdownNativeExecution();
+    if (host && IsWindow(host)) DestroyWindow(host);
+    if (SUCCEEDED(com)) CoUninitialize();
+    if (!ok) std::wcerr << L"AI mixed GUI failed at: " << stage << L"\n";
+    std::wcout << L"QiewerAiElementEdit mixed selection/tree navigation: " << (ok ? L"OK" : L"FAILED") << L"\n";
+    return ok;
+}
+
 bool CheckAiEscKeyboardBehavior() {
     const auto sample = WriteSyntheticAiSample();
     if (sample.empty()) {
@@ -653,7 +929,14 @@ bool CheckAiEscKeyboardBehavior() {
             LOWORD(margins) > 0 && HIWORD(margins) > 0 &&
             (GetWindowLongPtrW(status, GWL_STYLE) & SS_CENTERIMAGE) == 0 &&
             (GetWindowLongPtrW(tree, GWL_STYLE) & TVS_INFOTIP) != 0;
-        if (!ok) std::wcerr << L"AI property row / tree presentation layout failed\n";
+        if (!ok) {
+            std::wcerr << L"AI property row / tree presentation layout failed"
+                << L" value=(" << valueRect.left << L"," << valueRect.top << L"," << valueRect.right << L"," << valueRect.bottom << L")"
+                << L" swatch=(" << swatchRect.left << L"," << swatchRect.top << L"," << swatchRect.right << L"," << swatchRect.bottom << L")"
+                << L" margins=(" << LOWORD(margins) << L"," << HIWORD(margins) << L")"
+                << L" statusStyle=" << std::hex << GetWindowLongPtrW(status, GWL_STYLE)
+                << L" treeStyle=" << GetWindowLongPtrW(tree, GWL_STYLE) << std::dec << L"\n";
+        }
     }
     std::wstring original = ok ? AiControlText(colorEdit) : std::wstring{};
     std::wstring changed = original == L"#112233" ? L"#445566" : L"#112233";
@@ -833,6 +1116,7 @@ int main(int argc, char** argv) {
         std::filesystem::remove(invalid, ec);
     }
     if (runGui) ok = CheckAiEscKeyboardBehavior() && ok;
+    if (runGui) ok = CheckAiMixedSelectionAndTreeNavigation() && ok;
 
     if (!ok) {
         std::wcerr << L"QiewerAiElementEdit self-test failed\n";

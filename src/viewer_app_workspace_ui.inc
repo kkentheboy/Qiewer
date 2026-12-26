@@ -4930,7 +4930,11 @@
         state.currentImageAnimated = currentImage_ && currentImage_->IsAnimated();
         state.structuredDocument = !gateSourcePath.empty() &&
             (IsPsdExtension(gateSourcePath) || IsAiExtension(gateSourcePath));
-        state.structuredEditReady = state.hasImage && !state.foregroundLoadBusy;
+        // AI element edit runs on its own independent PDFium worker and never
+        // consumes the browse raster decode pipeline, so a transient foreground
+        // scheduling fence must not disable or flicker its Edit entry button.
+        state.structuredEditReady = state.hasImage &&
+            (IsAiExtension(gateSourcePath) || !state.foregroundLoadBusy);
         state.editWorkspaceActive = editWorkspaceRuntime_.Active();
         state.editWorkspaceHasOriginalPreview = editWorkspaceRuntime_.OriginalPreview() != nullptr;
         state.editWorkspaceHasSourcePath = !editWorkspaceRuntime_.SourcePath().empty();
@@ -7788,8 +7792,28 @@
                 const std::vector<std::wstring> initialPaths =
                     workspaceMode_ == WorkspaceMode::Normal && IsOrdinary2DBrowsePath(source)
                         ? std::vector<std::wstring>{source} : std::vector<std::wstring>{};
+                fasticc::BatchConversionOnboardingTip onboardingTip{};
+                if (ShouldAutoShowOnboarding() &&
+                    settings_.onboardingWelcomeVersion >= fasticc::kCurrentOnboardingWelcomeVersion &&
+                    !fasticc::IsOnboardingTipRead(settings_, fasticc::OnboardingTipBit::BatchConvert) &&
+                    (onboardingSessionDismissedMask_ &
+                        fasticc::OnboardingTipMask(fasticc::OnboardingTipBit::BatchConvert)) == 0u) {
+                    const auto content = fasticc::BuildOnboardingTipContent(
+                        fasticc::OnboardingTipBit::BatchConvert, settings_);
+                    onboardingTip.enabled = true;
+                    onboardingTip.title = content.title;
+                    onboardingTip.bullets = content.bullets;
+                    onboardingTip.footerHint = content.footerHint;
+                    const std::uint32_t mask =
+                        fasticc::OnboardingTipMask(fasticc::OnboardingTipBit::BatchConvert);
+                    onboardingTip.onAcknowledged = [this, mask]() {
+                        onboardingSessionDismissedMask_ |= mask;
+                        (void)fasticc::PersistOnboardingModeTipRead(settings_, mask);
+                    };
+                }
                 fasticc::ShowBatchConversionDialog(
-                    hwnd_, GetModuleHandleW(nullptr), initialPaths, MakeBatchConversionCallbacks());
+                    hwnd_, GetModuleHandleW(nullptr), initialPaths, MakeBatchConversionCallbacks(),
+                    fasticc::ImageOutputIntent::ManualConvert, std::move(onboardingTip));
                 return true;
             }
             case kOperationOcr:

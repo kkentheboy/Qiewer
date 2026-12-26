@@ -357,6 +357,21 @@ bool PaintWithD2D(WorkspaceState& s) {
             if (!s.exitAnimationActive) {
                 editorshell::DrawDockedFrame(interopDc, rc, s.canvasRect);
                 const float scale = static_cast<float>(WorkspaceDpi(s.hwnd)) / 96.0f;
+                editorshell::DrawInspectorHeader(
+                    interopDc, s.inspectorHeaderRect,
+                    s.sectionFont ? s.sectionFont : s.uiFont,
+                    s.toolMode == ToolMode::SingleColor ? L"单色修改"
+                        : s.toolMode == ToolMode::ColorCluster ? L"颜色簇"
+                        : s.toolMode == ToolMode::Transform ? L"移动 / 缩放"
+                        : L"选择 / 移动",
+                    scale);
+                if (s.hasPropertyCard && s.propertyCardRect.right > s.propertyCardRect.left &&
+                    s.propertyCardRect.bottom > s.propertyCardRect.top) {
+                    editorshell::PaintSmoothRoundRect(
+                        interopDc, s.propertyCardRect, 10.0f * scale,
+                        editorshell::kPanelColor, true, editorshell::kSurfaceCard,
+                        true, editorshell::kDividerColor, std::max(1.0f, scale));
+                }
                 editorshell::DrawHistoryPane(interopDc, s.inspectorSplit, s.uiFont, s.historyCollapsed,
                     static_cast<int>(s.history.size() + 1), static_cast<int>(s.historyCursor),
                     s.historyScroll, scale,
@@ -527,6 +542,21 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
         // remain the owners of their controls; this is presentation only.
         editorshell::DrawDockedFrame(dc, rc, s.canvasRect);
         const float scale = static_cast<float>(WorkspaceDpi(s.hwnd))/96.0f;
+        editorshell::DrawInspectorHeader(
+            dc, s.inspectorHeaderRect,
+            s.sectionFont ? s.sectionFont : s.uiFont,
+            s.toolMode == ToolMode::SingleColor ? L"单色修改"
+                : s.toolMode == ToolMode::ColorCluster ? L"颜色簇"
+                : s.toolMode == ToolMode::Transform ? L"移动 / 缩放"
+                : L"选择 / 移动",
+            scale);
+        if (s.hasPropertyCard && s.propertyCardRect.right > s.propertyCardRect.left &&
+            s.propertyCardRect.bottom > s.propertyCardRect.top) {
+            editorshell::PaintSmoothRoundRect(
+                dc, s.propertyCardRect, 10.0f * scale,
+                editorshell::kPanelColor, true, editorshell::kSurfaceCard,
+                true, editorshell::kDividerColor, std::max(1.0f, scale));
+        }
         editorshell::DrawHistoryPane(dc,s.inspectorSplit,s.uiFont,s.historyCollapsed,
             static_cast<int>(s.history.size()+1),static_cast<int>(s.historyCursor),s.historyScroll,scale,
             [&s](int i) -> std::wstring {

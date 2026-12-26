@@ -249,6 +249,31 @@ int RunRecycleChild(int argc, wchar_t** argv) {
     return result.recycled ? 0 : 5;
 }
 
+#if !defined(QIEWER_ENABLE_TEST_HOOKS)
+bool CompleteChildWithoutSignal(
+    const std::wstring& commandLine, HANDLE event, const std::wstring& workingDirectory) {
+    std::vector<wchar_t> command(commandLine.begin(), commandLine.end());
+    command.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+            CREATE_UNICODE_ENVIRONMENT, nullptr, workingDirectory.c_str(), &startup, &process))
+        return false;
+    const bool finished = WaitForSingleObject(process.hProcess, 10000u) == WAIT_OBJECT_0;
+    DWORD exitCode = STILL_ACTIVE;
+    const bool gotExit = finished && GetExitCodeProcess(process.hProcess, &exitCode);
+    if (!finished) {
+        TerminateProcess(process.hProcess, 0xC000013Au);
+        WaitForSingleObject(process.hProcess, 10000u);
+    }
+    const bool ignored = WaitForSingleObject(event, 0u) == WAIT_TIMEOUT;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return finished && gotExit && exitCode == 0u && ignored;
+}
+#endif
+
 bool InterruptChildAtEvent(
     const std::wstring& commandLine,
     HANDLE event,
@@ -300,10 +325,20 @@ int RunTransactionParentTest() {
     assert(cancelledNativeRecycle.recoveryPath.empty());
     {
         ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        bool cancellationChecked = false;
         const auto controlledNativeRecycle = fasticc::FileCommitTransaction::RecycleNativeSource(
-            L"unused-native-recycle-controlled-path.bin", &nativeCancelledIdentity);
+            L"unused-native-recycle-controlled-path.bin", &nativeCancelledIdentity, nullptr,
+            [&]() { cancellationChecked = true; return true; });
         assert(!controlledNativeRecycle.recycled);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+        // Controlled builds reject the request before cancellation or Shell access.
         assert(controlledNativeRecycle.errorCode == ERROR_NOT_SUPPORTED);
+        assert(!cancellationChecked);
+#else
+        // Production ignores the marker. Cancellation prevents any Shell access.
+        assert(controlledNativeRecycle.errorCode == ERROR_CANCELLED);
+        assert(cancellationChecked);
+#endif
         assert(controlledNativeRecycle.recoveryPath.empty());
     }
 
@@ -902,6 +937,7 @@ int RunTransactionParentTest() {
         QuoteCommandLineArg(childReplaceSource.wstring()) + L" " +
         QuoteCommandLineArg(childReplaceStage.wstring()) + L" " +
         QuoteCommandLineArg(childReplaceEventName);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     assert(InterruptChildAtEvent(
         childReplaceCommand, childReplaceEvent, projectRoot.wstring()));
     CloseHandle(childReplaceEvent);
@@ -958,6 +994,15 @@ int RunTransactionParentTest() {
     assert(DeleteFileW(childReplaceRecoveryPath.c_str()) != FALSE);
     assert(DeleteFileW(childReplaceStage.c_str()) != FALSE);
 
+#else
+    // Without the injection hook the real child must finish the transaction.
+    assert(CompleteChildWithoutSignal(
+        childReplaceCommand, childReplaceEvent, projectRoot.wstring()));
+    CloseHandle(childReplaceEvent);
+    assert(ReadBytes(childReplaceSource) == "child-replace-prepared");
+    assert(!std::filesystem::exists(childReplaceStage));
+#endif
+
     // Repeat restart discovery through the real child process with
     // preserveTimes enabled.  SetFileTime changes the staged object's
     // version after its initial identity was captured; the durable journal
@@ -1005,6 +1050,7 @@ int RunTransactionParentTest() {
         QuoteCommandLineArg(childPreserveSource.wstring()) + L" " +
         QuoteCommandLineArg(childPreserveStage.wstring()) + L" " +
         QuoteCommandLineArg(childPreserveEventName) + L" preserve-times";
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     assert(InterruptChildAtEvent(
         childPreserveCommand, childPreserveEvent, projectRoot.wstring()));
     CloseHandle(childPreserveEvent);
@@ -1047,6 +1093,17 @@ int RunTransactionParentTest() {
     assert(!std::filesystem::exists(childPreserveIt->journalPath));
     assert(DeleteFileW(childPreserveRecoveryPath.c_str()) != FALSE);
     assert(DeleteFileW(childPreserveStage.c_str()) != FALSE);
+
+#else
+    assert(CompleteChildWithoutSignal(
+        childPreserveCommand, childPreserveEvent, projectRoot.wstring()));
+    CloseHandle(childPreserveEvent);
+    assert(ReadBytes(childPreserveSource) == "child-preserve-prepared");
+    assert(!std::filesystem::exists(childPreserveStage));
+    const auto childPreserveCommitted = fasticc::QueryFileIdentity(childPreserveSource.wstring());
+    assert(childPreserveCommitted.valid && childPreserveCommitted.hasStableFileId);
+    assert(CompareFileTime(&childPreserveCommitted.lastWrite, &childPreserveSourceIdentity.lastWrite) == 0);
+#endif
 
     // Repeat the same real interruption at RecycleSource's durable
     // callback_pending boundary.  This uses no native Recycle Bin; the test
@@ -1288,7 +1345,11 @@ int RunTransactionParentTest() {
         L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS", L"1") != FALSE);
     auto replace = fasticc::FileCommitTransaction::ReplaceSource(
         source.wstring(), staged.wstring(), &backup.sourceIdentity, false);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     assert(WaitForSingleObject(replaceMovedEvent, 5000u) == WAIT_OBJECT_0);
+#else
+    assert(WaitForSingleObject(replaceMovedEvent, 0u) == WAIT_TIMEOUT);
+#endif
     assert(SetEnvironmentVariableW(
         L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT", nullptr) != FALSE);
     assert(SetEnvironmentVariableW(
@@ -1657,6 +1718,7 @@ int RunTransactionParentTest() {
     assert(backupMetadataAfterRestore.daclProtected == backupMetadataBeforeRestore.daclProtected);
     assert(DeleteFileW(aclRestoreDestination.c_str()) != FALSE);
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     // When a source file has an Owner SID that the current effective token
     // cannot assign (such as BUILTIN\Administrators under a UAC filtered token
     // or a foreign/previous-OS SID, causing CreateFileW with OWNER_SECURITY_INFORMATION
@@ -1754,6 +1816,27 @@ int RunTransactionParentTest() {
         assert(DeleteFileW(foreignOwnerRestore.c_str()) != FALSE);
     }
 
+#else
+    // The simulated owner failure is unavailable in production builds.
+    // A real checkpoint still preserves the source and its security metadata.
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable failure(L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", L"1");
+        const auto sourceMetadata = CaptureOwnerAndDacl(source);
+        const auto currentSourceIdentity = fasticc::QueryFileIdentity(source.wstring());
+        const auto ordinary = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            source.wstring(), fallbackUndo.wstring(), &currentSourceIdentity);
+        assert(ordinary.Succeeded());
+        const auto copiedMetadata = CaptureOwnerAndDacl(ordinary.backupPath);
+        assert(copiedMetadata.ownerBytes == sourceMetadata.ownerBytes);
+        assert(copiedMetadata.daclPresent == sourceMetadata.daclPresent);
+        assert(copiedMetadata.daclBytes == sourceMetadata.daclBytes);
+        assert(copiedMetadata.daclProtected == sourceMetadata.daclProtected);
+        assert(fasticc::FileCommitTransaction::DeleteUndoCheckpoint(
+            ordinary.backupPath, ordinary.checkpointIdentity));
+    }
+#endif
+
     const std::filesystem::path newStage = root / L"new-stage.bin";
     const std::filesystem::path destination = root / L"published.bin";
     WriteBytes(newStage, "published");
@@ -1775,9 +1858,16 @@ int RunTransactionParentTest() {
         ScopedEnvironmentVariable failure(L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", L"1");
         const auto unknown = fasticc::FileCommitTransaction::PublishNew(
             unknownStage.wstring(), unknownDestination.wstring(), &unknownStageIdentity);
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         assert(!unknown.committed && unknown.publicationUnknown);
-        assert(unknown.committedPath == unknownDestination.wstring());
         assert(unknown.recoveryPath.empty() && !unknown.committedIdentity.valid);
+#else
+        assert(unknown.committed && !unknown.publicationUnknown);
+        assert(fasticc::SameFileIdentity(unknown.committedIdentity,
+            fasticc::QueryFileIdentity(unknownDestination.wstring(), false)));
+        assert(unknown.recoveryPath.empty());
+#endif
+        assert(unknown.committedPath == unknownDestination.wstring());
         assert(!std::filesystem::exists(unknownStage));
         assert(ReadBytes(unknownDestination) == "publication-completed");
     }
@@ -2069,6 +2159,7 @@ int RunTransactionParentTest() {
         simItem.recycleIdentity = simBinIdentity;
         simItem.recycleDisplayName = simBinFile.wstring();
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         // Non-controlled mode rejects the controlled test seam.
         assert(!fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
             simItem,
@@ -2190,6 +2281,26 @@ int RunTransactionParentTest() {
         assert(fasticc::SameFileIdentityIgnoringChangeTime(simOrigIdentity, delayedRes.restoredIdentity));
         assert(ReadBytes(simOriginal) == "native-recycle-restore-payload");
         assert(!std::filesystem::exists(simBinFile));
+#else
+        // Controlled restore hooks are unavailable. Never enter the Shell:
+        // cancellation must reject the real request before COM or file access.
+        ScopedEnvironmentVariable controlledEnv(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        bool hookCalled = false;
+        const auto seam = fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+            simItem, [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                hookCalled = true;
+                return ERROR_SUCCESS;
+            });
+        assert(!seam.restored && seam.errorCode == ERROR_NOT_SUPPORTED && !hookCalled);
+        bool cancellationChecked = false;
+        const auto cancelled = fasticc::FileCommitTransaction::RestoreNativeRecycledSource(
+            simItem, nullptr, [&]() { cancellationChecked = true; return true; });
+        assert(!cancelled.restored && cancelled.cancelled &&
+            cancelled.errorCode == ERROR_CANCELLED && cancellationChecked);
+        assert(!std::filesystem::exists(simOriginal));
+        assert(ReadBytes(simBinFile) == "native-recycle-restore-payload");
+        assert(fasticc::SameFileIdentity(simBinIdentity, fasticc::QueryFileIdentity(simBinFile.wstring())));
+#endif
     }
 
     std::error_code error;

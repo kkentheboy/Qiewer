@@ -74,11 +74,15 @@ constexpr std::uint64_t kMaxWholeFileReadBytes = 512ull * 1024ull * 1024ull;
 constexpr std::uint32_t kMaxPreviewTextureEdge = 4096u;
 constexpr std::uint32_t kMaxHdrPreviewEdge = 8192u;
 constexpr std::uint64_t kMaxHdrPreviewPixels = 32ull * 1024ull * 1024ull;
-constexpr std::uint64_t kMaxPreviewVertices = 4'000'000ull;
+constexpr std::uint64_t kMaxPreviewVertices = 12'000'000ull; // Matches kMaxPreviewIndices for unshared flat triangles (e.g., STL / un-normal'd glTF)
 constexpr std::uint64_t kMaxPreviewIndices = 12'000'000ull;
 constexpr std::uint64_t kMaxPreviewMaterials = 512ull;
 constexpr std::uint64_t kMaxDecodedTextureBytes = 512ull * 1024ull * 1024ull;
-constexpr std::uint32_t kMaxStlPreviewTriangles = 2'000'000u;
+constexpr std::uint32_t kMaxStlPreviewTriangles = 4'000'000u;
+static_assert(static_cast<std::uint64_t>(kMaxStlPreviewTriangles) * 3ull <= kMaxPreviewVertices,
+              "STL triangle cap must fit within preview vertex budget");
+static_assert(static_cast<std::uint64_t>(kMaxStlPreviewTriangles) * 3ull <= kMaxPreviewIndices,
+              "STL triangle cap must fit within preview index budget");
 
 // Optional collection only: the old load path neither allocates topology nor
 // builds adjacency. Allocation failure disables the optional payload, never
@@ -1307,12 +1311,21 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
         out.indices.push_back(base);out.indices.push_back(base+1);out.indices.push_back(base+2);
         if (collectTopology) topology.Triangle(0,base,base+1u,base+2u,out);
     };
-    if (binary) {
-        const uint8_t* p=bytes.data()+84;
-        for (uint32_t i=0;i<triCount;i++,p+=50) { StlTriBin t{}; std::memcpy(&t,p,sizeof(t)); emit({t.a[0],t.a[1],t.a[2]},{t.b[0],t.b[1],t.b[2]},{t.c[0],t.c[1],t.c[2]},{t.n[0],t.n[1],t.n[2]}); }
-    } else {
-        std::string s((const char*)bytes.data(),bytes.size()); std::istringstream in(s); std::string tok; XMFLOAT3 n{},v[3]{}; int vc=0;
-        while (in>>tok) { if (tok=="facet") { in>>tok; if(tok=="normal") in>>n.x>>n.y>>n.z; } else if(tok=="vertex") { in>>v[vc].x>>v[vc].y>>v[vc].z; if(++vc==3){ if (out.indices.size()/3u >= kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; } emit(v[0],v[1],v[2],n); n={}; vc=0; } } }
+    try {
+        if (binary) {
+            const size_t vertCount = static_cast<size_t>(triCount) * 3u;
+            out.vertices.reserve(vertCount);
+            out.indices.reserve(vertCount);
+            const uint8_t* p=bytes.data()+84;
+            for (uint32_t i=0;i<triCount;i++,p+=50) { StlTriBin t{}; std::memcpy(&t,p,sizeof(t)); emit({t.a[0],t.a[1],t.a[2]},{t.b[0],t.b[1],t.b[2]},{t.c[0],t.c[1],t.c[2]},{t.n[0],t.n[1],t.n[2]}); }
+        } else {
+            std::string s((const char*)bytes.data(),bytes.size()); std::istringstream in(s); std::string tok; XMFLOAT3 n{},v[3]{}; int vc=0;
+            while (in>>tok) { if (tok=="facet") { in>>tok; if(tok=="normal") in>>n.x>>n.y>>n.z; } else if(tok=="vertex") { in>>v[vc].x>>v[vc].y>>v[vc].z; if(++vc==3){ if (out.indices.size()/3u >= kMaxStlPreviewTriangles) { error=L"STL 三角面数量超过预览安全上限。"; return false; } emit(v[0],v[1],v[2],n); n={}; vc=0; } } }
+        }
+    } catch (const std::bad_alloc&) {
+        out = {};
+        error = L"STL 加载内存不足。";
+        return false;
     }
     if(out.empty()){error=L"STL 中没有有效三角形。";return false;} out.submeshes.push_back({0,(uint32_t)out.indices.size(),0}); FinalizeBounds(out); topology.Finish(out); return true;
 }

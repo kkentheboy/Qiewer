@@ -3,16 +3,20 @@
 #include "editor_shell_theme.h"
 #include "ui/lucide_icons.h"
 #include "ui/numeric_scrub_edit.h"
+#include "ui_theme.h"
 #include "wic_image_decode.h"
 #include "win32_dialogs.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <objbase.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
@@ -41,6 +45,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 namespace fasticc {
 namespace {
@@ -106,10 +112,10 @@ constexpr COLORREF kPrimarySubmitColor = qiewer::editorshell::kPrimarySubmit;
 constexpr COLORREF kAccentDisabledColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kPrimarySubmitDisabled);
 constexpr COLORREF kFocusBorderColor = qiewer::editorshell::kToolAccent;
 constexpr COLORREF kErrorColor = qiewer::editorshell::kFeedbackError;
-constexpr COLORREF kErrorBgColor = RGB(253, 236, 234);
-constexpr COLORREF kErrorBorderColor = RGB(236, 192, 188);
+constexpr COLORREF kErrorBgColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kFeedbackErrorBg);
+constexpr COLORREF kErrorBorderColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kFeedbackErrorBorder);
 constexpr COLORREF kSuccessColor = qiewer::editorshell::kFeedbackSuccess;
-constexpr COLORREF kSuccessBgColor = RGB(232, 244, 238);
+constexpr COLORREF kSuccessBgColor = qiewer::editorshell::ToColorRef(fasticc::UiPalette::kFeedbackSuccessBg);
 constexpr COLORREF kWorkingColor = qiewer::editorshell::kBrandLightText;
 constexpr COLORREF kWorkingBgColor = qiewer::editorshell::kBrandLightFill;
 constexpr COLORREF kNeutralBadgeBgColor = qiewer::editorshell::kPanelColor;
@@ -1049,7 +1055,7 @@ LRESULT CALLBACK BatchComboSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                     : hovered ? kControlHoverBorderColor : kControlBorderColor;
                 state->surfaceCache.Paint(
                     targetDc, surface,
-                    static_cast<float>(Scale(*state, 6)),
+                    static_cast<float>(Scale(*state, qiewer::editorshell::kInputRadius)),
                     kCardColor, true, fill,
                     true, border, std::max(1.0f, static_cast<float>(state->dpi) / 96.0f));
 
@@ -3351,12 +3357,379 @@ bool RegisterDialogClass(HINSTANCE instance) {
 
 } // namespace
 
+constexpr wchar_t kBatchOnboardingBackdropClass[] = L"QiewerBatchOnboardingBackdrop";
+constexpr wchar_t kBatchOnboardingCardClass[] = L"QiewerBatchOnboardingCard";
+
+struct BatchOnboardingState {
+    HWND owner = nullptr;
+    HWND backdrop = nullptr;
+    HWND card = nullptr;
+    UINT dpi = 96u;
+    const BatchConversionOnboardingTip* tip = nullptr;
+    RECT ackRect{};
+    bool ackHovered = false;
+    bool closed = false;
+
+    int S(int dip) const noexcept {
+        return MulDiv(dip, static_cast<int>(dpi == 0u ? 96u : dpi), 96);
+    }
+
+    float SF(float dip) const noexcept {
+        return dip * static_cast<float>(dpi == 0u ? 96u : dpi) / 96.0f;
+    }
+};
+
+void BatchAddRoundedRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float radius) {
+    path.Reset();
+    const float rad = std::clamp(radius, 0.0f, std::min(r.Width, r.Height) * 0.5f);
+    if (rad <= 0.1f) {
+        path.AddRectangle(r);
+        return;
+    }
+    const float d = rad * 2.0f;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+LRESULT CALLBACK BatchOnboardingBackdropProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATEANDEAT;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void PaintBatchOnboardingCard(HWND hwnd, HDC targetDc, BatchOnboardingState& state) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int width = std::max(1, static_cast<int>(client.right - client.left));
+    const int height = std::max(1, static_cast<int>(client.bottom - client.top));
+    HDC memDc = CreateCompatibleDC(targetDc);
+    HBITMAP bmp = CreateCompatibleBitmap(targetDc, width, height);
+    if (!memDc || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (memDc) DeleteDC(memDc);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+    {
+        Gdiplus::Graphics g(memDc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        const Gdiplus::Color cardBg(255, 255, 255, 255);
+        const Gdiplus::Color borderCol(255, 224, 224, 224);
+        const Gdiplus::Color accentCol(255,
+            UiPalette::kBrandAccent.r, UiPalette::kBrandAccent.g, UiPalette::kBrandAccent.b);
+        const Gdiplus::Color accentHoverCol(255,
+            UiPalette::kPrimarySubmitHover.r, UiPalette::kPrimarySubmitHover.g, UiPalette::kPrimarySubmitHover.b);
+        const Gdiplus::Color textPrimary(255,
+            UiPalette::kTextPrimary.r, UiPalette::kTextPrimary.g, UiPalette::kTextPrimary.b);
+        const Gdiplus::Color textSecondary(255,
+            UiPalette::kTextSecondary.r, UiPalette::kTextSecondary.g, UiPalette::kTextSecondary.b);
+        const Gdiplus::Color dividerCol(255, 232, 232, 232);
+
+        g.Clear(cardBg);
+        Gdiplus::GraphicsPath borderPath;
+        BatchAddRoundedRect(borderPath,
+            Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(width) - 1.0f, static_cast<float>(height) - 1.0f),
+            state.SF(12.0f));
+        Gdiplus::Pen borderPen(borderCol, 1.0f);
+        g.DrawPath(&borderPen, &borderPath);
+
+        Gdiplus::FontFamily family(L"Microsoft YaHei UI");
+        Gdiplus::Font titleFont(&family, state.SF(16.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font bodyFont(&family, state.SF(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font footFont(&family, state.SF(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font btnFont(&family, state.SF(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        Gdiplus::SolidBrush accentBrush(accentCol);
+        Gdiplus::SolidBrush primaryBrush(textPrimary);
+        Gdiplus::SolidBrush secondaryBrush(textSecondary);
+
+        const float padH = state.SF(20.0f);
+        const float padV = state.SF(18.0f);
+        const float innerW = std::max(state.SF(120.0f), static_cast<float>(width) - padH * 2.0f);
+
+        // Title dot + heading
+        const float dotSize = state.SF(9.0f);
+        g.FillEllipse(&accentBrush, padH, padV + state.SF(6.5f), dotSize, dotSize);
+        Gdiplus::StringFormat leftFmt;
+        leftFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        leftFmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        if (state.tip && !state.tip->title.empty()) {
+            Gdiplus::RectF titleRect(padH + dotSize + state.SF(8.0f), padV,
+                innerW - dotSize - state.SF(8.0f), state.SF(26.0f));
+            g.DrawString(state.tip->title.c_str(), -1, &titleFont, titleRect, &leftFmt, &primaryBrush);
+        }
+
+        // Bullets
+        float y = padV + state.SF(34.0f);
+        Gdiplus::StringFormat wrapFmt;
+        wrapFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        wrapFmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        if (state.tip) {
+            for (const auto& bullet : state.tip->bullets) {
+                g.FillEllipse(&accentBrush, padH + state.SF(2.0f), y + state.SF(7.0f),
+                    state.SF(4.5f), state.SF(4.5f));
+                const float textX = padH + state.SF(14.0f);
+                const float textW = std::max(state.SF(80.0f), innerW - state.SF(14.0f));
+                Gdiplus::RectF measured{};
+                g.MeasureString(bullet.c_str(), -1, &bodyFont,
+                    Gdiplus::RectF(0.0f, 0.0f, textW, state.SF(200.0f)), &wrapFmt, &measured);
+                const float lineH = std::max(state.SF(20.0f), measured.Height + state.SF(2.0f));
+                g.DrawString(bullet.c_str(), -1, &bodyFont,
+                    Gdiplus::RectF(textX, y, textW, lineH + state.SF(4.0f)), &wrapFmt, &primaryBrush);
+                y += lineH + state.SF(6.0f);
+            }
+        }
+
+        // Footer divider + hint + ACK button
+        const float btnW = state.SF(88.0f);
+        const float btnH = state.SF(32.0f);
+        const float btnY = static_cast<float>(height) - padV - btnH;
+        const float divY = btnY - state.SF(14.0f);
+        Gdiplus::Pen divPen(dividerCol, 1.0f);
+        g.DrawLine(&divPen, padH, divY, static_cast<float>(width) - padH, divY);
+
+        if (state.tip && !state.tip->footerHint.empty()) {
+            Gdiplus::StringFormat midFmt;
+            midFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+            midFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            g.DrawString(state.tip->footerHint.c_str(), -1, &footFont,
+                Gdiplus::RectF(padH, btnY, innerW - btnW - state.SF(12.0f), btnH),
+                &midFmt, &secondaryBrush);
+        }
+
+        const float btnX = static_cast<float>(width) - padH - btnW;
+        state.ackRect = RECT{
+            static_cast<LONG>(std::floor(btnX)),
+            static_cast<LONG>(std::floor(btnY)),
+            static_cast<LONG>(std::ceil(btnX + btnW)),
+            static_cast<LONG>(std::ceil(btnY + btnH))};
+        Gdiplus::GraphicsPath btnPath;
+        BatchAddRoundedRect(btnPath, Gdiplus::RectF(btnX, btnY, btnW, btnH), state.SF(8.0f));
+        Gdiplus::SolidBrush btnBrush(state.ackHovered ? accentHoverCol : accentCol);
+        g.FillPath(&btnBrush, &btnPath);
+
+        Gdiplus::StringFormat centerFmt;
+        centerFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        centerFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
+        g.DrawString(L"知道了", -1, &btnFont, Gdiplus::RectF(btnX, btnY, btnW, btnH),
+            &centerFmt, &whiteBrush);
+    }
+
+    BitBlt(targetDc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDc);
+}
+
+LRESULT CALLBACK BatchOnboardingCardProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<BatchOnboardingState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCCREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (state) PaintBatchOnboardingCard(hwnd, dc, *state);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (state) {
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool next = PtInRect(&state->ackRect, pt) != FALSE;
+            if (next != state->ackHovered) {
+                state->ackHovered = next;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            SetCursor(LoadCursorW(nullptr, next ? IDC_HAND : IDC_ARROW));
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (state && state->ackHovered) {
+            state->ackHovered = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (state) {
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (PtInRect(&state->ackRect, pt)) {
+                state->closed = true;
+                DestroyWindow(hwnd);
+            }
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (state) {
+            if (wParam == VK_RETURN) {
+                state->closed = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                // Strict gate: user acknowledges via 「知道了」 or Enter.
+                return 0;
+            }
+        }
+        break;
+    case WM_CLOSE:
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void ShowBatchConversionOnboardingOverlay(
+    HWND owner, HINSTANCE instance, UINT dpi, const BatchConversionOnboardingTip& tip) {
+    if (!owner || !IsWindow(owner) || !tip.enabled || tip.bullets.empty()) return;
+
+    WNDCLASSEXW bdClass{};
+    bdClass.cbSize = sizeof(bdClass);
+    bdClass.lpfnWndProc = BatchOnboardingBackdropProc;
+    bdClass.hInstance = instance;
+    bdClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    bdClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    bdClass.lpszClassName = kBatchOnboardingBackdropClass;
+    RegisterClassExW(&bdClass);
+
+    WNDCLASSEXW cardClass{};
+    cardClass.cbSize = sizeof(cardClass);
+    cardClass.lpfnWndProc = BatchOnboardingCardProc;
+    cardClass.hInstance = instance;
+    cardClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cardClass.lpszClassName = kBatchOnboardingCardClass;
+    RegisterClassExW(&cardClass);
+
+    ULONG_PTR gdiplusToken = 0u;
+    Gdiplus::GdiplusStartupInput startupInput{};
+    const bool gdiplusOk = Gdiplus::GdiplusStartup(&gdiplusToken, &startupInput, nullptr) == Gdiplus::Ok;
+    if (!gdiplusOk) return;
+
+    BatchOnboardingState state{};
+    state.owner = owner;
+    state.dpi = dpi == 0u ? 96u : dpi;
+    state.tip = &tip;
+
+    // Measure desired card height accurately with GDI+.
+    const int cardW = state.S(388);
+    int cardH = state.S(198);
+    {
+        HDC screenDc = GetDC(owner);
+        if (screenDc) {
+            Gdiplus::Graphics g(screenDc);
+            Gdiplus::FontFamily family(L"Microsoft YaHei UI");
+            Gdiplus::Font bodyFont(&family, state.SF(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat wrapFmt;
+            wrapFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+            wrapFmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            const float innerW = static_cast<float>(cardW) - state.SF(40.0f);
+            const float textW = std::max(state.SF(80.0f), innerW - state.SF(14.0f));
+            float y = state.SF(18.0f + 34.0f);
+            for (const auto& bullet : tip.bullets) {
+                Gdiplus::RectF measured{};
+                g.MeasureString(bullet.c_str(), -1, &bodyFont,
+                    Gdiplus::RectF(0.0f, 0.0f, textW, state.SF(200.0f)), &wrapFmt, &measured);
+                y += std::max(state.SF(20.0f), measured.Height + state.SF(2.0f)) + state.SF(6.0f);
+            }
+            cardH = static_cast<int>(std::ceil(y + state.SF(14.0f + 32.0f + 18.0f)));
+            ReleaseDC(owner, screenDc);
+        }
+    }
+
+    RECT client{};
+    GetClientRect(owner, &client);
+    POINT origin{client.left, client.top};
+    ClientToScreen(owner, &origin);
+    const int ownerW = std::max(1, static_cast<int>(client.right - client.left));
+    const int ownerH = std::max(1, static_cast<int>(client.bottom - client.top));
+
+    state.backdrop = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kBatchOnboardingBackdropClass, nullptr, WS_POPUP,
+        origin.x, origin.y, ownerW, ownerH,
+        owner, nullptr, instance, nullptr);
+    if (state.backdrop) {
+        SetLayeredWindowAttributes(state.backdrop, 0, 122, LWA_ALPHA);
+        ShowWindow(state.backdrop, SW_SHOWNOACTIVATE);
+    }
+
+    const int cardX = origin.x + (ownerW - cardW) / 2;
+    const int cardY = origin.y + (ownerH - cardH) / 2;
+    state.card = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        kBatchOnboardingCardClass, L"", WS_POPUP,
+        cardX, cardY, cardW, cardH,
+        owner, nullptr, instance, &state);
+    if (state.card) {
+        constexpr DWORD kCornerRound = 2u; // DWMWCP_ROUND
+        constexpr DWORD kDwmWindowCornerPreference = 33u;
+        DwmSetWindowAttribute(state.card, kDwmWindowCornerPreference, &kCornerRound, sizeof(kCornerRound));
+        EnableWindow(owner, FALSE);
+        ShowWindow(state.card, SW_SHOW);
+        UpdateWindow(state.card);
+        SetFocus(state.card);
+
+        MSG msg{};
+        while (IsWindow(state.card) && !state.closed) {
+            const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+            if (r == 0) {
+                PostQuitMessage(static_cast<int>(msg.wParam));
+                break;
+            }
+            if (r < 0) break;
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) continue;
+            if (msg.message == WM_SYSKEYDOWN && msg.wParam == VK_F4) {
+                state.closed = true;
+                DestroyWindow(state.card);
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (IsWindow(state.card)) DestroyWindow(state.card);
+        EnableWindow(owner, TRUE);
+    }
+    if (state.backdrop && IsWindow(state.backdrop)) DestroyWindow(state.backdrop);
+    SetForegroundWindow(owner);
+    Gdiplus::GdiplusShutdown(gdiplusToken);
+
+    if (state.closed && tip.onAcknowledged) {
+        tip.onAcknowledged();
+    }
+}
+
 bool ShowBatchConversionDialog(
     HWND owner,
     HINSTANCE instance,
     const std::vector<std::wstring>& initialPaths,
     BatchConversionCallbacks callbacks,
-    ImageOutputIntent intent) {
+    ImageOutputIntent intent,
+    BatchConversionOnboardingTip onboardingTip) {
     if (!callbacks.inspect || !callbacks.convert) return false;
     if (!instance) instance = GetModuleHandleW(nullptr);
     INITCOMMONCONTROLSEX commonControls{};
@@ -3413,6 +3786,10 @@ bool ShowBatchConversionDialog(
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
     SetForegroundWindow(window);
+    if (intent == ImageOutputIntent::ManualConvert &&
+        onboardingTip.enabled && !onboardingTip.bullets.empty()) {
+        ShowBatchConversionOnboardingOverlay(window, instance, dpi, onboardingTip);
+    }
 
     MSG message{};
     bool repostQuit = false;

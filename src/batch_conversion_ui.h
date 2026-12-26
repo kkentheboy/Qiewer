@@ -88,6 +88,14 @@ struct BatchConversionCallbacks {
     std::function<std::shared_ptr<void>()> createWorkerThreadContext;
 };
 
+struct BatchConversionOnboardingTip {
+    bool enabled = false;
+    std::wstring title;
+    std::vector<std::wstring> bullets;
+    std::wstring footerHint;
+    std::function<void()> onAcknowledged;
+};
+
 // Shows an independent, resizable batch conversion window and runs its own
 // message loop until the window is closed.  Returns false only when the window
 // could not be created or the required callbacks were not supplied; cancelling
@@ -97,6 +105,7 @@ bool ShowBatchConversionDialog(
     HINSTANCE instance,
     const std::vector<std::wstring>& initialPaths,
     BatchConversionCallbacks callbacks,
-    ImageOutputIntent intent = ImageOutputIntent::ManualConvert);
+    ImageOutputIntent intent = ImageOutputIntent::ManualConvert,
+    BatchConversionOnboardingTip onboardingTip = {});
 
 } // namespace fasticc

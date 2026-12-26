@@ -113,7 +113,9 @@ void AbandonCreatedJpegFile(CreatedJpegFile& output) noexcept {
 
 bool CreateCreatedJpegFile(
     const std::wstring& path,
-    CreatedJpegFile& output) noexcept {
+    CreatedJpegFile& output,
+    DWORD* errorCode = nullptr) noexcept {
+    if (errorCode) *errorCode = ERROR_SUCCESS;
     output.creator = CreateFileW(
         path.c_str(),
         GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
@@ -122,11 +124,15 @@ bool CreateCreatedJpegFile(
         CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
         nullptr);
-    if (output.creator == INVALID_HANDLE_VALUE) return false;
+    if (output.creator == INVALID_HANDLE_VALUE) {
+        if (errorCode) *errorCode = GetLastError();
+        return false;
+    }
 
     const FileIdentityRecord identity = QueryFileHandleIdentity(output.creator);
     if (!identity.valid || !identity.hasStableFileId) {
         AbandonCreatedJpegFile(output);
+        if (errorCode) *errorCode = ERROR_INVALID_DATA;
         SetLastError(ERROR_INVALID_DATA);
         return false;
     }
@@ -136,23 +142,53 @@ bool CreateCreatedJpegFile(
             GetCurrentProcess(), output.creator,
             GetCurrentProcess(), &streamHandle,
             0u, FALSE, DUPLICATE_SAME_ACCESS)) {
+        const DWORD lastError = GetLastError();
         AbandonCreatedJpegFile(output);
+        if (errorCode) *errorCode = lastError ? lastError : ERROR_GEN_FAILURE;
         return false;
     }
     const int descriptor = _open_osfhandle(
         reinterpret_cast<intptr_t>(streamHandle), _O_BINARY | _O_RDWR);
     if (descriptor == -1) {
+        const DWORD lastError = GetLastError();
         CloseHandle(streamHandle);
         AbandonCreatedJpegFile(output);
+        if (errorCode) *errorCode = lastError ? lastError : ERROR_GEN_FAILURE;
         return false;
     }
     output.stream = _fdopen(descriptor, "wb");
     if (!output.stream) {
+        const DWORD lastError = GetLastError();
         _close(descriptor);
         AbandonCreatedJpegFile(output);
+        if (errorCode) *errorCode = lastError ? lastError : ERROR_GEN_FAILURE;
         return false;
     }
     return true;
+}
+
+std::wstring FormatCreatedJpegFileError(DWORD errorCode) {
+    switch (errorCode) {
+    case ERROR_ACCESS_DENIED:
+    case ERROR_WRITE_PROTECT:
+    case ERROR_SHARING_VIOLATION:
+        return L"目标目录没有写入权限或受系统保护，无法创建 JPEG 临时文件";
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+        return L"目标磁盘空间不足，无法创建 JPEG 临时文件";
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+        return L"目标路径无效或目录不存在，无法创建 JPEG 临时文件";
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return L"无法以唯一创建方式建立 JPEG 临时文件（临时文件已存在）";
+    default:
+        if (errorCode != ERROR_SUCCESS) {
+            return L"无法创建 JPEG 临时文件（Windows 错误 " + std::to_wstring(errorCode) + L"）";
+        }
+        return L"无法以唯一创建方式建立 JPEG 临时文件";
+    }
 }
 
 bool CommitCreatedJpegFile(
@@ -1747,8 +1783,9 @@ bool EncodeJpegFast(
     }
 #ifdef _WIN32
     CreatedJpegFile output{};
-    if (!CreateCreatedJpegFile(path, output)) {
-        if (errorMessage) *errorMessage = L"无法以唯一创建方式建立 JPEG 临时文件";
+    DWORD createError = ERROR_SUCCESS;
+    if (!CreateCreatedJpegFile(path, output, &createError)) {
+        if (errorMessage) *errorMessage = FormatCreatedJpegFileError(createError);
         return false;
     }
     FILE* file = output.stream;
@@ -2065,8 +2102,9 @@ bool WriteJpegBytesToCreatedFile(
     }
 #ifdef _WIN32
     CreatedJpegFile output{};
-    if (!CreateCreatedJpegFile(path, output)) {
-        if (errorMessage) *errorMessage = L"无法以唯一创建方式建立 JPEG 临时文件";
+    DWORD createError = ERROR_SUCCESS;
+    if (!CreateCreatedJpegFile(path, output, &createError)) {
+        if (errorMessage) *errorMessage = FormatCreatedJpegFileError(createError);
         return false;
     }
     const std::size_t written = std::fwrite(

@@ -546,6 +546,7 @@ bool TestWorkerUnadoptedResourceCancellation(const std::filesystem::path& path) 
     fasticc::ipc::UniqueWinHandle resourceOwned(
         CreateEventW(nullptr, TRUE, FALSE, eventName.c_str()));
     if (!controlled.ok() || !eventEnvironment.ok() || !resourceOwned) return false;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     DWORD initialHandles = 0u;
     DWORD finalHandles = 0u;
     if (!GetProcessHandleCount(GetCurrentProcess(), &initialHandles)) return false;
@@ -620,6 +621,37 @@ bool TestWorkerUnadoptedResourceCancellation(const std::filesystem::path& path) 
     std::wcout << L"PASS: PDF 100 cancellations with a worker-owned unadopted mapping; host handles="
         << initialHandles << L"->" << finalHandles << L"\n";
     return true;
+#else
+    // A production worker must ignore the event injection. Exercise real
+    // transfers, cancellation and retirement while the event remains unsignaled.
+    DWORD initialHandles = 0u, finalHandles = 0u;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &initialHandles)) return false;
+    for (unsigned int cycle = 0u; cycle < 100u; ++cycle) {
+        std::wstring error;
+        std::uint32_t pageCount = 0u;
+        std::shared_ptr<fasticc::DecodedImage> image;
+        const auto transfersBefore = client.ResourceTransferAttemptsForTest();
+        if (client.Open(path.wstring(), pageCount, error, nullptr, 1u) != CallStatus::Success ||
+            client.RenderPreview(path.wstring(), 0u, 192u, image, error, nullptr, 1u) != CallStatus::Success ||
+            !image || client.ResourceTransferAttemptsForTest() <= transfersBefore ||
+            WaitForSingleObject(resourceOwned.Get(), 0u) != WAIT_TIMEOUT) return false;
+        image.reset();
+        const auto transfersAfterRender = client.ResourceTransferAttemptsForTest();
+        std::atomic<unsigned int> polls{0u};
+        const fasticc::PdfCancellationProbe probe([&]() {
+            return polls.fetch_add(1u, std::memory_order_relaxed) >= 2u;
+        });
+        const auto status = client.RenderPreview(path.wstring(), 0u, 192u, image, error, probe, 1u);
+        if (status != CallStatus::Cancelled || image || polls.load() < 3u ||
+            client.ResourceTransferAttemptsForTest() != transfersAfterRender ||
+            WaitForSingleObject(resourceOwned.Get(), 0u) != WAIT_TIMEOUT) return false;
+        client.Shutdown();
+        if (!GetProcessHandleCount(GetCurrentProcess(), &finalHandles) ||
+            finalHandles > initialHandles + 2u) return false;
+    }
+    std::wcout << L"PASS: production PDF ignored event injection; 100 real transfers/cancellations retired\n";
+    return true;
+#endif
 }
 
 bool TestPdfCancellationLifecycle(
@@ -760,6 +792,7 @@ bool TestPdfCancellationLifecycle(
     if (queuedOk || afterQueued != sentinel || queuedElapsed > 5000 || !firstOk ||
         ReadBytes(firstOutput).empty()) return fail(L"queued-export-cancel");
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     // Exercise cancellation after the request-owned writer has successfully
     // created and written its first block.  The event is an opt-in test hook;
     // ordinary runtime never reads it.  Both backends must leave the final
@@ -844,6 +877,18 @@ bool TestPdfCancellationLifecycle(
     }
     CloseHandle(writeEvent);
     if (!writeLifecycleOk) return fail(L"write-phase-cancel");
+#else
+    // Cancel a real export through its owning probe without a test hold.
+    const auto cancelledTarget = runArtifacts / (useWorker ?
+        L"pdf_lifecycle_worker_cancelled.png" : L"pdf_lifecycle_inproc_cancelled.png");
+    auto cancelState = std::make_shared<CancellationState>();
+    std::wstring cancelError;
+    if (session->RenderPng(0u, cancelledTarget.wstring(), 96u, cancelError,
+            ProbeCancellingAfter(cancelState, 2u)) ||
+        !cancelState->cancelled.load(std::memory_order_relaxed) ||
+        std::filesystem::exists(cancelledTarget)) return fail(L"production-write-cancel");
+    const long long writeCancelElapsed = 0;
+#endif
 
     // A later request cannot replace an existing final path.  The foreign
     // sentinel remains byte-for-byte intact; a fresh no-name target still
@@ -901,6 +946,7 @@ bool TestPdfCancellationLifecycle(
     return true;
 }
 
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
 bool TestPdfWorkerIdentityAfterPathReplacement(
     const std::filesystem::path& path, const std::filesystem::path& artifacts) {
     using fasticc::ipc::pdfworker::PdfWorkerClient;
@@ -1310,6 +1356,7 @@ bool TestPdfWorkerCrashFailClosedAndUnavailableFallback(const std::filesystem::p
     return true;
 }
 
+#endif
 }
 bool TestRealPdfPngExport(const std::filesystem::path& path, const std::filesystem::path& artifacts) {
     const auto run = artifacts / (L"real-export-" + std::to_wstring(GetCurrentProcessId()) +
@@ -1439,10 +1486,17 @@ bool TestPdfRegionRender(const std::filesystem::path& path) {
         crashSession = fasticc::PdfDocumentSession::Open(path.wstring(), error, nullptr);
         if (!crashSession) return failStep(L"step5 open");
         std::shared_ptr<fasticc::DecodedImage> crashedImage;
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
         if (crashSession->RenderPreviewRegion(0u, spec, crashedImage, error, nullptr, true) || crashedImage) {
             return failStep(L"step5 expected crash");
         }
         if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return failStep(L"step5 worker pid nonzero");
+#else
+        // Production must ignore the crash injection and render normally.
+        if (!crashSession->RenderPreviewRegion(0u, spec, crashedImage, error, nullptr, true) ||
+            !crashedImage || PdfWorkerClient::Shared().WorkerProcessIdForTest() == 0u)
+            return failStep(L"step5 production injection ignored");
+#endif
     }
     std::shared_ptr<fasticc::DecodedImage> recovered;
     if (!crashSession->RenderPreviewRegion(0u, spec, recovered, error, nullptr, true) || !recovered ||
@@ -1497,9 +1551,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!fasticc::TestPdfNativeRetirement(fixture.wstring()))
         return Fail(L"PDF native completion-tail retirement failed");
     if (!fasticc::TestPdfNonCooperativeOperation() ||
-        !fasticc::TestPdfNativeRetirementBeyondGrace(fixture.wstring()) ||
-        !fasticc::TestPdfPendingNativeCompletion(fixture.wstring()))
+        !fasticc::TestPdfNativeRetirementBeyondGrace(fixture.wstring()))
         return Fail(L"PDF native operation beyond-grace retention failed");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    // This case delays a native completion through the controlled-test hook.
+    if (!fasticc::TestPdfPendingNativeCompletion(fixture.wstring()))
+        return Fail(L"PDF pending native completion retention failed");
+#endif
     const auto navigation=artifacts/L"qiewer_pdf_navigation_40.pdf";
     if (!WriteFixture(navigation,40u) || !TestPageCacheNavigation(navigation)) return Fail(L"real PDF LRU navigation failed");
     std::wstring suppliedPdf = argc > 1 ? argv[1] : L"";
@@ -1535,19 +1593,24 @@ int wmain(int argc, wchar_t** argv) {
     std::wcout << L"PASS: PDF +2 handle allowance rejected three retained mapping handles\n";
     if (!TestWorkerUnadoptedResourceCancellation(fixture))
         return Fail(L"PDF unadopted resource cancellation failed");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
     if (!TestPdfFallbackWaitingCancellation(navigation))
         return Fail(L"PDF fallback waiting cancellation failed");
     if (!TestPdfWorkerCrashFailClosedAndUnavailableFallback(fixture))
         return Fail(L"PDF worker crash fail-closed / unavailable fallback failed");
+#endif
     if (!TestPdfRegionRender(fixture))
         return Fail(L"PDF SourceRect region render test failed");
     const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";
     if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||
-        !TestPdfCancellationLifecycle(lifecycle, artifacts, true) ||
-        !TestPdfWorkerIdentityAfterPathReplacement(lifecycle, artifacts) ||
+        !TestPdfCancellationLifecycle(lifecycle, artifacts, true))
+        return Fail(L"PDF worker/in-process cancellation lifecycle failed");
+#if defined(QIEWER_ENABLE_TEST_HOOKS)
+    if (!TestPdfWorkerIdentityAfterPathReplacement(lifecycle, artifacts) ||
         !TestPdfInProcessTimeoutAndReset(lifecycle) ||
         !TestPdfWorkerTimeoutAndReset(lifecycle))
-        return Fail(L"PDF worker/in-process cancellation lifecycle failed");
+        return Fail(L"PDF injected timeout and identity lifecycle failed");
+#endif
     std::wcout << L"PASS: PR13 public facade worker path and in-process rollback\n"; return 0;
 }
